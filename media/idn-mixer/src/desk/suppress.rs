@@ -653,6 +653,8 @@ impl Desk {
         self.chans
             .strips
             .iter()
+            // (Settings with fewer channels than the desk was made for: only those.)
+            .take(s.channels.len())
             .enumerate()
             .filter(|(i, _)| active(*i))
             .map(|(i, st)| st.nr.needs(Want::channel(&s.channels[s.lead_of(i)])))

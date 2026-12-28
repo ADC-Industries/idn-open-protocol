@@ -21,6 +21,7 @@
 //! ```
 
 use crate::color::{AlphaMode, ColorConfig, rgba_to_planes};
+use crate::discovery::ListServer;
 use crate::discovery::responder::{HostInfo, Listing, Published, Responder};
 use crate::sender::{MediaFrame, Sender, SenderConfig};
 use crate::shq::{Fourcc, Plane};
@@ -40,6 +41,7 @@ use pipeline::*;
 mod output_audio;
 mod output_gpu;
 
+mod announce;
 mod clock;
 mod config;
 mod frames;
@@ -60,10 +62,9 @@ struct PublisherInner {
     /// The machine name the IDN Node sets, used in `HOST (name)` instead of the host name.
     display_host: Option<String>,
     host: HostInfo,
-    responder: Option<Responder>,
-    /// The listing port without mDNS (the responder serves it otherwise).
-    listing: Option<Listing>,
-    server: Option<SocketAddr>,
+    announced: announce::Announced,
+    /// The Discovery Server its outputs sign up at.
+    server: ListServer,
     groups: Vec<String>,
     secure: Option<crate::secure::SecureConfig>,
     monitoring: bool,

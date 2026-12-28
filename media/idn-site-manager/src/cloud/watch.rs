@@ -36,6 +36,10 @@
 //! (`no_files`), until its files are back and a run finishes. It goes overdue as any
 //! other. A machine that says it holds files and makes no copy has no plan it can use yet
 //! ([`without_plan`]): its copies are as they were.
+//!
+//! A machine is heard on its own copies only, those in the folder this Site Manager gave it
+//! ([`Wanted::owns`]). A finished run it says is still to come (its clock is ahead) counts as
+//! finished when it was first heard of ([`Seen::finished`]).
 
 use super::*;
 use std::collections::BTreeSet;
@@ -52,6 +56,8 @@ const FORGET_AFTER: u64 = 90 * 86_400;
 /// look.
 const SEEN_STEP: u64 = 3600;
 const DAY: u64 = 86_400;
+/// How far (s) a machine's clock may be ahead of this one's before the log says so.
+const AHEAD_LET: u64 = 300;
 
 /// One copy as last heard of, and what was said of it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -60,8 +66,11 @@ pub(super) struct Seen {
     /// The machine's name, and its fingerprint (the site's for this Site Manager).
     pub machine: String,
     pub fingerprint: String,
-    /// Its last finished run (Unix seconds; 0 none seen).
+    /// Its last finished run (Unix seconds; 0 none seen), never later than when it was heard
+    /// of.
     pub last_ok: u64,
+    /// The time its machine gave for that run, when it was still to come (0: it wasn't).
+    pub ahead: u64,
     /// When it was first seen, and last heard of (to [`SEEN_STEP`]).
     pub since: u64,
     pub seen: u64,
@@ -80,7 +89,7 @@ pub(super) struct Seen {
 impl Seen {
     fn to_json(&self) -> Value {
         json!({"job": self.job, "machine": self.machine, "fingerprint": self.fingerprint,
-            "last_ok": self.last_ok, "since": self.since, "seen": self.seen,
+            "last_ok": self.last_ok, "ahead": self.ahead, "since": self.since, "seen": self.seen,
             "failed_at": self.failed_at, "error": self.error, "failing": self.failing,
             "overdue_at": self.overdue_at, "no_files": self.no_files})
     }
@@ -93,6 +102,7 @@ impl Seen {
             machine: s("machine"),
             fingerprint: s("fingerprint"),
             last_ok: n("last_ok"),
+            ahead: n("ahead"),
             since: n("since"),
             seen: n("seen"),
             failed_at: n("failed_at"),
@@ -101,6 +111,24 @@ impl Seen {
             overdue_at: n("overdue_at"),
             no_files: v["no_files"] == true,
         }
+    }
+
+    /// Its machine says at `now` that it last finished at `at`. The most recent of what was
+    /// kept and what it says: a machine restarted knows nothing of its runs before. One still
+    /// to come is taken as finished now, once: said again it is no later run, or a copy that
+    /// has stopped would never be overdue.
+    fn finished(&mut self, at: u64, now: u64) {
+        if at <= self.last_ok || at == self.ahead {
+            return;
+        }
+        self.ahead = if at > now { at } else { 0 };
+        self.last_ok = self.last_ok.max(at.min(now));
+    }
+
+    /// Whether its machine's clock was ahead by more than [`AHEAD_LET`] at its last finished
+    /// run.
+    fn clock_ahead(&self) -> bool {
+        self.ahead > self.last_ok.saturating_add(AHEAD_LET)
     }
 
     /// The fields every event of it carries.
@@ -196,6 +224,24 @@ impl Wanted {
             p.job_path(&s.job) == folder
         })
     }
+
+    /// Whether `folder` is one machine `fp` copies to: a job's in the plan's folder, and in it
+    /// the folder kept for that machine.
+    fn owns(&self, fp: &str, folder: &str) -> bool {
+        let (Some(top), Some(machine)) = (&self.folder, self.machines.get(fp)) else {
+            return false;
+        };
+        let mut parts = folder.rsplit('/');
+        let Some(job) = parts.nth(1).filter(|j| !j.is_empty()) else {
+            return false;
+        };
+        let p = Plan {
+            folder: top.clone(),
+            machine: machine.clone(),
+            ..Default::default()
+        };
+        p.job_path(job) == folder
+    }
 }
 
 /// The record kept in `dir` (none: empty); `None` while its file can't be read, which is said
@@ -269,6 +315,35 @@ pub(super) fn observed(status: &Value, fingerprint: &str, machine: &str) -> Vec<
                     .and_then(idn_common::epoch::still_to_come)
                     .unwrap_or(0),
             })
+        })
+        .collect()
+}
+
+/// [`observed`] of another machine than this one, its own copies only ([`Wanted::owns`]): it
+/// has no say on another's, nor on this Site Manager's.
+fn observed_own(
+    status: &Value,
+    fingerprint: &str,
+    machine: &str,
+    wanted: &Wanted,
+) -> Vec<Observed> {
+    let mut makes = observed(status, fingerprint, machine);
+    makes.retain(|o| wanted.owns(fingerprint, &o.folder));
+    makes
+}
+
+/// The copies in `rec` whose machine's clock is found ahead since `before`, as the log says it.
+fn clocks_ahead(before: &Record, rec: &Record) -> Vec<String> {
+    rec.copies
+        .iter()
+        .filter(|(f, s)| s.clock_ahead() && !before.copies.get(*f).is_some_and(Seen::clock_ahead))
+        .map(|(_, s)| {
+            format!(
+                "cloud backup of {}: its last finished run is {} s ahead of the time here: taken \
+                 as finished now (is that machine's clock right?)",
+                s.said_as(),
+                s.ahead - s.last_ok
+            )
         })
         .collect()
 }
@@ -528,9 +603,7 @@ pub(super) fn step(
         if now.saturating_sub(s.seen) >= SEEN_STEP {
             s.seen = now;
         }
-        // (The most recent of what was kept and what it says: a machine restarted
-        // knows nothing of its runs before.)
-        s.last_ok = s.last_ok.max(o.last_ok);
+        s.finished(o.last_ok, now);
         // A failure said ends at the next finished run.
         if s.failing && s.last_ok > s.failed_at {
             s.failing = false;
@@ -549,11 +622,12 @@ pub(super) fn step(
         if !o.error.is_empty() && o.failed_at > s.last_ok {
             if !s.failing {
                 s.failing = true;
-                s.failed_at = o.failed_at;
+                // (Never still to come: the next finished run would be before it.)
+                s.failed_at = o.failed_at.min(now);
                 s.error.clone_from(&o.error);
                 let mut f = s.fields(&o.folder);
                 f["error"] = json!(o.error);
-                f["failed_at"] = json!(o.failed_at);
+                f["failed_at"] = json!(s.failed_at);
                 f["retry_at"] = json!(o.retry_at);
                 said.push(Said {
                     name: FAILED,
@@ -682,7 +756,7 @@ impl State {
         let followed = self.cloud.runner.followed();
         let status = self.cloud.runner.status();
         let here = observed(&status, &own, &host);
-        let (said, changed, to_log) = {
+        let (said, changed, ahead, to_log) = {
             let mut c = self.cloud.running.lock_ok();
             if c.stopped {
                 return;
@@ -731,7 +805,7 @@ impl State {
                     .map(|(_, n)| n.clone())
                     .or_else(|| b["machine"].as_str().map(str::to_owned))
                     .unwrap_or_else(|| fp.clone());
-                let mut makes = observed(b, fp, &name);
+                let mut makes = observed_own(b, fp, &name, &wanted);
                 drop_empty_library(&mut makes, &m.answer);
                 known.push((fp.clone(), makes));
                 untold.extend(untold_parts(b).into_iter().map(|p| (fp.clone(), p)));
@@ -756,10 +830,13 @@ impl State {
                 s.overdue_days,
             ));
             let changed = (*rec != before).then(|| rec.to_json());
-            (said, changed, to_log)
+            (said, changed, clocks_ahead(&before, rec), to_log)
         };
         if let Some(why) = to_log {
             self.log_named(&format!("cloud backup: nothing is copied: {why}"));
+        }
+        for line in ahead {
+            self.log_named(&line);
         }
         if let Some(v) = changed {
             store_record(&self.dir, &v, self.log_name.as_deref());
@@ -1015,6 +1092,96 @@ mod tests {
             assert!(without_location(&mut rec, None, on, of, 11).is_none());
             without_location(&mut rec, Some("gone"), true, of, 12).unwrap();
         }
+    }
+
+    /// A machine that says another's copy finished isn't heard on it: the other's failure
+    /// stays, and it goes overdue.
+    #[test]
+    fn a_machine_has_no_say_on_anothers_copy() {
+        const LOBBY: &str = "aaaaaabb";
+        let mut w = wanted();
+        w.machines.insert(LOBBY.into(), "Lobby (aaaaaa)".into());
+        let members = [FP.to_owned(), LOBBY.to_owned()].into();
+        let t = 20 * DAY;
+        let theirs = json!({"jobs": [
+            {"name": "library", "folder": FOLDER, "last_ok": t + 60},
+            {"name": "library", "folder": "IDN/library/Lobby (aaaaaa)", "last_ok": t + 50}]});
+        let mut rec = Record::default();
+        let mut at = |now: u64| {
+            let mine = status(t - 100, t + 10, "403 Forbidden");
+            let known = [
+                (FP.to_owned(), observed_own(&mine, FP, "Stage PC", &w)),
+                (LOBBY.to_owned(), observed_own(&theirs, LOBBY, "Lobby", &w)),
+            ];
+            let said = step(&mut rec, &known, &members, &w, true, now, 2);
+            (said, rec.copies[FOLDER].clone())
+        };
+        let (said, copy) = at(t + 70);
+        assert_eq!(names(&said), [(FAILED, "error")]);
+        assert_eq!(said[0].fields["fingerprint"], FP);
+        assert_eq!((copy.fingerprint.as_str(), copy.last_ok), (FP, t - 100));
+        let (said, copy) = at(t + 2 * DAY);
+        assert!(copy.failing);
+        assert_eq!(names(&said), [(OVERDUE, "warning")]);
+        assert_eq!(said[0].fields["fingerprint"], FP);
+        // Its own is heard.
+        assert_eq!(rec.copies["IDN/library/Lobby (aaaaaa)"].last_ok, t + 50);
+        // A folder of its name anywhere but in a job's of the plan is none of its copies.
+        for (folder, own) in [
+            ("IDN/recordings-desk/Lobby (aaaaaa)", true),
+            ("Other/library/Lobby (aaaaaa)", false),
+            ("IDN/library/x/Lobby (aaaaaa)", false),
+            ("IDN/Lobby (aaaaaa)", false),
+            ("Lobby (aaaaaa)", false),
+        ] {
+            assert_eq!(w.owns(LOBBY, folder), own, "{folder}");
+        }
+        assert!(!w.owns("cccccccc", FOLDER), "one with no folder kept");
+        w.folder = Some(String::new());
+        assert!(w.owns(LOBBY, "library/Lobby (aaaaaa)"), "at the top");
+    }
+
+    /// A finished run still to come (the machine's clock is ahead) counts as finished when it
+    /// was heard of, and no later: the copy fails and goes overdue as any other.
+    #[test]
+    fn a_finished_run_still_to_come_is_held_to_now() {
+        let year = 365 * DAY;
+        let mut rec = Record::default();
+        let t = 20 * DAY;
+        assert!(look(&mut rec, &status(t + year, 0, ""), t, 2).is_empty());
+        assert_eq!(rec.copies[FOLDER].last_ok, t);
+        // Said in the log once, a restart between or not.
+        let first = clocks_ahead(&Record::default(), &rec);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].contains("library on Stage PC"), "{first:?}");
+        let mut rec = Record::from_json(&rec.to_json());
+        let before = rec.clone();
+        assert!(look(&mut rec, &status(t + year, 0, ""), t + DAY, 2).is_empty());
+        assert_eq!(rec.copies[FOLDER].last_ok, t, "the same run, no later one");
+        assert!(clocks_ahead(&before, &rec).is_empty());
+        let said = look(&mut rec, &status(t + year, 0, ""), t + 2 * DAY, 2);
+        assert_eq!(names(&said), [(OVERDUE, "warning")]);
+        // It fails, by the same clock: said, and not still to come.
+        let now = t + 2 * DAY + 60;
+        let failed = status(t + year, now + year, "403 Forbidden");
+        let said = look(&mut rec, &failed, now, 2);
+        assert_eq!(names(&said), [(FAILED, "error")]);
+        assert_eq!(said[0].fields["failed_at"], now);
+        // Its next finished run ends both.
+        let said = look(&mut rec, &status(now + year + 60, 0, ""), now + 60, 2);
+        assert_eq!(names(&said), [(FAILED, "ok"), (OVERDUE, "ok")]);
+        assert_eq!(rec.copies[FOLDER].last_ok, now + 60);
+        // Its clock put right: its failures and runs count as before.
+        let said = look(&mut rec, &status(0, now + 90, "403"), now + 100, 2);
+        assert_eq!(names(&said), [(FAILED, "error")]);
+        look(&mut rec, &status(now + 200, 0, ""), now + 210, 2);
+        let s = &rec.copies[FOLDER];
+        assert_eq!((s.last_ok, s.ahead, s.failing), (now + 200, 0, false));
+        // A little ahead: held too, not worth a line.
+        let before = rec.clone();
+        look(&mut rec, &status(now + 400, 0, ""), now + 390, 2);
+        assert_eq!(rec.copies[FOLDER].last_ok, now + 390);
+        assert!(clocks_ahead(&before, &rec).is_empty());
     }
 
     #[test]

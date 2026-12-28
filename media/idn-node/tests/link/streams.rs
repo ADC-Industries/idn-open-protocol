@@ -265,7 +265,69 @@ fn the_application_and_another_machine_open_a_machines_service() {
             });
         })
         .unwrap();
+    stage
+        .streams()
+        .serve("remote.user", Class::Normal, |inc| {
+            let said = format!("{:?} {:?}\n", inc.from_user(), inc.from_machine());
+            let mut st = inc.stream;
+            tokio::spawn(async move {
+                let _ = st.write_all(said.as_bytes()).await;
+                let _ = st.shutdown().await;
+            });
+        })
+        .unwrap();
     let fp = hub.fp("STAGE-PC");
+
+    // The machine is told who opened a stream at the Site Manager: the program itself (no
+    // name), a user with their role.
+    let mut st = hub
+        .rt
+        .block_on(hub.sm.open_stream(&fp, "remote.user", Class::Normal))
+        .unwrap();
+    let said = hub.rt.block_on(async {
+        let mut s = String::new();
+        tokio::time::timeout(Duration::from_secs(10), st.read_to_string(&mut s))
+            .await
+            .unwrap()
+            .unwrap();
+        s
+    });
+    assert_eq!(said, "Some((\"\", \"operator\")) None\n");
+    drop(st);
+    let (ann, _) = hub
+        .sm
+        .authority()
+        .issue_token(
+            "app:ann",
+            "app:ann",
+            "app:site-manager",
+            "*",
+            idn_open_protocol::trust::token::Scope::Control,
+            300,
+        )
+        .unwrap();
+    hub.rt.block_on(async {
+        use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+        let mut req = format!(
+            "ws://127.0.0.1:{}/api/machines/{fp}/streams/remote.user",
+            hub.http
+        )
+        .into_client_request()
+        .unwrap();
+        req.headers_mut()
+            .insert("authorization", format!("Bearer {ann}").parse().unwrap());
+        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        let mut said = Vec::new();
+        while !said.ends_with(b"\n") {
+            match tokio::time::timeout(Duration::from_secs(10), ws.next()).await {
+                Ok(Some(Ok(Message::Binary(b)))) => said.extend_from_slice(&b),
+                Ok(Some(Ok(_))) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        let said = String::from_utf8(said).unwrap();
+        assert_eq!(said, "Some((\"app:ann\", \"operator\")) None\n");
+    });
 
     // The application, in-process.
     let mut st = hub

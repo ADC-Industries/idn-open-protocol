@@ -42,6 +42,9 @@
 //! ([`crate::merge`]). A change carrying an older `rev` is refused as changed elsewhere
 //! (with the set as it is now), unless sent with `"overwrite": true`: the set as it was is
 //! kept as a version then.
+//!
+//! What is deleted (a set, with the sets under it when asked; entries; a folder of a set) is kept
+//! as a version for the trash's days, and given back where it was (`deleted`).
 
 use crate::index::{
     self, Index, MAX_SET_DEPTH, MAX_SET_ENTRIES_ASKED, MAX_SET_ENTRY_KIND, MAX_SET_ENTRY_NAME,
@@ -59,6 +62,7 @@ use std::io;
 
 mod answers;
 mod client;
+mod deleted;
 mod edits;
 mod entries;
 mod from_copy;

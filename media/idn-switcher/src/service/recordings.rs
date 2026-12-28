@@ -38,8 +38,19 @@ pub(super) struct Places {
     silent: bool,
     /// `recordings_place` is `folder`.
     own_only: bool,
-    /// The switcher's own folder as it was when last looked at.
+    /// Where the disk of the switcher's own folder was when last looked at.
     seen: Arc<lib::FolderSeen>,
+}
+
+impl Places {
+    /// None known yet; where the disk of the switcher's own folder is, kept in `file` for one
+    /// that is away as the switcher starts.
+    pub(super) fn kept_in(file: PathBuf) -> Places {
+        Places {
+            seen: Arc::new(lib::FolderSeen::kept_in(file)),
+            ..Places::default()
+        }
+    }
 }
 
 /// The mark of a recording being written in the library; taken away when this is dropped.
@@ -263,8 +274,8 @@ impl Streams {
             .unwrap_or_else(|| self.own_files.clone())
     }
 
-    /// Refused while the disk of the switcher's own folder isn't there: it held recordings
-    /// at the last look, and is now empty on the file system its disk was mounted on.
+    /// Refused while the disk of the switcher's own folder isn't there: nothing is mounted
+    /// where it was at the last look, in this run or an earlier one, and the folder is empty.
     pub(super) fn own_there(&self) -> Result<(), String> {
         let seen = self.places.lock_ok().seen.clone();
         seen.check(&self.own_recordings())
@@ -560,11 +571,16 @@ impl Service {
     /// Brings those settings back.
     pub(super) fn restore_recordings(&self) {
         if let Some(v) = self.store.value(RECORDINGS_FILE) {
-            self.streams.places.lock_ok().own_only = v["recordings_place"] == FOLDER;
-            // (One that can't be: the defaults.)
-            let set = settings_in(RecordingSettings::default(), &v).unwrap_or_default();
-            self.streams.set_recording_settings(set);
+            self.give_recordings(&v);
         }
+    }
+
+    /// Takes the recordings' settings `v`, as saved.
+    pub(super) fn give_recordings(&self, v: &Value) {
+        self.streams.places.lock_ok().own_only = v["recordings_place"] == FOLDER;
+        // (One that can't be: the defaults.)
+        let set = settings_in(RecordingSettings::default(), v).unwrap_or_default();
+        self.streams.set_recording_settings(set);
     }
 }
 

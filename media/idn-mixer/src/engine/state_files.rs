@@ -58,6 +58,8 @@ pub(super) struct StateFiles {
     /// The files kept aside as this desk started: damaged ones, or ones with a part this
     /// build can't read. Each: the file, and the name it is kept under.
     aside: Vec<(&'static str, String)>,
+    /// The disk each file was last written on by this desk ([`idn_common::fsutil::disk_of`]).
+    written: Mutex<BTreeMap<&'static str, Option<u64>>>,
 }
 
 impl StateFiles {
@@ -113,6 +115,25 @@ impl StateFiles {
         };
     }
 
+    /// Whether there was a `file` that could be looked at.
+    pub(super) fn found(&self, file: &str) -> bool {
+        self.seen.lock_ok().contains_key(file)
+    }
+
+    /// Whether the `file` there now came with a disk: this desk wrote none, or wrote it on
+    /// another disk (the folder the disk is mounted on now).
+    pub(super) fn came_with_its_disk(
+        &self,
+        dir: Option<&std::path::Path>,
+        file: &'static str,
+    ) -> bool {
+        let Some(was) = self.written.lock_ok().get(file).copied() else {
+            return true;
+        };
+        let now = dir.and_then(|d| idn_common::fsutil::disk_of(&d.join(file)));
+        was.is_some() && now.is_some() && was != now
+    }
+
     /// Whether another file has taken the place of `file`. (One that is gone is not: it is
     /// written again. The same bytes under another time or number aren't either: some file
     /// systems give those anew.)
@@ -142,8 +163,8 @@ impl StateFiles {
 }
 
 /// `file` looked at before it is written: another in its place is noted as one the desk
-/// hasn't read ([`file_known`] reads the lists again; the desk and its switchers when it
-/// starts again).
+/// hasn't read ([`file_known`] reads the lists again; the desk and its switchers are taken
+/// by [`late_settings`], or when it starts again).
 pub(super) fn look(sh: &Shared, file: &'static str) {
     // (One not read already is said, and isn't written.)
     if sh.unread.lock_ok().contains_key(file)
@@ -156,7 +177,7 @@ pub(super) fn look(sh: &Shared, file: &'static str) {
          (its disk came later, or it was put there by hand)"
     );
     let why = match file {
-        DESK_FILE | SWITCHERS_FILE => startup::at_restart(&why),
+        DESK_FILE | SWITCHERS_FILE => late_settings::found(sh, file, &why),
         _ => why,
     };
     idn_open_protocol::log::log(&format!("mixer: {why}: it isn't written over"));
@@ -178,6 +199,10 @@ pub(super) fn write(
     let done = std::fs::create_dir_all(dir)
         // (Whole or not at all: a power cut mid-write lost every snapshot.)
         .and_then(|()| idn_common::fsutil::write_atomic(&path, data));
+    if done.is_ok() {
+        let disk = idn_common::fsutil::disk_of(&path);
+        sh.files.written.lock_ok().insert(file, disk);
+    }
     // (After an error too: the new file may be in place, its folder not yet synced.)
     match read_now(&path) {
         Some(n) => seen.insert(file, n),
@@ -215,6 +240,15 @@ mod tests {
         assert!(!files.replaced(at, DESK_FILE));
         std::fs::write(dir.join(DESK_FILE), "{\"a\": 2}").unwrap();
         assert!(files.replaced(at, DESK_FILE));
+        // None of its own there: the file came with its disk; nor on the disk it wrote on.
+        assert!(files.came_with_its_disk(at, DESK_FILE));
+        let disk = idn_common::fsutil::disk_of(&dir);
+        files.written.lock_ok().insert(DESK_FILE, disk);
+        assert!(!files.came_with_its_disk(at, DESK_FILE));
+        if let Some(d) = disk {
+            files.written.lock_ok().insert(DESK_FILE, Some(d ^ 1));
+            assert!(files.came_with_its_disk(at, DESK_FILE));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

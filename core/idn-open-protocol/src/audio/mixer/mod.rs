@@ -69,6 +69,12 @@ pub struct LaneConfig {
     /// back in minutes. 0: at once, the correction then up to `max_correction_ppm`. Rises,
     /// the first settling and a latency set lower are always taken at once.
     pub slew_ppm: f64,
+    /// Not adapting, by site time: before it first plays, what the consumer's block, the
+    /// resampler and the source's blocks need over the latency set is in the margin already,
+    /// rather than learnt by running dry once for each 2 ms of it. For a consumer that takes
+    /// more at once than the latency set (a video frame of sound) and plays alone: lanes
+    /// that are to be in line by one latency would be apart by it. Default off.
+    pub cover_start: bool,
 }
 
 impl Default for LaneConfig {
@@ -83,6 +89,7 @@ impl Default for LaneConfig {
             rise_after: 2,
             fall_after_s: ADAPT_FALL_S,
             slew_ppm: 200.0,
+            cover_start: false,
         }
     }
 }
@@ -667,6 +674,12 @@ struct Inner {
     /// ms, in these 10 s and the 10 s before, when these began, and the age counted in
     /// the target (not a number: none yet).
     block_age: Option<(Instant, f64, f64, f64)>,
+    /// Not playing yet: the least age of a block's first sample so far, ms
+    /// ([`LaneConfig::cover_start`]).
+    start_age_ms: Option<f64>,
+    /// Adapting, by time: the device's output delay as counted in the target, ms (held
+    /// while what the device says moves by less than 1 ms).
+    out_delay_ms: f64,
     /// By time: how late the next sample plays against its time + latency, ns, summed
     /// since the servo last ran, and the count.
     late_sum: f64,
@@ -677,6 +690,8 @@ struct Inner {
     drift_ppm: f64,
     applied_ppm: f64,
     prev_late: Option<(Instant, f64, f64)>,
+    /// By time: the mapping the last block was timed by, which tells that it has stepped.
+    map: Option<Mapping>,
     /// A fresh start (the first sound, or after the source paused): its level is
     /// measured once the start has settled and set right once, at a quiet moment.
     starting: bool,
@@ -761,6 +776,8 @@ struct Inner {
     ramp: Ramp,
     /// The cost's smoothed figures ([`LaneCost::push_us_per_s`]).
     cost_window: CostWindow,
+    /// By time, at a delay others move: what its card needs of it.
+    card_need: card_need::CardNeed,
 }
 
 /// Adapting: the need is the latest arrival of this many seconds (against the earliest
@@ -1033,11 +1050,14 @@ impl Lane {
                 too_old: None,
                 age_floor: 0.0,
                 block_age: None,
+                start_age_ms: None,
+                out_delay_ms: 0.0,
                 late_sum: 0.0,
                 late_n: 0,
                 drift_ppm: 0.0,
                 applied_ppm: 0.0,
                 prev_late: None,
+                map: None,
                 starting: false,
                 relevel: None,
                 quiet_looked: None,
@@ -1071,6 +1091,7 @@ impl Lane {
                 group_ms: cfg.latency_ms as f64,
                 ramp: Ramp::default(),
                 cost_window: CostWindow::default(),
+                card_need: Default::default(),
             }),
             stats: Mutex::new(LaneStats {
                 device_rate: device.dev_rate,
@@ -1235,12 +1256,29 @@ impl Lane {
         }
     }
 
+    /// As [`follow_latency`](Self::follow_latency), for a latency that is a delay others
+    /// move (a synced display's group): what underruns and the sound's age taught the lane
+    /// stays, as its card is the same. (Cleared at each move, it dropped out again and again.)
+    /// Where the delay is made to hold what the card needs, it takes the margin's place:
+    /// [`cover_margin`](Self::cover_margin).
+    pub fn follow_delay(&self, latency_ms: u32) {
+        if self.latency_ms() != latency_ms {
+            self.change_latency(latency_ms, true);
+        }
+    }
+
     /// Changes the latency while playing (an OBS source's low-latency box), without
     /// starting the source over: lower, the surplus is cut once (crossfaded); higher,
     /// silence goes in where the sound is quiet (by its fill), or the drift correction
     /// takes it up (by time). (Stopped to refill, the sound broke off mid-wave: a desk's
     /// target for a source on this machine grows with its blocks.)
     pub fn set_latency(&self, latency_ms: u32) {
+        self.change_latency(latency_ms, false);
+    }
+
+    /// [`set_latency`](Self::set_latency), or with `keep`
+    /// [`follow_delay`](Self::follow_delay).
+    fn change_latency(&self, latency_ms: u32, keep: bool) {
         let (old, was_adaptive) = {
             let mut c = self.cfg.lock_ok();
             // Asked for: held as it is, not adapted.
@@ -1267,11 +1305,17 @@ impl Lane {
         // A latency asked for starts without what underruns added to the old one (16 ms
         // of start-up margin made a site's 2 ms play at 18): it grows again
         // if this one can't be met.
-        inner.margin_ms = 0.0;
-        inner.margin_floor = 0.0;
-        inner.margin_at = None;
-        // And without the age a source's sound had before (it was once kept for the lane's life).
-        inner.age_floor = 0.0;
+        if !keep {
+            inner.margin_ms = 0.0;
+            inner.margin_floor = 0.0;
+            inner.margin_at = None;
+            // And without the age a source's sound had before (it was once kept for the
+            // lane's life).
+            inner.age_floor = 0.0;
+            card_need::forget_margin(&mut inner);
+        } else {
+            card_need::delay_moved(&mut inner, old, latency_ms);
+        }
         inner.too_old = None;
         if latency_ms > old {
             if !self.shared.ready.load(Ordering::Relaxed) {
@@ -1300,6 +1344,12 @@ impl Lane {
                 inner.hold_until = Some(Instant::now() + Duration::from_secs(2));
             }
         }
+    }
+
+    /// Whether it plays: its buffer has filled to its level and hasn't run dry since. (Made
+    /// just now it is silent until then, as while it refills; no lock is taken to look.)
+    pub fn is_playing(&self) -> bool {
+        self.shared.ready.load(Ordering::Relaxed)
     }
 
     /// The sound waiting in this lane (its buffer and what the resampler still holds),
@@ -1858,6 +1908,7 @@ fn add_frames(
 
 mod between;
 mod card_late;
+mod card_need;
 mod cost;
 mod needed;
 mod ramp;

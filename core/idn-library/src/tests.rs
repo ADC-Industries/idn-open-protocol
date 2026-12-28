@@ -433,6 +433,23 @@ fn a_recording_read_from_another_machine() {
     let v = hold(&peer, json!([]));
     assert_eq!(v["held"], json!([]));
     assert_eq!(recording::held_by(&rec, "cut"), None);
+    // Two users of the Site Manager are two, and a caller with no key holds nothing.
+    let ann = server::site_user("ann", "operator");
+    let ben = server::site_user("ben", "operator");
+    let nobody = idn_open_protocol::channel::Peer {
+        fingerprint: String::new(),
+        name: "Site Manager".into(),
+        kind: "app".into(),
+    };
+    assert_eq!(hold(&nobody, json!(["cut"]))["held"], json!([]));
+    assert_eq!(hold(&ann, json!(["cut"]))["held"][0]["mine"], true);
+    let theirs = json!([{"name": "cut", "by": "Site Manager (ann)", "mine": false}]);
+    assert_eq!(hold(&ben, json!(["cut"]))["held"], theirs);
+    assert_eq!(hold(&ben, json!([]))["held"], theirs);
+    assert_eq!(hold(&nobody, json!([]))["held"], theirs);
+    assert!(put_from(&ben, cut.clone(), b"ben's").is_err());
+    assert!(put_from(&nobody, cut.clone(), b"whose?").is_err());
+    assert_eq!(hold(&ann, json!([]))["held"], json!([]));
     // A copy made from another one than the library has now is not written over it.
     let mut stale = cut.clone();
     stale["was"] = first;

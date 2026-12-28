@@ -6,7 +6,6 @@
 
 use idn_node_support::bridges::RoutersSetting;
 use idn_open_protocol::api::{Publisher, PublisherConfig, RouterSet};
-use idn_open_protocol::node::Node;
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -40,14 +39,21 @@ pub fn main() -> io::Result<()> {
         .unwrap_or_else(|e| args.fail(&format!("idn router: {e}")));
     // The routers' messages (started, switched, ended) come from the library's log.
     idn_open_protocol::log::set_logger(idn_open_protocol::log::print_logger);
+    // (Waited for: one started before its Node published unencrypted for as long as it ran.)
+    let begun = Instant::now();
+    let over = || seconds.is_some_and(|s| begun.elapsed().as_secs_f64() >= s);
     let node = if use_node {
-        match Node::connect("idn router") {
-            Ok(n) => Some(n),
-            Err(e) => {
-                eprintln!("idn router: no IDN Node ({e}): no site encryption");
-                None
-            }
+        let said = |why: &str| {
+            eprintln!(
+                "{}",
+                idn_open_protocol::cli::waiting_for_node("idn router", why)
+            );
+        };
+        let node = idn_open_protocol::cli::node_to_send_with("idn router", said, over);
+        if node.is_none() && over() {
+            return Ok(());
         }
+        node
     } else {
         None
     };

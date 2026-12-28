@@ -6,24 +6,64 @@ use super::*;
 /// IDN Node's, which a Site Manager gives with `control` to its administrators only.
 pub const ADMIN_ENGINE: &str = "node";
 
+/// What the key of a person signed in at the Site Manager begins with ([`site_user`]). A
+/// machine's is its certificate's, hex digits only: never one of these.
+const SITE_USER: &str = "user:";
+
+/// The Site Manager as a caller's machine.
+const SITE_MANAGER: &str = "Site Manager";
+
+/// Who opened a stream to the library at the Site Manager itself, as its link says it (never
+/// for a stream relayed from a machine): `user` as signed in there (`key:ID` a named key; ""
+/// the program the Site Manager runs in) with their `role` there (`admin`, `operator` or
+/// `viewer`; another word: `operator`). Each user has a key of their own, so what one
+/// protected, holds or uploads isn't another's.
+pub fn site_user(user: &str, role: &str) -> Peer {
+    Peer {
+        fingerprint: format!("{SITE_USER}{user}"),
+        name: if user.is_empty() {
+            SITE_MANAGER.to_owned()
+        } else {
+            format!("{SITE_MANAGER} ({user})")
+        },
+        kind: format!("{SITE_USER}{role}"),
+    }
+}
+
 /// Who a request comes from: for sets' owners and rights.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Caller {
     /// The machine it came over the site from ("" a program on the library's machine).
     pub machine: String,
-    /// That machine's key fingerprint, which no other has ("" a program on the library's
-    /// machine).
+    /// That machine's key fingerprint, or the key of a user of the Site Manager
+    /// ([`site_user`]), which no other has ("" a program on the library's machine, or nobody
+    /// known: never the same as another "").
     pub fingerprint: String,
-    /// The user its site token names ("" none).
+    /// The user its site token names, or who is signed in at the Site Manager ("" none).
     pub user: String,
-    /// `admin` (a site token with `control`; a program on the library's machine unless it
-    /// says otherwise), `viewer` (a read-only token), else `operator`.
+    /// `admin` (a site token with `control`; an administrator signed in at the Site Manager;
+    /// a program on the library's machine unless it says otherwise), `viewer` (a read-only
+    /// token), else `operator`.
     pub role: String,
 }
 
 impl Caller {
-    /// Machine `from`'s program with no site token: an operator.
+    /// Machine `from`'s program with no site token: an operator. A user of the Site Manager
+    /// ([`site_user`]): with their role there.
     pub(crate) fn over(from: &Peer) -> Caller {
+        if let Some(user) = from.fingerprint.strip_prefix(SITE_USER) {
+            return Caller {
+                machine: SITE_MANAGER.into(),
+                fingerprint: from.fingerprint.clone(),
+                user: user.to_owned(),
+                role: match from.kind.strip_prefix(SITE_USER) {
+                    Some("admin") => "admin",
+                    Some("viewer") => "viewer",
+                    _ => "operator",
+                }
+                .into(),
+            };
+        }
         Caller {
             machine: from.name.clone(),
             fingerprint: from.fingerprint.clone(),
@@ -261,7 +301,8 @@ impl LibraryServer {
     }
 
     /// Who request `v` from machine `from` comes from: its site token's user and role
-    /// (`control`: admin; any other: viewer), or without a token an operator. A token that
+    /// (`control`: admin; any other: viewer), or without a token an operator (a user of the
+    /// Site Manager: their role there, [`site_user`]). A token that
     /// isn't good (run out, withdrawn, for something else), or that this library has nothing
     /// to check with, is refused with [`LIBRARY_TOKEN`] and why. (It counted as none: a
     /// viewer could change everything once its token had run out.)

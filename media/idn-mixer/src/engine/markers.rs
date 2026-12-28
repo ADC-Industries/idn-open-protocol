@@ -2,8 +2,8 @@
 //! changed and deleted on any recording; each change an event on the push channel
 //! (`marker_added`, `marker_changed`, `marker_deleted`, with the recording and the
 //! marker; `marker_wavs_failed` when a finished one's WAVs then couldn't be given them).
-//! An offline desk following a recording another desk is making (§M.36) leaves its markers
-//! to that desk, and tells their changes as it reads them.
+//! The markers of a recording another desk is making are that desk's to change; an offline desk
+//! that follows it (§M.36) tells their changes as it reads them.
 
 use super::*;
 use crate::record::markers::{self, Marker, MarkerFields, MarkerList, Store, Wavs};
@@ -68,7 +68,7 @@ impl Console {
         by: Option<&str>,
     ) -> Result<Marker, String> {
         let (dir, live) = self.marker_target(recording)?;
-        self.not_followed(&dir)?;
+        not_followed(&dir)?;
         let done = markers::change(&dir, live_ref(&live), |l, len| {
             let at = l.samples(at_s)?;
             if at > len {
@@ -90,7 +90,7 @@ impl Console {
         at_s: Option<f64>,
     ) -> Result<Marker, String> {
         let (dir, live) = self.marker_target(recording)?;
-        self.not_followed(&dir)?;
+        not_followed(&dir)?;
         let done = markers::change(&dir, live_ref(&live), |l, len| {
             let at = at_s.map(|s| l.samples(s)).transpose()?;
             if at.is_some_and(|at| at > len) {
@@ -104,7 +104,7 @@ impl Console {
     /// Marker `id` of recording `recording` deleted: it, as it was.
     pub fn marker_delete(&self, recording: &str, id: u32) -> Result<Marker, String> {
         let (dir, live) = self.marker_target(recording)?;
-        self.not_followed(&dir)?;
+        not_followed(&dir)?;
         let done = markers::change(&dir, live_ref(&live), |l, _| l.delete(id))?;
         Ok(self.marker_event("marker_deleted", &dir, done))
     }
@@ -195,21 +195,18 @@ impl Console {
         self.bump();
         m
     }
-
-    /// Refused on an offline desk while another desk is making the recording in `dir`
-    /// (the desk follows it, §M.36): that desk's marker commands place them.
-    fn not_followed(&self, dir: &std::path::Path) -> Result<(), String> {
-        if self.shared.cfg.offline
-            && crate::record::being_made(dir)
-            && !crate::record::made_here(dir)
-        {
-            return Err(FOLLOWED.into());
-        }
-        Ok(())
-    }
 }
 
-/// What the marker commands on a desk following a recording being made are refused with.
+/// Refused while another desk is making the recording in `dir` (in the library both have, or a
+/// shared folder): its marker commands place them, and its next save would write over them.
+fn not_followed(dir: &std::path::Path) -> Result<(), String> {
+    if crate::record::being_made(dir) && !crate::record::made_here(dir) {
+        return Err(FOLLOWED.into());
+    }
+    Ok(())
+}
+
+/// What the marker commands are refused with for a recording another desk is making.
 const FOLLOWED: &str = "the recording is being made: add markers on its desk";
 
 /// The event for marker `m` of `recording` changed (`name`: `marker_added`,

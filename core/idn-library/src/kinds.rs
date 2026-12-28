@@ -93,7 +93,8 @@ pub const SET_CHANGE: &str = "idn.library.set_change";
 /// `{"id", "holder"?, "rev"?, "how": "set"|"add"|"remove"|"move", "ids", "at"?,
 /// "folder"?}` → the set (`folder`: where `add` puts new ones; else the set's top).
 pub const SET_ITEMS: &str = "idn.library.set_items";
-/// `{"id", "holder"?, "with_children"?}` → `{"deleted": [ids]}`.
+/// `{"id", "holder"?, "with_children"?}` → `{"deleted": [ids]}`. Kept for the trash's days
+/// ([`REPLACED`]), as deleted entries and folders are.
 pub const SET_DELETE: &str = "idn.library.set_delete";
 // What a set holds beside media items: entries and folders (each request takes the
 // set as `"set"`, and `"holder"?`).
@@ -148,13 +149,17 @@ pub const KIND: &str = "idn.library.kind";
 /// `{"of"?}` → `{"versions": [{"id", "what", "of", "at", "by", "was"}]}`, newest
 /// first: what overwrites replaced (`what`: `item` or `set`; `was`: it as it was), and
 /// what a choice between two entries kept twice left (`what`: `entry`, `of` the entry,
-/// `was` with its `"set"`), kept for the trash's days. A set's, or its entry's, only
-/// to those who may see the set.
+/// `was` with its `"set"`), kept for the trash's days. An item's old bytes are listed too:
+/// `"file": true` those a replace kept here, `"in_store": true` those only the library's
+/// bucket has, its file having changed since they were sent. And what was deleted of sets,
+/// `"deleted": true`: `what` `set`, `entries` or `folder` (`of` their set). A set's,
+/// or its entry's, only to those who may see the set.
 pub const REPLACED: &str = "idn.library.replaced";
 /// `{"id", "rev"?, "holder"?}` → the item or set as it is now, given back what version
 /// `id` had (an item its title, tags, kind and programs' data; a set its name, items,
 /// entries, folders, layout, rights and holder). What it replaces is kept as a version
-/// in turn.
+/// in turn. What was deleted comes back where it was. Bytes only the bucket has are
+/// fetched after the answer (`restored` then).
 pub const REPLACED_RESTORE: &str = "idn.library.replaced_restore";
 // Recordings (a desk's multitrack, one item a folder; [`crate::recording`]).
 /// `{"id"}` → `{"id", "path", "recording", "files": [{"file", "bytes"}], "archived"}`:
@@ -201,6 +206,7 @@ pub const ARCHIVE: &str = "idn.library.archive";
 pub const ARCHIVE_COPY: &str = "idn.library.archive_copy";
 /// `{"id"}` or `{"folder"}` → `{"forgotten": [ids], "skipped": [{"id", "why", "code"}]}`: the
 /// copies in the bucket of items in both places deleted, their files kept (`copy_forgotten`).
+/// Each file is read first: a copy stays while its file isn't here with the bytes that were sent.
 pub const ARCHIVE_FORGET_COPY: &str = "idn.library.archive_forget_copy";
 /// `{"id"}` or `{"folder"}`, `"keep"?` → as [`ARCHIVE`]: archived items brought back into the
 /// library's folder (`restore_progress`, then `restored`), their copies in the bucket kept or

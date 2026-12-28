@@ -502,8 +502,17 @@ impl NodeCore {
     /// `s` saved in `node.toml`, then in force, `changing` held: a save that fails changes
     /// nothing. Whoever reads the settings meanwhile has those before, at once. (They were
     /// saved with the settings locked: on a busy disk every request, the report to the site
-    /// and the panel waited for it.)
+    /// and the panel waited for it.) Another site's routes come in force with it.
     pub(super) fn put_settings(&self, s: &Settings) -> io::Result<()> {
+        if s.site == self.settings().site {
+            self.save_settings(s)
+        } else {
+            self.with_its_routes(|| self.save_settings(s))
+        }
+    }
+
+    /// [`Self::put_settings`] without the routes.
+    fn save_settings(&self, s: &Settings) -> io::Result<()> {
         let _saving = self.saving_settings.lock_ok();
         if self.stop.load(Ordering::Relaxed) {
             return Err(Code::NotRunning.io("the Node is stopping: nothing was changed"));
@@ -514,13 +523,12 @@ impl NodeCore {
     }
 
     /// Puts new settings in place, `changing` held: `node.toml` saved, the settings held swapped
-    /// ([`Self::put_settings`]); then what the difference from `before` calls for, the same way
+    /// ([`Self::put_settings`], another site's routes with them); then what the difference from `before` calls for, the same way
     /// for every change (four copies of this went their own ways): a site being asked ends once a
     /// site or server is set or the search is off; the membership restarts when the name, server,
     /// active site or passphrase changed (or the site being asked ended); then the slots left go;
-    /// the routes of the active site, the media library, the site clock when its settings, the
-    /// interface or hosting the server changed; and the programs told. A save that fails changes
-    /// nothing (what the caller made for the change is its own to undo).
+    /// the media library, the site clock when its settings, the interface or hosting the server
+    /// changed; and the programs told. A save that fails changes nothing (what the caller made for the change is its own to undo).
     pub(super) fn commit(
         &self,
         before: &Settings,
@@ -565,9 +573,6 @@ impl NodeCore {
         }
         if opts.let_go.is_some() {
             self.let_go_unjoined(opts.let_go.as_deref());
-        }
-        if site_changed {
-            self.load_routes();
         }
         self.apply_library();
         if s.clock != before.clock
@@ -810,7 +815,7 @@ impl NodeCore {
             }
             // Receivers' latencies (idn-routing.md §A.12) with the routes: `ms` empty
             // clears one.
-            if let Err(e) = self.put_routes(&routes, &latencies) {
+            if let Err(e) = self.put_routes(self.settings().site.as_deref(), &routes, &latencies) {
                 return Err(if settings {
                     let kind = e.kind();
                     let why = Refusal::from(e).said(|e| {

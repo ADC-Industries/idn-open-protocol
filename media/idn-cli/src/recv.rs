@@ -500,7 +500,7 @@ pub fn main() -> std::io::Result<()> {
     };
     let mut cfg = input_config(&args);
     let site = apply_site(&args, &mut cfg);
-    let input = Input::open(cfg)?;
+    let mut input = Input::open(cfg)?;
     if args.tally != (false, false) {
         input.set_tally(args.tally.0, args.tally.1);
     }
@@ -508,8 +508,24 @@ pub fn main() -> std::io::Result<()> {
     let mut timers = Timers::new(&args, site);
     let deadline = idn_open_protocol::cli::deadline(args.seconds).max(run.start);
     let mut quiet_since = Instant::now();
+    let mut late_node = Late::new(args.secure.node_later(args.secure_cfg.as_ref()));
+    let mut last_media = Instant::now();
     while Instant::now() < deadline {
         timers.run(&args, &input);
+        if let Some(node) = late_node.take(last_media.elapsed()) {
+            println!(
+                "IDN Node: it answers now; the source opened again with {}'s site identity",
+                node.device_name()
+            );
+            args.secure_cfg = Some(args.secure.of_node(&node));
+            // (The old one closed first: they would share a name, and a port given.)
+            drop(input);
+            input = Input::open(input_config(&args))?;
+            if args.tally != (false, false) {
+                input.set_tally(args.tally.0, args.tally.1);
+            }
+            timers = Timers::new(&args, None);
+        }
         let Some(ev) = input.recv(
             deadline
                 .saturating_duration_since(Instant::now())
@@ -522,11 +538,50 @@ pub fn main() -> std::io::Result<()> {
             continue;
         };
         quiet_since = Instant::now();
+        if matches!(
+            ev,
+            InputEvent::Video(_)
+                | InputEvent::Audio(_)
+                | InputEvent::Compressed(_)
+                | InputEvent::CompressedAudio(_)
+        ) {
+            last_media = quiet_since;
+        }
         if !run.event(&args, &report, ev)? {
             break;
         }
     }
     run.summary(&args, input)
+}
+
+/// No sound or picture for this long: a source that doesn't let this receiver in (a site's,
+/// without its identity), or one that went away.
+const NO_MEDIA: Duration = Duration::from_secs(2);
+
+/// Something that comes after the start (the machine's IDN Node, which didn't answer then),
+/// taken once, when nothing that plays is interrupted for it.
+struct Late<T> {
+    from: Option<std::sync::mpsc::Receiver<T>>,
+    here: Option<T>,
+}
+
+impl<T> Late<T> {
+    /// `from`: where it comes from; `None`: nothing is awaited.
+    fn new(from: Option<std::sync::mpsc::Receiver<T>>) -> Late<T> {
+        Late { from, here: None }
+    }
+
+    /// It, once it is here and no media came for [`NO_MEDIA`] (`quiet`: how long none has).
+    /// A source that plays without it goes on as it is, until it is lost.
+    fn take(&mut self, quiet: Duration) -> Option<T> {
+        if let Some(got) = self.from.as_ref().and_then(|f| f.try_recv().ok()) {
+            (self.from, self.here) = (None, Some(got));
+        }
+        if quiet < NO_MEDIA {
+            return None;
+        }
+        self.here.take()
+    }
 }
 
 /// Discovery Server receiver advertising (§8.3.3), with `--advertise`: the advertisement;
@@ -1436,7 +1491,26 @@ impl Run {
 
 #[cfg(test)]
 mod tests {
-    use super::silence_before;
+    use super::{Late, NO_MEDIA, silence_before};
+    use std::time::Duration;
+
+    /// A Node that answers after the start is taken once, as soon as nothing plays: at once
+    /// by a receiver its source refuses, and not before the loss by one that plays.
+    #[test]
+    fn a_late_node_is_taken_when_nothing_plays() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut late = Late::new(Some(rx));
+        assert_eq!(late.take(NO_MEDIA * 10), None, "not here yet");
+        tx.send(7).unwrap();
+        assert_eq!(late.take(Duration::from_millis(30)), None, "a source plays");
+        // (Whoever looked for it is gone.)
+        drop(tx);
+        assert_eq!(late.take(Duration::ZERO), None);
+        assert_eq!(late.take(NO_MEDIA), Some(7));
+        assert_eq!(late.take(NO_MEDIA * 10), None, "once");
+        // None awaited: with its Node from the start, or told to do without.
+        assert_eq!(Late::<i32>::new(None).take(NO_MEDIA), None);
+    }
 
     /// Lost sound is filled with silence of its length, so the file keeps its timing; the
     /// sender's jitter, a step back or a restarted timeline are not.

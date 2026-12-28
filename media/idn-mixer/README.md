@@ -95,7 +95,11 @@ block is behind when its processing starts more than the desk's `behind_ms` (`de
 {"behind_ms": 5}`, 0.5 to 50 ms, kept with the desk) after the moment the followed clock
 reached its first frame; blocks behind one after another count once. The event `behind`
 says when the desk starts being behind (`now: true`) and when it has kept up for a second
-again (`now: false`).
+again (`now: false`). `clock_held {count, worst_ms, worst_cpu, last_ms, last_cpu}` counts
+the times the clock's thread was run more than a block late because something else had its
+CPU (another program's real-time thread, or a virtual machine's host), with that CPU's
+number on Linux; the desk's log says so too, and more than `clock_held_max` a minute (`desk
+{"clock_held_max": 3}`) are the problem `clock_held`.
 
 **Who listens.** The state's `listeners` lists, for the desk's own output (`desk`) and each
 output endpoint (by id), every receiver connected as `{name, kind, transport}`; `kind` is
@@ -132,8 +136,10 @@ The desk's encryption is the machine's IDN Node's. The program waits up to 10 s 
 that doesn't answer yet; without one after that it runs, with its sound cards and its API,
 but its IDN outputs take no receiver (nothing is sent unencrypted) and the state says
 `waiting_for_node`. Once the Node answers the outputs take its encryption and let receivers
-in, with nothing interrupted; inputs from the routing matrix and the site's clock and tokens
-come when the desk starts again.
+in, with nothing interrupted, and the desk takes its inputs from the routing matrix, the site's
+clock and the site's tokens, without a restart. The machine's sound rate, the site's library as
+the place of recordings and the interface of the IEM flow's multicast copy come with the next
+start. A host does the same with `Console::take_node` while `Console::waits_for_node()` is true.
 On a machine without a Node, `--no-node` (or `IDN_NODE=off`) sends unencrypted.
 
 The API is on `http://127.0.0.1:29214/api/v1/` (the push channel `GET /api/v1/events`:
@@ -164,9 +170,9 @@ noise by up to 24 dB: for the room. **Teach it the room before using it on music
 `"stop"`. With the room learned the noise is what it learned (a hum or whistle that was on
 too), followed up and down by 6 dB, and every other sound stays however long it is held.
 Without it, it finds the noise by itself and follows one that changes within about a second,
-which suits speech; a held note with harmonics (a sung vowel, a violin, an organ chord) is then
-taken for noise after 2 to 3 s and turned down by the full amount, and only a single high tone
-that stands alone stays (one near a hum's harmonics does not).
+and a held note with harmonics (a sung vowel, a violin, an organ chord) stays; a held sound
+with no room between its harmonics (a pad, a cymbal, applause, very many notes at once) is
+then taken for noise after 2 to 3 s and turned down by the full amount.
 What it learned is kept with the strip's settings (`denoise_print`). Every bus can
 have NR too: on the stream bus it cleans the stream and leaves the room as it is, that bus
 alone being later (`latency.bus_denoise_ms`). The desk tells its receivers how late each output
@@ -363,7 +369,9 @@ With the machine's IDN Node, every switcher output with sound on the network (th
 program, its mixes, Preview, and the switcher's monitor) comes onto two free desk inputs
 by itself, named after it (`Switcher Monitor L`/`R`), on no channel: patch it where you
 want it (the monitor to the headphones, say). The state's `switcher_inputs` lists them;
-`switcher_input` brings one in or takes it off, and one taken off stays off. A channel you patch an input to stays
+`switcher_input` brings one in or takes it off, and one taken off stays off. Route another source
+onto one of its inputs and that source is heard there as on any other input; the switcher's output is
+then off the desk (not moved to other inputs) until `switcher_input` brings it in again. A channel you patch an input to stays
 on the desk until you park it, even while that input is silent or unrouted.
 
 Each switcher output that takes sound (the program, each mix) can take its sound from
@@ -486,7 +494,7 @@ one):
 | `dca` | `{"dca": 1–16, "name": "Band", "fader": -6, "mute": false}`; membership: `channel` with `"dca": [true, null, …]` |
 | `desk` | `{"automix": true, "duckers": [{"on": true, "keys": [true, null, …], "targets": [null, null, true], "threshold": -40, "depth": -15, "attack": 20, "hold": 300, "release": 800}], "afv": {"on": true, "switcher": "HOST (Switcher)", "off": -144, "fade": 500}}` (§M.12); a channel joins with `channel {"automix": true, "automix_weight": 3, "follows": "Cam 1"}` |
 | `fx`, `bus`, `matrix` (effects, GEQ) | `{"fx": 1, "effect": {"kind": "reverb", "size": 0.8, "predelay": 30}}`; `{"bus": "main", "geq": {"on": true, "gains": [0, …, 3, …]}}` (§M.14) |
-| `record_start`, `record_stop` | `{"channels": [1, 2, 5] \| null, "name": "Sunday"}` (null: the channels on the desk); `GET /api/v1/recordings` lists them (§M.13) |
+| `record_start`, `record_stop` | `{"channels": [1, 2, 5] \| null, "name": "Sunday"}` (null: the channels on the desk); both take `"wait": false` (answered without waiting for the disk; `record_finished` tells the stop's end); `GET /api/v1/recordings` lists them (§M.13) |
 | `soundcheck` | `{"name": "Sunday" \| null}`; `soundcheck_transport {"action": "play" \| "pause" \| "locate" \| "loop", "seconds": 90, "on": true}`; `soundcheck_live {"n": 3, "live": true}` (a track the recording's `session.json` names whose file isn't there plays silence: the state's `soundcheck.missing`) |
 | `soundcheck_loop` | `{"from": 30.0 \| {"marker": 2}, "to": 45.5 \| {"marker": 3}, "speed": 0.75, "on": true}` (a section of the soundcheck's recording looped at 0.5–1.5× with the pitch kept, every track on one timeline; sample-exact turns with a 5 ms crossfade; the same section again changes the speed; `{"on": false}` lets it go, on at 1×; the state's `soundcheck.section`, and `position` in recording time; §M.13) |
 | `recording_desk`, `snapshot_from_recording` | `{"recording": "Sunday", "end": false}` (answers `{"desk": …}`, the settings as it started; `end`: as it stopped); `{"recording": "Sunday", "name": "As Sunday", "end": true, "include_iem": false}` saves them as a snapshot (§M.34) |
@@ -514,7 +522,7 @@ one):
 | `loudness_reset` | `{}` (the integrated loudness starts again) |
 | `osc_clients` | `{}`: who is on the OSC port (answers `{"port", "clients", "refused"}`, see OSC above; works while locked) (§M.38) |
 | `desk` (OSC) | `{"osc_client_keep_s": 300}` (how long a sender is remembered after its last message, 10 to 86400 s; kept with the desk) (§M.38) |
-| `desk` (clock) | `{"behind_ms": 5}` (how late a block may start before the desk counts itself behind, 0.5 to 50 ms; kept with the desk) (§M.39) |
+| `desk` (clock) | `{"behind_ms": 5}` (how late a block may start before the desk counts itself behind, 0.5 to 50 ms; kept with the desk) (§M.39); `{"clock_held_max": 3}` (how many times a minute the clock's thread may be run more than a block late before that is a problem, 0 to 600; kept with the desk) |
 | `desk` (plugins) | `{"plugins_run_without_failed": true}` (a strip plays with its other plugins while one can't be loaded; false by default: without any of them); `{"plugins_sleep": true, "plugins_sleep_after_s": 10}` (a silent strip's plugins stop being run after so long, 1–3600 s; on by default); all kept with the desk (§M.6) |
 | `bus`, `group`, `matrix`, `fx` (feedback) | `{"bus": 2, "feedback": "off" \| "detect" \| "notch"}` (§M.31) |
 | `desk` (feedback) | `{"feedback": {"min_level_db": -50, "above_neighbours_db": 15, "above_average_db": 10, "harmonics_db": 25, "rise_db": 3, "persist_ms": 250, "release_ms": 1000, "notch_db": 9, "notch_max_db": 18, "notch_q": 30, "notch_hold_s": 0, "notches": 6}}` |

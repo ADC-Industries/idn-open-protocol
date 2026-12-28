@@ -329,7 +329,7 @@ pub unsafe extern "C" fn idn_voice_channel_id(
 /// How the client is doing, as JSON (`Stats`): `{"transport": "quic"|"websocket"|null,
 /// "talking", "latency": "standard"|"low"|"datagram", "frame_ms", "streams", "packets",
 /// "buffered_ms", "target_ms", "mic_held", "mic_dropped", "lost", "stalls", "late",
-/// "duplicates", "dropped", "datagrams_out", "datagrams_in"}`. Freed with
+/// "duplicates", "dropped", "speaker_held", "datagrams_out", "datagrams_in"}`. Freed with
 /// `idn_voice_free_string`; null for a null handle.
 ///
 /// # Safety
@@ -358,6 +358,7 @@ pub unsafe extern "C" fn idn_voice_stats_json(h: *const IdnVoiceClient) -> *mut 
             "late": s.late,
             "duplicates": s.duplicates,
             "dropped": s.dropped,
+            "speaker_held": s.speaker_held,
             "datagrams_out": s.datagrams_out,
             "datagrams_in": s.datagrams_in,
         });

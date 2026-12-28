@@ -9,13 +9,14 @@ pub use idn_common::listened::{Listened, ListenedPage, ListenedPick};
 use idn_common::sync::LockOk as _;
 use idn_store::Table;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use writer::{DISK_AWAY, Entry, Job, Recorded, Shared};
 
+mod ages;
 mod bucket;
 mod ended;
 mod handsets;
@@ -26,6 +27,7 @@ mod timeline;
 mod transcripts;
 mod transmissions;
 mod writer;
+pub(crate) use ages::{Ages, Numbers};
 pub use messages::{direct, in_channel};
 pub use settings::FORMER_PREFIX;
 pub use writer::{WAITING_FILE, WriteSettings, WriteStatus};
@@ -432,9 +434,9 @@ impl SoundsHere {
 pub struct Store {
     kv: idn_store::Store,
     /// The next message and transmission numbers, given here at once; written down with
-    /// what has them.
+    /// what has them. (The recordings' writer takes transmissions' too, [`Store::numbers`].)
     next_message: AtomicU64,
-    next_transmission: AtomicU64,
+    next_transmission: Arc<AtomicU64>,
     /// The next SOS record's number ([`SosRecord::key`]), given at once.
     next_sos: AtomicU64,
     /// The writer: messages and transmissions are written down on a thread of their own,
@@ -459,6 +461,10 @@ pub struct Store {
     waiting_max: u64,
     /// [`WriteSettings::flush_wait`].
     flush_wait: std::time::Duration,
+    /// Records the retention couldn't read, by table ([`Store::records_unread`]).
+    unread: Mutex<BTreeMap<&'static str, u64>>,
+    /// The clock was looked at since the start ([`Store::look_at_ages`]).
+    looked: AtomicBool,
     /// Which of the next writes of a handset's or a person's record fails, counted down
     /// (0: none).
     #[cfg(test)]
@@ -559,7 +565,7 @@ impl Store {
         Ok(Store {
             kv,
             next_message: AtomicU64::new(next_message),
-            next_transmission: AtomicU64::new(next_transmission),
+            next_transmission: Arc::new(AtomicU64::new(next_transmission)),
             next_sos: AtomicU64::new(next_sos),
             writer: Mutex::new(Some(tx)),
             thread: Mutex::new(Some(thread)),
@@ -571,6 +577,8 @@ impl Store {
             shared,
             waiting_max,
             flush_wait,
+            unread: Mutex::default(),
+            looked: AtomicBool::new(false),
             #[cfg(test)]
             fail_record: Default::default(),
             log_name,
@@ -665,6 +673,12 @@ impl Store {
     pub(crate) fn numbers_after(&self, id: u64) {
         self.next_transmission
             .fetch_max(id.saturating_add(1), Ordering::Relaxed);
+    }
+
+    /// The next transmission's number, for the recordings' writer: a file of the number it was
+    /// given may be there.
+    pub(crate) fn numbers(&self) -> Arc<AtomicU64> {
+        self.next_transmission.clone()
     }
 }
 

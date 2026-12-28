@@ -271,3 +271,93 @@ fn a_node_follows_the_leaders_it_was_told_only() {
         }
     });
 }
+
+/// A desk that runs before its Node takes the Node's once it is given it: its outputs the
+/// encryption, its inputs the routing matrix, its clock the site's. What it can't take (its
+/// name offered by another program) leaves it waiting, and is taken when it is given again.
+#[test]
+fn a_desk_started_before_its_node_takes_its_inputs_and_the_sites_clock() {
+    use idn_mixer::{Console, ConsoleConfig};
+    use idn_open_protocol::node::routing::AudioReceiver;
+    use std::sync::Arc;
+    let desk = Console::start(ConsoleConfig {
+        name: "Late FOH".into(),
+        channels: 4,
+        mdns: Some(false),
+        secure: Some(idn_mixer::engine::waiting_config()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(desk.waits_for_node());
+    let st = desk.state();
+    assert_eq!(
+        (&st["waiting_for_node"], &st["routable"]),
+        (&true.into(), &false.into())
+    );
+    assert!(desk.routing().is_err());
+
+    let (endpoint, state) = (sock("d"), TempDir::new("late-desk-state"));
+    let child = Command::new(env!("CARGO_BIN_EXE_idn-node"))
+        .env(
+            "IDN_CLOCK_PORTS",
+            format!("{},{}", port(26219), port(26220)),
+        )
+        .args(["run", "--user", "--state"])
+        .arg(state.path())
+        .args([
+            "--endpoint",
+            &endpoint,
+            "--panel-port",
+            &free_port().to_string(),
+        ])
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let _kill = Kill(child, endpoint.clone());
+    idn_common::testing::wait_for("the Node", Duration::from_secs(10), || {
+        Node::connect_to(&endpoint, "late desk test").is_ok()
+    });
+    let other = Node::connect_to(&endpoint, "another program").unwrap();
+    let same_name = AudioReceiver::register(&other, "Late FOH", 2, &[]).unwrap();
+    let node = Arc::new(Node::connect_to(&endpoint, "mixer").unwrap());
+    desk.take_node(node.clone())
+        .expect_err("its receiver's name is another program's");
+    let st = desk.state();
+    assert_eq!(
+        (&st["waiting_for_node"], &st["routable"]),
+        (&false.into(), &false.into())
+    );
+    assert!(desk.waits_for_node());
+    drop(same_name);
+    poll(Duration::from_secs(10), || {
+        desk.take_node(node.clone()).map_err(|e| e.to_string())
+    });
+    assert!(!desk.waits_for_node());
+    assert_eq!(desk.state()["routable"], true);
+
+    // A route onto its input 3: that channel goes on the desk, the others stay off it.
+    desk.command(
+        "route",
+        &serde_json::json!({"receiver": "Late FOH",
+            "changes": [{"ch": 2, "tx": "127.0.0.1:5999", "tx_ch": 1}]}),
+    )
+    .unwrap();
+    poll(Duration::from_secs(20), || {
+        let s = desk.settings();
+        let shown: Vec<Option<bool>> = s.channels.iter().map(|c| c.shown).collect();
+        if shown == [None, None, Some(true), None] {
+            Ok(())
+        } else {
+            Err(format!("placed: {shown:?}"))
+        }
+    });
+    // Its clock follows the site's once the Node leads.
+    poll(Duration::from_secs(30), || {
+        let c = desk.state()["clock"].clone();
+        if c["source"] == "site" {
+            Ok(())
+        } else {
+            Err(format!("the desk's clock: {c}; {:?}", clock::status()))
+        }
+    });
+}

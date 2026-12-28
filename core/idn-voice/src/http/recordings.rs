@@ -319,7 +319,11 @@ async fn set_protected(v: Voice, who: User, id: u64, on: bool) -> Response {
     let (hub, name) = (v.hub.clone(), who.name.clone());
     let r = tokio::task::spawn_blocking(move || {
         let by = on.then(|| (name.as_str(), crate::hub::now_ms()));
-        hub.store.set_protected(id, by)
+        let t = hub.store.set_protected(id, by)?;
+        if let Some(t) = &t {
+            hub.note_changed(t);
+        }
+        Ok(t)
     })
     .await
     .unwrap_or_else(|e| Err(io::Error::other(e)));

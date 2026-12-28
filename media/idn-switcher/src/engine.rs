@@ -20,6 +20,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod chroma_choice;
+mod clean_sound;
 mod desk_sound;
 mod ending;
 mod frame_clock;
@@ -30,16 +31,22 @@ mod inputs;
 mod iso_sound;
 mod mixes;
 mod mixing;
+mod owed_sound;
 mod preview;
 mod program_sound;
 mod slides;
+mod sound_span;
+mod sound_switch;
+mod sync_sound;
 mod tallies;
 mod tap_level;
 mod titling;
+mod track_sound;
 mod triggering;
 mod usage;
 mod views;
 use chroma_choice::*;
+use clean_sound::*;
 use desk_sound::*;
 pub(crate) use ending::Alive;
 pub use ending::EngineEnd;
@@ -50,13 +57,18 @@ use inputs::*;
 use iso_sound::*;
 use mixes::*;
 use mixing::*;
+use owed_sound::*;
 use preview::*;
 use program_sound::*;
 use slides::*;
+use sound_span::*;
+use sound_switch::*;
+use sync_sound::*;
 use tallies::*;
 pub use tap_level::TapLevel;
 use tap_level::TapState;
 use titling::*;
+use track_sound::*;
 use triggering::*;
 use usage::*;
 use views::*;
@@ -126,7 +138,9 @@ pub struct SwitcherConfig {
     /// about 15 fps; [`Switcher::multiview_output`] turns it on and off later.
     pub multiview_output: bool,
     /// How long an input no longer in use keeps receiving before it disconnects (§S.3):
-    /// a scene taken off preview and put back soon doesn't reconnect its cameras.
+    /// a scene taken off preview and put back soon doesn't reconnect its cameras. A connected
+    /// one goes on while the machine's Node or the site's list of sources is away, and for
+    /// 5 s after.
     pub idle_after: Duration,
     /// Encryption with IDN sources and receivers (the machine's Node's, usually). The
     /// switcher service sets it from its Node ([`crate::service::ServiceConfig::node`]).
@@ -137,7 +151,8 @@ pub struct SwitcherConfig {
     pub secure: Option<idn_open_protocol::secure::SecureConfig>,
     /// Announce on mDNS (default on; off in tests).
     pub mdns: Option<bool>,
-    /// Find sources (and announce) through this Discovery Server.
+    /// Find sources (and announce) through this Discovery Server. `None`: the IDN Node's when
+    /// `secure` has its membership (followed as it changes), else mDNS.
     pub discovery_server: Option<String>,
     /// A decoder for compressed video (NDI|HX, `codec/1`), from `idn-ffmpeg`. The switcher
     /// service sets it, over what is given here, and `out_codec` too.
@@ -205,6 +220,11 @@ pub struct SwitcherConfig {
     /// for the engine to have ended, on top of the time its recordings and streams get to
     /// finish. Default 10 s.
     pub stop_wait: Duration,
+    /// For the switcher service: a file of its saved setup that is there but couldn't be
+    /// read at the start (a share not mounted yet) is tried again after the first of these,
+    /// then at growing waits up to the second, and taken without a restart. Default 2 s and
+    /// 30 s.
+    pub state_retry: (Duration, Duration),
     /// For the switcher service: a cue's web request or OSC message may go to this machine
     /// itself (`idn-switcher --local-cue-web`: a presentation program on the same PC). Off
     /// by default: any API client that may change the show could otherwise send requests to
@@ -304,8 +324,9 @@ struct MixState {
 }
 
 /// One program frame's hand-off to an ISO tap: the input's picture, its sound since the
-/// last (and the rate), and the program frame's timecode and timestamp.
-type IsoItem = (Arc<Frame>, Vec<Vec<f32>>, u32, i64, i64);
+/// last (and the rate), the program frame's timecode and timestamp, and those of the sound's
+/// first sample.
+type IsoItem = (Arc<Frame>, Vec<Vec<f32>>, u32, (i64, i64), (i64, i64));
 
 /// Keeps a [`Switcher::tap_input`] running; drop it to stop (its worker finishes the
 /// pictures it holds, then ends).
@@ -314,25 +335,22 @@ pub struct InputTap {
     input: u32,
     id: u64,
     state: Arc<TapState>,
+    since: Instant,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
 /// Sound held back for a writer: its tracks, and the stamps of its start (timecode, timestamp).
 type Carried = (Vec<Vec<f32>>, (i64, i64));
 
-/// One sound-track recording's registration: a mixer per chosen input (its own sound
-/// through a lane at the program sound's latency) and the channel to its worker.
+/// One sound-track recording's registration: a track per chosen input (its own sound
+/// through a lane at the program sound's latency), what brings the tracks to one age, and the
+/// channel to its worker.
 struct TracksReg {
     id: u64,
-    mixers: Vec<Arc<Mixer>>,
+    stems: Vec<Stem>,
+    lines: TrackLines,
     tx: std::sync::mpsc::SyncSender<idn_open_protocol::api::TappedFrame>,
-    /// The sound its writer couldn't take yet (its queue was full) and the stamps of its
-    /// start (timecode, timestamp): sent before the next frame's.
-    carry: Option<Carried>,
-    /// Samples of each track dropped, its writer over 2 s behind, and the log's throttle
-    /// for saying so.
-    dropped: u64,
-    said: idn_open_protocol::log::Throttle,
+    owed: Owed,
 }
 
 /// Keeps a [`Switcher::tap_sound_tracks`] running; drop it to stop.
@@ -443,12 +461,11 @@ type TileCache = (u64, (usize, usize), Arc<Frame>);
 /// What a source was last told: on program, on preview, the size asked for (`None`: full).
 type Told = (bool, bool, Option<(u32, u32)>);
 
-/// An ISO recording's tap: its id, where its pictures go, the sound it couldn't take yet,
-/// its level.
+/// An ISO recording's tap: its id, where its pictures go, the sound it is owed, its level.
 type IsoTap = (
     u64,
     std::sync::mpsc::SyncSender<IsoItem>,
-    Vec<Vec<f32>>,
+    Owed,
     Arc<TapState>,
 );
 
@@ -459,7 +476,8 @@ type DeskLink = (Arc<idn_open_protocol::input::Input>, Option<Instant>);
 /// Each part's locks guard what they guarded before.
 ///
 /// Its locks are taken after the switcher's `inputs` (see [`Shared`]'s lock order). Held
-/// together now, the outer first: `sound.lane` before `sound.audio_tail`; `rec.iso` before
+/// together now, the outer first: `sound.sync` before `pics.sync` and before `sound.lane`,
+/// `sound.lane` before `sound.audio_tail`; `rec.iso` before
 /// `rec.sound`; `rec.iso`, `pics.fitted`, `pics.fitted_420`, `pics.tile` and
 /// `pics.tile_small` each before `pics.latest`; and in the state as the API reads it,
 /// `label`, `on_air_snapshot`, `status.last_error`, `status.lost`, `link.input`,
@@ -609,6 +627,10 @@ struct SlotPictures {
     tile_small: Mutex<Option<TileCache>>,
 }
 
+/// One sound-track tap of an input (`SlotSound::track_lanes`): the tap, its lane, the latency
+/// that was last set to, and the time just past the last sound pushed into it.
+type TrackLane = (u64, Lane, u32, Option<i64>);
+
 /// An input's sound into the mixers, and the stamps the program's sound takes from it
 /// (`Slot::sound`).
 struct SlotSound {
@@ -617,8 +639,9 @@ struct SlotSound {
     lane: Mutex<Option<Lane>>,
     gain: std::sync::atomic::AtomicU32,
     /// The newest picture's timestamp, and the time just past the last sound block
-    /// pushed into the lane (the source's, 100 ns): the program's sound is stamped from
-    /// them (locked after `lane`).
+    /// pushed into the lane (the source's, 100 ns), less what that sound was held back for
+    /// the frame synchroniser: the program's sound is stamped from them (locked after
+    /// `lane`).
     picture_ts: std::sync::atomic::AtomicI64,
     audio_tail: Mutex<Option<i64>>,
     /// The timestamp of the picture the frame being made took from this input (0: none
@@ -637,15 +660,27 @@ struct SlotSound {
     /// How late its source, a desk, says it has the sound (µs): held back that much less
     /// ([`input_lined_up`]).
     desk_late_us: std::sync::atomic::AtomicU32,
+    /// The time just past the last sound block that came (the source's, 100 ns; 0: none
+    /// yet), written with `lane` held.
+    came_to: std::sync::atomic::AtomicI64,
+    /// When that was (`ptp::mono_ns`; 0: none yet).
+    came_mono: std::sync::atomic::AtomicI64,
+    /// How long its sound is held back on the way to its lanes, µs, to stay with the pictures
+    /// its frame synchroniser holds; and what that is taken from (the frame clock's).
+    sync_held_us: std::sync::atomic::AtomicU32,
+    sync: Mutex<SyncSound>,
     /// Its sound into sound-track recordings ([`Switcher::tap_sound_tracks`]): per tap, a
-    /// lane on that track's mixer and the latency it was last set to.
-    track_lanes: Mutex<Vec<(u64, Lane, u32)>>,
+    /// lane on that track's mixer, the latency it was last set to, and the time just past the
+    /// last sound pushed into it (as `audio_tail`).
+    track_lanes: Mutex<Vec<TrackLane>>,
     /// Its sound into the monitor while soloed or on preview (§S.24), with its latency.
-    monitor_lane: Mutex<Option<(Lane, u32)>>,
+    monitor_lane: InputLane,
     /// Its sound into the Preview output while it is on preview (§S.25).
-    preview_lane: Mutex<Option<(Lane, u32)>>,
+    preview_lane: InputLane,
     /// Its own sound's level.
     meter: Mutex<Meter>,
+    /// A stream's: how its three or more channels are played as two.
+    downmix: Mutex<Option<Arc<crate::downmix::Downmix>>>,
 }
 
 /// An input's ISO recording (`Slot::rec`): the taps its pictures go to each program frame
@@ -655,6 +690,8 @@ struct SlotIso {
     /// next picture.
     iso: Mutex<Vec<IsoTap>>,
     sound: Mutex<IsoSound>,
+    /// How long that sound is held back for the frame synchroniser, µs, beside its delays.
+    sync_held_us: std::sync::atomic::AtomicU32,
 }
 
 /// Told when a stinger starts (its slot, 1–8).
@@ -896,11 +933,12 @@ struct GpuParts {
 
 /// The program's sound and the sounds made beside it (`Shared::sound`).
 struct SoundParts {
-    /// The program's (the stream's) sound.
+    /// The sound card's, into the program's (the stream's) sound; each input heard there has
+    /// a mixer of its own ([`ProgramSound`]).
     mixer: Arc<Mixer>,
     /// The inputs the stream hears now and at what level, loudest first (§S.6, §S.12).
     heard: Mutex<Vec<(u32, f32)>>,
-    /// Sound-track recordings: per tap, a mixer per chosen input and where its frames go.
+    /// Sound-track recordings: per tap, a track per chosen input and where its frames go.
     tracks: Mutex<Vec<TracksReg>>,
     /// Preview's input's sound, for the Preview output (§S.25).
     preview_mixer: Arc<Mixer>,
@@ -911,6 +949,9 @@ struct SoundParts {
     /// `card` is free meanwhile.
     #[cfg(feature = "card")]
     card_change: Mutex<()>,
+    /// The card is heard in the stream (the frame clock's): one that goes is closed after.
+    #[cfg(feature = "card")]
+    card_on_air: AtomicBool,
 }
 
 /// Sound routed in from desks and the Node (`Shared::routing`).
@@ -933,15 +974,9 @@ struct RoutingParts {
     /// The machine's Node once reached: at the start ([`SwitcherConfig::node`]), or later
     /// ([`Switcher::attach_node`]). The desks' feeds are routed through it.
     node: Mutex<Option<Arc<idn_open_protocol::node::Node>>>,
-    /// What a Node reached after the start gives the connections opened from then on.
-    late: Mutex<Option<LateSite>>,
-}
-
-/// The site's encryption and Discovery Server, from a Node reached after the start.
-#[derive(Clone)]
-struct LateSite {
-    secure: idn_open_protocol::secure::SecureConfig,
-    discovery: Option<String>,
+    /// The site's encryption from a Node reached after the start, for the connections
+    /// opened from then on (its Discovery Server is followed with it).
+    late: Mutex<Option<idn_open_protocol::secure::SecureConfig>>,
 }
 
 /// The other sources on the network (`Shared::sources`).
@@ -998,6 +1033,8 @@ struct ClockParts {
     /// The last frame's compositing time, µs, and frames late.
     frame_us: AtomicU64,
     late: AtomicU64,
+    /// Samples of the program's sound not sent: older than a second after a stall.
+    late_sound: AtomicU64,
     /// Its parts, µs: composing, the multiview, sending.
     parts: [AtomicU64; 3],
     /// On the GPU, composing's parts, µs: writing the pictures up, waiting for the GPU,
@@ -1148,19 +1185,19 @@ impl Shared {
         self.cfg.secure.clone().filter(|s| !s.is_refusing())
     }
 
-    /// The encryption and the Discovery Server for a connection opened now: as set at the
-    /// start, else from a Node reached since.
+    /// The encryption for a connection opened now, as set at the start, else from a Node
+    /// reached since; and the Discovery Server set for the program, if any (none: the
+    /// Node's, which goes with its encryption and is followed).
     fn site(
         &self,
     ) -> (
         Option<idn_open_protocol::secure::SecureConfig>,
         Option<String>,
     ) {
-        let late = self.routing.late.lock_ok().clone();
-        let (secure, discovery) = late.map_or((None, None), |l| (Some(l.secure), l.discovery));
+        let late = || self.routing.late.lock_ok().clone();
         (
-            self.given_secure().or(secure),
-            self.cfg.discovery_server.clone().or(discovery),
+            self.given_secure().or_else(late),
+            self.cfg.discovery_server.clone(),
         )
     }
 
@@ -1249,8 +1286,9 @@ pub struct Feed {
     pub ch: [u16; 2],
 }
 
-/// An input's lane into a mixer, with the latency it was made for.
-type InputLane = Mutex<Option<(Lane, u32)>>;
+/// An input's lane into a mixer, with the latency it was made for and the time just past the
+/// last sound pushed into it (the source's, 100 ns; `None`: nothing yet).
+type InputLane = Mutex<Option<(Lane, u32, Option<i64>)>>;
 
 /// The multiview's preview tile: (input, its picture's number, tile size, the tile).
 type PreviewTile = (u32, u64, (usize, usize), Arc<Frame>);

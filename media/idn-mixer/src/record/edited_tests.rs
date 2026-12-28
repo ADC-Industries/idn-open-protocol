@@ -151,7 +151,10 @@ fn a_soundcheck_plays_through_a_list_taken_while_it_plays() {
     // (Playing: as recorded again, what plays there moved a second later. The place
     // goes with the sound, and the sound goes on without a jump.)
     let mut last = first[0].1[BLOCK - 1];
+    let was = sc.place(RATE).0;
     sc.set_plan(None, &[(0, LEN as i64)]);
+    assert_eq!(sc.place(RATE).0, was + LEN as u64, "at once");
+    let stretch = sc.place_in(RATE).2;
     let mut jumps = 0;
     for _ in 0..40 {
         let b = wait_for(|| sc.next());
@@ -170,6 +173,15 @@ fn a_soundcheck_plays_through_a_list_taken_while_it_plays() {
     let heard = f64::from(last) * 65_536.0 / f64::from(RATE);
     assert!((heard - at).abs() < 0.05, "at {at}, hearing {heard}");
     assert!(at > 1.0, "a second on with the sound: {at}");
+    // (One stretch so far; a locate begins another, the one before ended where it was.)
+    let (at, _, now) = sc.place_in(RATE);
+    assert_eq!(now, stretch);
+    sc.transport(Transport::Locate(0.5));
+    let (from, _, now) = sc.place_in(RATE);
+    assert_ne!(now, stretch);
+    assert_eq!(sc.stretches(RATE), [(stretch, at), (now, from)]);
+    wait_for(|| sc.next());
+    assert_eq!(sc.place_in(RATE).2, now);
 }
 
 /// A 440 Hz sine, `len` frames.

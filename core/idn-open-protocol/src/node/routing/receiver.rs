@@ -116,13 +116,9 @@ impl AudioReceiver {
             e = e.with_attr("labels", &labels_attr(labels));
         }
         let reg = match super::super::register_element(&conn, e) {
-            Ok((reg, reply)) => {
-                if let Some(r) = reply.child("routes") {
-                    set_latency(&latency, &floor, r);
-                    *routes.lock_ok() = parse_routes(r);
-                }
-                reg
-            }
+            // (The routes came as an event before the answer. The answer's own aren't taken:
+            // a change told between the two was put back to them.)
+            Ok((reg, _)) => reg,
             Err(e) => {
                 conn.unwatch_routes(name);
                 return Err(e);

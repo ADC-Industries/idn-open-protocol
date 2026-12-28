@@ -4,6 +4,7 @@
 //! looked at there too.
 
 use super::*;
+use crate::store::{Ages, Numbers};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 
@@ -14,7 +15,8 @@ const EXPIRE_EVERY: Duration = Duration::from_millis(250);
 const PRUNE_FIRST: Duration = Duration::from_secs(60);
 const PRUNE_EVERY: Duration = Duration::from_secs(6 * 3600);
 /// How soon it runs again after one that didn't remove all it should have, or once the site
-/// keeps things for another time than at the last run.
+/// keeps things for another time than at the last run; and how often it looks at the clock
+/// ([`Hub::look_at_ages`]).
 const PRUNE_AGAIN: Duration = Duration::from_secs(3600);
 /// How often the recordings' disk is looked at, from the start on (it is asked itself once a
 /// minute at most).
@@ -157,6 +159,11 @@ impl Hub {
                                 });
                                 pruned = whole.then_some(Pruned { at, days });
                             });
+                        } else {
+                            // (An error: the next look counts this hour too.)
+                            h.guarded("the retention's clock", || {
+                                let _ = h.look_at_ages(now_ms());
+                            });
                         }
                         prune_at = Instant::now() + PRUNE_AGAIN;
                     }
@@ -222,32 +229,73 @@ impl Hub {
     /// Forgets what is older than the site's retention (§V.7), and the record of who listened
     /// to what older than its own (`listened_keep_days`), in small writes, while `go` (asked
     /// between them) says so. Nothing while the site's settings can't be read: it may keep
-    /// them longer than the defaults, or for ever. What fails is said, and tried again after
-    /// [`PRUNE_AGAIN`]. Whether all that is past them is gone.
+    /// them longer than the defaults, or for ever. A record goes once both its own time and
+    /// the looks at the clock ([`Hub::look_at_ages`]) say it is past them: a clock that jumped
+    /// removes nothing. What fails is said, and tried again after [`PRUNE_AGAIN`]. Whether all
+    /// that is past them is gone.
     pub(super) fn prune(&self, go: &dyn Fn() -> bool) -> bool {
+        self.prune_at(now_ms(), go)
+    }
+
+    /// [`prune`](Self::prune) with the clock at `now` (ms).
+    pub(super) fn prune_at(&self, now: i64, go: &dyn Fn() -> bool) -> bool {
+        let ages = self.look_at_ages(now);
         if self.settings_error().is_some() {
             return false;
         }
+        let ages = match ages {
+            Ok(a) => a,
+            Err(e) => {
+                self.not_removed("what is", &e);
+                return false;
+            }
+        };
         let mut whole = true;
         let s = self.settings();
-        let now = now_ms();
         if s.keep_days != 0 {
             let before = now - s.keep_days as i64 * 86_400_000;
-            if let Err(e) = self.prune_before(before, go) {
+            if let Err(e) = self.prune_before(before, ages.older_than(s.keep_days), go) {
                 self.not_removed("messages and recordings", &e);
                 whole = false;
             }
-            self.prune_set_aside(before);
+            self.prune_set_aside(before, &ages, s.keep_days);
         }
         if s.listened_keep_days != 0 {
             let before = now - s.listened_keep_days as i64 * 86_400_000;
-            if let Err(e) = self.store.prune_listened_while(before, &mut || go()) {
+            let numbers = ages.older_than(s.listened_keep_days);
+            if let Err(e) = self
+                .store
+                .prune_listened_while(before, numbers, &mut || go())
+            {
                 self.not_removed("the record of who listened", &e);
                 whole = false;
             }
         }
         // (Told to stop between: some may be left.)
         whole && go()
+    }
+
+    /// The retention's look at the clock (`now`, ms), once an hour: how long each record has
+    /// been there, by the time counted between the looks. A time that can't be believed (the
+    /// clock put forward or back) isn't counted, and is said.
+    fn look_at_ages(&self, now: i64) -> std::io::Result<Ages> {
+        let keep = if self.settings_error().is_some() {
+            // (Not known: nothing noted for a longer one is let go.)
+            u32::MAX
+        } else {
+            let (days, listened) = self.kept_days();
+            days.max(listened)
+        };
+        let aside = record::unlisted_files(&self.dir);
+        let (ages, counted) = self.store.look_at_ages(now, keep, &aside)?;
+        if !counted {
+            crate::log_as(
+                self.log_name.as_deref(),
+                "voice: the clock is before the retention's last look at it, or far after it: \
+                 that time isn't counted, and what is kept stays that much longer",
+            );
+        }
+        Ok(ages)
     }
 
     fn not_removed(&self, what: &str, e: &std::io::Error) {
@@ -260,15 +308,16 @@ impl Hub {
         );
     }
 
-    /// Forgets the messages and recordings that ended before `before_ms`, while `go` says so:
-    /// the recordings' files after each write, and their objects where each was put (marked
-    /// in the store, removed by the sender).
+    /// Forgets the messages and recordings that ended before `before_ms`, of those below
+    /// `numbers`, while `go` says so: the recordings' files after each write, and their objects
+    /// where each was put (marked in the store, removed by the sender).
     pub(crate) fn prune_before(
         &self,
         before_ms: i64,
+        numbers: Numbers,
         go: &dyn Fn() -> bool,
     ) -> std::io::Result<()> {
-        self.store.prune_batches(before_ms, |gone| {
+        self.store.prune_batches(before_ms, numbers, |gone| {
             for (id, object) in gone {
                 record::remove(&self.dir, id);
                 if let (Some(at), Some(c)) = (object, self.clips()) {
@@ -372,11 +421,75 @@ mod tests {
         for (conv, at) in [("c:1", now_ms()), ("c:2", long_ago), ("d:a\nb", long_ago)] {
             h.store.add_message(conv, "Kim", "Go", at).unwrap();
         }
+        h.store.aged(h.settings().keep_days);
         assert!(!h.prune(&|| false), "told to stop");
         assert!(h.prune(&|| true));
         let left = h.store.messages_between(0, i64::MAX, None).unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].conv, "c:1");
+    }
+
+    fn talk(h: &Hub, end_ms: i64) -> u64 {
+        let id = h.store.next_transmission().unwrap();
+        let t = crate::store::Transmission {
+            id,
+            channel: Some(1),
+            from: "Kim".into(),
+            start_ms: end_ms - 1000,
+            end_ms,
+            frames: 1,
+            ..Default::default()
+        };
+        h.store.put_transmission(&t).unwrap();
+        id
+    }
+
+    /// A clock put years ahead removes nothing, at that run and at the next ones; put right, the
+    /// retention goes on, and removes what has been there its days.
+    #[test]
+    fn a_clock_far_ahead_removes_nothing() {
+        const HOUR: i64 = 3_600_000;
+        let d = TempDir::new("voice-clean-ahead");
+        let h = hub(&d);
+        let now = now_ms();
+        let id = talk(&h, now);
+        h.store.add_message("c:1", "Kim", "Go", now).unwrap();
+        h.store.add_listened(id, "Kim", now, None).unwrap();
+        let left = || {
+            let all = crate::store::ListenedPick {
+                limit: 10,
+                ..Default::default()
+            };
+            (
+                h.store.transmission(id).unwrap().is_some(),
+                h.store.messages_between(0, i64::MAX, None).unwrap().len(),
+                h.store.listened(&all).unwrap().len(),
+            )
+        };
+        assert!(h.prune_at(now, &|| true));
+        let ahead = now + 3_650 * 24 * HOUR;
+        for at in [ahead, ahead + HOUR, ahead + 2 * HOUR, now + 3 * HOUR] {
+            assert!(h.prune_at(at, &|| true));
+            assert_eq!(left(), (true, 1, 1));
+        }
+        let days = i64::from(h.settings().keep_days);
+        for n in 1..=days * 24 / 20 + 2 {
+            assert!(h.prune_at(now + (3 + 20 * n) * HOUR, &|| true));
+        }
+        assert_eq!(left(), (false, 0, 1));
+    }
+
+    /// What was recorded while the clock was far behind isn't old once it is put right.
+    #[test]
+    fn what_was_recorded_by_a_clock_behind_stays() {
+        let d = TempDir::new("voice-clean-behind");
+        let h = hub(&d);
+        let old = talk(&h, 5_000);
+        h.store.aged(h.settings().keep_days);
+        let new = talk(&h, 5_000);
+        assert!(h.prune(&|| true));
+        assert!(h.store.transmission(old).unwrap().is_none());
+        assert!(h.store.transmission(new).unwrap().is_some());
     }
 
     /// A store that doesn't take what is past its expiry: tried again after a back-off, not

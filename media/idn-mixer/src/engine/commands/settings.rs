@@ -6,8 +6,8 @@ impl Console {
     /// Desk-wide settings: `solo_afl`, `auto_park`, `automix`, `duckers`, `afv`, `block`,
     /// `rate`, `output_delay`, `x32`, `clock`, `clock_device`, `iem_control`, `iem_meter_hz`,
     /// `feedback`, `record_format`, `recordings_place`, `edit_history_max`,
-    /// `edit_cut_fade_ms`, `osc_client_keep_s`, `behind_ms`, `record_gap_max_s`,
-    /// `plugins_run_without_failed`, `plugins_sleep`, `plugins_sleep_after_s`.
+    /// `edit_cut_fade_ms`, `osc_client_keep_s`, `behind_ms`, `clock_held_max`,
+    /// `record_gap_max_s`, `plugins_run_without_failed`, `plugins_sleep`, `plugins_sleep_after_s`.
     /// A key given as null is unchanged (as the typed `desk` takes it), but for `rate` and
     /// `clock_device`, where null is the machine's rate and no transmitter.
     pub fn desk(&self, patch: &Value) -> Result<(), String> {
@@ -195,6 +195,15 @@ impl Console {
                         format!("behind_ms: {BEHIND_MS_MIN} to {BEHIND_MS_MAX} ms")
                     })?;
             }
+            // How often a minute its clock may be woken late before that is a problem.
+            if let Some(v) = patch.get("clock_held_max") {
+                use crate::desk::CLOCK_HELD_LIMIT;
+                s.clock_held_max = v
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|n| *n <= CLOCK_HELD_LIMIT)
+                    .ok_or_else(|| format!("clock_held_max: 0 to {CLOCK_HELD_LIMIT} a minute"))?;
+            }
             // The most silence a recording has written for one gap, from the next one.
             if let Some(v) = patch.get("record_gap_max_s") {
                 use crate::desk::RECORD_GAP_LIMIT_S;
@@ -237,7 +246,7 @@ impl Console {
         })?;
         // (The list open is heard with the new cut fade from the next blocks.)
         if patch.get("edit_cut_fade_ms").is_some() {
-            self.edit_plays(&[]);
+            self.edit_plays();
         }
         Ok(())
     }
@@ -263,6 +272,7 @@ const DESK_NULL_UNCHANGED: &[&str] = &[
     "edit_cut_fade_ms",
     "osc_client_keep_s",
     "behind_ms",
+    "clock_held_max",
     "record_gap_max_s",
     "plugins_run_without_failed",
     "plugins_sleep",

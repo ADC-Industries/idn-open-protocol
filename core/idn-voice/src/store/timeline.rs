@@ -1,6 +1,7 @@
 //! What the recordings' timeline shows beside them: who listened to what, the SOS log and
 //! the notes.
 
+use super::prune::judged;
 use super::*;
 
 impl Store {
@@ -59,23 +60,22 @@ impl Store {
         Ok(page)
     }
 
-    /// Forgets listens before `before_ms`; how many went.
+    /// Forgets listens before `before_ms` (one that can't be read stays); how many went.
     pub fn prune_listened(&self, before_ms: i64) -> io::Result<u64> {
-        self.prune_listened_while(before_ms, &mut || true)
+        self.prune_listened_while(before_ms, Numbers::ALL, &mut || true)
     }
 
     /// [`prune_listened`](Self::prune_listened) in small writes, while `go` (asked before
-    /// each) says so.
+    /// each) says so, of those below `numbers`.
     pub(crate) fn prune_listened_while(
         &self,
         before_ms: i64,
+        numbers: Numbers,
         go: &mut dyn FnMut() -> bool,
     ) -> io::Result<u64> {
         let before = before_ms.max(0) as u64;
-        let old = |v: &[u8]| {
-            serde_json::from_slice::<Listened>(v)
-                .map_or(true, |x| x.at.saturating_mul(1000) < before)
-        };
+        let old =
+            judged(|x: &Listened| x.at.saturating_mul(1000) < before && x.seq < numbers.listened);
         self.prune_table(LISTENED, old, go)
     }
 

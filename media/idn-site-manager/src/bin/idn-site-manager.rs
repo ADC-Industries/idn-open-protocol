@@ -78,7 +78,10 @@
 //!   file, locked with a passphrase (`IDN_BACKUP_PASSPHRASE`, else asked). A restore goes
 //!   into an empty folder (`--replace` over one).
 //! - `restore-snapshot DIR [--replace] [--keep-api-keys] [--keep-login-tokens]`: a sidecar's snapshot back into `IDN_DATA`
-//!   (idn-site-manager-sidecar.md). With tenants, one tenant at a time, its folder as
+//!   (idn-site-manager-sidecar.md). `--replace` deletes nothing: what is there is moved into
+//!   `restore-pending.before-DATE-TIME` in the folder, which the command names; Voice's
+//!   recordings that the snapshot doesn't hold stay in place; a copy that fails puts it all
+//!   back. With tenants, one tenant at a time, its folder as
 //!   `IDN_DATA`; `backup` and `restore` too.
 //! - `admin-password [--keep-tokens | --remove-tokens | --revoke-tokens ID,ID…]`: the site
 //!   password (the administrator's) from `IDN_SITE_PASSWORD`, else the first line typed.
@@ -737,7 +740,8 @@ fn backup_or_restore(
             ""
         } else {
             "; its login tokens are switched off at the next start (people sign in again)"
-        })
+        } + "; "
+            + idn_site_manager::REVOKED_SINCE)
     }
 }
 

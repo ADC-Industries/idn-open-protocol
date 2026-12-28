@@ -850,7 +850,12 @@ impl Hub {
             .into_iter()
             .map(|p| (p.assigned.id.clone(), p))
             .collect();
-        let recorder = record::Writer::with_queue(&dir, record::WRITER_QUEUE, log_name.clone())?;
+        let recorder = record::Writer::with_numbers(
+            &dir,
+            record::WRITER_QUEUE,
+            log_name.clone(),
+            store.numbers(),
+        )?;
         // Each recording indexed from now on is analysed once written.
         #[cfg(feature = "opus")]
         let analyser = crate::analyse::Analyser::start(log_name.clone())?;

@@ -22,6 +22,7 @@ pub(super) fn group(dests: Vec<Arc<Dest>>) -> Arc<Group> {
         last_skip: Mutex::new(None),
         started: Instant::now(),
         heard_sound: AtomicBool::new(false),
+        sound_move_us: AtomicI32::new(0),
         #[cfg(feature = "gpu")]
         gpu: Arc::default(),
         hdr: Arc::default(),

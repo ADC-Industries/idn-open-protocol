@@ -487,6 +487,57 @@ fn falling_behind_is_told_when_it_starts_and_when_it_stops() {
     assert_eq!(e[0].3["now"].as_bool(), Some(true));
 }
 
+/// The clock's thread woken late: a line for the log at most every 10 s, with how many and
+/// the latest and its CPU; more than the setting in a minute is a problem, over after a
+/// minute without one.
+#[test]
+fn a_clock_woken_late_is_logged_and_often_is_a_problem() {
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let mut w = Watcher::default();
+    let mut l = Look {
+        held_max: 3,
+        ..Default::default()
+    };
+    let held = |l: &mut Look, count: u64, ms: f64, cpu: Option<u32>| {
+        l.held.count = count;
+        (l.held.last_ms, l.held.last_cpu) = (ms, cpu);
+        l.held_round_worst = HeldAt { ms, cpu };
+    };
+    assert!(w.round(&l, at(0)).is_empty());
+    assert_eq!(w.held_line(at(0)), None);
+    held(&mut l, 1, 7.4, Some(3));
+    assert!(w.round(&l, at(1)).is_empty(), "one is no problem");
+    let line = w.held_line(at(1)).unwrap();
+    assert!(line.contains("7.4 ms late, on CPU 3"), "{line}");
+    assert!(!line.contains("times"), "{line}");
+    // Two more within 10 s: gathered in the next line, the latest of them named.
+    held(&mut l, 2, 9.0, Some(5));
+    assert!(w.round(&l, at(2)).is_empty());
+    assert_eq!(w.held_line(at(2)), None);
+    held(&mut l, 3, 4.0, None);
+    assert!(w.round(&l, at(3)).is_empty());
+    l.held_round_worst = HeldAt::default();
+    assert!(w.round(&l, at(11)).is_empty());
+    let line = w.held_line(at(11)).unwrap();
+    assert!(line.contains("9.0 ms late, on CPU 5 (2 times"), "{line}");
+    assert_eq!(w.held_line(at(30)), None, "nothing new");
+    // The fourth in a minute.
+    held(&mut l, 4, 6.0, Some(3));
+    let e = w.round(&l, at(31));
+    assert_eq!((names(&e), e[0].1), (vec!["clock_held"], "warning"));
+    assert_eq!(e[0].3["times"].as_u64(), Some(4));
+    assert_eq!(e[0].3["last_cpu"].as_u64(), Some(3));
+    l.held_round_worst = HeldAt::default();
+    assert!(w.round(&l, at(80)).is_empty(), "told once");
+    let p = w.problems();
+    assert_eq!((p.len(), p[0]["times"].as_u64()), (1, Some(1)));
+    // A minute without one.
+    let e = w.round(&l, at(91));
+    assert_eq!((names(&e), e[0].1), (vec!["clock_held"], "ok"));
+    assert!(w.problems().is_empty());
+}
+
 /// A return within the threshold shorter than the settle time ends nothing: no stop
 /// followed by a start; the time behind that was told goes on.
 #[test]

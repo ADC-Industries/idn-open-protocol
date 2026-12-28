@@ -383,6 +383,75 @@ fn attachments_follow_a_merge() {
     drop(s);
 }
 
+/// A protected attachment isn't merged away with its item: it goes to the kept item as it is,
+/// beside the copy there, with who protected it; and back with an unmerge. One of the kept
+/// item's protected doesn't keep an unprotected copy from being merged into it.
+#[test]
+fn a_protected_attachment_is_not_merged_away_with_its_item() {
+    let base = idn_common::testing::TempDir::new("lib-merge-protected");
+    let dir = base.join("library");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (f, bytes) in [
+        ("a.mp4", "video"),
+        ("b.mp4", "video"),
+        ("c.mp4", "video"),
+        ("a-sub.mp3", "subtitle"),
+        ("b-sub.mp3", "subtitle"),
+        ("c-sub.mp3", "subtitle"),
+    ] {
+        std::fs::write(dir.join(f), bytes).unwrap();
+    }
+    let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+    hash_all(&s);
+    let id = |p: &str| s.id_of(p).unwrap();
+    let (a, b, c) = (id("a.mp4"), id("b.mp4"), id("c.mp4"));
+    let (a_sub, b_sub, c_sub) = (id("a-sub.mp3"), id("b-sub.mp3"), id("c-sub.mp3"));
+    {
+        let mut ix = s.index.lock_ok();
+        for (x, to) in [(&a_sub, &a), (&b_sub, &b), (&c_sub, &c)] {
+            crate::filekinds::attach(&mut ix, x, to, "subtitle").unwrap();
+        }
+    }
+    s.protect(&b_sub, true, "BOOTH (ann)").unwrap();
+    let kept = s.item(&b_sub).unwrap().protected;
+    assert!(kept.is_some());
+    let merge = |keep: &str, drop: &String| {
+        let r = s
+            .merge(
+                &admin(),
+                keep,
+                std::slice::from_ref(drop),
+                "Ann",
+                None,
+                true,
+            )
+            .unwrap();
+        assert_eq!(ids(&r["merged"]), std::slice::from_ref(drop), "{r}");
+    };
+    merge(&a, &b);
+    let it = s.item(&b_sub).unwrap();
+    assert_eq!(it.id, b_sub, "no other item's alias");
+    assert_eq!(it.attached_to.as_deref(), Some(a.as_str()));
+    assert_eq!(it.protected, kept);
+    assert!(dir.join("b-sub.mp3").exists());
+    let e = s.delete(&b_sub, "test", None).unwrap_err();
+    assert!(e.starts_with(index::PROTECTED), "{e}");
+    // The copy beside it goes as any other, the protected bytes stay.
+    assert_eq!(s.item(&a_sub).unwrap().protected, None);
+    s.delete(&a_sub, "test", None).unwrap();
+    assert!(dir.join("b-sub.mp3").exists());
+    // An unprotected copy is merged into the protected one.
+    merge(&a, &c);
+    assert_eq!(s.item(&c_sub).unwrap().id, b_sub);
+    assert_eq!(s.item(&b_sub).unwrap().protected, kept);
+    // Unmerged: back on its own item, protected as it was.
+    s.restore_as(&b, Some("unmerge")).unwrap();
+    let it = s.item(&b_sub).unwrap();
+    assert_eq!(it.attached_to.as_deref(), Some(b.as_str()));
+    assert_eq!(it.protected, kept);
+    drop(s);
+}
+
 /// A change sent with an older revision of the item is refused with the item as it is
 /// now; the same revision, or an overwrite, goes ahead. The same for a move and a
 /// delete, and from a program on the library's machine.

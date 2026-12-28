@@ -800,3 +800,121 @@ fn a_campus_server_waits_for_its_port() {
     }
     assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
 }
+
+/// The campus's trust relay to a site at the listener given back, with short waits, and a
+/// function that relays one more connection to it: the peer's end, and what tells its end.
+#[allow(clippy::type_complexity)]
+fn trust_relay(
+    first: Duration,
+    known: Duration,
+) -> (
+    Arc<TrustRelay>,
+    std::net::TcpListener,
+    impl Fn() -> (std::net::TcpStream, std::sync::mpsc::Receiver<()>),
+) {
+    let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = Arc::new(TrustRelay {
+        first,
+        known,
+        ..TrustRelay::new(site.local_addr().unwrap(), "t".into(), no_site())
+    });
+    let r = relay.clone();
+    let peer = move || {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let (tcp, _) = l.accept().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let r = r.clone();
+        std::thread::spawn(move || {
+            let _ = r.carry(tcp, br#"<idn_trust version="2"/>"#);
+            let _ = tx.send(());
+        });
+        (peer, rx)
+    };
+    (relay, site, peer)
+}
+
+/// The site's end of a relayed trust connection, its hand-off line and hello read.
+fn trust_taken(site: &std::net::TcpListener) -> std::net::TcpStream {
+    use idn_open_protocol::trust::proto;
+    let (mut s, _) = site.accept().unwrap();
+    let h = Handoff::read_from(&mut s, Duration::from_secs(10)).unwrap();
+    assert_eq!(h.service, SITE_TRUST);
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let hello = proto::recv(&mut s).unwrap().unwrap();
+    assert_eq!(hello.name, "idn_trust");
+    s
+}
+
+/// A campus peer that says the trust hello and then nothing gives its place back: once the
+/// site closed its side, and without that after the time its first message has.
+#[test]
+fn a_silent_trust_peer_holds_no_place() {
+    let long = Duration::from_secs(600);
+    let (relay, site, peer) = trust_relay(long, long);
+    let (_open, ended) = peer();
+    let s = trust_taken(&site);
+    assert_eq!(relay.unknown.held(), 1);
+    drop(s);
+    ended.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(relay.unknown.held(), 0);
+
+    let (relay, site, peer) = trust_relay(Duration::from_millis(200), long);
+    let (_open, ended) = peer();
+    // (The site keeps its side open.)
+    let mut s = trust_taken(&site);
+    assert_eq!(std::io::Read::read(&mut s, &mut [0u8; 16]).unwrap(), 0);
+    drop(s);
+    ended.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(relay.unknown.held(), 0);
+}
+
+/// A machine that signed in goes on, silent or not, and counts no more among those not
+/// known; what it sends arrives as sent.
+#[test]
+fn a_signed_in_machine_keeps_its_relayed_connection() {
+    use idn_open_protocol::trust::proto;
+    use std::io::{Read as _, Write as _};
+    let (relay, site, peer) = trust_relay(Duration::from_secs(20), Duration::from_millis(300));
+    let (mut p, ended) = peer();
+    let mut s = trust_taken(&site);
+    proto::send(&mut p, "<idn_starttls/>").unwrap();
+    assert_eq!(proto::recv(&mut s).unwrap().unwrap().name, "idn_starttls");
+    let mut b = [0u8; 4];
+    p.write_all(b"abcd").unwrap();
+    s.read_exact(&mut b).unwrap();
+    assert_eq!(&b, b"abcd");
+    let until = Instant::now() + Duration::from_secs(20);
+    while relay.unknown.held() > 0 {
+        assert!(Instant::now() < until, "known, its place given back");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    p.write_all(b"efgh").unwrap();
+    s.read_exact(&mut b).unwrap();
+    assert_eq!(&b, b"efgh");
+    s.write_all(b"ijkl").unwrap();
+    p.read_exact(&mut b).unwrap();
+    assert_eq!(&b, b"ijkl");
+    assert!(ended.try_recv().is_err());
+    drop(p);
+    assert_eq!(s.read(&mut b).unwrap(), 0);
+    drop(s);
+    ended.recv_timeout(Duration::from_secs(20)).unwrap();
+}
+
+/// One address has a share of the places for machines not known yet, no more; another's are
+/// left.
+#[test]
+fn one_address_cannot_take_every_trust_place() {
+    let relay = TrustRelay::new("127.0.0.1:1".parse().unwrap(), "t".into(), no_site());
+    let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+    let held: Vec<_> = (0..TRUST_UNKNOWN)
+        .map_while(|_| relay.place(ip("192.0.2.1")))
+        .collect();
+    assert_eq!(held.len(), TRUST_UNKNOWN_EACH);
+    assert!(relay.place(ip("192.0.2.2")).is_some());
+    drop(held);
+    assert!(relay.place(ip("192.0.2.1")).is_some());
+}

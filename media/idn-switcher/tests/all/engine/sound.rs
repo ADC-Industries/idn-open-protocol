@@ -373,6 +373,77 @@ fn a_broken_source_leaves_the_program_its_sound() {
     stop_b.store(true, Ordering::Relaxed);
 }
 
+/// The stream's sound goes from one source to another without a gap: the old one plays until
+/// the new one is ready, then they crossfade. (Every cut left 60 ms of silence or more.)
+#[test]
+fn a_cut_leaves_no_gap_in_the_sound() {
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let amps = [0.5f32, 0.2];
+    let (a, stop_a) = tone(&publisher, "First", amps[0]);
+    let (b, stop_b) = tone(&publisher, "Second", amps[1]);
+    let sw = Switcher::start(SwitcherConfig {
+        name: "NoGap".into(),
+        width: W,
+        height: H,
+        fps: (30, 1),
+        mdns: Some(false),
+        gpu: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let scenes = [&a, &b].map(|o| {
+        let source = Source::Network(format!("127.0.0.1:{}", o.port()));
+        let id = sw.add_input(o.name(), source).unwrap();
+        sw.keep_active(id, true).unwrap();
+        scene_of(&sw, id)
+    });
+    let heard = Arc::new(Mutex::new(Vec::<f32>::new()));
+    let h = heard.clone();
+    let _tap = sw.program_output().tap(move |f| {
+        if let Some(left) = f.audio.first() {
+            h.lock_ok().extend(left.iter());
+        }
+    });
+    let near = |v: f32, want: f32| (v - want).abs() < want * 0.15;
+    // The level of the last 50 ms.
+    let level = || {
+        let h = heard.lock_ok();
+        let last = &h[h.len().saturating_sub(2400)..];
+        last.iter().fold(0f32, |m, v| m.max(v.abs()))
+    };
+    sw.program(scenes[0]).unwrap();
+    wait_for("the first source", Duration::from_secs(10), || {
+        near(level(), amps[0])
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let mut without = 0;
+    for k in 1..=6 {
+        heard.lock_ok().clear();
+        sw.program(scenes[k % 2]).unwrap();
+        // (Not before the cut has had its time: the old source plays on at first.)
+        std::thread::sleep(Duration::from_millis(700));
+        wait_for("the other source", Duration::from_secs(10), || {
+            near(level(), amps[k % 2])
+        });
+        let quiet = heard
+            .lock_ok()
+            .iter()
+            .fold((0usize, 0usize), |(run, most), v| {
+                let run = if v.abs() < 0.005 { run + 1 } else { 0 };
+                (run, run.max(most))
+            });
+        without += usize::from(quiet.1 < 240);
+    }
+    // (A busy machine may hold a source's own sound up now and then.)
+    assert!(without >= 4, "{without} of 6 cuts without a gap");
+    stop_a.store(true, Ordering::Relaxed);
+    stop_b.store(true, Ordering::Relaxed);
+}
+
 /// Closed captions from a captions source (G2, idn-captions.md): its final lines become
 /// the program's captions, each once; drafts and repeats don't.
 #[test]

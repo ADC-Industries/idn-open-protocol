@@ -1079,6 +1079,138 @@ fn a_stall_does_not_hold_a_lanes_latency_up() {
     );
 }
 
+/// A device that takes 1600 frames at once (33.3 ms) holds that much whatever the target:
+/// the first underrun raises the lane above it, not by a step the block swallows (eleven
+/// underruns changed nothing), and where it ran dry is remembered. A lane that never runs
+/// dry has the target it has at any device.
+#[test]
+fn an_underrun_raises_a_lane_above_the_devices_block() {
+    let block_ms = 1600.0 / 48.0;
+    let mut l = Fed::new(10.0);
+    l.shared.block.store(1600, Ordering::Relaxed);
+    l.run(1500);
+    assert!(l.inner.auto_ms <= 10.0, "{} ms", l.inner.auto_ms);
+    l.dry(0);
+    let to = l.inner.auto_ms;
+    assert!((to - block_ms - 2.0).abs() < 0.01, "raised to {to} ms");
+    assert!((l.inner.group_ms - to).abs() < 1e-6);
+    let dry = l.inner.dry.expect("remembered").0;
+    assert!((dry - block_ms).abs() < 0.01, "dry at {dry} ms");
+    l.run(3000);
+    assert!((l.inner.auto_ms - to).abs() < 1e-6, "held");
+    // A delay on top of what the path needs (30 ms) counts in what is held.
+    let mut l = Fed::new(10.0);
+    l.cfg.extra_ms = 30;
+    l.shared.block.store(1600, Ordering::Relaxed);
+    l.run(200);
+    l.dry(0);
+    assert!((l.inner.auto_ms - 12.0).abs() < 0.01);
+    // Never dry: as at a device that takes a little at once.
+    let (mut large, mut small) = (Fed::new(10.0), Fed::new(10.0));
+    small.t0 = large.t0;
+    large.shared.block.store(1600, Ordering::Relaxed);
+    large.run(9000);
+    small.run(9000);
+    assert_eq!(large.inner.auto_ms, small.inner.auto_ms);
+    assert_eq!(large.inner.group_ms, small.inner.group_ms);
+}
+
+/// By time, a source a little too old for the target its lane plays at: that target is
+/// raised, in one round, not the lane's own need below it (it stayed silent for 30 rounds
+/// of 200 ms while its own 10 ms grew to the group's 40).
+#[test]
+fn a_source_too_old_for_its_groups_target_raises_that() {
+    // (The delay on top is in the level played, and no part of the lane's need.)
+    for extra_ms in [0u32, 25] {
+        let mut l = Fed::new(10.0);
+        l.cfg.extra_ms = extra_ms;
+        l.inner.group_ms = 40.0;
+        let target = 40.0 + f64::from(extra_ms);
+        let mut said = Vec::new();
+        for n in 0..=4u64 {
+            let now = l.t0 + Duration::from_millis(n * 50);
+            said.push(push::raise_for_age(
+                &mut l.inner,
+                &l.cfg,
+                now,
+                0.1e6,
+                target,
+            ));
+        }
+        assert_eq!(said, [None, None, None, None, Some(0.1)]);
+        assert!(
+            (l.inner.auto_ms - 41.1).abs() < 1e-6,
+            "raised to {} ms",
+            l.inner.auto_ms
+        );
+        assert_eq!(l.inner.age_floor, l.inner.auto_ms, "and kept");
+    }
+}
+
+/// An adapting lane by time, 256-frame blocks stamped with their first sample's time into a
+/// device that takes 128 frames and is heard `delay_ns` after: the target after `ms` of
+/// blocks on time, from a start guess of `latency_ms`; the delay then said again.
+fn by_time_at_a_device(latency_ms: u32, delay_ns: i64, ms: u64, then_ns: &[i64]) -> Vec<f64> {
+    let (shared, mut inner, mut cfg, stats) = rig(latency_ms);
+    cfg.adaptive = true;
+    inner.auto_ms = f64::from(latency_ms);
+    inner.timed = true;
+    shared.block.store(128, Ordering::Relaxed);
+    let cfg = PushCfg::of(&cfg);
+    let t0 = Instant::now();
+    let block_ns = 256_000_000_000u64 / 48_000;
+    let mut n = 0u64;
+    let mut targets = Vec::new();
+    for &delay in std::iter::once(&delay_ns).chain(then_ns) {
+        shared.out_delay_ns.store(delay, Ordering::Relaxed);
+        for _ in 0..(ms * 1_000_000).div_ceil(block_ns) {
+            n += 1;
+            let a = Arrival {
+                now: t0 + Duration::from_nanos(n * block_ns),
+                mono: 1_000_000_000_000 + (n * block_ns) as i64,
+                paused: false,
+                steady: true,
+                underruns: 0,
+                in_block_ms: 256.0 / 48.0,
+                age_ms: Some(256.0 / 48.0),
+            };
+            adapt_target(&shared, &mut inner, &cfg, &stats, a);
+        }
+        targets.push(inner.auto_ms);
+    }
+    targets
+}
+
+/// By time the device's output delay is part of what a lane needs: with 5.33 ms of it the
+/// target settles 5.33 ms higher (left out, it settled that much short and ran dry until
+/// the underruns had raised it). A delay that wanders by less than a millisecond moves
+/// nothing; one that grows is followed.
+#[test]
+fn by_time_a_target_counts_the_devices_output_delay() {
+    // (A device block, 2.67 ms, the block's age, 5.33, room for a later one, 0.39, and
+    // 0.5; no resampler in the rig.)
+    let none = by_time_at_a_device(10, 0, 3000, &[])[0];
+    assert!((none - 8.89).abs() < 0.05, "{none} ms without a delay");
+    let with = by_time_at_a_device(10, 5_333_333, 3000, &[5_900_000, 4_800_000, 9_333_333]);
+    assert!((with[0] - 14.22).abs() < 0.05, "{} ms", with[0]);
+    assert!(
+        (with[1] - with[0]).abs() < 0.01 && (with[2] - with[0]).abs() < 0.01,
+        "it wandered: {with:?}"
+    );
+    assert!((with[3] - 18.22).abs() < 0.05, "{} ms", with[3]);
+}
+
+/// Until its path is measured a lane by time holds at least what the device's delay takes,
+/// whatever its start guess.
+#[test]
+fn a_start_guess_by_time_covers_the_devices_output_delay() {
+    let at = by_time_at_a_device(5, 20_000_000, 100, &[])[0];
+    assert!((at - 28.89).abs() < 0.05, "{at} ms");
+    // (No delay: the guess and the block's age, as ever.)
+    let at = by_time_at_a_device(5, 0, 100, &[])[0];
+    assert!((at - 10.33).abs() < 0.05, "{at} ms");
+}
+
 /// The callbacks' lateness: against the earliest around, forgotten after the window, and a
 /// consumer that stopped for a while is not late.
 #[test]
@@ -1097,4 +1229,223 @@ fn a_callbacks_lateness_is_measured() {
     c.note(end + 2_000_000_000, 480, 48_000);
     c.note(end + 2_010_000_000, 480, 48_000);
     assert_eq!(c.worst_ms(end + 2_010_000_000, 3), 0.0);
+}
+
+/// A delay moved by others keeps what the lane learnt of its card; a latency asked for
+/// starts without it.
+#[test]
+fn a_moved_delay_keeps_the_learned_margin() {
+    let mixer = Mixer::new(48000, 2, "test");
+    let lane = mixer.lane(&LaneConfig {
+        latency_ms: 20,
+        ..Default::default()
+    });
+    let learnt = |lane: &Lane| {
+        let i = lane.inner.lock_ok();
+        (i.margin_ms, i.margin_floor, i.age_floor)
+    };
+    {
+        let mut i = lane.inner.lock_ok();
+        (i.margin_ms, i.margin_floor, i.age_floor) = (22.0, 21.0, 3.0);
+    }
+    for ms in [25, 18] {
+        lane.follow_delay(ms);
+        assert_eq!(lane.latency_ms(), ms);
+        assert_eq!(learnt(&lane), (22.0, 21.0, 3.0));
+    }
+    lane.follow_latency(30);
+    assert_eq!(learnt(&lane), (0.0, 0.0, 0.0));
+}
+
+/// Where the delay a lane follows is made to hold what its card needs, it takes the
+/// margin's place: the sound stays where it was while the delay rises, and is at the delay
+/// from then on, round after round. No longer made for it, the margin comes back as the
+/// delay goes down, and no more than there was.
+#[test]
+fn a_delay_made_for_the_card_takes_the_margins_place() {
+    let mixer = Mixer::new(48000, 2, "test");
+    let lane = mixer.lane(&LaneConfig {
+        latency_ms: 20,
+        ..Default::default()
+    });
+    let margins = |lane: &Lane| {
+        let i = lane.inner.lock_ok();
+        (i.margin_ms, i.card_need.said().0)
+    };
+    {
+        let mut i = lane.inner.lock_ok();
+        (i.margin_ms, i.margin_floor) = (22.0, 21.0);
+    }
+    lane.cover_margin(Some(23.0));
+    assert_eq!(margins(&lane), (22.0, 0.0), "the delay hasn't risen yet");
+    lane.follow_delay(33);
+    assert_eq!(margins(&lane), (9.0, 13.0), "heard as late as before");
+    lane.follow_delay(43);
+    for _ in 0..5 {
+        lane.cover_margin(Some(0.0));
+        assert_eq!(margins(&lane), (0.0, 22.0));
+        assert_eq!(lane.latency_ms(), 43);
+    }
+    // Held short of it by a limit: that much is left to the margin.
+    lane.cover_margin(Some(10.0));
+    assert_eq!(margins(&lane), (10.0, 12.0));
+    lane.cover_margin(Some(0.0));
+    // Not made for it any more: nothing until it falls.
+    lane.cover_margin(None);
+    assert_eq!(margins(&lane), (0.0, 22.0));
+    lane.follow_delay(30);
+    assert_eq!(margins(&lane), (13.0, 9.0));
+    lane.follow_delay(20);
+    assert_eq!(margins(&lane), (22.0, 0.0));
+    lane.follow_delay(15);
+    assert_eq!(margins(&lane), (22.0, 0.0));
+    // A margin an underrun just raised is left for a moment.
+    lane.inner.lock_ok().margin_at = Some(Instant::now());
+    lane.cover_margin(Some(0.0));
+    assert_eq!(margins(&lane), (22.0, 0.0));
+}
+
+/// What a card needs is its block, its output delay and what the resampler holds: the same
+/// at any latency held. Two underruns with sound to spare add to it, not one, nor any of a
+/// block that came too late or with far more to spare.
+#[test]
+fn what_a_card_needs_does_not_follow_the_latency() {
+    let (shared, mut inner, mut cfg, stats) = rig(40);
+    let ch = vec![0f32; 800];
+    assert_eq!(card_need::figures_ms(&shared, &inner), None, "no block yet");
+    shared.block.store(512, Ordering::Relaxed);
+    shared.out_delay_ns.store(10_000_000, Ordering::Relaxed);
+    let mut figures = |latency_ms| {
+        cfg.latency_ms = latency_ms;
+        let cfg = PushCfg::of(&cfg);
+        push_inner(&shared, &mut inner, &cfg, &stats, 48000, &[&ch], None, None);
+        card_need::figures_ms(&shared, &inner).unwrap()
+    };
+    // (10.7 + 10 ms, up to 10 ms of the resampler's chunk and its filter.)
+    let at_40 = figures(40);
+    assert!((30.0..34.0).contains(&at_40), "{at_40} ms");
+    for latency in [43, 60, 300, 2000] {
+        assert_eq!(figures(latency), at_40, "at {latency} ms");
+    }
+    let cfg = PushCfg {
+        latency_ms: 60,
+        ..PushCfg::of(&cfg)
+    };
+    // An underrun `at` s in, of a block that came with `spare` ms more than the figures say.
+    let start = Instant::now();
+    let mut dry = |at: u64, spare: f64| {
+        let a = Arrival {
+            now: start + Duration::from_secs(at),
+            mono: 1,
+            paused: false,
+            steady: true,
+            underruns: inner.underruns_seen + 1,
+            in_block_ms: 16.7,
+            age_ms: Some(60.0 + inner.margin_ms - at_40 - spare),
+        };
+        card_need::learn(&shared, &mut inner, &cfg, a);
+        inner.card_need.said().1
+    };
+    assert_eq!(dry(0, 3.0), 0.0, "once");
+    assert_eq!(dry(10, -1.0), 0.0, "came too late");
+    assert_eq!(dry(20, 50.0), 0.0, "far more to spare");
+    assert!((dry(30, 4.0) - 5.0).abs() < 1e-6, "twice: the smaller");
+    assert!(
+        (dry(2000, 9.0) - 5.0).abs() < 1e-6,
+        "long after: once again"
+    );
+}
+
+/// Blocks of `block` frames stamped as they are sent, by site time, into a consumer that
+/// takes a 60th of a second at once, 10 ms set: the underruns in 3 s, and the margin then.
+fn frames_at_60(block: usize, cover_start: bool) -> (u64, f64) {
+    // (A lane playing in real time: one such test at a time.)
+    let _turn = REAL_TIME.lock_ok();
+    let map = Mapping {
+        mono_ns: 0,
+        site_ns: 0,
+        rate: 1.0,
+    };
+    let (shared, mut inner, mut cfg, stats) = rig(10);
+    cfg.cover_start = cover_start;
+    // (A frame taken before the lane is there, as the switcher does.)
+    shared.fill(&mut [0f32; 1600]);
+    let start = Instant::now();
+    let t0 = crate::ptp::mono_ns() as Ns;
+    let block_ns = block as u64 * 1_000_000_000 / 48_000;
+    let (mut pushed, mut pulled) = (0u64, 0u64);
+    while start.elapsed() < Duration::from_secs(3) {
+        let at = start.elapsed().as_nanos() as u64;
+        if at >= pushed * block_ns {
+            let ch = vec![0.1f32; block];
+            push_inner(
+                &shared,
+                &mut inner,
+                &PushCfg::of(&cfg),
+                &stats,
+                48000,
+                &[ch.clone(), ch],
+                None,
+                Some((t0 + Ns::from(pushed * block_ns), map)),
+            );
+            pushed += 1;
+        }
+        // (Half a frame after the source.)
+        if at >= 8_333_333 + pulled * 16_666_667 {
+            shared.fill(&mut [0f32; 1600]);
+            pulled += 1;
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    (shared.underruns.load(Ordering::Relaxed), inner.margin_ms)
+}
+
+/// A lane whose consumer takes more at once than the latency set starts with what that
+/// needs, and holds no more than underruns taught it before (they did, 2 ms at a time).
+#[test]
+#[cfg_attr(debug_assertions, ignore = "real time: cargo test --release")]
+fn a_covered_start_does_not_run_dry_to_learn() {
+    let (learnt, before) = frames_at_60(1024, false);
+    let (covered, after) = frames_at_60(1024, true);
+    assert!(learnt >= 2, "{learnt} underruns, margin {before} ms");
+    // (A busy machine may hold a block up once.)
+    assert!(covered <= 1, "{covered} underruns, margin {after} ms");
+}
+
+/// What a covered start holds: the consumer's block, the resampler's chunk and delay, the
+/// block's least age up to its length, and half a millisecond; nothing where the latency set
+/// has that already, nor once it has played.
+#[test]
+fn a_covered_start_counts_the_block_and_the_age() {
+    let margin = |latency_ms: u32, cover_start: bool, ever_ready: bool, ages: &[f64]| {
+        let (shared, mut inner, mut cfg, _stats) = rig(latency_ms);
+        cfg.cover_start = cover_start;
+        inner.ever_ready = ever_ready;
+        shared.block.store(800, Ordering::Relaxed);
+        // (Chunks of 2 ms.)
+        let rate = Rate::new(48_000, 48_000, 2, 96, 0.003).unwrap();
+        let held = 2.0 + rate.output_delay() as f64 / 48.0;
+        inner.rate = Some((48_000, 2, rate));
+        for &age in ages {
+            let a = Arrival {
+                now: Instant::now(),
+                mono: 0,
+                paused: false,
+                steady: true,
+                underruns: 0,
+                in_block_ms: 256.0 / 48.0,
+                age_ms: Some(age),
+            };
+            push::cover_start(&shared, &mut inner, &PushCfg::of(&cfg), a);
+        }
+        (inner.margin_ms, held)
+    };
+    let near = |(m, held): (f64, f64), over: f64| (m - held - over).abs() < 0.01;
+    assert!(near(margin(10, true, false, &[0.0]), 0.5));
+    // The least of the ages; one past the block's length (a backlog) as that length.
+    assert!(near(margin(10, true, false, &[3.0, 1.0, 2.0]), 1.5));
+    assert!(near(margin(10, true, false, &[80.0]), 0.5 + 256.0 / 48.0));
+    assert_eq!(margin(60, true, false, &[0.0]).0, 0.0);
+    assert_eq!(margin(10, false, false, &[0.0]).0, 0.0);
+    assert_eq!(margin(10, true, true, &[0.0]).0, 0.0);
 }

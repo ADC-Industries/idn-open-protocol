@@ -920,6 +920,22 @@ fn append_changes(
         &mut out,
         &mut undo.unneeded,
     );
+    // (Before the items as well: a copy an item has no more, or a set that was deleted, may be
+    // in its version alone. Versions gone are written after the sets: one given back is in both
+    // for a moment, never in neither.)
+    let mut versions = Vec::new();
+    diff(
+        &ix.replaced,
+        &mut w.replaced,
+        |r| json!({ "replaced": r.to_json() }),
+        |id| json!({ "replaced_gone": id }),
+        &mut versions,
+        &mut undo.replaced,
+    );
+    let (versions_gone, versions): (Vec<Value>, Vec<Value>) = versions
+        .into_iter()
+        .partition(|v| v.get("replaced_gone").is_some());
+    out.extend(versions);
     diff(
         &ix.items,
         &mut w.items,
@@ -936,15 +952,8 @@ fn append_changes(
         &mut out,
         &mut undo.trash,
     );
-    diff(
-        &ix.replaced,
-        &mut w.replaced,
-        |r| json!({ "replaced": r.to_json() }),
-        |id| json!({ "replaced_gone": id }),
-        &mut out,
-        &mut undo.replaced,
-    );
     diff_sets(sets, &mut w.sets, touched, &mut out);
+    out.extend(versions_gone);
     // (An alias's line names it: the map's values alone don't.)
     let named: BTreeMap<String, (String, String)> = ix
         .aliases
@@ -1071,8 +1080,10 @@ pub(super) fn lines(ix: &Index) -> usize {
 }
 
 /// `bytes` added at the end of the journal at `path` (made, private, if missing), on the
-/// disk before this returns.
-fn append(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
+/// disk before this returns. Whether it was made: its folder is synced then too. (The folder
+/// wasn't, and a power cut a moment later could leave no journal at all, with every change
+/// answered as done in it.)
+fn append(path: &std::path::Path, bytes: &[u8]) -> io::Result<bool> {
     let mut o = std::fs::OpenOptions::new();
     o.create(true).append(true);
     #[cfg(unix)]
@@ -1080,9 +1091,14 @@ fn append(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt as _;
         o.mode(0o600);
     }
+    let made = !path.exists();
     let mut f = o.open(path)?;
+    if made {
+        idn_common::fsutil::sync_folder_of(path);
+    }
     f.write_all(bytes)?;
-    f.sync_data()
+    f.sync_data()?;
+    Ok(made)
 }
 
 /// The journal taken into `ix`, just read from its snapshot (`old`: a JSON index, whose

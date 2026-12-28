@@ -189,6 +189,39 @@ pub fn voice_https(api_port: Option<u16>) -> io::Result<Option<SocketAddr>> {
     address("IDN_VOICE_HTTPS", &default.to_string())
 }
 
+/// The most addresses in `IDN_DISCOVERY_PUBLIC`.
+const DISCOVERY_PUBLIC_MOST: usize = 8;
+
+/// Where the discovery server is reached besides its own addresses
+/// (`IDN_DISCOVERY_PUBLIC`): `text`'s addresses in numbers, comma separated, one with no
+/// port at the usual one. One that isn't such an address is an error.
+fn discovery_public(text: &str) -> io::Result<Vec<SocketAddr>> {
+    let bad = |what: &str| idn_common::err::other(format_args!("IDN_DISCOVERY_PUBLIC: {what}"));
+    let mut out = Vec::new();
+    for a in text.split(',').map(str::trim).filter(|a| !a.is_empty()) {
+        let at = a
+            .parse::<SocketAddr>()
+            .or_else(|_| {
+                a.parse::<std::net::IpAddr>()
+                    .map(|ip| SocketAddr::new(ip, idn_open_protocol::discovery::ds::DEFAULT_PORT))
+            })
+            .ok()
+            .filter(|a| !a.ip().is_unspecified() && a.port() != 0)
+            .ok_or_else(|| {
+                bad(&format!(
+                    "{a:?} is not an address in numbers (address[:port])"
+                ))
+            })?;
+        if !out.contains(&at) {
+            out.push(at);
+        }
+    }
+    if out.len() > DISCOVERY_PUBLIC_MOST {
+        return Err(bad(&format!("at most {DISCOVERY_PUBLIC_MOST} addresses")));
+    }
+    Ok(out)
+}
+
 /// The command line's settings, over every other layer.
 #[derive(Debug, Clone, Default)]
 pub struct CommandLine {
@@ -210,6 +243,9 @@ pub struct SmConfig {
     pub quic: Setting<Option<SocketAddr>>,
     /// The addresses tokens give machines (`IDN_PUBLIC_URLS`, none by default).
     pub public_urls: Setting<Vec<String>>,
+    /// Where the discovery server is reached besides its own addresses
+    /// (`IDN_DISCOVERY_PUBLIC`, none by default).
+    pub discovery_public: Setting<Vec<SocketAddr>>,
     /// The broker's TCP address (`IDN_MQTT`, else `mqtt.json`'s when on, else off).
     pub mqtt: Setting<Option<SocketAddr>>,
     /// `IDN_MQTT_COMMANDS` (off by default).
@@ -280,6 +316,10 @@ impl SmConfig {
                 value: public_urls(),
                 from: layer("IDN_PUBLIC_URLS"),
             },
+            discovery_public: Setting {
+                value: discovery_public(&setting("IDN_DISCOVERY_PUBLIC", ""))?,
+                from: layer("IDN_DISCOVERY_PUBLIC"),
+            },
             mqtt,
             mqtt_commands: Setting {
                 value: on_off("IDN_MQTT_COMMANDS", false),
@@ -341,6 +381,7 @@ impl SmConfig {
             dir: self.dir.clone(),
             passphrase: passphrase(),
             discovery_port: idn_open_protocol::discovery::ds::DEFAULT_PORT,
+            discovery_public: self.discovery_public.value.clone(),
             api_port: Some(crate::PANEL_PORT),
             announce: true,
             open_new_site: None,
@@ -406,6 +447,27 @@ mod tests {
                 ("IDN_QUIC".to_owned(), "off".to_owned()),
             ]
         );
+    }
+
+    /// Addresses in numbers, the usual port where none is given; anything else stops the
+    /// start.
+    #[test]
+    fn where_the_discovery_server_is_reached_besides() {
+        let of = |t: &str| {
+            let l = discovery_public(t)?;
+            io::Result::Ok(l.iter().map(SocketAddr::to_string).collect::<Vec<_>>())
+        };
+        assert!(of("").unwrap().is_empty());
+        assert_eq!(
+            of(" 192.0.2.5 , 192.0.2.5:5959,192.0.2.6:15959,2001:db8::5").unwrap(),
+            ["192.0.2.5:5959", "192.0.2.6:15959", "[2001:db8::5]:5959"]
+        );
+        for bad in ["hall.example", "192.0.2.5:0", "0.0.0.0", "192.0.2.5:x"] {
+            let e = of(bad).unwrap_err().to_string();
+            assert!(e.contains("IDN_DISCOVERY_PUBLIC"), "{bad}: {e}");
+        }
+        let many: Vec<String> = (1..=9).map(|n| format!("192.0.2.{n}")).collect();
+        assert!(of(&many.join(",")).is_err());
     }
 
     #[test]

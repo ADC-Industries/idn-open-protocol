@@ -177,9 +177,16 @@ pub enum Command {
         /// The recording's folder name; absent or empty: by date and time.
         #[serde(skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+        /// False: answered once the folder is there, its files made behind the answer (a busy disk doesn't hold it up); absent: true.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait: Option<bool>,
     },
-    /// Stops the multitrack recording.
-    RecordStop {},
+    /// Stops the multitrack recording. Answered with how it went.
+    RecordStop {
+        /// False: answered at once with where it was and `finishing`, its files finished behind the answer (then the event `record_finished`); absent: true.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait: Option<bool>,
+    },
     /// Places a marker in the recording being made, at the sample it is at now; works while locked. Answered with the marker.
     RecordMarker {
         /// Its name; absent or empty: "Marker N".

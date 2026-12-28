@@ -128,8 +128,9 @@ pub(super) struct Hub {
     pub spare: BoostMutex<Receiver<Vec<Vec<f32>>>>,
     /// Blocks the flow thread was too far behind to take.
     pub dropped: AtomicU64,
-    /// The flow's channels as last described, and their version (`layout`).
-    layout: Mutex<(Vec<FlowChannel>, u16)>,
+    /// The flow's channels as last described, how late the desk's processing makes them
+    /// (samples), and the version of both (`layout`).
+    layout: Mutex<(Vec<FlowChannel>, usize, u16)>,
     sessions: Mutex<Sessions>,
     /// Where the frames go, as the sessions last changed it (replaced with the sessions
     /// held; the flow thread takes only this lock, for a moment, once a block).
@@ -152,6 +153,13 @@ pub(super) struct Hub {
 /// A random number (a flow id, a group address): not a secret.
 fn random_u64() -> u64 {
     u64::from_le_bytes(idn_open_protocol::random::secure_random())
+}
+
+/// Sends `b` to `to` without waiting for room in the socket's send buffer (`WouldBlock`
+/// then); the socket stays a blocking one, for its reader's timed waits.
+fn send_now(sock: &UdpSocket, b: &[u8], to: SocketAddr) -> io::Result<usize> {
+    let flags = idn_common::net::dont_wait(sock)?;
+    socket2::SockRef::from(sock).send_to_with_flags(b, &to.into(), flags)
 }
 
 impl Hub {
@@ -225,7 +233,7 @@ impl Hub {
             to_flow,
             spare: BoostMutex::new(spare),
             dropped: AtomicU64::new(0),
-            layout: Mutex::new((Vec::new(), 0)),
+            layout: Mutex::new((Vec::new(), 0, 0)),
             sessions: Mutex::default(),
             ready: Mutex::default(),
             tokens,
@@ -269,15 +277,18 @@ impl Hub {
         Ok((key, self.flow_key.clone()))
     }
 
-    /// The version of channel list `list`: the last one's, or the next when it differs
-    /// (the flow's packets and `GET /api/v1/iem` carry it).
-    pub fn layout_of(&self, list: &[FlowChannel]) -> u16 {
+    /// The version of channel list `list`, `late` samples late by the desk's processing: the
+    /// last one's, or the next when either differs (the flow's packets and `GET /api/v1/iem`
+    /// carry it). A phone that sees another asks for the description again, and has the
+    /// desk's part of its latency as it is now.
+    pub fn layout_of(&self, list: &[FlowChannel], late: usize) -> u16 {
         let mut l = self.layout.lock_ok();
-        if l.0 != list {
+        if l.0 != list || l.1 != late {
             l.0 = list.to_vec();
-            l.1 = l.1.wrapping_add(1);
+            l.1 = late;
+            l.2 = l.2.wrapping_add(1);
         }
-        l.1
+        l.2
     }
 
     /// The phones' sessions (unicast, multicast).
@@ -382,8 +393,10 @@ impl Hub {
         drop(old);
     }
 
+    /// One packet, never waited for (the flow's real-time thread sends the sound): with the
+    /// socket's send buffer full it is lost, and counted as an error.
     fn send(&self, sock: &UdpSocket, b: &[u8], to: SocketAddr) {
-        match sock.send_to(b, to) {
+        match send_now(sock, b, to) {
             Ok(_) => {
                 self.packets.fetch_add(1, Ordering::Relaxed);
             }
@@ -395,7 +408,7 @@ impl Hub {
 
     /// A REPLY to session `client`, under its key (none any more: nothing sent).
     fn reply(&self, sock: &UdpSocket, to: SocketAddr, client: u64, status: Status, msg: &str) {
-        let layout = self.layout.lock_ok().1;
+        let layout = self.layout.lock_ok().2;
         let (key, count) = {
             let mut s = self.sessions.lock_ok();
             let Some(g) = s.grants.get_mut(&client) else {
@@ -476,5 +489,28 @@ impl Shared {
             &json!({"client": format!("{client:016x}")}),
             error,
         );
+    }
+}
+
+#[cfg(test)]
+mod send_tests {
+    use super::send_now;
+    use std::net::UdpSocket;
+    use std::time::Duration;
+
+    /// A packet sent without waiting arrives, and the socket is a blocking one after it:
+    /// its reader's timed waits are as they were.
+    #[test]
+    fn a_send_that_never_waits_leaves_the_socket_as_it_was() {
+        let near = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let far = UdpSocket::bind("127.0.0.1:0").unwrap();
+        far.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let sent = send_now(&near, b"a packet", far.local_addr().unwrap());
+        assert_eq!(sent.unwrap(), 8);
+        let mut b = [0u8; 32];
+        let (n, _) = far.recv_from(&mut b).unwrap();
+        assert_eq!(&b[..n], b"a packet");
+        #[cfg(unix)]
+        assert!(!socket2::SockRef::from(&near).nonblocking().unwrap());
     }
 }

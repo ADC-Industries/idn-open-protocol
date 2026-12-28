@@ -172,6 +172,7 @@ impl Authority {
             st.unrelay(fingerprint, &mut self.0.keys.lock_ok());
             // Revoked devices may not simply join again (with the passphrase) (§E.10.6).
             st.denied.insert(fingerprint.to_owned());
+            st.list_machine(fingerprint, &self.0.server.key.fingerprint(), true);
             (r, self.spend_passphrase(&mut st))
         };
         // Marked revoked in memory already: the CRL and its sessions follow even when the
@@ -193,12 +194,14 @@ impl Authority {
     /// [`clear_denied`](Self::clear_denied)), whether the site holds an active
     /// certificate of them or not: a machine that left the site (its certificates
     /// withdrawn, so [`revoke`](Self::revoke) finds none) and is then revoked may not
-    /// simply join again (§E.10.6). A relay no more either. Saved once for the whole
+    /// simply join again (§E.10.6). Each is named in the site's revocation list too, so every
+    /// machine of the site refuses whatever certificate it holds. A relay no more either. Saved once for the whole
     /// list, when anything changed (or an earlier save failed). Returns how many were
     /// newly denied. One the site had enrolled stops the joins by passphrase, as
     /// [`revoke`](Self::revoke) does.
     pub fn deny_fingerprints<S: AsRef<str>>(&self, fingerprints: &[S]) -> io::Result<usize> {
-        let (added, changed, stopped) = {
+        let own = self.0.server.key.fingerprint();
+        let (added, changed, listed, stopped) = {
             let mut st = self.0.lists.lock_ok();
             let known: BTreeMap<String, String> = match self.0.site {
                 Some(_) => st
@@ -211,9 +214,15 @@ impl Authority {
             let mut stopped = None;
             let mut added = 0;
             let mut changed = st.unsaved;
+            let mut listed = false;
             for f in fingerprints {
                 let f = f.as_ref();
-                if !st.denied.contains(f) {
+                let new = !st.denied.contains(f);
+                if st.list_machine(f, &own, new) {
+                    listed = true;
+                    changed = true;
+                }
+                if new {
                     st.denied.insert(f.to_owned());
                     added += 1;
                     changed = true;
@@ -227,15 +236,111 @@ impl Authority {
                     changed = true;
                 }
             }
-            (added, changed, stopped)
+            (added, changed, listed, stopped)
         };
         if let Some((name, fingerprint)) = stopped {
             self.passphrase_stopped(name, fingerprint);
         }
         if changed {
-            self.save()?;
+            // As in `revoke`: the CRL follows the change made in memory either way.
+            let saved = self.save();
+            let crl = match listed {
+                true => self.reissue_crl(),
+                false => Ok(()),
+            };
+            saved.and(crl)?;
         }
         Ok(added)
+    }
+
+    /// The revocations a machine's own list names and the site's lacks, taken back: the site
+    /// was restored from a backup made before them, and its machines forget none (§E.10.6).
+    /// `der` is the list as the machine holds it; one the site's CA didn't sign is an error
+    /// and changes nothing. The machines it names are denied and named in the site's list
+    /// from now on, to be revoked by the caller ([`TakenBack::machines`]:
+    /// [`revoke`](Self::revoke) each that has an active certificate). One let in again and
+    /// enrolled after the backup may be among them: that isn't in any list, so it stays out
+    /// until cleared. (What can't be written holds, and is tried again.)
+    pub fn take_back(&self, der: &[u8]) -> io::Result<TakenBack> {
+        let mut out = TakenBack::default();
+        if der.is_empty() || self.0.lists.lock_ok().crl_der == der {
+            return Ok(out);
+        }
+        let held = self.0.anchor.read_crl(der)?;
+        let own = self.0.server.key.fingerprint();
+        let mut stopped = None;
+        {
+            let mut guard = self.0.lists.lock_ok();
+            let st = &mut *guard;
+            for (fp, at) in &held.machines {
+                let newly = match st.machines.get_mut(fp) {
+                    Some(t) if *t >= *at => false,
+                    Some(t) => {
+                        *t = *at;
+                        true
+                    }
+                    // (No room on the list: denied once, all the same.)
+                    None => {
+                        *fp != own && (st.name_machine(fp, &own, *at) || !st.denied.contains(fp))
+                    }
+                };
+                if !newly {
+                    continue;
+                }
+                st.denied.insert(fp.clone());
+                st.unrelay(fp, &mut self.0.keys.lock_ok());
+                let known = st.devices.iter().find(|r| r.info.fingerprint == *fp);
+                if let Some(name) = known.map(|r| r.info.name.clone())
+                    && self.spend_passphrase(st)
+                {
+                    stopped = Some((name, fp.clone()));
+                }
+                out.machines.push(fp.clone());
+            }
+            // The certificates revoked by themselves: of machines that left the site, or
+            // whose join was withdrawn.
+            let mut left = held.serials;
+            for r in &mut st.devices {
+                if !left.remove(&r.info.serial)
+                    || r.revoked
+                    // (Refused by its fingerprint; `revoke` marks it.)
+                    || st.denied.contains(&r.info.fingerprint)
+                {
+                    continue;
+                }
+                (r.revoked, r.withdrawn) = (true, true);
+                out.certificates += 1;
+            }
+            for serial in left {
+                out.certificates += usize::from(st.serials.insert(serial));
+            }
+        }
+        if let Some((name, fingerprint)) = stopped {
+            self.passphrase_stopped(name, fingerprint);
+        }
+        if !out.is_empty() {
+            // (`save` says when it can't, and tries again.)
+            let _ = self.save();
+            if let Err(e) = self.reissue_crl() {
+                idn_open_protocol::log::log(&format!(
+                    "trust: the revocation list with what was taken back: {e}"
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Which of these fingerprints the site's revocation list doesn't name, there being no
+    /// more room on it (it names 6000 at most): their joins and links are refused by the site
+    /// itself, but its other machines aren't told of them.
+    pub fn unlisted<'a>(&self, fingerprints: &'a [String]) -> Vec<&'a str> {
+        let own = self.0.server.key.fingerprint();
+        let st = self.0.lists.lock_ok();
+        fingerprints
+            .iter()
+            .map(String::as_str)
+            .filter(|fp| *fp != own && !st.machines.contains_key(*fp))
+            .collect()
     }
 
     /// Whether a device may join by the site's passphrase alone now. Stopped by a
@@ -469,7 +574,71 @@ fn revoked_line(fingerprint: &str, n: usize, from: &BTreeSet<IpAddr>) -> String 
     format!("trust: {fingerprint} revoked: its {n} {connections}{from} ended")
 }
 
+/// What [`Authority::take_back`] took from a machine's revocation list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TakenBack {
+    /// The machines newly refused, by fingerprint.
+    pub machines: Vec<String>,
+    /// How many certificates are newly revoked by themselves (of machines that left).
+    pub certificates: usize,
+}
+
+impl TakenBack {
+    /// Whether nothing was new.
+    pub fn is_empty(&self) -> bool {
+        self.machines.is_empty() && self.certificates == 0
+    }
+}
+
+/// The most machines the revocation list names by fingerprint: every machine of the site is
+/// sent the whole list in one message, which has room for twice this many. The first ones
+/// stay.
+pub(super) const MACHINES_MOST: usize = 6000;
+
+/// Whether `f` is a key's fingerprint as the lists write it (64 lower-case hex digits).
+pub(super) fn is_fingerprint(f: &str) -> bool {
+    f.len() == 64 && f.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 impl Lists {
+    /// Names machine `fingerprint` in the revocation list from now on: every certificate it
+    /// was issued until now is refused. One named already stays as it is, or with `again`
+    /// (it was let in again since) is named anew. `own`: the authority's key, never named.
+    /// True when the list changed.
+    pub(super) fn list_machine(&mut self, fingerprint: &str, own: &str, again: bool) -> bool {
+        let now = idn_common::epoch::secs() as i64;
+        if let Some(at) = self.machines.get_mut(fingerprint) {
+            if again {
+                // (Later than the entry it had: its certificate since is dated after that.)
+                *at = now.max(*at + 1);
+            }
+            return again;
+        }
+        self.name_machine(fingerprint, own, now)
+    }
+
+    /// Machine `fingerprint`, not named in the revocation list yet, named as revoked at
+    /// `at`. False when it can't be: no fingerprint, the authority's own, or no more room
+    /// (logged).
+    fn name_machine(&mut self, fingerprint: &str, own: &str, at: i64) -> bool {
+        if fingerprint == own || !is_fingerprint(fingerprint) {
+            return false;
+        }
+        if self.machines.len() >= MACHINES_MOST {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                idn_open_protocol::log::log(&format!(
+                    "trust: the revocation list names {MACHINES_MOST} machines already: the \
+                     site refuses the ones revoked beyond that itself, its machines aren't \
+                     told of them"
+                ));
+            });
+            return false;
+        }
+        self.machines.insert(fingerprint.to_owned(), at);
+        true
+    }
+
     /// Machine `fingerprint` is a pairing relay no more: off the relays, its pairing code
     /// (in `keys`, taken after the lists as the order has it) gone too. True when it was
     /// one (the relays file changes).

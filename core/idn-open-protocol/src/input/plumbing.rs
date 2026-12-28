@@ -103,6 +103,14 @@ pub(super) fn hostname() -> String {
     crate::discovery::hostname()
 }
 
+/// Whether `target` is an address (`ip`, `ip:port` or `host:port`), not a source's name.
+pub(super) fn by_address(target: &str) -> bool {
+    target.parse::<std::net::IpAddr>().is_ok()
+        || target
+            .rsplit_once(':')
+            .is_some_and(|(host, port)| !host.contains(' ') && port.parse::<u16>().is_ok())
+}
+
 /// Resolves `ip[:port]`, `host:port`, or an NDI name via the Discovery Server or mDNS.
 #[doc(hidden)]
 pub fn resolve(
@@ -121,54 +129,136 @@ pub fn resolve_within(
     server: Option<&str>,
     timeout: Duration,
 ) -> io::Result<(SocketAddr, String)> {
-    resolve_hinted(target, iface, server, timeout).map(|(a, how, _)| (a, how))
+    let found = resolve_hinted(target, iface, server, timeout)?;
+    Ok((found.addr, found.how))
 }
 
-/// As [`resolve_within`], also telling whether the source's discovery hint offers the
-/// IDN link (`None` for an address given directly: unknown, §E.11.3).
+/// Where a source is.
+#[derive(Debug)]
+pub(super) struct Found {
+    pub(super) addr: SocketAddr,
+    /// How it was found, for the log (empty for an address given directly).
+    pub(super) how: String,
+    /// Whether its discovery hint offers the IDN link (`None` for an address given directly:
+    /// unknown, §E.11.3).
+    pub(super) link: Option<bool>,
+    /// The Discovery Server that named it, now or, with `expect`, before.
+    pub(super) list: Option<String>,
+    /// Its last known address, as the Discovery Server doesn't answer: the name the source
+    /// there must announce.
+    pub(super) expect: Option<String>,
+}
+
+/// Why a source wasn't found.
+#[derive(Debug)]
+pub(super) enum NotFound {
+    /// The Discovery Server didn't answer: whether there is such a source isn't known.
+    NoAnswer(io::Error),
+    /// There is none, or it can't be looked for.
+    Missing(io::Error),
+}
+
+impl From<NotFound> for io::Error {
+    fn from(e: NotFound) -> io::Error {
+        match e {
+            NotFound::NoAnswer(e) | NotFound::Missing(e) => e,
+        }
+    }
+}
+
+/// As [`resolve_within`], with all that is known of where the source is.
 pub(super) fn resolve_hinted(
     target: &str,
     iface: Option<Ipv4Addr>,
     server: Option<&str>,
     timeout: Duration,
-) -> io::Result<(SocketAddr, String, Option<bool>)> {
+) -> Result<Found, NotFound> {
     use std::net::ToSocketAddrs;
-    let link = |s: &crate::discovery::Source| Some(s.offers("link"));
+    let given = |addr| Found {
+        addr,
+        how: String::new(),
+        link: None,
+        list: None,
+        expect: None,
+    };
     if let Ok(ip) = target.parse::<std::net::IpAddr>() {
-        return Ok((SocketAddr::new(ip, 5961), String::new(), None));
+        return Ok(given(SocketAddr::new(ip, 5961)));
     }
     if let Some(a) = target.to_socket_addrs().ok().and_then(|mut i| i.next()) {
-        return Ok((a, String::new(), None));
+        return Ok(given(a));
     }
+    let missing = |why: String| NotFound::Missing(io::Error::new(io::ErrorKind::NotFound, why));
     if let Some(sv) = server {
-        let list =
-            crate::discovery::ds::query_sources(crate::discovery::ds::server_addr(sv)?, timeout)?;
-        return match list
+        let list = crate::discovery::ds::server_addr(sv)
+            .and_then(|a| crate::discovery::ds::query_sources(a, timeout))
+            .map_err(NotFound::NoAnswer)?;
+        return list
             .iter()
             .find(|s| s.name.eq_ignore_ascii_case(target))
-            .and_then(|s| Some((s.socket_addr()?, link(s))))
-        {
-            Some((a, l)) => Ok((
-                a,
-                format!("found \"{target}\" at {a} via discovery server"),
-                l,
-            )),
-            None => Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("no source named \"{target}\" on discovery server {sv}"),
-            )),
-        };
+            .and_then(|s| {
+                let addr = s.socket_addr()?;
+                Some(Found {
+                    addr,
+                    how: format!("found \"{target}\" at {addr} via discovery server"),
+                    link: Some(s.offers("link")),
+                    list: Some(sv.to_owned()),
+                    expect: None,
+                })
+            })
+            .ok_or_else(|| {
+                missing(format!(
+                    "no source named \"{target}\" on discovery server {sv}"
+                ))
+            });
     }
     let opts = crate::discovery::BrowseOptions { interface: iface };
-    match crate::discovery::find(target, timeout, &opts)? {
-        Some(s) => {
-            let a = s.socket_addr().unwrap();
-            Ok((a, format!("found \"{}\" at {a} via mDNS", s.name), link(&s)))
+    let found = crate::discovery::find(target, timeout, &opts).map_err(NotFound::Missing)?;
+    found
+        .and_then(|s| {
+            let addr = s.socket_addr()?;
+            Some(Found {
+                addr,
+                how: format!("found \"{}\" at {addr} via mDNS", s.name),
+                link: Some(s.offers("link")),
+                list: None,
+                expect: None,
+            })
+        })
+        .ok_or_else(|| missing(format!("no source named \"{target}\" found via mDNS")))
+}
+
+/// As [`resolve_hinted`]; while the Discovery Server doesn't answer, where this process last
+/// reached the source it named so ([`Found::expect`]). Its answer always counts for more: a
+/// source it doesn't have is forgotten.
+pub(super) fn resolve_or_last(
+    target: &str,
+    iface: Option<Ipv4Addr>,
+    server: Option<&str>,
+    timeout: Duration,
+) -> io::Result<Found> {
+    let r = resolve_hinted(target, iface, server, timeout);
+    let Some(sv) = server else {
+        return r.map_err(io::Error::from);
+    };
+    match r {
+        Err(NotFound::NoAnswer(e)) => match known::last(sv, target) {
+            Some(at) => Ok(Found {
+                addr: at.addr,
+                how: format!(
+                    "discovery server {sv} doesn't answer ({e}): \"{target}\" tried at its last address {}",
+                    at.addr
+                ),
+                link: at.link,
+                list: Some(sv.to_owned()),
+                expect: Some(at.announced),
+            }),
+            None => Err(e),
+        },
+        Err(NotFound::Missing(e)) => {
+            known::forget(sv, target);
+            Err(e)
         }
-        None => Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("no source named \"{target}\" found via mDNS"),
-        )),
+        Ok(found) => Ok(found),
     }
 }
 

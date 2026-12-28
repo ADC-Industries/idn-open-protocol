@@ -24,6 +24,7 @@
 use crate::Ffmpeg;
 use idn_common::backoff::Backoff;
 use idn_common::sync::LockOk as _;
+use idn_open_protocol::access::limits::{ConnSlot, ConnSlots};
 use idn_open_protocol::api::{
     AudioBlock, Output, OutputConfig, PlanarFrame, Publisher, PublisherConfig,
 };
@@ -39,7 +40,7 @@ use idn_open_protocol::secure::SecureConfig;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -98,6 +99,19 @@ const OFFER_AGAIN: Duration = Duration::from_secs(5);
 /// The waits before what couldn't start (a browser, the campus's Discovery Server, the
 /// site's announcement) is tried again: from the first to the longest.
 const START_AGAIN: (Duration, Duration) = (Duration::from_secs(2), Duration::from_secs(30));
+
+/// Trust connections relayed for the campus at once whose machine the authority may not know
+/// yet, in all and from one address (this machine's own programs count in all only). Beside
+/// the places a Discovery Server gives connections that last, some are always left for new
+/// ones.
+const TRUST_UNKNOWN: usize = 192;
+const TRUST_UNKNOWN_EACH: usize = 24;
+/// A relayed peer's first message after its hello is due within this (the authority waits as
+/// long).
+const TRUST_FIRST: Duration = Duration::from_secs(30);
+/// A connection still open this long after it asked for TLS is a machine's of the site: the
+/// authority ends any other before (its handshake takes 10 s at most).
+const TRUST_KNOWN: Duration = Duration::from_secs(20);
 
 /// How a link end runs.
 #[derive(Clone)]
@@ -194,6 +208,7 @@ impl LinkSettings {
         let mut v = vec![BrowserConfig {
             interface: None,
             discovery_server: self.discovery_server.clone(),
+            secure: None,
         }];
         if self.mdns_too && self.discovery_server.is_some() {
             v.push(BrowserConfig::default());
@@ -674,9 +689,10 @@ impl Campus {
 
     fn serve(&self) -> io::Result<DiscoveryServer> {
         let (via, token, secure) = (self.via, self.token.clone(), self.secure.clone());
+        let relay = TrustRelay::new(via, token, secure);
         let relay: Arc<dyn Fn(std::net::TcpStream, Vec<u8>) + Send + Sync> =
             Arc::new(move |tcp, hello| {
-                if let Err(e) = relay_trust(via, &token, &secure, tcp, &hello) {
+                if let Err(e) = relay.carry(tcp, &hello) {
                     log(&format!("trust relay: {e}"));
                 }
             });
@@ -723,47 +739,149 @@ impl Campus {
     }
 }
 
-/// One trust connection (its `hello` read, without its NUL) carried to the main site's
-/// authority through the IDN Node's relay at `via`, until either side closes. The hello
-/// goes on vouched for with this machine's site credentials: the campus machine's
-/// address, signed, stands in for the relay's at the authority (§E.10.10).
-fn relay_trust(
+/// Carries the campus's trust connections to the main site's authority through the IDN
+/// Node's relay at `via`.
+struct TrustRelay {
     via: SocketAddr,
-    token: &str,
-    secure: &SecureConfig,
-    tcp: std::net::TcpStream,
-    hello: &[u8],
+    token: String,
+    secure: SecureConfig,
+    /// The connections whose machine the authority may not know yet, and when one too many
+    /// was last said.
+    unknown: ConnSlots,
+    said: Mutex<Option<Instant>>,
+    /// [`TRUST_FIRST`] and [`TRUST_KNOWN`].
+    first: Duration,
+    known: Duration,
+}
+
+impl TrustRelay {
+    fn new(via: SocketAddr, token: String, secure: SecureConfig) -> TrustRelay {
+        TrustRelay {
+            via,
+            token,
+            secure,
+            unknown: ConnSlots::new(TRUST_UNKNOWN, TRUST_UNKNOWN),
+            said: Mutex::default(),
+            first: TRUST_FIRST,
+            known: TRUST_KNOWN,
+        }
+    }
+
+    /// A place for a connection from `ip` whose machine isn't known yet; `None`: full (said
+    /// once a minute).
+    fn place(&self, ip: IpAddr) -> Option<ConnSlot> {
+        let each = match ip.to_canonical().is_loopback() {
+            true => TRUST_UNKNOWN,
+            false => TRUST_UNKNOWN_EACH,
+        };
+        let place = self.unknown.take_with(ip, TRUST_UNKNOWN, each).ok();
+        if place.is_none() {
+            let mut said = self.said.lock_ok();
+            if said.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
+                *said = Some(Instant::now());
+                drop(said);
+                log(&format!(
+                    "trust relay: {ip}: too many connections waiting to join or sign in; closed"
+                ));
+            }
+        }
+        place
+    }
+
+    /// One trust connection (its `hello` read, without its NUL), until either side closes.
+    /// The hello goes on vouched for with this machine's site credentials: the campus
+    /// machine's address, and the one of this server it reached, signed, stand in for the
+    /// relay's at the authority (§E.10.10).
+    /// (Once the site had closed, a peer that kept its end open and said nothing held its
+    /// place on the Discovery Server for good.)
+    fn carry(&self, tcp: std::net::TcpStream, hello: &[u8]) -> io::Result<()> {
+        use idn_open_protocol::trust::proto::{unvouched, vouched};
+        use std::io::Write as _;
+        use std::net::Shutdown;
+        let said = std::str::from_utf8(hello)
+            .ok()
+            .and_then(idn_open_protocol::xml::parse)
+            .filter(|e| e.name == "idn_trust")
+            .ok_or_else(|| io::Error::other("not a trust connection"))?;
+        let (from, to) = (tcp.peer_addr()?.ip(), tcp.local_addr()?);
+        let Some(place) = self.place(from) else {
+            return Ok(());
+        };
+        let relayed = match self.secure.site.as_ref().and_then(|e| e.creds()) {
+            Some(c) => vouched(&said, &c.key, &c.cert_der, from, to).unwrap_or_else(|e| {
+                log(&format!(
+                    "couldn't vouch for a trust connection's address ({e})"
+                ));
+                unvouched(&said)
+            }),
+            None => unvouched(&said),
+        };
+        let mut up = handoff(self.via, &self.token, SITE_TRUST)?;
+        up.write_all(relayed.to_xml().as_bytes())?;
+        up.write_all(&[0])?;
+        // A peer that stops reading holds nothing up for good either.
+        tcp.set_write_timeout(Some(idn_open_protocol::transport::WRITE_TIMEOUT))?;
+        let (mut up_r, mut down_w) = (up.try_clone()?, tcp.try_clone()?);
+        let (mut down_r, mut up_w) = (tcp, up);
+        let (first, known) = (self.first, self.known);
+        let t = std::thread::spawn(move || {
+            let how = match first_to_site(&mut down_r, &mut up_w, place, first, known) {
+                Ok(()) => {
+                    let _ = io::copy(&mut down_r, &mut up_w);
+                    Shutdown::Write
+                }
+                // Nothing came of it: the site's side ends at once too.
+                Err(_) => Shutdown::Both,
+            };
+            let _ = up_w.shutdown(how);
+        });
+        let _ = io::copy(&mut up_r, &mut down_w);
+        // Both ways: the peer is read no more, whether it closes or not.
+        let _ = down_w.shutdown(Shutdown::Both);
+        let _ = t.join();
+        Ok(())
+    }
+}
+
+/// The beginning of what a relayed peer sends the site: its first message, whole within
+/// `first`, and, when that asks for TLS, what comes in the time `known` after it. The
+/// connection has its `place` until then: one still open is a machine's of the site. A join
+/// has it for as long as it takes. An error: the message didn't come, or a side is gone.
+fn first_to_site(
+    from: &mut std::net::TcpStream,
+    to: &mut std::net::TcpStream,
+    place: ConnSlot,
+    first: Duration,
+    known: Duration,
 ) -> io::Result<()> {
-    use idn_open_protocol::trust::proto::{unvouched, vouched};
-    use std::io::Write as _;
-    let said = std::str::from_utf8(hello)
-        .ok()
-        .and_then(idn_open_protocol::xml::parse)
-        .filter(|e| e.name == "idn_trust")
-        .ok_or_else(|| io::Error::other("not a trust connection"))?;
-    let from = tcp.peer_addr()?.ip();
-    let relayed = match secure.site.as_ref().and_then(|e| e.creds()) {
-        Some(c) => vouched(&said, &c.key, &c.cert_der, from).unwrap_or_else(|e| {
-            log(&format!(
-                "couldn't vouch for a trust connection's address ({e})"
-            ));
-            unvouched(&said)
-        }),
-        None => unvouched(&said),
-    };
-    let mut up = handoff(via, token, SITE_TRUST)?;
-    up.write_all(relayed.to_xml().as_bytes())?;
-    up.write_all(&[0])?;
-    let (mut up_r, mut down_w) = (up.try_clone()?, tcp.try_clone()?);
-    let (mut down_r, mut up_w) = (tcp, up);
-    let t = std::thread::spawn(move || {
-        let _ = std::io::copy(&mut down_r, &mut up_w);
-        let _ = up_w.shutdown(std::net::Shutdown::Write);
-    });
-    let _ = std::io::copy(&mut up_r, &mut down_w);
-    let _ = down_w.shutdown(std::net::Shutdown::Write);
-    let _ = t.join();
-    Ok(())
+    use idn_open_protocol::trust::proto;
+    use std::io::{Read as _, Write as _};
+    let m = proto::recv_by(from, proto::MAX_PLAIN, Instant::now() + first)?
+        .ok_or(io::ErrorKind::UnexpectedEof)?;
+    proto::send(to, &m.to_xml())?;
+    if m.name != "idn_starttls" {
+        from.set_read_timeout(None)?;
+        let _ = io::copy(from, to);
+        drop(place);
+        return Ok(());
+    }
+    let until = Instant::now() + known;
+    let mut b = vec![0u8; 16 << 10];
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        from.set_read_timeout(Some(left))?;
+        match from.read(&mut b) {
+            Ok(0) => return Ok(()),
+            Ok(n) => to.write_all(&b[..n])?,
+            Err(e) if idn_open_protocol::transport::is_poll_timeout(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    drop(place);
+    from.set_read_timeout(None)
 }
 
 /// A `want` message's size and one-in-N, as taken.

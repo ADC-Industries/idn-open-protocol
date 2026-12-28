@@ -13,7 +13,6 @@ use crate::META_DIR;
 use crate::index::{Entry, Index, Trashed};
 use crate::merge::{self, Rev};
 use crate::server::{INCOMING_DIR, LibraryServer};
-use idn_common::fsutil::other_disk;
 use idn_common::sync::LockOk as _;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -44,8 +43,16 @@ pub(crate) struct Copied {
 
 impl Drop for Copied {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.at).or_else(|_| std::fs::remove_dir_all(&self.at));
+        // (None: taken by what goes on with it.)
+        if !self.at.as_os_str().is_empty() {
+            let _ = remove_copy(&self.at);
+        }
     }
+}
+
+/// The copy at `at`, a file or a folder, removed.
+fn remove_copy(at: &Path) -> io::Result<()> {
+    std::fs::remove_file(at).or_else(|_| std::fs::remove_dir_all(at))
 }
 
 fn look_at(path: &Path) -> io::Result<Look> {
@@ -75,8 +82,8 @@ fn look_at(path: &Path) -> io::Result<Look> {
 
 impl ToCopy {
     /// `from` to be put into the folder `into`, if that is on another disk.
-    fn into_folder(from: PathBuf, into: &Path) -> Option<ToCopy> {
-        other_disk(&from, into).then(|| ToCopy {
+    fn into_folder(ix: &Index, from: PathBuf, into: &Path) -> Option<ToCopy> {
+        ix.other_disk(&from, into).then(|| ToCopy {
             from,
             to: merge::beside(&into.join("copy")),
             trash: false,
@@ -127,20 +134,34 @@ impl Index {
     ) -> T {
         *self.copies.borrow_mut() = copies;
         let r = change(self);
-        self.copies.borrow_mut().clear();
+        let left = std::mem::take(&mut *self.copies.borrow_mut());
+        for c in left {
+            self.let_go_of_made(&c.taken());
+        }
         r
     }
 
     /// [`merge::move_file_until`], with the copy made ahead if there is one.
     pub(crate) fn move_file(&self, from: &Path, to: &Path) -> io::Result<()> {
-        self.put_copy(from, to)
-            .unwrap_or_else(|| merge::move_file_until(from, to, &self.stop))
+        self.put_copy(from, to).unwrap_or_else(|| {
+            let (f, t, stop) = (from.to_owned(), to.to_owned(), self.stop.clone());
+            self.reached(&[from, to], move || merge::move_file_until(&f, &t, &stop))
+        })
     }
 
     /// [`merge::move_to_trash_dir`], with the copy made ahead if there is one.
     pub(crate) fn move_to_trash_dir(&self, from: &Path, to: &Path) -> io::Result<()> {
-        self.put_copy(from, to)
-            .unwrap_or_else(|| merge::move_to_trash_dir(from, to, &self.stop))
+        self.put_copy(from, to).unwrap_or_else(|| {
+            let (f, t, stop) = (from.to_owned(), to.to_owned(), self.stop.clone());
+            self.reached(&[from, to], move || merge::move_to_trash_dir(&f, &t, &stop))
+        })
+    }
+
+    /// The copy at `at`, not used, removed if it can be now. (On a share that doesn't answer it
+    /// goes at a later look, as one a stop left: [`merge::left_copy`].)
+    fn let_go_of_made(&self, at: &Path) {
+        let p = at.to_owned();
+        let _ = self.reached(&[at], move || remove_copy(&p));
     }
 
     /// The copy of `from` made ahead, if `from` is still as it was then; the error, when it
@@ -151,20 +172,42 @@ impl Index {
             let i = copies.iter().position(|c| c.from == from)?;
             copies.swap_remove(i)
         };
-        match &c.made {
-            Err(e) => Some(Err(io::Error::new(e.kind(), e.to_string()))),
-            Ok(was) => look_at(from).is_ok_and(|now| now == *was).then_some(Ok(c)),
+        let same = match &c.made {
+            Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
+            Ok(was) => {
+                let (was, f) = (was.clone(), from.to_owned());
+                self.reached(&[from], move || Ok(look_at(&f).is_ok_and(|now| now == was)))
+            }
+        };
+        if let Ok(true) = same {
+            return Some(Ok(c));
         }
+        // (Not left to its drop: that would wait for a share with the index held.)
+        self.let_go_of_made(&c.taken());
+        same.err().map(Err)
     }
 
     /// The copy of `from` made ahead put at `to`, and `from` removed. `None`: none to use.
     fn put_copy(&self, from: &Path, to: &Path) -> Option<io::Result<()>> {
-        let c = match self.copy_of(from)? {
-            Ok(c) => c,
+        let made = match self.copy_of(from)? {
+            Ok(c) => c.taken(),
             Err(e) => return Some(Err(e)),
         };
-        merge::put_in_place(c.at(), to).ok()?;
-        Some(merge::remove_moved(from, to))
+        let (m, f, t) = (made.clone(), from.to_owned(), to.to_owned());
+        let put = self.reached(&[from, to, &made], move || {
+            if merge::put_in_place(&m, &t).is_err() {
+                return Ok(false);
+            }
+            merge::remove_moved(&f, &t).map(|()| true)
+        });
+        if !matches!(put, Ok(true)) {
+            self.let_go_of_made(&made);
+        }
+        match put {
+            Ok(true) => Some(Ok(())),
+            Ok(false) => None,
+            Err(e) => Some(Err(e)),
+        }
     }
 
     /// What deleting item `id` made against `seen`, with `confirm` typed, would copy into the
@@ -196,7 +239,7 @@ impl Index {
         // (Beside the uploads coming in, on the trash's disk: what a stop leaves there goes
         // at the next open.)
         let incoming = self.dir.join(META_DIR).join(INCOMING_DIR);
-        other_disk(&from, &into).then(|| ToCopy {
+        self.other_disk(&from, &into).then(|| ToCopy {
             from,
             to: merge::beside(&incoming.join("trash")),
             trash: true,
@@ -216,7 +259,7 @@ impl Index {
         };
         self.full(&e.path)
             .filter(|_| seen.ok(e.rev))
-            .and_then(|from| ToCopy::into_folder(from, &into))
+            .and_then(|from| ToCopy::into_folder(self, from, &into))
             .into_iter()
             .collect()
     }
@@ -263,7 +306,7 @@ impl Index {
             let name = merge::file_name(&t.entry.path);
             let from = self.trashed_at(&t.entry.path, &t.entry.id).join(name);
             let (into, _) = self.back_to(t).ok()?;
-            ToCopy::into_folder(from, &into)
+            ToCopy::into_folder(self, from, &into)
         };
         std::iter::once(t).chain(with).filter_map(back).collect()
     }
@@ -289,21 +332,27 @@ impl Index {
         }
         let new = to
             .parent()
-            .and_then(|into| ToCopy::into_folder(new.to_owned(), into));
+            .and_then(|into| ToCopy::into_folder(self, new.to_owned(), into));
         new.into_iter().chain(self.one_to_trash(e)).collect()
     }
 
     /// What putting the file at `file` into library folder `folder` would copy.
     pub(crate) fn to_add(&self, file: &Path, folder: &str) -> Vec<ToCopy> {
         let into = self.folder_place(folder).ok();
-        into.and_then(|(into, _)| ToCopy::into_folder(file.to_owned(), &into))
+        into.and_then(|(into, _)| ToCopy::into_folder(self, file.to_owned(), &into))
             .into_iter()
             .collect()
     }
 }
 
 impl Copied {
+    /// Where the copy is, for what goes on with it: it stays when this goes.
+    pub(crate) fn taken(mut self) -> PathBuf {
+        std::mem::take(&mut self.at)
+    }
+
     /// Where the copy is.
+    #[cfg(test)]
     pub(crate) fn at(&self) -> &Path {
         &self.at
     }
@@ -313,6 +362,7 @@ impl Copied {
 mod tests {
     use super::*;
     use crate::index;
+    use idn_common::fsutil::other_disk;
     use idn_common::testing::{TempDir, skip};
 
     /// A folder on another disk than the tests' own, gone when dropped.

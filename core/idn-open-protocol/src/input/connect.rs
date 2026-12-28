@@ -792,13 +792,15 @@ impl Worker {
         let (src, iface, server, tx) = (
             self.cfg.source.clone(),
             self.cfg.interface,
-            self.cfg.discovery_server.clone(),
+            self.cfg.list_now(),
             self.tx.clone(),
         );
         std::thread::spawn(move || {
+            // (Not its last address while the list doesn't answer: only a session shows who
+            // is there, and the target plays.)
             let at = resolve_hinted(&src, iface, server.as_deref(), ROUTER_LOOK)
                 .ok()
-                .map(|(a, _, _)| a)
+                .map(|f| f.addr)
                 .filter(|a| {
                     std::net::TcpStream::connect_timeout(a, Duration::from_secs(1)).is_ok()
                 });
@@ -816,12 +818,12 @@ impl Worker {
         let (src, iface, server, tx) = (
             self.cfg.source.clone(),
             self.cfg.interface,
-            self.cfg.discovery_server.clone(),
+            self.cfg.list_now(),
             self.tx.clone(),
         );
         std::thread::spawn(move || {
             let r =
-                resolve_hinted(&src, iface, server.as_deref(), timeout).map_err(|e| e.to_string());
+                resolve_or_last(&src, iface, server.as_deref(), timeout).map_err(|e| e.to_string());
             let _ = tx.send(Incoming::Resolved(r));
         });
     }
@@ -830,21 +832,35 @@ impl Worker {
     /// failure without reconnect).
     pub(super) fn on_resolved(
         &mut self,
-        r: Result<(SocketAddr, String, Option<bool>), String>,
+        r: Result<Found, String>,
         retry_at: &mut Option<Instant>,
     ) -> bool {
         self.finding.resolving = false;
         if !self.conns.is_empty() {
             return true; // a fast reconnect already won
         }
-        let r = r.and_then(|(a, how, hint)| {
-            if !how.is_empty() {
-                self.log(how);
+        let r = r.and_then(|f| {
+            if !f.how.is_empty() {
+                self.log(f.how.as_str());
             }
-            self.linking.hint = hint;
-            self.open_session_timeout(a, Duration::from_secs(1))
-                .map(|_| a)
-                .map_err(|e| e.to_string())
+            self.linking.hint = f.link;
+            self.open_session_timeout(f.addr, Duration::from_secs(1))
+                .map_err(|e| match &f.expect {
+                    Some(_) => format!("{}: {e}", f.how),
+                    None => e.to_string(),
+                })?;
+            self.finding.listed = f.list.map(|list| (list, f.addr));
+            // At its last address, unconfirmed: it must say it is the same source, also after
+            // a fast reconnect from here.
+            self.finding.expect_name = f.expect.map(|name| {
+                self.finding.peer_name = Some(name.clone());
+                Expected {
+                    name,
+                    until: Instant::now() + Duration::from_secs(5),
+                    must: true,
+                }
+            });
+            Ok(f.addr)
         });
         match r {
             Ok(a) => {
@@ -963,16 +979,21 @@ impl Worker {
         {
             self.report_monitor(now);
         }
+        let silent = |x: &Expected| x.must && now >= x.until;
+        if !self.conns.is_empty() && self.finding.expect_name.as_ref().is_some_and(silent) {
+            self.leave_last_address("what is at the last address doesn't say its name".into());
+        }
         if let (Some(until), Some(addr)) = (self.finding.fast_until, self.finding.last_addr) {
             if now >= until {
                 self.finding.fast_until = None;
             } else if now >= self.finding.next_fast {
                 self.finding.next_fast = now + Duration::from_millis(250);
-                self.finding.expect_name = self
-                    .finding
-                    .peer_name
-                    .clone()
-                    .map(|n| (n, now + Duration::from_secs(5)));
+                let must = self.finding.expect_name.as_ref().is_some_and(|x| x.must);
+                self.finding.expect_name = self.finding.peer_name.clone().map(|name| Expected {
+                    name,
+                    until: now + Duration::from_secs(5),
+                    must,
+                });
                 if self
                     .open_session_timeout(addr, Duration::from_millis(200))
                     .is_ok()

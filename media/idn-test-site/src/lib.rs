@@ -165,6 +165,7 @@ impl Builder {
             dir: root.join("site-manager"),
             passphrase: None,
             discovery_port: 0,
+            discovery_public: Vec::new(),
             api_port: self.https_api.then_some(0),
             announce: false,
             open_new_site: None,

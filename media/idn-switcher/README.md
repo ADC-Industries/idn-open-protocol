@@ -29,7 +29,11 @@ use (§S.3): in a scene on program, preview or a mix (hidden layers too), on the
 while it is drawn (at its tile's size), a stinger or luma pattern, recorded, heard,
 soloed, a camera moved over its own connection, or kept active (`keep_active(id, true)`);
 a network input disconnects `SwitcherConfig::idle_after` (10 s) after its last use and
-connects again when it is used. The state's `inputs[].active` says which receive.
+connects again when it is used. While the machine's IDN Node or the site's list of sources (the
+Site Manager's Discovery Server) is away, and for 5 s after, unused inputs that are connected stay so:
+without the Node nothing signs for a new connection, without the list no new name is found (an input
+opened again meanwhile tries where its source last was). The state's `inputs[].active` says which
+receive.
 `Source` is:
 
 - `Source::Network(name)` — an IDN or NDI-Compatible source, `"HOST (name)"` or `"host:port"`.
@@ -154,7 +158,7 @@ small watcher thread fires them. On-air triggers that put each other's scenes on
 
 **ISO recording.** `tap_input(id, f)` hands `f` that input's picture every program frame
 (full size; kept full while tapped), stamped as the program frame, with its own sound, held
-back by the input's delays as its pictures are,
+back by the input's delays and its frame synchroniser as its pictures are,
 on a worker thread of its own; feed the frames to `idn-ffmpeg`'s `Gateway::send` to record
 it. `InputTap::set_level` makes it take every second picture or none (its sound and time go on).
 Drop the returned `InputTap` to stop. (`TappedFrame::picture` builds such frames.)
@@ -300,7 +304,9 @@ load shows by name; a Planning Center service plan becomes the show with your ow
 personal access token (kept on this machine).
 
 **What is kept** is saved as it changes, each file whole or not at all. One that can't be
-written (a full disk) is a problem `state_not_saved` in the state until it is.
+written (a full disk) is a problem `state_not_saved` in the state until it is. One that can't be
+read at the start (a share not mounted yet) is the same problem, isn't written over, and is taken
+once it can be read, beside what was made meanwhile (event `state_unread`).
 
 **Streams that ride out a bad connection** (§S.30): a stream reconnects within seconds;
 its bit rate can go down while the upload can't keep up and back up after a good minute
@@ -358,7 +364,7 @@ waits (up to 20 s) until it changes. `GET /api/v1/multiview.jpg` is the multivie
 | `media` | `{"id": n, "action": "play" \| "pause" \| "seek" \| "restart", "position": s}` (file inputs; restart: from the start, playing) |
 | `remove_input`, `rename_input` | `{"id": n}`, `{"id": n, "label": …}` (labels may repeat: what is saved for an input is its own, not its label's; a command that names an input by label takes the first) |
 | `input_delay` | `{"id": n, "picture_ms": 0…2000, "sound_ms": −500…2000}` (one not given stays): that input's delays, for lip sync. `picture_ms`: its pictures are shown that much later wherever it shows, and its own sound goes with them (a source faster than the others). `sound_ms`: its own sound that much later than its picture (a feed whose sound runs ahead); below zero its picture waits that much longer instead. Held pictures take memory: about 0.5 GB for 2 s of 1080p60, four times that at 4K. The state's `inputs[].delay {picture_ms, sound_ms, held, held_mb, held_mb_most, hold_ms, reached_ms, cut_short}` (`cut_short`: `pictures` or `memory` while the most an input may hold, 300 pictures or `SwitcherConfig::held_mb` (else `IDN_SWITCHER_HELD_MB`) per input, cuts its hold short; a `delay_short` problem too). Kept for that input (`audio-offsets.json`) and in setups |
-| `clock` | `{"follow": "auto" \| "own", "frame_sync": true \| false}` (one at least; one not given stays): what the frame clock follows: `auto`, the site's time while the machine's site clock is usable (frames at the same moments and rate on every machine of the site), or `own`, this machine's clock (also with the Node's clock off: its stand-in, the machine's own time, is not the site's). A change of the setting is taken up by the next frame; the site's time within about a second of the machine's site clock being usable (it is looked at once a second). `frame_sync` (on unless set off): the frame synchroniser: an input on the site clock at the program's rate has its pictures placed by their own site time, each shown in a frame of its own a fixed number of frames later, so none is shown twice or passed over when they come right at the frame clock's moments (`inputs[].frame_sync_ms`: how long after the last picture came its frame was due, 0 while off). Kept (`clock.json`). The state's `clock` (the setting in force: `own` also while `IDN_SWITCHER_CLOCK=own` holds it there), `clock_source` (`site` or `own`, what it follows now) and `frame_sync` |
+| `clock` | `{"follow": "auto" \| "own", "frame_sync": true \| false}` (one at least; one not given stays): what the frame clock follows: `auto`, the site's time while the machine's site clock is usable (frames at the same moments and rate on every machine of the site), or `own`, this machine's clock (also with the Node's clock off: its stand-in, the machine's own time, is not the site's). A change of the setting is taken up by the next frame; the site's time within about a second of the machine's site clock being usable (it is looked at once a second). `frame_sync` (on unless set off): the frame synchroniser: an input on the site clock at the program's rate has its pictures placed by their own site time, each shown in a frame of its own a fixed number of frames later, so none is shown twice or passed over when they come right at the frame clock's moments (`inputs[].frame_sync_ms`: how long after the last picture came its frame was due, 0 while off); the input's own sound is held back with them by what it would leave ahead of them (`inputs[].frame_sync_sound_ms`: on top of what the sound waits anyway, so mostly far less than `frame_sync_ms`). Kept (`clock.json`). The state's `clock` (the setting in force: `own` also while `IDN_SWITCHER_CLOCK=own` holds it there), `clock_source` (`site` or `own`, what it follows now) and `frame_sync` |
 | `preview`, `program` | `{"id": scene}` (only scenes; an input is refused) |
 | `scene_layer_visible` | `{"scene": id or label, "layer": layer id, "on": true}`: shows or hides one layer, fading over its `fade`; live, not undone |
 | `global_layer` | `{"layer": {layer object; "id" to change one}, "add_to_scenes": false}` → `{"id": n}`; `global_layer_remove` `{"id": n}` (§S.5; an undo brings it back in its scenes) |
@@ -376,11 +382,11 @@ waits (up to 20 s) until it changes. `GET /api/v1/multiview.jpg` is the multivie
 | `mix_program`, `mix_preview` | `{"mix": id, "id": scene}` |
 | `mix_cut`, `mix_auto` | `{"mix": id}` |
 | `mix_transition` | `{"mix": id, "kind": …, "duration": s, …}` as `transition` (no stingers) |
-| `audio` | `{"source": "program" \| "routed" \| "none" \| {"input": id} \| {"card": DEVICE or null, "first": 1…}, "gain_db": dB, "delay_ms": 0…2000, "denoise": false}`; `delay_ms`: sound that comes without pictures (a desk's mix, a card) is held back that long to meet the pictures, the same whichever input shows; what a desk's own processing already has its sound late is taken off it (`audio.desk_sound` in the state); an input's own sound is not held by it (`input_delay`) (a card: its inputs `first` and the next as left and right, a mono card's one on both; `GET /api/v1/cards` lists them; `denoise`: noise suppression on the stream's sound, built in — adds 10 ms, kept in sync) |
+| `audio` | `{"source": "program" \| "routed" \| "none" \| {"input": id} \| {"card": DEVICE or null, "first": 1…}, "gain_db": dB, "delay_ms": 0…2000, "denoise": false}`; `delay_ms`: sound that comes without pictures (a desk's mix, a card) is held back that long to meet the pictures, the same whichever input shows; what a desk's own processing already has its sound late is taken off it (`audio.desk_sound` in the state); an input's own sound is not held by it (`input_delay`); a change of the sound's source, by a cut too, leaves no gap: the old one plays until the new one is ready (0.1 to 0.2 s, `IDN_SWITCHER_SOUND_WAIT_MS` at most, 500, beside the new one's delay), then they crossfade over 10 ms (a card: its inputs `first` and the next as left and right, a mono card's one on both; `GET /api/v1/cards` lists them; `denoise`: noise suppression on the stream's sound, built in — adds 10 ms, kept in sync) |
 | `caption`, `captions` | `{"text": "Please stand"}`; `{"on": true, "clear_after": 6}` (§S.29) |
 | `setup_save`, `setup_load`, `setup_delete` | `{"name": "Sunday"}` (§S.28): a setup keeps the inputs, scenes, titles, slideshows, filters, cameras' control, the inputs' sound offsets, mixes (with their transitions), timers and the show, the global layers, the multiview, the inputs kept active, and the program's transition and the 8 stingers; a setup saved before these had them leaves them as they are. `setup_load` answers `{"missing": [{"part", "name", "error", "waiting"}]}`: what isn't here as the setup has it (`waiting`: it comes by itself once it can) |
 | `undo`, `redo` | `{}` → `{"done": "renaming Cam 2"}` |
-| `cue_go`, `cue_back`, `cue_standby`, `cue_fire` | `{}`; `{"n": 3}` (§S.27). `cue_go`, `cue_back` and `cue_fire` answer `errors`, what failed of the cue's actions, with `ok` true |
+| `cue_go`, `cue_back`, `cue_standby`, `cue_fire` | `{}`; `{"n": 3}` (§S.27). `cue_go`, `cue_back` and `cue_fire` answer `errors`, what failed of the cue's actions, with `ok` true; the state's `show.error` keeps it until the cue fires again, is changed or is removed |
 | `show_set`, `show_new`, `show_save`, `show_load`, `show_delete` | `{"show": {"name", "cues": [{"name", "notes", "kind", "length", "follow", "actions": [{"do": "switcher", "command": "program", "body": {"id": "Pulpit"}}, {"do": "mixer", "url": "http://127.0.0.1:29214", "snapshot": "Speech"}, {"do": "http", "method": "POST", "url": "…", "body": "…"}, {"do": "osc", "to": "host:port", "path": "/go", "args": [1]}]}]}}`; `{"name": "Sunday"}`. A `command` there isn't is refused. `show_load` answers `left_out`, what this version can't read of the show |
 | `pco_login`, `pco_logout`, `pco_plans`, `pco_import` | `{"app_id", "secret"}`; `{}`; `{}` → `{"plans": […]}`; `{"service_type", "plan"}` (Planning Center) |
 | `monitor` | `{"preview": false, "solo": [ids], "volume_db": 0, "mute": false, "card": DEVICE ("" the default) or null}`, each optional (§S.24); `monitor_solo` `{"input": id, "on": true}`; `GET /api/v1/meters` the levels; `GET /api/v1/monitor/listen?from=N` the monitor's sound (16-bit stereo at the switcher's rate, its `X-IDN-Rate` header, after an 8-byte frame number) |

@@ -455,11 +455,11 @@ impl Channel {
         // New field names need a new advertisement: properties are declared up front.
         if st.advertiser.is_none() || names.iter().any(|n| !st.declared.contains(n)) {
             st.advertiser = None;
-            let server = self
-                .status_server
-                .as_deref()
-                .unwrap_or(self.enrollment.discovery_server());
-            if let Ok(server) = crate::discovery::ds::server_addr(server) {
+            let server = match self.status_server.as_deref() {
+                Some(own) => crate::discovery::ds::server_addr(own).map(Into::into),
+                None => self.enrollment.list_server(),
+            };
+            if let Ok(server) = server {
                 let props: Vec<String> = ["x-idn-app".to_owned(), "x-idn-activity".to_owned()]
                     .into_iter()
                     .chain(names.iter().map(|n| format!("x-idn-status-{n}")))

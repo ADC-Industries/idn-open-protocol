@@ -1,7 +1,8 @@
 use super::*;
 use crate::Remote;
 use crate::sources::unlisted;
-use idn_rclone::place::RclonePlace;
+use idn_rclone::FolderPlace;
+use idn_rclone::place::{Entry, PutAs, RclonePlace};
 use idn_rclone::testing::Stand;
 use std::path::Path;
 use std::sync::Arc;
@@ -514,6 +515,128 @@ fn a_recording_in_the_index_is_its_files() {
     let mut cc = CopyCheck::default();
     compare(&mut cc, &fewer, Some(&items), &sums, None);
     assert_eq!(cc.missing, ["Recordings/sunday/desk.json"]);
+    // Its sound cut short: named. Its other files change size as they are written again.
+    let mut short = listed.clone();
+    short.insert("Recordings/sunday/01 Ch 1.wav".into(), 9);
+    short.insert("Recordings/sunday/desk.json".into(), 1);
+    let mut cc = CopyCheck::default();
+    compare(&mut cc, &short, Some(&items), &sums, None);
+    assert_eq!(cc.mismatched, ["Recordings/sunday/01 Ch 1.wav"]);
+    assert!(!cc.ok());
+}
+
+/// A place that notes a file's SHA-256 with it, as an S3 store: a folder, and what is noted
+/// by the files' paths. The file at `during.0` is put again, as `during.1` with that noted,
+/// once it is read.
+struct Noting {
+    folder: FolderPlace,
+    noted: std::sync::Mutex<BTreeMap<String, String>>,
+    during: Option<(&'static str, &'static str)>,
+}
+
+impl Place for Noting {
+    fn reach(&self, folder: &str) -> io::Result<()> {
+        self.folder.reach(folder)
+    }
+    fn files(&self, dir: &str, each: &mut dyn FnMut(Entry) -> io::Result<()>) -> io::Result<()> {
+        self.folder.files(dir, each)
+    }
+    fn folders(&self, dir: &str) -> io::Result<Vec<String>> {
+        self.folder.folders(dir)
+    }
+    fn size(&self, path: &str) -> io::Result<Option<u64>> {
+        self.folder.size(path)
+    }
+    fn put(
+        &self,
+        _: &str,
+        _: &Path,
+        _: PutAs<'_>,
+        _: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> io::Result<()> {
+        panic!("a check writes nothing there")
+    }
+    fn rename(&self, _: &str, _: &str) -> io::Result<()> {
+        panic!("a check moves nothing there")
+    }
+    fn remove(&self, _: &str) -> io::Result<()> {
+        panic!("a check removes nothing there")
+    }
+    fn remove_all(&self, _: &str) -> io::Result<()> {
+        panic!("a check removes nothing there")
+    }
+    fn read(
+        &self,
+        path: &str,
+        sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<Option<u64>> {
+        let read = self.folder.read(path, sink);
+        if let Some((_, body)) = self.during.filter(|(p, _)| *p == path) {
+            let mut noted = self.noted.lock().unwrap();
+            noted.insert(path.to_owned(), sha(body.as_bytes()));
+        }
+        read
+    }
+    fn keeps_times(&self) -> bool {
+        false
+    }
+    fn kept_sha256(&self, path: &str) -> io::Result<Option<String>> {
+        Ok(self.noted.lock().unwrap().get(path).cloned())
+    }
+    fn notes_sums(&self) -> bool {
+        true
+    }
+}
+
+/// In a store that notes each file's SHA-256 when it is put, a file whose bytes are others
+/// now fails the check at the same size, with no index to tell it by, and so does one with
+/// none noted. One put again while it was read isn't judged.
+#[test]
+fn a_stores_files_are_compared_with_what_was_noted_when_they_were_put() {
+    const DESK: &str = "IDN/recordings-desk/box/current";
+    let d = idn_common::testing::TempDir::new("idn-cloud-verify-noted");
+    let root = d.join("remote");
+    let mut noted = BTreeMap::new();
+    for name in ["a.wav", "b.wav", "c.wav"] {
+        let at = format!("{DESK}/{name}");
+        put(&root, &at, name.as_bytes());
+        noted.insert(at, sha(name.as_bytes()));
+    }
+    let run = |noted: &BTreeMap<String, String>, during| {
+        let place = Noting {
+            folder: FolderPlace::new(&remote(&root)).unwrap(),
+            noted: std::sync::Mutex::new(noted.clone()),
+            during,
+        };
+        let stop = AtomicBool::new(false);
+        let limit = Limiter::new("");
+        verify_place(
+            &place,
+            &limit,
+            "IDN",
+            &Only::default(),
+            &stop,
+            &mut |_, _, _| {},
+        )
+        .unwrap()
+    };
+    let rep = run(&noted, None);
+    assert!(rep.ok(), "{}", rep.to_json());
+    assert_eq!(rep.copies[0].checked, 3);
+    // The same size, other bytes; and one with nothing noted.
+    put(&root, &format!("{DESK}/b.wav"), b"B.wav");
+    noted.remove(&format!("{DESK}/c.wav"));
+    let rep = run(&noted, None);
+    let c = &rep.copies[0];
+    assert_eq!(c.mismatched, ["b.wav"]);
+    assert_eq!(c.unnoted, ["c.wav"]);
+    assert!(!rep.ok() && c.missing.is_empty() && c.unreadable.is_empty());
+    let j = rep.to_json();
+    assert_eq!((&j["mismatched"], &j["unnoted"]), (&json!(1), &json!(1)));
+    assert_eq!(j["results"][0]["unnoted_paths"], json!(["c.wav"]));
+    // Put again by a copy while it was read.
+    let during = Some(("IDN/recordings-desk/box/current/b.wav", "newer"));
+    assert!(run(&noted, during).copies[0].mismatched.is_empty());
 }
 
 /// A place that goes away while files are read back ends that: what wasn't read is neither
@@ -536,7 +659,8 @@ fn a_place_that_goes_away_is_no_unreadable_file() {
             Ok(())
         };
         let most = Duration::from_millis(50);
-        read_back(&place, "IDN/x/box", &listed, &paced, &stop, most)
+        let heard = Cell::new(Instant::now());
+        read_back(&place, "IDN/x/box", &listed, &paced, &heard, &stop, most)
             .map_err(|_| "stopped")
             .unwrap()
     };
@@ -551,4 +675,89 @@ fn a_place_that_goes_away_is_no_unreadable_file() {
     assert_eq!(away.sums.keys().collect::<Vec<_>>(), ["a"]);
     assert!(away.gone.is_some());
     assert!(away.unread.is_empty() && away.changed.is_empty());
+}
+
+/// A place over a network that went silent: each request takes as long as it may, and then
+/// fails.
+struct Silent(std::sync::Mutex<Duration>);
+
+impl Silent {
+    fn wait<T>(&self) -> io::Result<T> {
+        let most = *self.0.lock().unwrap();
+        std::thread::sleep(most);
+        Err(io::ErrorKind::TimedOut.into())
+    }
+}
+
+impl Place for Silent {
+    fn set_patience(&self, most: Duration) {
+        *self.0.lock().unwrap() = most;
+    }
+    fn reach(&self, _: &str) -> io::Result<()> {
+        self.wait()
+    }
+    fn files(
+        &self,
+        _: &str,
+        _: &mut dyn FnMut(idn_rclone::place::Entry) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.wait()
+    }
+    fn folders(&self, _: &str) -> io::Result<Vec<String>> {
+        self.wait()
+    }
+    fn size(&self, _: &str) -> io::Result<Option<u64>> {
+        self.wait()
+    }
+    fn put(
+        &self,
+        _: &str,
+        _: &Path,
+        _: idn_rclone::place::PutAs<'_>,
+        _: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> io::Result<()> {
+        panic!("a check writes nothing")
+    }
+    fn rename(&self, _: &str, _: &str) -> io::Result<()> {
+        panic!("a check moves nothing")
+    }
+    fn remove(&self, _: &str) -> io::Result<()> {
+        panic!("a check removes nothing")
+    }
+    fn remove_all(&self, _: &str) -> io::Result<()> {
+        panic!("a check removes nothing")
+    }
+    fn read(&self, _: &str, _: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> io::Result<Option<u64>> {
+        self.wait()
+    }
+    fn keeps_times(&self) -> bool {
+        false
+    }
+}
+
+/// The wait for a place that went silent is one: what the read waited for its answer counts,
+/// and no look at the place waits past the end.
+#[test]
+fn a_silent_place_is_waited_for_once() {
+    let place = Silent(std::sync::Mutex::new(Duration::from_millis(400)));
+    let listed = BTreeMap::from([("a".to_owned(), 3)]);
+    let most = Duration::from_secs(1);
+    let began = Instant::now();
+    let heard = Cell::new(began);
+    let stop = AtomicBool::new(false);
+    let back = read_back(
+        &place,
+        "IDN/x/box",
+        &listed,
+        &|_| Ok(()),
+        &heard,
+        &stop,
+        most,
+    )
+    .unwrap();
+    assert!(back.gone.is_some() && back.unread.is_empty());
+    let took = began.elapsed();
+    assert!(took >= most, "given up early: {took:?}");
+    // (The read's time and a whole wait after it would be 1.4 s, a look's more on top.)
+    assert!(took < Duration::from_millis(1_350), "{took:?}");
 }

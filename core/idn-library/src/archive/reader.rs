@@ -19,6 +19,21 @@ use std::time::Duration;
 /// Ranges of archived items read, the oldest first: (key, range number) → the bytes.
 type Ranges = VecDeque<((String, u64), Arc<Vec<u8>>)>;
 
+/// A copy fetched to be served over the file channel, as it was when it was last found to be
+/// its item's.
+pub(super) struct StagedChecked {
+    size: u64,
+    modified: std::time::SystemTime,
+    /// The item's SHA-256 it was checked against, when known.
+    sha256: Option<String>,
+}
+
+/// The size and the time of the file at `p`.
+fn stat(p: &Path) -> Option<(u64, std::time::SystemTime)> {
+    let m = std::fs::metadata(p).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
 /// The bucket and the ranges of archived items read lately.
 pub struct Reader {
     pub(super) bucket: RwLock<Option<Arc<dyn Bucket>>>,
@@ -329,11 +344,21 @@ impl LibraryServer {
         if let Ok(f) = std::fs::File::options().write(true).open(&to) {
             let _ = f.set_modified(std::time::SystemTime::now());
         }
+        if let Some((size, modified)) = stat(&to) {
+            let is = StagedChecked {
+                size,
+                modified,
+                sha256: sha,
+            };
+            self.archive.staged_checked.lock_ok().insert(to.clone(), is);
+        }
         Ok(to)
     }
 
     /// The object at `key` (of `size` bytes, its SHA-256 `sha` when known; item
-    /// `real_id`'s) in the file `to`, unless it is there already: fetched and checked.
+    /// `real_id`'s) in the file `to`: fetched and checked, unless it is there already. One there
+    /// is checked as one fetched is, but once for as long as it isn't touched: a program that
+    /// ended before the check left it as it came.
     fn stage(
         &self,
         key: &str,
@@ -342,8 +367,32 @@ impl LibraryServer {
         sha: Option<&str>,
         real_id: &str,
     ) -> Result<(), String> {
-        let fresh = std::fs::metadata(to).is_ok_and(|m| m.len() == size);
+        // (Checked whole once, as it came: what the channel serves is the item.)
+        let is_the_items = || {
+            std::fs::metadata(to).is_ok_and(|m| m.len() == size)
+                && sha.is_none_or(|s| {
+                    index::sha256_of_until(to, 0, &self.work.stop)
+                        .is_ok_and(|h| h.eq_ignore_ascii_case(s))
+                })
+        };
+        let checked = stat(to).is_some_and(|(n, modified)| {
+            let known = self.archive.staged_checked.lock_ok();
+            n == size
+                && known.get(to).is_some_and(|c| {
+                    (c.size, c.modified, c.sha256.as_deref()) == (n, modified, sha)
+                })
+        });
+        let fresh = checked || is_the_items();
+        // (Closing: not looked at to its end, and left for the next time.)
+        self.go_on()?;
         if !fresh {
+            if to.exists() {
+                idn_open_protocol::log::log(&format!(
+                    "library: {real_id}: the copy of it kept here isn't the item's (size or \
+                     SHA-256): fetched again"
+                ));
+                let _ = std::fs::remove_file(to);
+            }
             let bucket =
                 self.archive.reader.bucket().ok_or_else(|| {
                     format!("{BUCKET_UNREACHABLE}: the library has no bucket set")
@@ -376,12 +425,7 @@ impl LibraryServer {
                     return Err(why);
                 }
             }
-            // (Checked whole once, as it came: what the channel serves is the item.)
-            let ok = std::fs::metadata(to).is_ok_and(|m| m.len() == size)
-                && sha.is_none_or(|s| {
-                    index::sha256_of_until(to, 0, &self.work.stop)
-                        .is_ok_and(|h| h.eq_ignore_ascii_case(s))
-                });
+            let ok = is_the_items();
             closing()?;
             if !ok {
                 let _ = std::fs::remove_file(to);
@@ -432,7 +476,9 @@ impl LibraryServer {
                     .flatten()
                     .all(|f| aged(f.metadata()));
             if !archived || old {
-                let _ = std::fs::remove_dir_all(d.path());
+                let _ = std::fs::remove_dir_all(&at);
+                let mut checked = self.archive.staged_checked.lock_ok();
+                checked.retain(|to, _| !to.starts_with(&at));
             }
         }
     }

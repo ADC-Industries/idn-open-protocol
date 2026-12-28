@@ -24,6 +24,10 @@
 //! What this server changed is kept in the library's own files until it is in the share's
 //! ([`Index::owe`]). (In neither when the share went between the two: a restart lost it.)
 //!
+//! Each server that may write to the share notes in its index how many days it keeps the
+//! trash (the `servers` of its settings): the longest of them holds for the share's trash,
+//! and a server that may not write there never empties it.
+//!
 //! Turned on where the share already has an index (another server's): this server's ids
 //! for the same files become aliases of the share's, so what programs kept still answers.
 
@@ -75,6 +79,9 @@ pub(crate) struct ShareState {
     /// The share's items this server changed or marked that its files don't have yet: kept in
     /// the library's own files until they do ([`Index::owe`]).
     owed: BTreeSet<String>,
+    /// The days each server that may write there keeps the trash, as its files last said
+    /// ([`Index::servers`]).
+    days: BTreeMap<String, u64>,
 }
 
 /// A share's index files being read or written ([`Index::begin_reads`]).
@@ -472,7 +479,7 @@ impl Index {
     }
 
     /// The share whose index keeps item `id` (here or in the trash), if any.
-    fn share_of_item(&self, id: &str) -> Option<String> {
+    pub(super) fn share_of_item(&self, id: &str) -> Option<String> {
         let path = match self.items.get(id) {
             Some(e) => &e.path,
             None => &self.trash.get(id)?.entry.path,
@@ -528,7 +535,8 @@ impl Index {
             }
         }
         for r in self.replaced.values() {
-            let share = (r.what == "item")
+            // (One kept by count is the library's own: a share has none of its objects.)
+            let share = (r.what == "item" && !r.by_count())
                 .then(|| self.share_of_item(&r.of))
                 .flatten();
             if self.in_part(part, share) {
@@ -560,6 +568,7 @@ impl Index {
         if part.is_none() {
             p.seq = self.seq;
             p.trash_days = self.trash_days;
+            p.trash_age = self.trash_age;
             p.previews = self.previews;
             p.switcher_recordings_out = self.switcher_recordings_out;
             p.uploads_held = self.uploads_held;
@@ -568,7 +577,47 @@ impl Index {
             p.gone = self.gone.clone();
             p.unneeded = self.unneeded.clone();
         }
+        if let Some(n) = part {
+            p.servers = self.other_servers(n);
+            if self.roots.get(n).is_some_and(|r| r.write) {
+                p.servers.insert(self.server_id(), self.trash_days());
+            }
+        }
         p
+    }
+
+    /// This server as a share's index names it: made of the machine's name and the library's
+    /// folder, so two libraries never have one, a copied one neither.
+    fn server_id(&self) -> String {
+        let who = format!(
+            "{}\n{}",
+            idn_open_protocol::discovery::hostname(),
+            self.dir.display()
+        );
+        let mut id = idn_open_protocol::hash::sha256_hex(who.as_bytes());
+        id.truncate(16);
+        id
+    }
+
+    /// The other servers that may write to share `name`, each with the days it keeps the
+    /// trash, as the share's files last said.
+    fn other_servers(&self, name: &str) -> BTreeMap<String, u64> {
+        let shares = self.shares.borrow();
+        let mut days = shares
+            .get(name)
+            .map_or_else(BTreeMap::new, |st| st.days.clone());
+        days.remove(&self.server_id());
+        days
+    }
+
+    /// The days the trash of share `name` is kept: the longest of any server that may write
+    /// there, this one's own too. `None`: not this server's to empty (it may not write there),
+    /// or its index isn't read yet.
+    pub(super) fn share_trash_days(&self, name: &str) -> Option<u64> {
+        self.roots.get(name).filter(|r| r.write)?;
+        self.shares.borrow().get(name)?.seen?;
+        let others = self.other_servers(name).into_values();
+        others.chain([self.trash_days()]).max()
     }
 
     /// Item `id` was changed or marked here: when it is of a share whose index is on it, kept
@@ -752,6 +801,7 @@ impl Index {
                     Err(TryRecvError::Disconnected) => {
                         *st = ShareState {
                             owed: std::mem::take(&mut st.owed),
+                            days: std::mem::take(&mut st.days),
                             ..Default::default()
                         };
                         continue;
@@ -915,6 +965,7 @@ impl Index {
             let mut shares = self.shares.borrow_mut();
             let st = shares.entry(name.to_owned()).or_default();
             st.written = Written::as_read(&theirs);
+            st.days.clone_from(&theirs.servers);
             st.seen = Some(now);
         }
         self.pay(name);
@@ -1264,6 +1315,7 @@ mod tests {
         std::fs::write(nas.join("w.mp4"), b"wwww").unwrap();
         let mut a = server(&la, &nas);
         let mut b = server(&lb, &nas);
+        a.follow_shares();
         let x = id_of(&a, "@NAS/x.mp4");
         assert_eq!(id_of(&b, "@NAS/x.mp4"), x);
         let kept = Index::load(&nas).unwrap();
@@ -1339,6 +1391,7 @@ mod tests {
         std::fs::write(nas.join("y.mp4"), b"yyyy").unwrap();
         let mut a = server(&la, &nas);
         let mut b = server(&lb, &nas);
+        a.follow_shares();
         let (x, y) = (id_of(&a, "@NAS/x.mp4"), id_of(&a, "@NAS/y.mp4"));
         a.mark("show", "add", std::slice::from_ref(&x)).unwrap();
         a.save().unwrap();
@@ -1416,6 +1469,7 @@ mod tests {
         let (la, lb, nas) = (dir("twin-a"), dir("twin-b"), dir("twin-nas"));
         let mut a = server(&la, &nas);
         let mut b = server(&lb, &nas);
+        a.follow_shares();
         std::fs::write(nas.join("z.mp4"), b"zzzz").unwrap();
         a.rescan();
         a.save().unwrap();
@@ -1429,6 +1483,74 @@ mod tests {
         assert!(a.follow_shares());
         assert_eq!(a.resolve(&zb), za);
         assert_eq!(a.items.len(), 1);
+    }
+
+    /// A deleted set is a version in the library's own files, never in a share's, and stays
+    /// when the share's are followed.
+    #[test]
+    fn a_deleted_set_is_kept_by_the_library_alone() {
+        let (la, nas) = (dir("set-gone-a"), dir("set-gone-nas"));
+        std::fs::write(nas.join("x.mp4"), b"xxxx").unwrap();
+        let mut a = server(&la, &nas);
+        let id = "00112233445566aa";
+        let was = serde_json::json!({"id": id, "name": "Sunday", "deleted": true});
+        let v = a.keep_replaced("set", id, was, "a");
+        a.save().unwrap();
+        a.follow_shares();
+        assert!(a.replaced.contains_key(&v));
+        assert!(Index::load(&nas).unwrap().replaced.is_empty());
+        assert!(Index::load(&la).unwrap().replaced[&v].deleted());
+    }
+
+    /// The trash of a share is kept for the longest days of the servers that may write there,
+    /// and emptied by none that may not.
+    #[test]
+    fn a_shares_trash_is_kept_for_the_longest_days() {
+        let (la, lb, nas) = (dir("days-a"), dir("days-b"), dir("days-nas"));
+        for f in ["x.mp4", "y.mp4"] {
+            std::fs::write(nas.join(f), f).unwrap();
+        }
+        let mut a = server(&la, &nas);
+        let mut b = server(&lb, &nas);
+        b.set_trash_days(1).unwrap();
+        b.save().unwrap();
+        a.follow_shares();
+        let trashed = |a: &mut Index, name: &str| {
+            let id = id_of(a, &format!("@NAS/{name}"));
+            a.delete(&id, "a").unwrap();
+            a.trash.get_mut(&id).unwrap().at = idn_common::epoch::secs() - 2 * 86_400;
+            a.save().unwrap();
+            let kept = nas.join(META_DIR).join("trash").join(&id);
+            assert!(kept.is_dir());
+            (id, kept)
+        };
+        let (x, kept) = trashed(&mut a, "x.mp4");
+        assert!(b.follow_shares());
+        b.purge_trash();
+        assert!(kept.is_dir() && b.trash.contains_key(&x));
+        // The other's days made as few: emptied.
+        a.set_trash_days(1).unwrap();
+        a.save().unwrap();
+        b.follow_shares();
+        b.purge_trash();
+        assert!(!kept.exists());
+        b.save().unwrap();
+        assert!(a.follow_shares());
+        assert!(a.trash.is_empty());
+
+        // One that may no longer write there: its days don't count, and it empties nothing.
+        b.set_trash_days(30).unwrap();
+        b.set_share("NAS", Some(false), None).unwrap();
+        b.save().unwrap();
+        assert_eq!(Index::load(&nas).unwrap().servers.len(), 1);
+        a.follow_shares();
+        let (y, kept) = trashed(&mut a, "y.mp4");
+        b.set_trash_days(1).unwrap();
+        b.follow_shares();
+        b.purge_trash();
+        assert!(kept.is_dir() && b.trash.contains_key(&y));
+        a.purge_trash();
+        assert!(!kept.exists());
     }
 
     /// A lock left by a server that stopped is taken over; a live one is waited for.
@@ -1722,6 +1844,7 @@ mod tests {
         let mut a = server(&la, &nas);
         let mut b = server(&lb, &nas);
         b.shares_apart = true;
+        a.follow_shares();
         let x = id_of(&a, "@NAS/x.mp4");
         a.mark("show", "add", std::slice::from_ref(&x)).unwrap();
         a.save().unwrap();

@@ -228,6 +228,13 @@ impl SiteManager {
             if let Err(why) = sm.admit_machine(&fp2) {
                 return Ok(Err(Some(why)));
             }
+            // Before it gets its settings, the revocation list among them; asked again when
+            // its own list had more, which may name it.
+            if sm.take_back_revocations(&fp2, &h2)
+                && let Err(why) = sm.admit_machine(&fp2)
+            {
+                return Ok(Err(Some(why)));
+            }
             let m = sm
                 .machine(&fp2)
                 .or_else(|| sm.record_at_link(&fp2, &h2))

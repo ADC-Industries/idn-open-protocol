@@ -512,7 +512,7 @@ fn the_copy_waits_for_the_restore() {
     let h = Here::new("idn-cloud-runner-held");
     h.a_slow_copy();
     h.restore(merge(), "100B").unwrap();
-    let owed = engine::owed_file(&h.d.join("state"), "recordings-desk");
+    let owed = engine::owed_file(&h.d.join("state"), "", "recordings-desk");
     wait_for("what it owes", WAIT, || owed.exists());
     assert!(h.runner.0.gate.held());
     h.want(h.plan(""));
@@ -541,7 +541,7 @@ fn nothing_is_copied_or_restored_while_what_is_owed_cant_be_read() {
     let h = Here::new("idn-cloud-runner-owed-unread");
     h.a_copy();
     put(&h.d.join("rec"), "songs/b.txt", b"two!!", JAN2 + 2 * 86_400);
-    let owed = engine::owed_file(&h.d.join("state"), "recordings-desk");
+    let owed = engine::owed_file(&h.d.join("state"), "", "recordings-desk");
     std::fs::create_dir(&owed).unwrap();
     let e = h.restore(merge(), "").unwrap_err();
     assert!(e.code == Code::Busy && e.text.contains("still owes"), "{e}");
@@ -580,7 +580,7 @@ fn a_damaged_list_of_what_is_owed_holds_the_copy_until_the_next_restore() {
     let h = Here::new("idn-cloud-runner-owed-damaged");
     h.a_copy();
     put(&h.d.join("rec"), "songs/b.txt", b"two!!", JAN2 + 2 * 86_400);
-    let owed = engine::owed_file(&h.d.join("state"), "recordings-desk");
+    let owed = engine::owed_file(&h.d.join("state"), "", "recordings-desk");
     std::fs::write(&owed, r#"["a.txt", "#).unwrap();
     h.want(h.plan(""));
     h.runner.follow();
@@ -721,6 +721,35 @@ fn a_recording_being_made_waits_until_it_is_whole() {
     });
 }
 
+/// A recording begun after a restore in place of what is here was asked for, while that waited
+/// for the copy under way, stays where it is; so does any file made since. What was here before
+/// and the copy doesn't have is put aside.
+#[test]
+fn a_recording_begun_while_a_restore_waits_stays_in_its_place() {
+    let h = Here::new("idn-cloud-runner-begun-since");
+    let rec = h.d.join("rec");
+    h.a_copy();
+    put(&rec, "old.txt", b"old", 1);
+    let copying = h.runner.0.gate.copy().expect("no restore holds it");
+    let replace = json!({"do": "start", "job": "recordings-desk", "mode": "replace"});
+    h.restore(replace, "").unwrap();
+    // (Its own time an old one: the mark alone says it.)
+    put(&rec, "Live/01 Vox.wav", b"so far", 1);
+    idn_library::recording::mark_growing(&rec.join("Live")).unwrap();
+    std::fs::write(rec.join("new.txt"), b"new").unwrap();
+    drop(copying);
+    let last = h.restored();
+    assert_eq!(last["error"], "", "{last}");
+    assert_eq!(read(&rec, "Live/01 Vox.wav").as_deref(), Some("so far"));
+    assert_eq!(read(&rec, "new.txt").as_deref(), Some("new"));
+    assert_eq!(read(&rec, "a.txt").as_deref(), Some("one"));
+    assert!(!rec.join("old.txt").exists());
+    assert_eq!(last["done"]["aside"], 1, "{last}");
+    let failed = last["done"]["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{last}");
+    assert!(failed[0].as_str().unwrap().starts_with("new.txt: "));
+}
+
 /// What a library's copy leaves out: its recordings being written, and with its setting off
 /// the videos a switcher recorded.
 #[test]
@@ -731,7 +760,7 @@ fn a_librarys_settings_say_what_its_copy_leaves_out() {
     let library = LibraryServer::open(&dir, "Lib").unwrap();
     let job = Folder::library(dir.clone()).job;
     let rules = || {
-        before_run(&h.d.join("state"), h.program.clone())(&job)
+        before_run(&h.d.join("state"), "", h.program.clone())(&job)
             .unwrap()
             .rules
     };
@@ -776,7 +805,7 @@ fn a_librarys_copy_is_told_what_is_in_the_bucket_alone() {
     let index = json!({"items": items}).to_string();
     put(&dir, ".library/index.json", index.as_bytes(), JAN2);
     let job = Folder::library(dir).job;
-    let left = before_run(&h.d.join("state"), h.program.clone())(&job).unwrap();
+    let left = before_run(&h.d.join("state"), "", h.program.clone())(&job).unwrap();
     let mut told = left.in_bucket;
     told.sort_by(|a, b| a.path.cmp(&b.path));
     let file = |path: &str, size| Entry {
@@ -904,6 +933,83 @@ fn a_destination_given_with_the_call_is_looked_through() {
     assert_eq!(f, into.join(name));
     let none = h.runner.site_backup(at, "Lobby", None, &into);
     assert_eq!(none.unwrap_err().code, Code::NotFound);
+}
+
+/// A list stopped while its store takes the connection and says nothing holds nobody up: it
+/// ends at once, and so does the next one begin.
+#[test]
+fn a_list_of_a_silent_store_is_stopped_at_once() {
+    let h = Here::new("idn-cloud-runner-silent");
+    h.a_copy();
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let place = |remote: Value| {
+        let v = json!({ "remote": remote });
+        Where::parse(&v, h.runner.storage()).unwrap()
+    };
+    let store = place(json!({"kind": "s3", "provider": "Minio",
+        "endpoint": format!("http://{}", silent.local_addr().unwrap()), "region": "us-east-1",
+        "bucket": "copies", "path": "", "access_key": "AKIAEXAMPLEKEY7890",
+        "secret_key": "s3-secret-example-0123456789"}));
+    let folder = place(json!({"kind": "folder", "path": h.d.join("dest").to_string_lossy()}));
+    h.runner.sources(store, Only::default()).unwrap();
+    assert!(!h.runner.sources_state()["running"].is_null(), "waited for");
+    let began = Instant::now();
+    h.runner.stop_sources(WAIT);
+    let state = h.runner.sources_state();
+    assert!(state["running"].is_null(), "{state}");
+    assert_eq!(state["last"]["stopped"], true);
+    assert_eq!(state["last"]["error"], "");
+    h.runner.sources(folder, Only::default()).unwrap();
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    wait_for("the list", WAIT, || {
+        h.runner.sources_state()["running"].is_null()
+    });
+    let last = h.runner.sources_state()["last"].clone();
+    assert_eq!(last["stopped"], false);
+    assert_eq!(last["copies"][0]["kind"], "recordings", "{last}");
+}
+
+/// A list whose place can't be made to end its answer is left behind at a stop, a few at the
+/// most: nothing of what it finds later is told.
+#[test]
+fn a_list_that_doesnt_end_is_left_behind() {
+    let h = Here::new("idn-cloud-runner-left");
+    let begin = || {
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let begun = h
+            .runner
+            .0
+            .start(What::Sources, false, None, move |_, at, _, _| {
+                let _ = wait.recv();
+                list_json(at, false, "late", &[])
+            });
+        begun.unwrap();
+        go
+    };
+    let running = || !h.runner.sources_state()["running"].is_null();
+    let mut held = Vec::new();
+    for _ in 0..LISTS_LEFT_MOST {
+        held.push(begin());
+        let began = Instant::now();
+        h.runner.stop_sources(WAIT);
+        assert!(began.elapsed() < WAIT / 2, "not waited for");
+        assert!(!running());
+    }
+    // One more keeps its place until it ends.
+    let more = begin();
+    h.runner.stop_sources(Duration::from_millis(50));
+    assert!(running());
+    // Those left behind end, and say nothing.
+    drop(held);
+    wait_for("their end", WAIT, || {
+        h.runner.0.slot.lock_ok().left.is_empty()
+    });
+    assert!(running());
+    let last = h.runner.sources_state()["last"].clone();
+    assert!(last["stopped"] == true && last["error"] == "", "{last}");
+    drop(more);
+    wait_for("its end", WAIT, || !running());
 }
 
 /// Which items come first is said of a library's restore only, and refused by name for

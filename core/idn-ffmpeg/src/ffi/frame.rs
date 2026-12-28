@@ -584,6 +584,17 @@ impl FrameRef {
         unsafe { (*self.0).ch_layout.nb_channels.max(0) as usize }
     }
 
+    /// Which speaker each channel of an audio frame is for, as FFmpeg's channel mask has it (a
+    /// bit for each, the channels in the bits' order); `None` when the source doesn't tell, or
+    /// orders them otherwise.
+    pub fn channel_mask(&self) -> Option<u64> {
+        // SAFETY: as in `samples`; the mask is what the union holds in the native order.
+        unsafe {
+            let l = &(*self.0).ch_layout;
+            (l.order == ff::AVChannelOrder::AV_CHANNEL_ORDER_NATIVE).then_some(l.u.mask)
+        }
+    }
+
     /// A packed 8-bit RGB picture (RGB0/RGBA, BGR0/BGRA): its bytes, the stride and
     /// whether it is BGR. Valid while the frame is.
     pub fn packed_rgb(&self) -> Option<(&[u8], usize, bool)> {

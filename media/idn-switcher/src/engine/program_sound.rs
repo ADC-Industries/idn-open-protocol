@@ -7,8 +7,14 @@ use super::*;
 /// What the program's sound keeps from frame to frame.
 #[derive(Default)]
 pub(super) struct ProgramSound {
-    /// The heard inputs' lanes and their latency.
-    audio_from: Vec<(u32, u32)>,
+    /// What the stream's sound is made of, and the source it is going to.
+    on_air: OnAir,
+    /// The way in of each input on air or waited for.
+    voices: BTreeMap<u32, Voice>,
+    /// How long each part has played without running dry, ms.
+    settled: BTreeMap<Part, f32>,
+    /// The longest wait for a new source, ms (read with the first frame).
+    wait_ms: Option<f32>,
     /// The heard input the program's sound is stamped by (§S.12).
     lead: Option<u32>,
     /// Both sides of each pair of routed sound taken (0: the program's, then the mix
@@ -16,12 +22,41 @@ pub(super) struct ProgramSound {
     lines: BTreeMap<usize, [HoldLine; 2]>,
     /// The inputs in the monitor and their lanes' latency (§S.24).
     monitor_from: Vec<(u32, u32)>,
-    /// The stream sound's noise suppression, both sides, while it is on.
-    denoise: Option<[idn_dsp::denoise::RateDenoiser; 2]>,
-    /// The last lags between the sound and the shown picture (100 ns), newest last.
-    lags: std::collections::VecDeque<i64>,
+    /// The stream sound's noise suppression.
+    clean: Clean,
+    /// The last lags between the sound and the shown picture.
+    lags: Lags,
+    /// How the sound was last stamped, kept while nothing on air plays.
+    stamp: Stamp,
+    /// The time of each input's picture as this frame was begun (0: none).
+    pictures: BTreeMap<u32, i64>,
     /// The gain the last frame ended on (`None` before the first).
     last_gain: Option<f32>,
+}
+
+/// An input's way into the stream's sound: a lane on a mixer of its own, so that it can be
+/// heard, or not yet, apart from the others.
+struct Voice {
+    mixer: Arc<Mixer>,
+    /// Its lane's latency (0: it has none yet).
+    latency_ms: u32,
+    /// Where that lane is in the input's time.
+    place: Place,
+}
+
+impl Voice {
+    /// For frames of `n` samples.
+    fn new(rate: u32, n: usize) -> Voice {
+        let mixer = Mixer::new(rate, 2, "switcher");
+        // (A frame taken before its lane is there: the lane knows the frames' length from its
+        // first block.)
+        mixer.fill(&mut vec![0f32; n * 2]);
+        Voice {
+            mixer,
+            latency_ms: 0,
+            place: Place::default(),
+        }
+    }
 }
 
 /// One frame's program sound: both channels, how much earlier than the picture it is
@@ -34,32 +69,45 @@ pub(super) struct Sound {
 }
 
 impl ProgramSound {
-    /// This frame's `n` samples, for the picture stamped `stamps` (timecode, timestamp).
+    /// A frame is begun: the pictures it is made of are the inputs' of now.
+    pub(super) fn note_pictures(&mut self, inputs: &BTreeMap<u32, Arc<Slot>>) {
+        self.pictures.clear();
+        self.pictures.extend(
+            inputs
+                .iter()
+                .map(|(&id, slot)| (id, slot.sound.picture_ts.load(Ordering::Relaxed))),
+        );
+    }
+
+    /// This frame's samples (`span`), for the picture stamped `stamps` (timecode, timestamp).
     pub(super) fn frame(
         &mut self,
         sh: &Shared,
         s: &State,
         inputs: &BTreeMap<u32, Arc<Slot>>,
         scene_defs: &BTreeMap<u32, Vec<crate::scene::Item>>,
-        n: usize,
+        span: &Span,
         stamps: (i64, i64),
     ) -> Sound {
+        let n = span.n;
         let ProgramSound {
-            audio_from,
+            on_air,
+            voices,
+            settled,
+            wait_ms,
             lead,
             lines,
             monitor_from,
-            denoise,
+            clean,
             lags,
+            stamp,
+            pictures,
             last_gain,
         } = self;
-        // The sound: the chosen input's lane, this frame's share of samples.
-        let want = match &s.audio {
-            _ if s.take_feed && routes_hold_program(sh) => None,
-            AudioSource::None | AudioSource::Routed | AudioSource::Card { .. } => None,
-            AudioSource::Input(id) => Some(*id),
-            AudioSource::FollowProgram => s.program,
-        };
+        // First, how long each input's sound is held back for its frame synchroniser.
+        let ms_of = |n: usize| n as f32 * 1000.0 / sh.rate().max(1) as f32;
+        let frame_ms = ms_of(span.own());
+        hold_sound_with_pictures(inputs, frame_ms);
         // Which mix slots have a feed of their own on the receiver (§S.26).
         let routes = sh
             .routing
@@ -69,8 +117,11 @@ impl ProgramSound {
             .map(|rx| rx.routes())
             .unwrap_or_default();
         let fed = |slot: usize| routes.iter().any(|r| (r.ch as usize) / 2 == slot + 1);
+        // The program's pair is taken while it is the stream's sound, and still while that goes
+        // to another source.
         let program_routed = program_takes_routed(s, &routes);
-        let routed = program_routed || s.mixes.values().any(|m| fed(m.slot));
+        let takes_routed = program_routed || on_air.has(Part::Routed);
+        let routed = takes_routed || s.mixes.values().any(|m| fed(m.slot));
         if sh.routing.routed_on.swap(routed, Ordering::Relaxed) && !routed {
             sh.routing.routed.lock_ok().clear();
         }
@@ -79,7 +130,7 @@ impl ProgramSound {
         // may send a mix with noise suppression and one without.
         let lined: BTreeMap<usize, LinedUp> = {
             let said = sh.routing.desk_late.lock_ok();
-            program_routed
+            takes_routed
                 .then_some(0)
                 .into_iter()
                 .chain(s.mixes.values().filter(|m| fed(m.slot)).map(|m| m.slot + 1))
@@ -87,42 +138,85 @@ impl ProgramSound {
                 .collect()
         };
         lines.retain(|p, _| lined.contains_key(p));
-        // What the stream hears: the input's sound — a virtual shot's or preset's, its
+        // What the stream is to hear: the input's sound — a virtual shot's or preset's, its
         // camera's — or a scene's inputs', each at its items' level (§S.12). Each heard
         // input's lane at what its own delays hold its sound back by (§S.28; the delay
         // of the sound that comes without pictures is not in it); lanes of inputs heard
         // before and still are kept.
-        let heard = want.map_or_else(Vec::new, |id| sound_of(id, scene_defs, inputs));
-        let lanes: Vec<(u32, u32)> = heard
-            .iter()
-            .map(|&(id, _)| (id, sound_latency_ms(&inputs[&id])))
-            .collect();
-        if lanes != *audio_from {
-            for old in audio_from.iter().filter(|o| !lanes.contains(o)) {
-                if let Some(sl) = inputs.get(&old.0) {
-                    *sl.sound.lane.lock_ok() = None;
-                }
-            }
-            for &(id, latency_ms) in lanes.iter().filter(|l| !audio_from.contains(l)) {
-                *inputs[&id].sound.lane.lock_ok() = Some(sh.sound.mixer.lane(&LaneConfig {
+        let input = match &s.audio {
+            _ if program_routed => None,
+            AudioSource::None | AudioSource::Routed | AudioSource::Card { .. } => None,
+            AudioSource::Input(id) => Some(*id),
+            AudioSource::FollowProgram => s.program,
+        };
+        let heard = input.map_or_else(Vec::new, |id| sound_of(id, scene_defs, inputs));
+        let want: Vec<Part> = match &s.audio {
+            _ if program_routed => vec![Part::Routed],
+            AudioSource::Card { .. } => vec![Part::Card],
+            _ => heard.iter().map(|h| Part::Input(h.0)).collect(),
+        };
+        for &(id, _) in &heard {
+            let latency_ms = sound_latency_ms(&inputs[&id]);
+            let voice = voices
+                .entry(id)
+                .or_insert_with(|| Voice::new(sh.rate(), span.own()));
+            if voice.latency_ms != latency_ms {
+                // (Its delay changed: the lane before fades out as this one fills.)
+                voice.latency_ms = latency_ms;
+                voice.place = Place::default();
+                *inputs[&id].sound.lane.lock_ok() = Some(voice.mixer.lane(&LaneConfig {
                     latency_ms,
                     max_correction_ppm: 1000.0,
                     // (Its level is in the program's stamps: never stepped once ~7 s
                     // after a cut.)
                     keep_start_level: true,
+                    // (It takes a frame at once, more than the buffer set: what that needs
+                    // is held from the start, not learnt by running dry on air.)
+                    cover_start: true,
                     ..Default::default()
                 }));
             }
-            *audio_from = lanes;
         }
+        // A new source is taken once it has played for a moment and what it is held back by has
+        // passed (silence until then); one that brings no sound isn't waited for.
+        let held_ms = |p: Part| match p {
+            Part::Input(id) => voices
+                .get(&id)
+                .map_or(0.0, |v| v.latency_ms.saturating_sub(SOUND_BUFFER_MS) as f32),
+            Part::Routed => lined.get(&0).map_or(0.0, |l| l.held_ms),
+            Part::Card => s.delay_ms as f32,
+        };
+        let comes = |p: Part| match p {
+            Part::Input(id) => inputs.get(&id).is_some_and(|slot| brings_sound(slot)),
+            Part::Routed => program_sender(&routes).is_some(),
+            Part::Card => true,
+        };
+        let played_ms = |p: Part| settled.get(&p).copied().unwrap_or(0.0);
+        let most_ms = match *wait_ms.get_or_insert_with(sound_wait_ms) {
+            0.0 => 0.0,
+            ms => ms + want.iter().map(|&p| held_ms(p)).fold(0.0, f32::max),
+        };
+        let sounding = on_air.parts().iter().any(|&p| played_ms(p) > 0.0);
+        let was = on_air
+            .step(&want, (frame_ms, most_ms), sounding, |p| {
+                !comes(p) || played_ms(p) >= SETTLED_MS.max(2.0 * frame_ms - 1.0) + held_ms(p)
+            })
+            .unwrap_or_else(|| on_air.parts().to_vec());
         for &(id, g) in &heard {
-            inputs[&id].sound.gain.store(g.to_bits(), Ordering::Relaxed);
+            // (While the sound goes to another source, what plays keeps its level.)
+            if !on_air.waits() || !on_air.has(Part::Input(id)) {
+                inputs[&id].sound.gain.store(g.to_bits(), Ordering::Relaxed);
+            }
         }
-        // The input the sound is stamped by: kept while it is heard, at any level (a level
+        // The input the sound is stamped by: kept while it is on air, at any level (a level
         // change that made another the loudest moved the stamps: a 36 ms hole in a
         // recording).
-        if !lead.is_some_and(|l| heard.iter().any(|h| h.0 == l)) {
-            *lead = heard.first().map(|h| h.0);
+        // One that is muted never leads beside one that is heard: it led by what the scene
+        // was before (set up with its own sound, muted later), and the first cut away and back
+        // made the heard one the lead: the stamps moved by the difference of their lags.
+        let led = lead_of(*lead, &heard, |id| on_air.has(Part::Input(id)));
+        if led != *lead {
+            *lead = led;
             lags.clear();
         }
         *sh.sound.heard.lock_ok() = heard;
@@ -134,60 +228,47 @@ impl ProgramSound {
         let lag = lead.and_then(|i| inputs.get(&i)).and_then(|slot| {
             let lane = slot.sound.lane.lock_ok();
             let tail = (*slot.sound.audio_tail.lock_ok())?;
-            // (What its delays hold the sound back by is meant: it counts as that
-            // much later in the source, or receivers and recordings that go by the
-            // timestamps put it back where it was. Pictures held back carry their time
-            // moved likewise, `store`.)
-            let meant = audio_from
-                .iter()
-                .find(|l| Some(l.0) == *lead)
-                .map_or(0, |l| {
-                    i64::from(l.1.saturating_sub(SOUND_BUFFER_MS)) * 10_000
-                });
-            let front = tail - (lane.as_ref()?.queued().as_nanos() / 100) as i64 + meant;
+            let latency_ms = lead
+                .and_then(|l| voices.get(&l))
+                .map_or(0, |v| v.latency_ms);
             // The picture this frame shows from it, else (not shown) its newest.
-            let pic = match slot.sound.shown_ts.swap(0, Ordering::Relaxed) {
+            let picture = match slot.sound.shown_ts.swap(0, Ordering::Relaxed) {
                 0 => slot.sound.picture_ts.load(Ordering::Relaxed),
                 t => t,
             };
-            // Half a second apart or more: not one clock (or no pictures).
-            (pic != 0)
-                .then_some(front - pic)
-                .filter(|d| d.abs() < 5_000_000)
+            pictures.insert(slot.id, picture);
+            let lag = lag_of(lane_front(lane.as_ref()?, tail), latency_ms, picture);
+            Some((picture, lag))
         });
-        // Their median over half a second: where pictures arrive close to the frame clock's
-        // tick, some frames show a picture one newer than the rest, and a smoothed mean
-        // put the sound a few ms off for every frame (+4 ms); the median
-        // follows what most frames show, and a real change within 8 frames.
-        match lag {
-            Some(d) => {
-                lags.push_back(d);
-                if lags.len() > 15 {
-                    lags.pop_front();
-                }
-            }
-            None => lags.clear(),
+        // (Not after a stall: what is taken now is as much older than its picture.)
+        if span.extra == 0 {
+            let (picture, lag) = lag.unwrap_or_default();
+            lags.add(picture, lag);
         }
-        let offset = {
-            let mut l: Vec<i64> = lags.iter().copied().collect();
-            l.sort_unstable();
-            l.get(l.len() / 2).copied().unwrap_or(0)
-        };
+        let lag = lags.middle().unwrap_or(0);
         // A desk's sound later than its delay could take in is stamped that much earlier, so
         // receivers that go by the timestamps have it with its picture all the same.
-        let offset = offset
-            - if program_routed {
+        let offset = lag
+            - if on_air.has(Part::Routed) {
                 lined.get(&0).map_or(0, LinedUp::stamp)
             } else {
                 lead.and_then(|i| inputs.get(&i))
                     .map_or(0, |slot| input_lined_up(slot).stamp())
             };
+        // A scene without sound (or a source whose lane hasn't filled yet) says nothing of
+        // where the sound belongs: the silence goes on as the sound before it.
+        let plays = on_air.parts().iter().any(|p| match p {
+            Part::Input(id) => inputs.get(id).is_some_and(|slot| input_plays(slot)),
+            Part::Routed | Part::Card => true,
+        });
+        let Stamped { lag, offset } = stamp.step(Stamped { lag, offset }, plays);
         // The routed sound, once a frame while anything takes it: the program's pair, then
         // the mix slots'.
         let mut rbuf = Vec::new();
         if routed {
             rbuf = vec![0f32; n * FEED_CHANNELS];
-            sh.routing.routed_mixer.fill(&mut rbuf);
+            let mixer = &sh.routing.routed_mixer;
+            take_span(mixer, &mut rbuf, FEED_CHANNELS, span, span.plain());
             for (&p, l) in &lined {
                 for (c, line) in lines.entry(p).or_default().iter_mut().enumerate() {
                     let side = rbuf.iter_mut().skip(2 * p + c).step_by(FEED_CHANNELS);
@@ -202,14 +283,65 @@ impl ProgramSound {
                 .copied()
                 .collect()
         };
+        // Each part's frame, taken from it whether it is heard yet or not: what comes and what
+        // goes crossfade from this frame's first sample.
         let mut mix = vec![0f32; n * 2];
-        if program_routed {
-            for (i, v) in mix.iter_mut().enumerate() {
-                *v = rbuf[(i / 2) * FEED_CHANNELS + i % 2];
+        let mut parts = want;
+        // (The card's lane runs at the frames' pace from its start.)
+        for p in was.iter().chain(on_air.parts()).chain(&[Part::Card]) {
+            if !parts.contains(p) {
+                parts.push(*p);
             }
-        } else {
-            sh.sound.mixer.fill(&mut mix);
         }
+        let fade = (sh.rate() / FADE_PART) as usize;
+        let mut part = vec![0f32; n * 2];
+        for &p in &parts {
+            part.fill(0.0);
+            let plays = match p {
+                Part::Input(id) => {
+                    if let Some(v) = voices.get_mut(&id) {
+                        let front = inputs.get(&id).and_then(|slot| {
+                            let lane = slot.sound.lane.lock_ok();
+                            let tail = (*slot.sound.audio_tail.lock_ok())?;
+                            Some(lane_front(lane.as_ref()?, tail))
+                        });
+                        let skip = v.place.step(front, span);
+                        take_span(&v.mixer, &mut part, 2, span, skip);
+                    }
+                    inputs.get(&id).is_some_and(|slot| input_plays(slot))
+                }
+                Part::Routed => {
+                    for (to, from) in part.chunks_mut(2).zip(rbuf.chunks(FEED_CHANNELS)) {
+                        to.copy_from_slice(&from[..2]);
+                    }
+                    program_sender(&routes).is_some_and(|tx| {
+                        let lanes = sh.routing.routed.lock_ok();
+                        lanes.get(tx).is_some_and(Lane::is_playing)
+                    })
+                }
+                Part::Card => {
+                    take_span(&sh.sound.mixer, &mut part, 2, span, span.plain());
+                    card_plays(sh)
+                }
+            };
+            let ms = settled.entry(p).or_default();
+            *ms = if plays { *ms + ms_of(n) } else { 0.0 };
+            add_part(&mut mix, &part, (was.contains(&p), on_air.has(p)), fade);
+        }
+        // What went, and what was waited for and is no longer wanted, let go.
+        let kept = |p: Part| on_air.has(p) || (on_air.waits() && parts.contains(&p));
+        settled.retain(|&p, _| p == Part::Card || kept(p));
+        voices.retain(|&id, _| {
+            let keep = kept(Part::Input(id));
+            if !keep && let Some(slot) = inputs.get(&id) {
+                *slot.sound.lane.lock_ok() = None;
+            }
+            keep
+        });
+        #[cfg(feature = "card")]
+        sh.sound
+            .card_on_air
+            .store(on_air.has(Part::Card), Ordering::Relaxed);
         // Each mix with a feed of its own sends that instead of the stream's sound.
         let mix_sound: BTreeMap<u32, (AudioBlock, i64)> = s
             .mixes
@@ -219,7 +351,7 @@ impl ProgramSound {
                 let c = 2 + 2 * m.slot;
                 let block = AudioBlock::new(sh.rate(), vec![side(c), side(c + 1)]);
                 let early = lined.get(&(m.slot + 1)).map_or(0, LinedUp::stamp);
-                (id, (block, -early))
+                (id, (block, -early - span.early()))
             })
             .collect();
         let gain = 10f32.powf(s.gain_db / 20.0) * (1.0 - s.ftb_level);
@@ -228,21 +360,10 @@ impl ProgramSound {
             .collect();
         // Noise suppression makes the sound 20 ms older: stamped that much
         // earlier too, so it stays with its picture.
-        let offset = if s.audio_denoise {
-            let d = denoise.get_or_insert_with(|| {
-                [
-                    idn_dsp::denoise::RateDenoiser::new(sh.rate()),
-                    idn_dsp::denoise::RateDenoiser::new(sh.rate()),
-                ]
-            });
-            for (ch, dn) in channels.iter_mut().zip(d.iter_mut()) {
-                dn.run(ch);
-            }
-            offset - idn_dsp::denoise::latency(sh.rate()) as i64 * 10_000_000 / sh.rate() as i64
-        } else {
-            *denoise = None;
-            offset
-        };
+        let late = clean.run(&mut channels, s.audio_denoise, sh.rate());
+        let own = offset - span.time(late);
+        // After a stall the first sample is that of the first frame passed over.
+        let offset = own - span.early();
         // From the last frame's gain to this one's across the frame: one step a frame
         // was heard as zipper noise in a fade to black, a click on a gain change (a bug
         // round).
@@ -254,36 +375,29 @@ impl ProgramSound {
                 *v *= from + (gain - from) * (i + 1) as f32 / len;
             }
         }
-        monitor_frame(sh, s, inputs, scene_defs, &channels, n, monitor_from);
+        monitor_frame(sh, s, inputs, scene_defs, &channels, span, monitor_from);
         // Sound-track recordings: the program sound as streamed, then each chosen input's
-        // own sound (its lane at the latency it would have as the stream's), stamped as the
-        // program's sound.
+        // own sound (its lane at the latency it would have as the stream's), each by its own
+        // age.
         {
             let mut regs = sh.sound.tracks.lock_ok();
             if !regs.is_empty() {
                 for slot in inputs.values() {
                     let want = sound_latency_ms(slot);
-                    for (_, lane, lat) in slot.sound.track_lanes.lock_ok().iter_mut() {
+                    for (_, lane, lat, _) in slot.sound.track_lanes.lock_ok().iter_mut() {
                         if *lat != want {
                             lane.set_latency(want);
                             *lat = want;
                         }
                     }
                 }
+                let program = ProgramTrack {
+                    channels: &channels,
+                    own,
+                    lag,
+                };
                 for reg in regs.iter_mut() {
-                    let mut tracks = channels.clone();
-                    for m in &reg.mixers {
-                        let mut buf = vec![0f32; n * 2];
-                        m.fill(&mut buf);
-                        tracks.push(buf.iter().step_by(2).copied().collect());
-                        tracks.push(buf.iter().skip(1).step_by(2).copied().collect());
-                    }
-                    reg.send(
-                        tracks,
-                        sh.rate(),
-                        sh.cfg.fps,
-                        (stamps.0 + offset, stamps.1 + offset),
-                    );
+                    reg.frame(&program, inputs, pictures, span, sh.cfg.fps, stamps);
                 }
             }
         }
@@ -291,56 +405,6 @@ impl ProgramSound {
             channels,
             offset,
             mix_sound,
-        }
-    }
-}
-
-impl TracksReg {
-    /// This frame's tracks to the recording's writer, stamped `at` (timecode, timestamp).
-    /// A writer that is behind (a disk's hiccup) misses no sound: what it couldn't take
-    /// goes with the next frame, stamped from its own start, up to 2 s; beyond that the
-    /// oldest is dropped, counted and said (a frame's sound was dropped silently: a gap in
-    /// every track).
-    pub(super) fn send(
-        &mut self,
-        tracks: Vec<Vec<f32>>,
-        rate: u32,
-        fps: (u32, u32),
-        at: (i64, i64),
-    ) {
-        use std::sync::mpsc::TrySendError;
-        let (mut tracks, at) = match self.carry.take() {
-            Some((mut held, from)) => {
-                for (h, t) in held.iter_mut().zip(&tracks) {
-                    h.extend_from_slice(t);
-                }
-                (held, from)
-            }
-            None => (tracks, at),
-        };
-        let most = rate as usize * 2;
-        let over = tracks.first().map_or(0, |c| c.len().saturating_sub(most));
-        let at = if over > 0 {
-            for c in &mut tracks {
-                c.drain(..over.min(c.len()));
-            }
-            self.dropped += over as u64;
-            self.said.log(
-                &format!(
-                    "switcher: a sound-track recording's writer is over 2 s behind: {over} samples of each track dropped ({} so far)",
-                    self.dropped
-                ),
-                "drops",
-            );
-            let d = over as i64 * 10_000_000 / rate.max(1) as i64;
-            (at.0 + d, at.1 + d)
-        } else {
-            at
-        };
-        let tf = idn_open_protocol::api::TappedFrame::sound(tracks, rate, fps, at.0, at.1);
-        if let Err(TrySendError::Full(tf)) = self.tx.try_send(tf) {
-            // (Its own again without a copy: nothing else holds it.)
-            self.carry = Some((idn_open_protocol::api::Samples::into_vecs(tf.audio), at));
         }
     }
 }
@@ -365,13 +429,23 @@ pub(super) fn program_sender(routes: &[idn_open_protocol::node::routing::Route])
         .map(|r| r.tx.as_str())
 }
 
-/// Whether a route is on the program's own pair (channels 1–2) of the switcher's receiver.
-fn routes_hold_program(sh: &Shared) -> bool {
-    sh.routing
-        .receiver
-        .lock_ok()
-        .as_ref()
-        .is_some_and(|rx| rx.routes().iter().any(|r| r.ch < 2))
+/// Whether an input's lane into the stream's sound plays now.
+fn input_plays(slot: &Slot) -> bool {
+    let lane = slot.sound.lane.lock_ok();
+    lane.as_ref().is_some_and(Lane::is_playing)
+}
+
+/// Whether the program's sound card plays now.
+#[cfg(feature = "card")]
+fn card_plays(sh: &Shared) -> bool {
+    let card = sh.sound.card.lock_ok();
+    card.as_ref().is_some_and(|c| c.lane.is_playing())
+}
+
+/// Built without sound cards.
+#[cfg(not(feature = "card"))]
+fn card_plays(_: &Shared) -> bool {
+    false
 }
 
 /// The inputs whose sound `id` carries, each at its level, loudest first (§S.12): itself;

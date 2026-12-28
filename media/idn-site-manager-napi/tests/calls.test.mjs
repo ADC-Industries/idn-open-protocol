@@ -59,6 +59,30 @@ test('an option a call does not have is refused by name', { timeout: 60000 }, as
   assert.throws(() => ep.stream({ nope: 1 }), refused('stream: nope: '));
 });
 
+test('a number in a path stays one part of it', { timeout: 60000 }, async (t) => {
+  const { ep } = await startEndpoint(t, tempDir(t));
+  const asked = [];
+  ep.request = async (method, path) => void asked.push(`${method} ${path}`);
+  for (const [given, sent] of [
+    [7, '7'],
+    [7n, '7'],
+    ['7/../../site?x=1#y', '7%2F..%2F..%2Fsite%3Fx%3D1%23y'],
+  ]) {
+    await ep.inboxDone(given);
+    await ep.inboxReject(given, 'x');
+    await ep.deadLetter(given);
+    await ep.retryDeadLetter(given);
+    await ep.resolveDeadLetter(given);
+    assert.deepEqual(asked.splice(0), [
+      `POST /api/inbox/${sent}/done`,
+      `POST /api/inbox/${sent}/reject`,
+      `GET /api/dead-letters/${sent}`,
+      `POST /api/dead-letters/${sent}/retry`,
+      `POST /api/dead-letters/${sent}/resolve`,
+    ]);
+  }
+});
+
 test('a body goes as JSON.stringify writes it, a BigInt as its number', { timeout: 60000 }, async (t) => {
   const dir = tempDir(t);
   const { ep } = await startEndpoint(t, dir);

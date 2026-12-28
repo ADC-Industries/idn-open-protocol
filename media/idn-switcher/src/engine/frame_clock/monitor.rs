@@ -5,7 +5,7 @@ use super::*;
 use idn_open_protocol::api::AudioOptions;
 
 /// The monitor's share of a frame (§S.24): `stream` is the stream's sound as it goes out
-/// (`n` frames); `from` the inputs whose lanes feed the monitor now.
+/// (`span`'s samples); `from` the inputs whose lanes feed the monitor now.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::engine) fn monitor_frame(
     sh: &Shared,
@@ -13,10 +13,10 @@ pub(in crate::engine) fn monitor_frame(
     inputs: &BTreeMap<u32, Arc<Slot>>,
     scenes: &BTreeMap<u32, Vec<crate::scene::Item>>,
     stream: &[Vec<f32>],
-    n: usize,
+    span: &Span,
     from: &mut Vec<(u32, u32)>,
 ) {
-    let m = &s.monitor;
+    let (m, n) = (&s.monitor, span.n);
     let mut out = sh.monitor.monitor_out.lock_ok();
     out.stream.add(stream);
     #[cfg(feature = "card")]
@@ -67,7 +67,7 @@ pub(in crate::engine) fn monitor_frame(
     let solo_or_preview = !m.solo.is_empty() || m.preview;
     let mut ch: Vec<Vec<f32>> = if solo_or_preview {
         let mut buf = vec![0f32; n * 2];
-        sh.monitor.monitor_mixer.fill(&mut buf);
+        take_span(&sh.monitor.monitor_mixer, &mut buf, 2, span, span.plain());
         (0..2)
             .map(|c| buf.iter().skip(c).step_by(2).copied().collect())
             .collect()
@@ -92,12 +92,13 @@ pub(in crate::engine) fn monitor_frame(
     }
     if received {
         // Stamped with the frame's due moment, as the program's sound is (at the send's
-        // own moment its stamps stepped unevenly: 0.1 to 3.7 ms).
+        // own moment its stamps stepped unevenly: 0.1 to 3.7 ms); after a stall, from where
+        // its first sample belongs.
         let _ = sh.monitor.monitor_net.send_audio(
             AudioBlock::shared(sh.rate(), ch.clone()),
             AudioOptions {
                 timestamp: idn_open_protocol::audio::block_due_said()
-                    .map(idn_open_protocol::api::timestamp_at),
+                    .map(|due| idn_open_protocol::api::timestamp_at(due) - span.early()),
                 ..AudioOptions::default()
             },
         );

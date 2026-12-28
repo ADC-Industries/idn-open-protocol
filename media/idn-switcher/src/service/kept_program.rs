@@ -79,7 +79,7 @@ impl Service {
 
     /// `program.json` as it should be now: the program's settings, the waiting parts in
     /// their places.
-    fn program_to_keep(&self) -> Value {
+    pub(super) fn program_to_keep(&self) -> Value {
         let mut waiting = self.kept_program.waiting.lock_ok();
         let st = self.sw.state_to_keep();
         let source = match &st["audio"]["source"] {
@@ -245,7 +245,13 @@ impl Service {
         let Some(doc) = self.store.value(PROGRAM_FILE) else {
             return;
         };
-        let mut notes: Vec<String> = self.apply_live(&doc).into_iter().map(|n| n.0).collect();
+        self.give_program(&doc);
+        *self.kept_program.written.lock_ok() = doc;
+    }
+
+    /// The parts of `doc` (as `program.json`) given to the program, each only if `doc` has it.
+    pub(super) fn give_program(&self, doc: &Value) {
+        let mut notes: Vec<String> = self.apply_live(doc).into_iter().map(|n| n.0).collect();
         let audio = &doc["audio"];
         if audio.is_object() {
             let gain = audio["gain_db"].as_f64().unwrap_or(0.0) as f32;
@@ -276,7 +282,23 @@ impl Service {
                 notes.join("; ")
             ));
         }
-        *self.kept_program.written.lock_ok() = doc;
+    }
+
+    /// `doc`, the saved `program.json` that couldn't be read at the start, given to the
+    /// program but for the parts set since: those that aren't as in `base` (what
+    /// [`program_to_keep`](Self::program_to_keep) was at the start). The parts that stay.
+    pub(super) fn take_program(&self, base: &Value, doc: Value) -> Vec<String> {
+        let now = self.program_to_keep();
+        let (mut kept, mut given) = (Vec::new(), serde_json::Map::new());
+        for (part, saved) in doc.as_object().into_iter().flatten() {
+            if now[part.as_str()] == base[part.as_str()] {
+                given.insert(part.clone(), saved.clone());
+            } else if now[part.as_str()] != *saved {
+                kept.push(part.clone());
+            }
+        }
+        self.give_program(&Value::Object(given));
+        kept
     }
 
     /// Puts back what was on program and preview if the switcher restarted itself no

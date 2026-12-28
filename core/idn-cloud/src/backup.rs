@@ -11,8 +11,10 @@
 //! - `JOB/MACHINE/current/…`: the files as they are here, under their real names
 //!   (readable without IDN);
 //! - `JOB/MACHINE/removed/YYYY-MM-DD/HHMMSS/…`: the files deleted or replaced here by the
-//!   run that began then, kept [`Plan::keep_days`] days. Each run has a folder of its own,
-//!   so a file removed twice in one day keeps both copies.
+//!   run that began then, kept at least [`Plan::keep_days`] days from that run's end, as the
+//!   runs of the copy count them ([`own::Ages`]), never by the folder's date and the clock of
+//!   the day. Each run has a folder of its own, so a file removed twice in one day keeps both
+//!   copies.
 //!
 //! After the first night only new and changed files are sent. A copy still going at the
 //! end of its hours is stopped and goes on the next night where it was (a file cut off
@@ -88,9 +90,6 @@ const WAIT_LOOK: Duration = Duration::from_millis(500);
 const KEPT_MOST: usize = 64;
 /// How long a copy waits for the one before it to end before its jobs say so.
 pub(crate) const OLD_LATE: Duration = Duration::from_secs(60);
-/// A clock this far past a job's last good copy (or before it) is not trusted to tell what is
-/// old enough to be deleted there, in seconds.
-const CLOCK_JUMP_S: u64 = 60 * 86_400;
 /// A copy of fewer files than this is held back only when the folder here has no files at
 /// all: in a folder of one or two files, each replaced under a new name, all of them are
 /// gone at every run.
@@ -145,6 +144,10 @@ pub struct Plan {
     pub hold_back_percent: u32,
     /// See [`Rules::leftover_hours`].
     pub leftover_hours: u32,
+    /// The site whose plan it is, its id, on a machine that may be in one or another; ""
+    /// none, or a program that has no such thing. What a restore still owes is kept for it
+    /// ([`crate::restore::owed_file`]). Not sent.
+    pub site: String,
 }
 
 impl Plan {
@@ -179,6 +182,7 @@ impl Plan {
             keep_days: rules.keep_days,
             hold_back_percent: rules.hold_back_percent,
             leftover_hours: rules.leftover_hours,
+            site: String::new(),
         }
     }
 
@@ -260,7 +264,7 @@ impl Default for Plan {
 /// sign-in is in it.
 pub fn start_key(plan: &Plan) -> String {
     let at = plan.location.remote.to_json();
-    let all = format!("{:?}", (plan.to_json(), at, &plan.jobs));
+    let all = format!("{:?}", (plan.to_json(), at, &plan.jobs, &plan.site));
     idn_open_protocol::hash::sha256_hex(all.as_bytes())
 }
 
@@ -428,6 +432,8 @@ pub struct JobState {
     faults: u32,
     /// When it may be tried again.
     retry: Option<Instant>,
+    /// How old what it set aside is.
+    ages: own::Ages,
 }
 
 impl JobState {
@@ -760,7 +766,8 @@ fn lock_work(work: &Path, stop: &AtomicBool) -> Option<Option<std::fs::File>> {
 }
 
 /// When each job was last copied whole, by where its copy is: `done.json` in the working
-/// folder, `{ID: {"last_ok", "night", "source", "cut_off"}}`.
+/// folder, `{ID: {"last_ok", "night", "source", "cut_off", "removed"}}`, `removed` how old what
+/// it set aside is ([`own::Ages`]).
 #[derive(Default)]
 struct Kept(serde_json::Map<String, Value>);
 
@@ -787,6 +794,7 @@ impl Kept {
             };
             js.last_ok = k["last_ok"].as_u64().unwrap_or(0);
             js.cut_off = k["cut_off"] == true;
+            js.ages = own::Ages::read(&k["removed"]);
             // (Another folder here under the same name: this night doesn't have it.)
             if k["source"] == json!(job.source.to_string_lossy()) {
                 js.done_night = k["night"].as_str().unwrap_or("").to_owned();
@@ -802,7 +810,8 @@ impl Kept {
             return;
         };
         let entry = json!({"last_ok": js.last_ok, "night": js.done_night,
-            "source": job.source.to_string_lossy(), "cut_off": js.cut_off});
+            "source": job.source.to_string_lossy(), "cut_off": js.cut_off,
+            "removed": js.ages.json()});
         kept.0
             .insert(copy_id(&plan.location.remote, &js.folder), entry);
         while kept.0.len() > KEPT_MOST {
@@ -1007,6 +1016,23 @@ fn run(
             }
             continue;
         };
+        // (Looked at before the location is opened: nothing is made in it.)
+        if let Err(e) = crate::nested::check(plan, &plan.jobs[i].source) {
+            let still = night(
+                plan.from_hour,
+                plan.to_hour,
+                &idn_open_protocol::localtime::now(),
+            );
+            failed(
+                &mut state.0.lock_ok().jobs[i],
+                &plan.location.remote.hide(&e.text),
+                false,
+                now_round.is_some(),
+                still.as_deref(),
+                &key,
+            );
+            continue;
+        }
         // (The try begins here: a location that is away takes a while to say so.)
         {
             let mut st = state.0.lock_ok();
@@ -1093,6 +1119,15 @@ fn run(
             stamps[i] = s.clone();
             s
         };
+        {
+            // (Kept before the first file goes there: a run cut off by the program's end has
+            // put some in too.)
+            let mut st = state.0.lock_ok();
+            let js = &mut st.jobs[i];
+            if js.ages.written(stamp.split('/').next().unwrap_or_default()) {
+                Kept::keep(work, plan, job, js);
+            }
+        }
         let result = ready.map_err(Fail::Failed).and_then(|left_out| {
             let _busy = place.sending();
             let copied = copy(
@@ -1145,7 +1180,6 @@ fn run(
         );
         let mut st = state.0.lock_ok();
         let js = &mut st.jobs[i];
-        let last_ok = js.last_ok;
         js.running = false;
         js.held = matches!(result, Err(Fail::Held));
         match result {
@@ -1198,23 +1232,27 @@ fn run(
         }
         drop(st);
         if ok && !stop.load(Ordering::Relaxed) {
-            // `removed` days older than the plan's days deleted. (By a clock that jumped years
-            // ahead all of them are.)
-            if clock_holds(last_ok, idn_common::epoch::secs()) {
-                own::prune(
-                    &**place,
-                    &plan.job_path(&folders[i]),
-                    plan.keep_days,
-                    &|| stop.load(Ordering::Relaxed) || gate.held(),
-                );
-            } else {
+            // `removed` days older than the plan's days deleted.
+            let mut ages = state.0.lock_ok().jobs[i].ages.clone();
+            if !ages.run_ended(idn_common::epoch::secs()) {
                 idn_open_protocol::log::log(&format!(
-                    "backup: {}: nothing old was deleted from the copy: this machine's clock is \
-                     far from when it was last copied (the next run deletes it, if the clock is \
-                     right)",
-                    job.name
+                    "backup: {}: this machine's clock is before the last good copy, or more than \
+                     {} days after it: the time between doesn't count for how long deleted and \
+                     replaced files are kept in the copy",
+                    job.name,
+                    own::ages::GAP_MOST_S / 86_400
                 ));
             }
+            own::prune(
+                &**place,
+                &plan.job_path(&folders[i]),
+                &mut ages,
+                plan.keep_days,
+                &|| stop.load(Ordering::Relaxed) || gate.held(),
+            );
+            let mut st = state.0.lock_ok();
+            st.jobs[i].ages = ages;
+            Kept::keep(work, plan, job, &st.jobs[i]);
         } else if !ok {
             // (Opened again for the next: an rclone that ended for good is started then.)
             held = None;
@@ -1226,12 +1264,6 @@ fn run(
     }
     // (Nothing is tried again by a copy that ended.)
     say_retry(storage, at, &mut said, None);
-}
-
-/// Whether the time `now` fits a job last copied whole at `last_ok` (0: not known), so that
-/// what is old may be told by it: not before it, nor months after.
-fn clock_holds(last_ok: u64, now: u64) -> bool {
-    last_ok == 0 || (last_ok..=last_ok.saturating_add(CLOCK_JUMP_S)).contains(&now)
 }
 
 /// Two warnings of one run as one ("" none).

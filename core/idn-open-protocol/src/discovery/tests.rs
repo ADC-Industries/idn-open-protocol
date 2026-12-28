@@ -4,7 +4,9 @@ use super::dns::{
     CLASS_IN, CLASS_TOP_BIT, Name, RData, Record, TYPE_A, TYPE_PTR, TYPE_SRV, TYPE_TXT,
     encode_response, name,
 };
-use super::mdns::{GOODBYE_GRACE, MAX_HOSTS, MAX_INSTANCES, MdnsQuerier, mdns_interfaces};
+use super::mdns::{
+    GOODBYE_GRACE, MAX_HOSTS, MAX_INSTANCES, MAX_PER_SENDER, MdnsQuerier, mdns_interfaces,
+};
 use super::*;
 
 #[test]
@@ -92,6 +94,105 @@ fn a_dripping_listing_is_given_up_on() {
     assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
 }
 
+/// A machine of the network for each 100 sources.
+fn sender(i: usize) -> IpAddr {
+    IpAddr::from([10, 9, 9, (i / 100) as u8])
+}
+
+/// The records of a source `n` on the host `h.local` at `ip`, its TXT record `txt`.
+fn a_source(n: &str, port: u16, ip: Ipv4Addr, txt: Vec<Vec<u8>>) -> dns::Message {
+    let inst = name(&format!("{n}._ndi._tcp.local"));
+    let rec = |n: &Name, rtype, data| Record {
+        name: n.clone(),
+        rtype,
+        class: CLASS_IN,
+        ttl: 120,
+        data,
+    };
+    let srv = RData::Srv {
+        priority: 0,
+        weight: 0,
+        port,
+        target: name("h.local"),
+    };
+    dns::Message {
+        id: 0,
+        flags: 0x8400,
+        questions: Vec::new(),
+        records: vec![
+            rec(&name(SERVICE), TYPE_PTR, RData::Ptr(inst.clone())),
+            rec(&inst, TYPE_SRV, srv),
+            rec(&inst, TYPE_TXT, RData::Txt(txt)),
+            rec(&name("h.local"), TYPE_A, RData::A(ip)),
+        ],
+    }
+}
+
+/// A TXT record of thousands of strings, empty or long, is kept within its limits; the keys
+/// at its beginning are read.
+#[test]
+fn a_large_txt_record_is_cut() {
+    let ip = Ipv4Addr::new(10, 0, 0, 1);
+    let mut c = Cache::default();
+    c.apply(&a_source("A", 1, ip, vec![Vec::new(); 8900]), sender(0));
+    assert!(c.txt_of("a._ndi._tcp.local").is_empty());
+    assert_eq!(c.limited(), 0, "nothing said was left out");
+    for (filler, kept) in [(1, 64), (255, 8)] {
+        let mut txt = vec![b"groups=Cam".to_vec()];
+        txt.extend(vec![vec![b'x'; filler]; 2000]);
+        let was = c.limited();
+        c.apply(&a_source("A", 1, ip, txt), sender(0));
+        let held = c.txt_of("a._ndi._tcp.local");
+        assert_eq!(held.len(), kept);
+        assert_eq!(c.limited(), was + 1);
+        assert_eq!(c.sources()[0].groups, ["Cam"]);
+    }
+}
+
+/// One sender's made-up sources stop at its share: another's is still listed.
+#[test]
+fn one_sender_cant_fill_the_list() {
+    let ip = Ipv4Addr::new(10, 0, 0, 1);
+    let mut c = Cache::default();
+    for i in 0..2 * MAX_INSTANCES {
+        c.apply(&a_source(&format!("X{i}"), 1, ip, Vec::new()), sender(0));
+    }
+    assert_eq!(c.instances.len(), MAX_PER_SENDER);
+    assert!(c.limited() > 0);
+    c.apply(&a_source("REAL", 1, ip, Vec::new()), sender(100));
+    assert!(c.sources().iter().any(|s| s.name == "REAL"));
+}
+
+/// Only what changes the list says so: not the same said again, or a source with no address
+/// yet.
+#[test]
+fn only_a_change_of_the_list_is_one() {
+    let (one, two) = (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
+    let txt = || vec![b"groups=Cam".to_vec()];
+    let mut c = Cache::default();
+    let mut changed = |m: &dns::Message| {
+        c.apply(m, sender(0));
+        c.take_changed()
+    };
+    let mut part = a_source("A", 1, one, txt());
+    let host = part.records.pop().unwrap();
+    assert!(!changed(&part), "no address yet");
+    part.records = vec![host];
+    assert!(changed(&part));
+    for _ in 0..10 {
+        assert!(!changed(&a_source("A", 1, one, txt())));
+    }
+    assert!(changed(&a_source("A", 2, one, txt())), "its port");
+    assert!(changed(&a_source("A", 2, one, Vec::new())), "its groups");
+    assert!(changed(&a_source("A", 2, two, Vec::new())), "its address");
+    assert!(changed(&a_source("a", 2, two, Vec::new())), "its name");
+    let mut bye = a_source("A", 2, two, Vec::new());
+    bye.records.truncate(1);
+    bye.records[0].ttl = 0;
+    assert!(changed(&bye));
+    assert!(!changed(&bye), "gone already");
+}
+
 #[test]
 fn the_cache_is_bounded() {
     let mut c = Cache::default();
@@ -110,14 +211,20 @@ fn the_cache_is_bounded() {
         data: RData::A(Ipv4Addr::new(10, 0, (i >> 8) as u8, i as u8)),
     };
     for i in 0..MAX_INSTANCES + 100 {
-        c.apply(&dns::parse(&encode_response(0, &[ptr(i), a(i)], &[])).unwrap());
+        c.apply(
+            &dns::parse(&encode_response(0, &[ptr(i), a(i)], &[])).unwrap(),
+            sender(i),
+        );
     }
     assert_eq!(
         (c.instances.len(), c.hosts.len()),
         (MAX_INSTANCES, MAX_HOSTS)
     );
     // Known entries are still updated.
-    c.apply(&dns::parse(&encode_response(0, &[a(0)], &[])).unwrap());
+    c.apply(
+        &dns::parse(&encode_response(0, &[a(0)], &[])).unwrap(),
+        sender(0),
+    );
     assert!(c.hosts.contains_key("h0.local"));
 }
 
@@ -132,7 +239,10 @@ fn silent_sources_expire() {
         ttl: 4500,
         data: RData::Ptr(inst),
     };
-    c.apply(&dns::parse(&encode_response(0, &[rec], &[])).unwrap());
+    c.apply(
+        &dns::parse(&encode_response(0, &[rec], &[])).unwrap(),
+        sender(0),
+    );
     c.expire(Duration::from_secs(60));
     assert_eq!(c.instances.len(), 1);
     std::thread::sleep(Duration::from_millis(20));
@@ -158,6 +268,7 @@ fn cache_resolves_and_goodbye() {
             &[],
         ))
         .unwrap(),
+        sender(0),
     );
     assert!(c.sources().is_empty());
     assert_eq!(c.missing().len(), 2);
@@ -191,6 +302,7 @@ fn cache_resolves_and_goodbye() {
             )],
         ))
         .unwrap(),
+        sender(0),
     );
     let s = c.sources();
     assert_eq!(s.len(), 1);
@@ -204,6 +316,7 @@ fn cache_resolves_and_goodbye() {
             &[],
         ))
         .unwrap(),
+        sender(0),
     );
     assert!(c.sources().is_empty());
     // A response read after the goodbye but sent before it (other socket) must not
@@ -226,11 +339,11 @@ fn cache_resolves_and_goodbye() {
         ],
         &[],
     );
-    c.apply(&dns::parse(&full).unwrap());
+    c.apply(&dns::parse(&full).unwrap(), sender(0));
     assert!(c.sources().is_empty(), "stale answer revived the source");
     // A real comeback after the grace period is accepted.
     std::thread::sleep(GOODBYE_GRACE + Duration::from_millis(20));
-    c.apply(&dns::parse(&full).unwrap());
+    c.apply(&dns::parse(&full).unwrap(), sender(0));
     assert_eq!(c.sources().len(), 1);
 }
 
@@ -325,4 +438,57 @@ fn a_browser_picks_up_interfaces_that_come_up_later() {
     })
     .unwrap();
     assert!(!fixed.refresh());
+}
+
+/// The site's list moves to another server: the browser's list never goes empty over it,
+/// whether the new one can't be reached yet, has nobody signed up yet, or there is none.
+#[test]
+fn a_browsers_list_never_goes_empty_as_the_list_server_moves() {
+    use std::net::TcpListener;
+    let serve = |l: TcpListener| std::thread::spawn(move || ds_server::serve(l));
+    let (old, new) = (
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+    );
+    let (a, b) = (old.local_addr().unwrap(), new.local_addr().unwrap());
+    serve(old);
+    let published = |name: &str, port| responder::Published {
+        name: name.into(),
+        port,
+        groups: vec!["public".into()],
+        routing: false,
+        idn_ext: None,
+    };
+    let _at_old = ds::SourceRegistration::start(a, &published("DESK (Main)", 15_991));
+    let node = Arc::new(ListAddress::new(Some(&a.to_string())));
+    let browser = Browser::on(None, ListServer::Node(node.clone())).unwrap();
+    let port = || {
+        let all = browser.sources();
+        all.iter().find(|s| s.name == "DESK (Main)").map(|s| s.port)
+    };
+    idn_common::testing::wait_for("the desk", Duration::from_secs(15), || port().is_some());
+    let stays = |time: Duration| {
+        let end = std::time::Instant::now() + time;
+        while std::time::Instant::now() < end {
+            assert_eq!(port(), Some(15_991));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    // (Taken, and answering nothing yet.)
+    node.set(Some(&b.to_string()));
+    stays(Duration::from_secs(2));
+    serve(new);
+    stays(Duration::from_secs(4));
+    // Signed up there too, elsewhere: found the new way.
+    let _at_new = ds::SourceRegistration::start(b, &published("DESK (Main)", 15_992));
+    idn_common::testing::wait_for("the new list's", Duration::from_secs(15), || {
+        assert!(port().is_some());
+        port() == Some(15_992)
+    });
+    node.set(None);
+    let end = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < end {
+        assert_eq!(port(), Some(15_992), "held while mDNS looks");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }

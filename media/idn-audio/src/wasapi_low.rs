@@ -245,6 +245,7 @@ pub fn start_capture(
                     Some(t) => {
                         let _ = t.send(Ok((period, rate)));
                         idn_common::rt::audio_this_thread();
+                        idn_common::rt::flush_denormals();
                     }
                     None => crate::said::say(
                         "audio capture: the low-latency stream opened again".into(),

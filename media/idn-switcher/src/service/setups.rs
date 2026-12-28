@@ -461,11 +461,14 @@ impl Service {
             return Ok(r["id"].as_u64().map(|i| i as u32));
         }
         if let Some(url) = x["stream"].as_str() {
-            let (addr, ingest) = self.media.open_stream(url, label, &x["channels"])?;
+            let (addr, ingest) =
+                self.media
+                    .open_stream(url, label, &x["channels"], &x["downmix"])?;
             let id = self
                 .sw
                 .add_input_as(label, Source::Network(addr), &uid)
                 .map_err(|e| e.to_string())?;
+            self.sw.set_downmix(id, ingest.downmix().clone());
             self.media
                 .streams_in
                 .lock_ok()
@@ -625,6 +628,38 @@ impl Service {
                 now.unsaved = !saving.keep(file, &Value::Object(now.saved.clone()));
             }
         }
+    }
+
+    /// The settings `saved` in `file`, which couldn't be read at the start: those of inputs
+    /// that have none now are given to them by the setting's thread, as to any new input. The
+    /// uids of the inputs whose own, set since, stays.
+    pub(super) fn take_settings(
+        &self,
+        file: &str,
+        mut saved: serde_json::Map<String, Value>,
+    ) -> Vec<String> {
+        let mut all = self.kept_settings.get().into_iter().flatten();
+        let Some(k) = all.find(|k| k.file == file) else {
+            return Vec::new();
+        };
+        let mut now = k.now.lock_ok();
+        // (As they are at this moment, first.)
+        self.settle(k, &mut now, false);
+        let mut kept = Vec::new();
+        for (uid, x) in &now.saved {
+            let was = saved.insert(uid.clone(), x.clone());
+            if was.is_some_and(|w| w != *x) {
+                kept.push(uid.clone());
+            }
+        }
+        for i in kept_inputs(&self.sw.state_to_keep()) {
+            if saved.contains_key(&i.uid) && !now.saved.contains_key(&i.uid) {
+                now.seen.remove(&i.id);
+            }
+        }
+        now.saved = saved;
+        now.unsaved = true;
+        kept
     }
 
     /// What the inputs' settings are now is in their files, not a moment later. (One whose

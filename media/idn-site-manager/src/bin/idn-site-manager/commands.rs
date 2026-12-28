@@ -198,7 +198,7 @@ pub(super) fn restore_snapshot_command(rest: &[String]) -> ExitCode {
         let keep_logins = idn_site_manager::keep_login_tokens_asked(keep_logins);
         // (Marked as being restored until the end: cut off before, the folder doesn't start
         // as a site with half of this done.)
-        let n = idn_site_manager::link::server::sidecar::put_snapshot(
+        let done = idn_site_manager::link::server::sidecar::put_snapshot(
             std::path::Path::new(dir),
             &data,
             replace,
@@ -218,10 +218,17 @@ pub(super) fn restore_snapshot_command(rest: &[String]) -> ExitCode {
         #[cfg(unix)]
         same_owner_as_dir(&data)?;
         idn_site_manager::restore_ends(&data)?;
-        Ok((n, off, !keep_logins))
+        Ok((done, off, !keep_logins))
     }) {
-        Ok((n, off, logins_off)) => {
-            println!("restored {n} files of {dir} into {}", data.display());
+        Ok((done, off, logins_off)) => {
+            println!(
+                "restored {} files of {dir} into {}",
+                done.files,
+                data.display()
+            );
+            for line in done.said() {
+                println!("{line}");
+            }
             if logins_off {
                 println!(
                     "its login tokens are switched off at the next start (people sign in again)"

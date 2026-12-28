@@ -5,6 +5,7 @@
 use super::upgrade::{quic_recheck_wait, quic_retry_max};
 use super::*;
 use idn_common::code::{Code, Refusal};
+use idn_common::sync::RwLockOk as _;
 
 /// Items sent together on one stream, in order.
 const BATCH: usize = 64;
@@ -196,6 +197,11 @@ impl LinkClient {
             // The application carrying IDN here: the Site Manager offers its releases only
             // (idn-site-manager.md §SM.9; a change while linked follows as `node/carrier`).
             "carrier": self.0.cfg.carrier.as_ref().and_then(|f| f()),
+            // The revocation list this machine holds: a Site Manager restored from a backup
+            // takes back what its own lacks (idn-site-manager.md §SM.8).
+            "crl": Some(creds.anchor.crl.read_ok().der.clone())
+                .filter(|der| !der.is_empty())
+                .map(b64),
         });
         let it = Item::new(wire::OP_HELLO, "idn.hello", hello.to_string().into_bytes());
         let r = ask(&link, &it, HELLO_WAIT).await;

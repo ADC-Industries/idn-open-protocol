@@ -151,14 +151,16 @@ impl LinkClient {
                 }
             }));
         }
-        // A newer revocation list: kept in the site's slot for the next connections.
+        // A newer revocation list: kept in the site's slot for the next connections, with
+        // what the ones before it name beside it.
         if let Some(crl) = v
             .get("crl")
             .and_then(|c| c.as_str())
             .filter(|c| !c.is_empty())
             && let Ok(der) = unb64(crl)
-            && creds.anchor.accept_crl(&der).ok().flatten().is_some()
+            && let Ok(Some(crl)) = creds.anchor.accept_crl(&der)
         {
+            let der = crl.der;
             let slot = {
                 let mut cur = self.0.site.now.lock_ok();
                 cur.as_mut().filter(|s| s.same_link(site)).map(|s| {

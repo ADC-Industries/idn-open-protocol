@@ -3,7 +3,7 @@
 
 use super::jobs::{Ask, Job, What};
 use super::{ARCHIVED, BUCKET_UNREACHABLE, RESTORING, archived_refusal, bucket_bytes};
-use crate::index::{self, Entry};
+use crate::index::{self, Archived, ArchivedFile, Entry};
 use crate::listened::{ListenedPage, ListenedPick};
 use crate::server::{Caller, LibraryServer, refuse_unknown_fields};
 use crate::{Item, Library, kinds};
@@ -13,7 +13,7 @@ use idn_open_protocol::channel::Peer;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The archive's requests, `None` when `kind` isn't one:
 /// - `archive` / `archive_copy` / `archive_restore` (`"keep"?`) `{"id"} | {"folder"}` →
@@ -117,7 +117,7 @@ pub(crate) fn request(
         }),
         kinds::UNPROTECT => refuse_unknown_fields(kind, v, &["id"]).and_then(|()| {
             // (By the machine's key and the user, not by the name shown: two machines may
-            // have the same name.)
+            // have the same name. With no key kept, nobody's: an administrator's to take off.)
             let own = lib
                 .index
                 .lock_ok()
@@ -367,34 +367,116 @@ impl LibraryServer {
     /// items in both places are only here again, their objects deleted shortly
     /// (`{"forgotten": [ids], "skipped": [{"id", "why", "code"}]}`). The object of an item from
     /// a copy of a library is only known no more.
+    ///
+    /// Each item's files are read first, whole: a copy goes only while the file here has the
+    /// size and SHA-256 that were sent, and is left (in `skipped`) while the file isn't here
+    /// ([`Code::Cloud`]), has other bytes ([`Code::CopyDiffers`]), or its disk is away or it
+    /// changes meanwhile ([`Code::Busy`]).
     pub fn archive_forget_copy(
         &self,
         id: Option<&str>,
         folder: Option<&str>,
     ) -> Result<Value, String> {
         self.may_change()?;
+        let ids: Vec<String> = {
+            let ix = self.index.lock_ok();
+            let has_copy = |i: &str| ix.get(i).is_some_and(|e| e.copy.is_some());
+            Self::ids_of(&ix, id, folder)?
+                .into_iter()
+                .filter(|i| id.is_some() || has_copy(i))
+                .collect()
+        };
         let (mut forgotten, mut skipped) = (Vec::new(), Vec::new());
-        {
-            let mut ix = self.index.lock_ok();
-            for i in Self::ids_of(&ix, id, folder)? {
-                if ix.forget_copy(&i).is_some() {
-                    if let Some(e) = ix.items.get_mut(&i) {
-                        e.rev += 1;
-                    }
-                    ix.tell("copy_forgotten", &i, None);
-                    forgotten.push(i);
-                } else if id.is_some() {
-                    let why = Code::Failed.why("it isn't both here and in the bucket");
-                    skipped.push(left(&i, &why));
-                }
-            }
-            if !forgotten.is_empty() {
-                self.saved(&ix);
+        for i in ids {
+            let done = self.forget_copy_of(&i);
+            // (A read ends with the library: not the file's fault.)
+            self.go_on()?;
+            match done {
+                Ok(()) => forgotten.push(i),
+                Err(why) => skipped.push(left(&i, &why)),
             }
         }
         // (The objects deleted at the archive's next turn.)
         self.archive.jobs.lock_ok().tidy_at = None;
         Ok(json!({"forgotten": forgotten, "skipped": skipped}))
+    }
+
+    /// Item `id`'s copy let go of, its files here read just now and found to be what was sent.
+    fn forget_copy_of(&self, id: &str) -> Result<(), Refusal> {
+        let (e, copy, root) = {
+            let ix = self.index.lock_ok();
+            let (e, copy) = ix
+                .get(id)
+                .and_then(|e| Some((e.clone(), e.copy.clone()?)))
+                .ok_or_else(|| Code::Failed.why("it isn't both here and in the bucket"))?;
+            ix.copys_disk_is_there(&e)?;
+            let root = ix
+                .full(&e.path)
+                .ok_or_else(|| Code::Failed.why("no such folder"))?;
+            (e, copy, root)
+        };
+        // (Read with the index let go.)
+        let seen = self.as_the_copy(&copy, &root)?;
+        let mut ix = self.index.lock_ok();
+        let same = ix.get(id).is_some_and(|now| {
+            now.path == e.path && now.copy.as_ref().is_some_and(|c| c.key == copy.key)
+        });
+        if !same || !seen.iter().all(|(at, f)| ix.as_kept(at, f)) {
+            return Err(Code::Busy.why("it changed as its file was read: its copy stays"));
+        }
+        ix.copys_disk_is_there(&e)?;
+        ix.forget_copy_asked(id);
+        if let Some(e) = ix.items.get_mut(id) {
+            e.rev += 1;
+        }
+        ix.tell("copy_forgotten", id, None);
+        self.saved(&ix);
+        Ok(())
+    }
+
+    /// The files of an item, its file or folder at `root`, read now and each found to have the
+    /// size and SHA-256 `copy` was sent with: where each is, with the time it has.
+    fn as_the_copy(
+        &self,
+        copy: &Archived,
+        root: &Path,
+    ) -> Result<Vec<(PathBuf, ArchivedFile)>, Refusal> {
+        let gone = || Code::Cloud.why("its file isn't here now: its copy may be all there is");
+        let other = || Code::CopyDiffers.why("its file has other bytes than its copy: both stay");
+        let at = |f: &ArchivedFile| match f.file.as_str() {
+            "" => root.to_owned(),
+            file => root.join(file),
+        };
+        let look = |at: &Path| {
+            std::fs::metadata(at).map_err(|e| match e.kind() {
+                io::ErrorKind::NotFound => gone(),
+                _ => Code::Failed.why(format_args!("its file can't be read: {e}")),
+            })
+        };
+        if copy.files.is_empty() {
+            return Err(Code::Failed.why("what was sent of it isn't known"));
+        }
+        // (A recording's small files change after they were sent, and are sent again: that each
+        // is here is enough. Those of a copy of another library stay in the bucket.)
+        for f in copy.small.iter().filter(|_| !copy.from_copy) {
+            look(&at(f))?;
+        }
+        let mut seen = Vec::new();
+        for f in &copy.files {
+            let at = at(f);
+            let m = look(&at)?;
+            if !m.is_file() || m.len() != f.size {
+                return Err(other());
+            }
+            let sha256 = index::sha256_of_until(&at, 0, &self.work.stop)
+                .map_err(|e| Code::Failed.why(format_args!("its file can't be read: {e}")))?;
+            if !sha256.eq_ignore_ascii_case(&f.sha256) {
+                return Err(other());
+            }
+            let mtime = index::mtime_of(&m);
+            seen.push((at, ArchivedFile { mtime, ..f.clone() }));
+        }
+        Ok(seen)
     }
 
     /// Queues archived item `id`, or every archived item in `folder`, to be brought back
@@ -541,14 +623,17 @@ impl LibraryServer {
         )
     }
 
-    /// Item `id` protected by `who`, who may unprotect it again. The item now.
+    /// Item `id` protected by `who`, who may unprotect it again when they have a key (a
+    /// program on the library's machine has none, and is told apart by nothing: its
+    /// administrators may). The item now.
     fn protect_by(&self, id: &str, who: &Caller) -> Result<Item, String> {
         self.set_protected(
             id,
             Some(index::Protected {
                 by: who.label(),
                 at: idn_common::epoch::secs(),
-                who: Some((who.fingerprint.clone(), who.user.clone())),
+                who: (!who.fingerprint.is_empty())
+                    .then(|| (who.fingerprint.clone(), who.user.clone())),
             }),
         )
     }
@@ -743,7 +828,9 @@ impl Library {
     }
 
     /// Deletes the copy in the bucket of item `id`, which is in both places; its file stays:
-    /// `{"forgotten": [ids], "skipped": [{"id", "why", "code"}]}`.
+    /// `{"forgotten": [ids], "skipped": [{"id", "why", "code"}]}`. The library reads the file
+    /// first, and leaves the copy unless it is here with the bytes that were sent: the answer to
+    /// one of many gigabytes takes its time, waited for up to 5 minutes.
     pub fn archive_forget_copy(&self, id: &str) -> io::Result<Value> {
         self.ask_json(
             kinds::ARCHIVE_FORGET_COPY,

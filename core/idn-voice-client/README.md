@@ -50,7 +50,9 @@ lookups. Nothing runs on the app's threads but the calls themselves.
 
 - Every function may be called from any thread, together.
 - `pull_speaker` is for the audio output thread: it decodes and mixes there (one Opus
-  decoder per talker heard), holds a lock only briefly, and never waits for the network.
+  decoder per talker heard), and never waits for another thread or the network. While
+  another thread keeps the speaker (a busy machine set it aside), the sound fades out and
+  then goes on from where it was; `stats` counts it (`speaker_held`).
 - `push_mic` is for the recording thread: it codes there (about 1 ms of a small core per
   20 ms) and queues the packet; it never waits for the network.
 - **Events** come on the library's threads, one at a time. Hand them to the app's own

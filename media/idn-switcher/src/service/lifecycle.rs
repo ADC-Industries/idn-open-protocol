@@ -12,8 +12,9 @@ struct Makings {
     roots: Vec<std::path::PathBuf>,
     /// The switcher's own files' folder ([`files_dir_in`]).
     own_files: std::path::PathBuf,
-    /// The folder recordings go in.
+    /// The folder recordings go in, and the file that keeps where its disk is mounted.
     recordings: Option<std::path::PathBuf>,
+    disks_file: std::path::PathBuf,
     #[cfg(feature = "ffmpeg")]
     ff: Arc<idn_ffmpeg::Ffmpeg>,
     /// The media's outputs (made before the engine starts: the one part that can fail).
@@ -64,6 +65,7 @@ impl Service {
             roots,
             own_files: files_dir_in(&dir),
             recordings: recordings.clone(),
+            disks_file: dir.join(idn_library::recording::DISKS_FILE),
             #[cfg(feature = "ffmpeg")]
             publisher: media_publisher(cfg.secure.clone())?,
             #[cfg(feature = "ffmpeg")]
@@ -148,6 +150,7 @@ impl Service {
         api.keep_monitor_card().map_err(no_thread)?;
         api.keep_files_held().map_err(no_thread)?;
         api.keep_retrying(retry_asked).map_err(no_thread)?;
+        api.keep_unread_tried(cfg.state_retry).map_err(no_thread)?;
         #[cfg(feature = "ffmpeg")]
         api.start_stream_watch().map_err(no_thread)?;
         Ok(api)
@@ -449,8 +452,13 @@ fn start_displays(sw: &Arc<Switcher>) -> crate::displays::Displays {
 /// in this run. (The log named a copy that wasn't there, and the next change to the show
 /// went over the only whole one.)
 fn load_show(store: &store::Store) -> crate::show::Show {
+    show_from(store, store.value(SHOW_FILE))
+}
+
+/// The show of what [`SHOW_FILE`] holds, `saved` ([`load_show`]).
+pub(super) fn show_from(store: &store::Store, saved: Option<Value>) -> crate::show::Show {
     let show_path = store.path(SHOW_FILE);
-    match store.value(SHOW_FILE) {
+    match saved {
         Some(v) => {
             let (show, notes) = crate::show::Show::from_saved(&v);
             if !notes.is_empty() {
@@ -479,7 +487,7 @@ fn load_show(store: &store::Store) -> crate::show::Show {
 /// A copy of the file at `path` set aside beside it, over no other (the second show left short
 /// went over the copy of the first): where it is. One just like the newest there is that one, so
 /// that starts with one file don't push the others' copies out.
-fn keep_copy(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+pub(super) fn keep_copy(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
     let now = std::fs::read(path)?;
     match idn_common::fsutil::set_aside_copies(path).pop() {
         Some(last) if std::fs::read(&last).is_ok_and(|b| b == now) => Ok(last),
@@ -535,7 +543,7 @@ impl Streams {
             roots: mk.roots.clone(),
             own_files: mk.own_files.clone(),
             recordings: mk.recordings.clone(),
-            places: Mutex::default(),
+            places: Mutex::new(recordings::Places::kept_in(mk.disks_file.clone())),
             settings: Mutex::default(),
             recorded: Mutex::default(),
             look: Default::default(),

@@ -633,6 +633,7 @@ fn open_stream(rate: u32) -> Option<AudioStream> {
 }
 
 fn audio_thread(rx: Receiver<Block>, generation: Arc<AtomicU64>) {
+    idn_common::rt::flush_denormals();
     let mut stream: Option<(AudioStream, u32, u64)> = None;
     let mut buf: Vec<f32> = Vec::new();
     // The rate the device last refused or failed at, when, and the wait before the next

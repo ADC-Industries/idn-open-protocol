@@ -715,14 +715,16 @@ pub(super) fn watch_desks(sh: &Arc<Shared>) {
     // The Node, the site's encryption and its Discovery Server: as at the start, or
     // from a Node reached later (below).
     let mut node = sh.routing.node.lock_ok().clone();
-    let (mut secure, mut discovery) = sh.site();
-    let open_browser = |discovery: &Option<String>| {
+    let (mut secure, discovery) = sh.site();
+    let open_browser = |secure: &Option<idn_open_protocol::secure::SecureConfig>| {
         let b = idn_open_protocol::discovery::shared(idn_open_protocol::discovery::BrowserConfig {
             interface: None,
             discovery_server: discovery.clone(),
+            secure: secure.clone(),
         });
         if b.is_ok() {
-            idn_open_protocol::log::log(&match discovery {
+            let nodes = || secure.as_ref()?.site.as_ref()?.list_address().0;
+            idn_open_protocol::log::log(&match discovery.clone().or_else(nodes) {
                 Some(sv) => {
                     format!("switcher: desks and data feeds from the Discovery Server {sv}")
                 }
@@ -752,8 +754,8 @@ pub(super) fn watch_desks(sh: &Arc<Shared>) {
             && let Some(n) = sh.routing.node.lock_ok().clone()
         {
             if secure.is_none() {
-                (secure, discovery) = sh.site();
-                match open_browser(&discovery) {
+                secure = sh.site().0;
+                match open_browser(&secure) {
                     Ok(b) => browser = Some(b),
                     Err(e) => idn_open_protocol::log::log(&format!("switcher: desks' feeds: {e}")),
                 }
@@ -764,7 +766,7 @@ pub(super) fn watch_desks(sh: &Arc<Shared>) {
             look = Instant::now();
         }
         if browser.is_none() && Instant::now() >= open_at {
-            match open_browser(&discovery) {
+            match open_browser(&secure) {
                 Ok(b) => browser = Some(b),
                 Err(e) => {
                     let next = wait.next();

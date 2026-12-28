@@ -4,7 +4,11 @@
 //! the share, all its items looked deleted, and what was put there was hidden once it was
 //! mounted. A share that hangs holds whoever asks it anything, so it is asked on a thread of
 //! its own ([`ask`]) and left alone until that answers. So is what reads or removes a share's
-//! files where nothing may wait for it ([`within`]).
+//! files where nothing may wait for it ([`within`]), and each step a change makes on a share's
+//! disk with the index held ([`Index::reached`]): one that takes too long is given up, the
+//! change refused as for a folder that is away, and whatever that step still does once the
+//! share answers is taken up before the next look at the folder ([`Index::settle_late`]), as what
+//! a program that stopped in the middle of a change left.
 
 use super::*;
 use idn_common::code::LIBRARY_FOLDER_AWAY;
@@ -46,12 +50,43 @@ impl Steps {
     }
 }
 
+thread_local! {
+    /// The steps of the work this thread does for [`within`].
+    static MINE: std::cell::RefCell<Option<Arc<Steps>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// One more piece done of what this thread does on a share ([`within`], [`Index::reached`]): a
+/// long copy says so for each piece, and is waited for while it goes on. Nothing on any other
+/// thread.
+pub(crate) fn tick() {
+    MINE.with(|m| {
+        if let Some(s) = &*m.borrow() {
+            s.one();
+        }
+    });
+}
+
+/// How long one step on an indexed folder's disk, made as part of a change with the index
+/// held, may take without going on (`IDN_LIBRARY_SHARE_WAIT_S`: 10 s by default, 3 to 120).
+pub(crate) fn change_wait() -> Duration {
+    static WAIT: OnceLock<Duration> = OnceLock::new();
+    *WAIT.get_or_init(|| {
+        // (Short in the tests, which make a folder hang.)
+        let default = if cfg!(test) { 2 } else { 10 };
+        let s = std::env::var("IDN_LIBRARY_SHARE_WAIT_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(default, |s| s.clamp(3, 120));
+        Duration::from_secs(s)
+    })
+}
+
 /// The threads given up waiting for ([`within`]), by their share's folder: until one ends,
 /// nothing more is asked of that share.
 static LEFT: Mutex<BTreeMap<PathBuf, JoinHandle<()>>> = Mutex::new(BTreeMap::new());
 
 /// Whether work on the share at `share` was given up waiting for, and still hangs.
-fn left_hanging(share: &Path) -> bool {
+pub(super) fn left_hanging(share: &Path) -> bool {
     let mut left = LEFT.lock_ok();
     left.retain(|_, t| !t.is_finished());
     left.contains_key(share)
@@ -83,6 +118,7 @@ fn within_limit<T: Send + 'static>(
     let thread = std::thread::Builder::new()
         .name("idn-library-look".into())
         .spawn(move || {
+            MINE.with(|m| *m.borrow_mut() = Some(of.clone()));
             let _ = tx.send(work(&of));
         })
         .ok()?;
@@ -143,7 +179,7 @@ impl Index {
     /// wasn't mounted when last asked.
     pub(crate) fn out(&self, name: &str) -> Option<String> {
         if self.silent.contains(name) || self.read_hangs(name) {
-            return Some("it doesn't answer".into());
+            return Some(NO_ANSWER.into());
         }
         if let Some(l) = self.lost.get(name) {
             return Some(l.why.clone());
@@ -159,6 +195,105 @@ impl Index {
             (Some(why), Some(r)) => Err(r.away(name, &why)),
             _ => Ok(()),
         }
+    }
+
+    /// The indexed folder the place `at` on the disk is in.
+    fn root_at(&self, at: &Path) -> Option<(&String, &Root)> {
+        let in_it = self.roots.iter().filter(|(_, r)| at.starts_with(&r.path));
+        in_it.max_by_key(|(_, r)| r.path.as_os_str().len())
+    }
+
+    /// What `step` gives: one step of a change, or a look for it, on the disk at the places
+    /// `at`, made with the index held. With none of them in an indexed folder it is made here.
+    /// Else on a thread of its own, waited for while it goes on ([`tick`]) and given up once it
+    /// has done nothing for [`change_wait`]: refused then as for a folder that is away
+    /// ([`Root::away`], `TimedOut`), and at once for as long as that thread hangs. The folder
+    /// is out of reach from the next time it is asked, and looked at again once it answers:
+    /// what the step did after all is taken up first ([`settle_late`](Self::settle_late)). (A share that hung in the middle of a
+    /// change held the index, and with it every request, until it answered.)
+    pub(crate) fn reached<T: Send + 'static>(
+        &self,
+        at: &[&Path],
+        step: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+    ) -> std::io::Result<T> {
+        let Some((name, root)) = at.iter().find_map(|p| self.root_at(p)) else {
+            return step();
+        };
+        #[cfg(test)]
+        let (hangs, places) = (root.path.clone(), at.len());
+        let done = within_limit(&root.path, change_wait(), move |_| {
+            #[cfg(test)]
+            hang::wait_step(&hangs, places);
+            step()
+        });
+        done.unwrap_or_else(|| {
+            self.late.borrow_mut().folders.insert(name.clone());
+            let why = root.away(name, NO_ANSWER);
+            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, why))
+        })
+    }
+
+    /// What is at the place `at` ([`reached`](Self::reached)), links followed. `None`: nothing,
+    /// or nothing that can be looked at. An error only when its indexed folder doesn't answer.
+    pub(crate) fn seen(&self, at: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
+        let p = at.to_owned();
+        self.reached(&[at], move || Ok(std::fs::metadata(p).ok()))
+    }
+
+    /// Whether the file at `at` is as `f` is kept ([`is_as_kept`]); not when its indexed folder
+    /// doesn't answer.
+    pub(crate) fn as_kept(&self, at: &Path, f: &ArchivedFile) -> bool {
+        let (p, f) = (at.to_owned(), f.clone());
+        self.reached(&[at], move || Ok(is_as_kept(&p, &f)))
+            .unwrap_or(false)
+    }
+
+    /// A free name for `name` in the folder `into` ([`free_place`]).
+    pub(crate) fn free_place_in(&self, into: &Path, name: &str) -> std::io::Result<PathBuf> {
+        let (dir, name) = (into.to_owned(), name.to_owned());
+        self.reached(&[into], move || Ok(free_place(&dir, &name)))
+    }
+
+    /// The names of the font in `file`, an item's of kind `kind`. (None from a folder that
+    /// doesn't answer: read later, as those of a font found in it.)
+    pub(crate) fn font_at(&self, kind: &str, file: &Path) -> Option<FontNames> {
+        if kind != "font" {
+            return None;
+        }
+        let (kind, f) = (kind.to_owned(), file.to_owned());
+        self.reached(&[file], move || {
+            Ok(crate::filekinds::names_if_font(&kind, &f))
+        })
+        .ok()
+        .flatten()
+    }
+
+    /// Whether `from` is on another disk than the folder `to`
+    /// ([`other_disk`](idn_common::fsutil::other_disk)); `false` when an indexed folder
+    /// doesn't answer: the change itself is refused then.
+    pub(crate) fn other_disk(&self, from: &Path, to: &Path) -> bool {
+        let at = if self.root_at(from).is_some() {
+            from
+        } else {
+            to
+        };
+        let (from, to) = (from.to_owned(), to.to_owned());
+        self.reached(&[at], move || {
+            Ok(idn_common::fsutil::other_disk(&from, &to))
+        })
+        .unwrap_or(false)
+    }
+
+    /// The file at `at` removed, if it can be now.
+    pub(crate) fn remove_file(&self, at: &Path) {
+        let p = at.to_owned();
+        let _ = self.reached(&[at], move || std::fs::remove_file(p));
+    }
+
+    /// The folder `at` removed, if it is empty and can be now.
+    pub(crate) fn remove_empty(&self, at: &Path) {
+        let p = at.to_owned();
+        let _ = self.reached(&[at], move || std::fs::remove_dir(p));
     }
 
     /// The indexed folder item `id` (here or in the trash) is in, by its name; `None`: it is
@@ -250,6 +385,25 @@ impl Index {
 /// Why an indexed folder that isn't on its mount, or has nothing in it any more, is out of
 /// reach.
 pub(crate) const NOT_MOUNTED: &str = "it isn't mounted";
+/// Why one that said nothing in time is.
+pub(crate) const NO_ANSWER: &str = "it doesn't answer";
+
+/// The refusal for what failed at the place `at` with `e`: the place, then why; for an indexed
+/// folder that didn't answer ([`Index::reached`]) that alone, which begins with its code.
+pub(crate) fn why_at(at: &Path, e: &std::io::Error) -> String {
+    let why = e.to_string();
+    if why.starts_with(LIBRARY_FOLDER_AWAY) {
+        why
+    } else {
+        format!("{}: {why}", at.display())
+    }
+}
+
+/// The mount ([`mount_of`]) of `path`, a folder to be indexed; `None`: it is no folder, or not a
+/// full path.
+pub(crate) fn folder_at(path: &Path) -> Option<Option<PathBuf>> {
+    (path.is_absolute() && path.is_dir()).then(|| mount_of(path))
+}
 
 impl Root {
     /// What a change in this indexed folder, `name`, is refused with while it is out of reach
@@ -288,10 +442,7 @@ pub(crate) fn mount_of(path: &Path) -> Option<PathBuf> {
 /// here.)
 #[cfg(unix)]
 fn is_mount_point(path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt as _;
-    let dev = |p: &Path| std::fs::metadata(p).map(|m| m.dev()).ok();
-    path.parent()
-        .is_some_and(|up| dev(path).is_some() && dev(path) != dev(up))
+    idn_common::fsutil::is_mount_point(path)
 }
 
 /// (Not told on this system, where a share that is away has no folder at all.)
@@ -379,7 +530,8 @@ fn ask_within(
     out
 }
 
-/// Folders made to hang for a test: whoever asks one whether it is mounted waits.
+/// Folders made to hang for a test: whoever asks one whether it is mounted waits ([`hang`]), or
+/// only the steps a change makes on its disk do ([`steps`], [`moves`]).
 #[cfg(test)]
 pub(crate) mod hang {
     use super::*;
@@ -398,6 +550,39 @@ pub(crate) mod hang {
         fn drop(&mut self) {
             HANGING.lock_ok().remove(&self.0);
         }
+    }
+
+    /// The folders whose steps hang: those made at so many places or more.
+    static STEPS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+
+    /// The folder's steps go on once this is dropped.
+    pub(crate) struct HangingSteps(PathBuf);
+
+    /// The folder at `path` still says that it is there, but each step of a change on it hangs
+    /// ([`Index::reached`]): a share that stops answering in the middle of a change.
+    pub(crate) fn steps(path: &Path) -> HangingSteps {
+        STEPS.lock_ok().insert(path.to_owned(), 1);
+        HangingSteps(path.to_owned())
+    }
+
+    /// [`steps`], only those from one place to another: the change gets as far as its move.
+    pub(crate) fn moves(path: &Path) -> HangingSteps {
+        STEPS.lock_ok().insert(path.to_owned(), 2);
+        HangingSteps(path.to_owned())
+    }
+
+    impl Drop for HangingSteps {
+        fn drop(&mut self) {
+            STEPS.lock_ok().remove(&self.0);
+        }
+    }
+
+    /// Before a step at `places` places on the folder at `path`.
+    pub(super) fn wait_step(path: &Path, places: usize) {
+        while STEPS.lock_ok().get(path).is_some_and(|n| places >= *n) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        wait(path);
     }
 
     pub(super) fn wait(path: &Path) {

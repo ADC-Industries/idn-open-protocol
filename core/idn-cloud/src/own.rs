@@ -42,11 +42,13 @@
 //!   a disk that isn't there, not for a cleaned-out folder: the run fails, and the copy
 //!   stays as it was ([`held_back`]). Files a library keeps in its bucket alone aren't lost.
 
+pub(crate) mod ages;
 pub(crate) mod case;
 pub(crate) mod copies;
 pub(crate) mod filter;
 
 use crate::backup::HOLD_BACK_MIN_FILES;
+pub(crate) use ages::Ages;
 use copies::{Brought, Copies, Gone};
 pub(crate) use filter::Filter;
 use idn_common::sync::LockOk as _;
@@ -866,10 +868,17 @@ fn held_back(
     Ok(())
 }
 
-/// `removed` days of `base` older than `keep_days` deleted; ended early when `stopped`
-/// says so, asked within a day too where the place can: what is left of that day goes the
-/// next time, as does what can't be listed or deleted, which is logged.
-pub(crate) fn prune(place: &dyn Place, base: &str, keep_days: u32, stopped: &dyn Fn() -> bool) {
+/// `removed` days of `base` that are `keep_days` old by `ages` deleted, one found for the first
+/// time noted there; ended early when `stopped` says so, asked within a day too where the place
+/// can: what is left of that day goes the next time, as does what can't be listed or deleted,
+/// which is logged.
+pub(crate) fn prune(
+    place: &dyn Place,
+    base: &str,
+    ages: &mut Ages,
+    keep_days: u32,
+    stopped: &dyn Fn() -> bool,
+) {
     let removed = join(base, "removed");
     // (Looked for first: `removed` is made only when a run first moves something there, and
     // rclone logs a list of a folder that isn't there as an error.)
@@ -890,17 +899,19 @@ pub(crate) fn prune(place: &dyn Place, base: &str, keep_days: u32, stopped: &dyn
             return;
         }
     };
-    let keep = idn_common::epoch::secs().saturating_sub(u64::from(keep_days) * 86_400);
-    for name in days {
+    // (Nothing else that lies there is a run's.)
+    let days: Vec<String> = days
+        .into_iter()
+        .filter(|d| crate::backup::days_since_1970(d).is_some())
+        .collect();
+    for name in ages.old(&days, keep_days) {
         if stopped() {
             return;
         }
-        if crate::backup::days_since_1970(&name).is_some_and(|day| day * 86_400 < keep)
-            && let Err(e) = place.remove_all_unless(&join(&removed, &name), stopped)
-            && trouble(&e) != Trouble::Stopped
-            && !stopped()
-        {
-            idn_open_protocol::log::log(&format!("backup: {removed}/{name}: {e}"));
+        match place.remove_all_unless(&join(&removed, &name), stopped) {
+            Ok(()) => ages.deleted(&name),
+            Err(e) if trouble(&e) == Trouble::Stopped || stopped() => return,
+            Err(e) => idn_open_protocol::log::log(&format!("backup: {removed}/{name}: {e}")),
         }
     }
 }

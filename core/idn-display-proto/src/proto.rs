@@ -21,6 +21,20 @@ pub struct Audio {
     pub volume_db: f64,
     #[serde(default)]
     pub mute: bool,
+    /// On a wall, the pictures of every screen of its group wait until this screen's sound
+    /// can be heard at its picture's moment (a card with a large buffer needs longer than
+    /// the pictures do; about 20 ms more is usual). Off (the default), the sound comes that
+    /// much late. `stats.sync.sound_adds_ms` says how much it is, on or off. Sound on the
+    /// site clock only; Android displays ignore it.
+    #[serde(default)]
+    pub hold_pictures: bool,
+    /// The most the sound makes them wait, in ms (5 to 200).
+    #[serde(default = "sixty")]
+    pub hold_max_ms: u32,
+}
+
+fn sixty() -> u32 {
+    60
 }
 
 fn two() -> Vec<u16> {
@@ -34,6 +48,8 @@ impl Default for Audio {
             channels: two(),
             volume_db: 0.0,
             mute: false,
+            hold_pictures: false,
+            hold_max_ms: sixty(),
         }
     }
 }
@@ -61,6 +77,9 @@ impl Audio {
             .is_some_and(|d| d.chars().count() > 256)
         {
             return Err("audio: device name too long".into());
+        }
+        if !(5..=200).contains(&self.hold_max_ms) {
+            return Err("audio: hold_max_ms 5 to 200".into());
         }
         Ok(())
     }
@@ -506,6 +525,14 @@ pub struct SyncStats {
     pub mode: String,
     pub delay_ms: f64,
     pub late: u64,
+    /// This screen's sound makes the group's pictures wait (`audio.hold_pictures`).
+    #[serde(default)]
+    pub hold_pictures: bool,
+    /// How much longer than its pictures this screen's sound needs, ms, at most
+    /// `audio.hold_max_ms`: what the group's delay may grow by with `hold_pictures`. Left out
+    /// while it plays no sound by time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_adds_ms: Option<f64>,
 }
 
 /// A screen's status, as its process reports it.
@@ -584,12 +611,18 @@ mod tests {
         let back: Settings = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
         assert_eq!(back, s);
         assert!((s.audio.gain() - 0.501).abs() < 0.01);
+        // A wall's pictures wait for no sound unless asked, and then 60 ms at most.
+        assert_eq!((s.audio.hold_pictures, s.audio.hold_max_ms), (false, 60));
         // Refused.
         let bad = |j: serde_json::Value| {
             serde_json::from_value::<Settings>(j).map_or(true, |s| s.check().is_err())
         };
         assert!(bad(serde_json::json!({"audio": {"volume_db": 20}})));
         assert!(bad(serde_json::json!({"audio": {"channels": [64]}})));
+        for (ms, refused) in [(4, true), (5, false), (200, false), (201, true)] {
+            let j = serde_json::json!({"audio": {"hold_pictures": true, "hold_max_ms": ms}});
+            assert_eq!(bad(j), refused, "{ms}");
+        }
         assert!(bad(serde_json::json!({"fallback": {"after_s": -1}})));
         assert!(bad(serde_json::json!({"fallback": {"show": "slideshow"}})));
         assert!(bad(serde_json::json!({"fallback": {"show": "fireworks"}})));

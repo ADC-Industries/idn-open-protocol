@@ -188,6 +188,7 @@ impl Hub {
             "guests_unrecorded": guests_unrecorded,
             "set_aside": set_aside,
             "store": writes,
+            "records_unread": self.store.records_unread(),
             "settings_error": settings_error,
         })
     }

@@ -84,7 +84,14 @@ impl Index {
         let name = e.path.rsplit('/').next().unwrap_or(&e.path).to_owned();
         let from = self.full(&e.path).ok_or("no such folder")?;
         if let Err(x) = self.move_to_trash_dir(&from, &into.join(name)) {
-            let _ = std::fs::remove_dir(&into);
+            let t = Trashed {
+                entry: aside::file_alone(&e, &id),
+                at: idn_common::epoch::secs(),
+                by: by.to_owned(),
+                merged: None,
+            };
+            self.note_late(&x, &e.path, late::Late::Trashed(t));
+            self.remove_empty(&into);
             return Err(x.to_string());
         }
         let now = idn_common::epoch::secs();
@@ -114,13 +121,20 @@ impl Index {
     /// item's place, which has no file). `None` when `path` is not a library path or its
     /// folder is out of reach (an indexed folder not here).
     pub fn free_place_for(&self, path: &str) -> Option<String> {
+        self.free_place_asked(path).ok().flatten()
+    }
+
+    /// [`free_place_for`](Self::free_place_for); an error: its indexed folder doesn't answer.
+    pub(crate) fn free_place_asked(&self, path: &str) -> io::Result<Option<String>> {
         if !is_safe_path(path) {
-            return None;
+            return Ok(None);
         }
         let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
-        let full = self.full(path)?;
-        let into = full.parent()?;
-        Some(self.free_path(folder, into, name))
+        let full = self.full(path);
+        let Some(into) = full.as_deref().and_then(Path::parent) else {
+            return Ok(None);
+        };
+        self.free_path(folder, into, name).map(Some)
     }
 
     /// Items of a copy of the library expected back with their files. `copy` is that

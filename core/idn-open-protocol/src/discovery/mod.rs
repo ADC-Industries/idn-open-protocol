@@ -109,6 +109,7 @@ pub mod service;
 pub mod site;
 
 mod browser;
+mod list;
 mod mdns;
 mod names;
 #[cfg(test)]
@@ -116,6 +117,8 @@ mod tests;
 
 pub use browser::{Browser, BrowserConfig, SourceEvent, browse, find, service_types, shared};
 pub(crate) use browser::{Change, ChangeEvent, queue_change};
+pub(crate) use list::{Answers, Follow, node_address};
+pub use list::{ListAddress, ListServer};
 pub use mdns::{BrowseOptions, Cache, browse_until, hostname};
 pub use names::{extra_source_name, full_name, split_full_name};
 

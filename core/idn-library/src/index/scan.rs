@@ -88,12 +88,6 @@ impl Index {
         for e in self.items.values().filter(|e| e.archived.is_some()) {
             found.insert(e.path.clone(), (e.size, e.mtime));
         }
-        let here = |ix: &Index, path: &str| {
-            ix.full(path).is_some_and(|f| {
-                f.is_file()
-                    || (crate::recording::item_path(path) && crate::recording::is_recording(&f))
-            })
-        };
         // An item's new kind, when the look found it another: a recording is one by its
         // place and its folder alone. (One out of reach: as it was.)
         let kind_now = |path: &str, kind: &str| -> Option<String> {
@@ -110,16 +104,24 @@ impl Index {
             })
         };
         // Gone: their paths no longer there.
-        let gone_ids: Vec<String> = self
+        let missing: Vec<&Entry> = self
             .items
             .values()
-            .filter(|e| !found.contains_key(&e.path) && !(recheck && here(self, &e.path)))
+            .filter(|e| !found.contains_key(&e.path))
+            .collect();
+        // (One whose indexed folder doesn't answer isn't known to be: kept.)
+        let there = self.here_now(missing.iter().filter(|_| recheck).map(|e| &e.path));
+        let gone_ids: Vec<String> = missing
+            .into_iter()
+            .filter(|e| there.get(&e.path).is_none_or(|t| *t == Some(false)))
             .map(|e| e.id.clone())
             .collect();
         let mut went: Vec<Entry> = gone_ids.iter().filter_map(|id| self.take(id)).collect();
         // (A file found that is gone again by now: not taken in.)
         if recheck {
-            found.retain(|p, _| self.paths.contains_key(p) || here(self, p));
+            let new = found.keys().filter(|p| !self.paths.contains_key(*p));
+            let there = self.here_now(new);
+            found.retain(|p, _| there.get(p).is_none_or(|t| *t == Some(true)));
         }
         // (A file of the size and time of one that went may be that one, put in its place:
         // an item that kept the id by them, and whose title it would keep.)
@@ -154,6 +156,20 @@ impl Index {
             }
             if let Some(e) = id.and_then(|id| self.items.get_mut(&id)) {
                 if (e.size, e.mtime) != (size, mtime) {
+                    // (Only its time is another, and the bucket has a copy of it: it is read
+                    // before anything is said of either.)
+                    if e.size == size
+                        && e.copy.is_some()
+                        && e.kind != crate::recording::KIND
+                        && e.copy_is_its_own()
+                    {
+                        e.mtime = mtime;
+                        (e.unsettled, e.sha_here) = (true, false);
+                        let id = e.id.clone();
+                        self.note("changed", &id);
+                        changed = true;
+                        continue;
+                    }
                     (e.size, e.mtime) = (size, mtime);
                     e.ends = None;
                     let id = e.id.clone();
@@ -250,6 +266,51 @@ impl Index {
         changed
     }
 
+    /// Whether the file or recording of each of the library paths `paths` is at its place now;
+    /// `None`: its indexed folder doesn't answer. (Those of one folder in one step.)
+    fn here_now<'a>(
+        &self,
+        paths: impl Iterator<Item = &'a String>,
+    ) -> HashMap<String, Option<bool>> {
+        let mut out = HashMap::new();
+        let mut on_shares: BTreeMap<&str, Vec<(String, PathBuf)>> = BTreeMap::new();
+        for path in paths {
+            let share = path.strip_prefix('@').and_then(|p| p.split_once('/'));
+            match (self.full(path), share) {
+                (None, _) => {
+                    out.insert(path.clone(), Some(false));
+                }
+                (Some(f), Some((n, _))) => {
+                    on_shares.entry(n).or_default().push((path.clone(), f));
+                }
+                (Some(f), None) => {
+                    let here = f.is_file()
+                        || (crate::recording::item_path(path)
+                            && crate::recording::is_recording(&f));
+                    out.insert(path.clone(), Some(here));
+                }
+            }
+        }
+        for (name, files) in on_shares {
+            let Some(root) = self.roots.get(name) else {
+                continue;
+            };
+            let asked: Vec<String> = files.iter().map(|(p, _)| p.clone()).collect();
+            let look = move || {
+                let one = |(p, f): (String, PathBuf)| {
+                    reach::tick();
+                    (p, Some(f.is_file()))
+                };
+                Ok(files.into_iter().map(one).collect::<Vec<_>>())
+            };
+            match self.reached(&[&root.path], look) {
+                Ok(there) => out.extend(there),
+                Err(_) => out.extend(asked.into_iter().map(|p| (p, None))),
+            }
+        }
+        out
+    }
+
     /// The archived items whose place something else has now, each given a free place beside
     /// it ("NAME (2).EXT", as [`free_place_for`](Self::free_place_for) gives): a file with
     /// other bytes, a folder, or one whose name differs only in case where that is the same
@@ -291,7 +352,7 @@ impl Index {
             }
             // (Asked of the disk: the look may be older than the archiving, and only the
             // disk knows whether case tells two names apart.)
-            let Some(m) = self.full(&e.path).and_then(|f| std::fs::metadata(f).ok()) else {
+            let Some(m) = self.full(&e.path).and_then(|f| self.seen(&f).ok()?) else {
                 continue;
             };
             let at = (m.len(), mtime_of(&m));
@@ -364,7 +425,7 @@ impl Index {
         let same = e.path == x.path && e.size == x.at.0 && e.sha256.as_ref() == Some(&x.was);
         let there = self
             .full(&x.path)
-            .and_then(|f| std::fs::metadata(f).ok())
+            .and_then(|f| self.seen(&f).ok()?)
             .is_some_and(|m| m.is_file() && (m.len(), mtime_of(&m)) == x.at);
         if !same || !there || !self.back_as_both(&x.id, x.at.1) {
             return false;
@@ -845,6 +906,10 @@ impl Index {
     /// that file: it is kept aside, and the file is the item kept aside with its bytes, or
     /// a new one. (Never taken for that item edited in place: its SHA-256 was not read from
     /// this file, [`Entry::sha_here`].)
+    ///
+    /// An item with a copy in the bucket whose file has only another time ([`Entry::copy_waits`])
+    /// keeps the copy as it is when its SHA-256 is the same; with another it was edited in
+    /// place: it keeps its id, and the copy is kept as a version.
     pub fn set_sha(&mut self, id: &str, at: (u64, u64), sha: String) {
         let Some(e) = self.items.get(id) else {
             return;
@@ -853,10 +918,21 @@ impl Index {
             return;
         }
         if e.sha256.as_deref() == Some(sha.as_str()) {
-            // (Moved, as it was taken to be.)
+            // (Moved, as it was taken to be; or given another time only.)
             if let Some(e) = self.items.get_mut(id) {
                 (e.unsettled, e.sha_here) = (false, true);
+                e.copy_at_its_time();
             }
+            return;
+        }
+        if e.copy_waits() {
+            let Some(mut e) = self.take(id) else {
+                return;
+            };
+            (e.sha256, e.ends) = (Some(sha), None);
+            (e.unsettled, e.sha_here) = (false, true);
+            self.put(e);
+            self.note("changed", id);
             return;
         }
         if e.sha256.is_some() {
@@ -964,6 +1040,7 @@ impl Index {
             return false;
         }
         (e.unsettled, e.sha_here) = (false, true);
+        e.copy_at_its_time();
         true
     }
 
@@ -984,7 +1061,7 @@ impl Index {
                     && (e.path == x.path || !e.unsettled)
                     && self
                         .full(&e.path)
-                        .and_then(|f| std::fs::metadata(f).ok())
+                        .and_then(|f| self.seen(&f).ok()?)
                         .is_some_and(|m| (m.len(), mtime_of(&m)) == x.at)
             });
             let Some(e) = still.then(|| self.take(&x.id)).flatten() else {
@@ -1000,10 +1077,9 @@ impl Index {
         for (mut e, x) in out {
             if edited.contains(x.id.as_str()) {
                 (e.sha256, e.ends) = (Some(x.sha.clone()), None);
+                (e.unsettled, e.sha_here) = (false, true);
                 if e.kind == "font" {
-                    e.font = self
-                        .full(&e.path)
-                        .and_then(|f| crate::filekinds::names_if_font(&e.kind, &f));
+                    e.font = self.full(&e.path).and_then(|f| self.font_at(&e.kind, &f));
                 }
                 self.put(e);
                 self.note("changed", &x.id);
@@ -1048,9 +1124,10 @@ impl Index {
     /// from the file at this path ([`Entry::sha_here`]); no item, here, kept aside or of
     /// `wrong` (all the check found), has the file's new SHA-256; none has the old one, nor
     /// does any file of `wrong`; and no file of that size is still to be read, which could
-    /// be the item's own, renamed.
+    /// be the item's own, renamed. One whose file has another time than its copy in the bucket
+    /// was edited there as well ([`Entry::copy_waits`]).
     fn edited_in_place(&self, out: &[(Entry, &Checked)], wrong: &[Checked]) -> HashSet<String> {
-        if !out.iter().any(|(e, _)| e.sha_here) {
+        if !out.iter().any(|(e, _)| e.sha_here || e.copy_waits()) {
             return HashSet::new();
         }
         let had: HashSet<&str> = wrong.iter().map(|x| x.was.as_str()).collect();
@@ -1067,13 +1144,14 @@ impl Index {
             .collect();
         out.iter()
             .filter(|(e, x)| {
-                e.sha_here
-                    && !had.contains(x.sha.as_str())
-                    && !read.contains(x.was.as_str())
-                    && !to_read.contains(&e.size)
-                    && !self.shas.contains_key(&x.sha)
-                    && !self.shas.contains_key(&x.was)
-                    && self.gone_with(&x.sha, &e.path).is_none()
+                e.copy_waits()
+                    || (e.sha_here
+                        && !had.contains(x.sha.as_str())
+                        && !read.contains(x.was.as_str())
+                        && !to_read.contains(&e.size)
+                        && !self.shas.contains_key(&x.sha)
+                        && !self.shas.contains_key(&x.was)
+                        && self.gone_with(&x.sha, &e.path).is_none())
             })
             .map(|(e, _)| e.id.clone())
             .collect()
@@ -1109,7 +1187,8 @@ impl Index {
         let full = self
             .full(path)
             .ok_or_else(|| idn_common::err::invalid_input("no such folder"))?;
-        let m = std::fs::metadata(full)?;
+        let at = full.clone();
+        let m = self.reached(&[&full], move || std::fs::metadata(at))?;
         let mut e = Entry {
             sha256: Some(sha),
             sha_here: true,
@@ -1163,7 +1242,9 @@ impl Index {
         let folder_here =
             e.kind == crate::recording::KIND && self.full(&e.path).is_some_and(|d| d.is_dir());
         if e.archived.is_some() && !folder_here {
-            let path = self.free_path(&folder, &into, &name);
+            let path = self
+                .free_path(&folder, &into, &name)
+                .map_err(|x| x.to_string())?;
             let Some(mut e) = self.take(id) else {
                 return Err("no such item".into());
             };
@@ -1173,7 +1254,9 @@ impl Index {
             return Ok(e);
         }
         self.make_folder(&into).map_err(|x| x.to_string())?;
-        let to = free_place(&into, &name);
+        let to = self
+            .free_place_in(&into, &name)
+            .map_err(|x| x.to_string())?;
         let from = self.full(&e.path).ok_or("no such folder")?;
         self.move_file(&from, &to).map_err(|x| x.to_string())?;
         let path = in_folder(&folder, &to);
@@ -1226,13 +1309,28 @@ impl Index {
 
     /// A library path in folder `folder` (its place on disk `into`) for a file named
     /// `name`: itself, else "NAME (2).EXT"…, free on disk and among the items (an archived
-    /// item's place has no file).
-    pub(crate) fn free_path(&self, folder: &str, into: &Path, name: &str) -> String {
+    /// item's place has no file). An error: its indexed folder doesn't answer, and none is
+    /// known to be free.
+    pub(crate) fn free_path(&self, folder: &str, into: &Path, name: &str) -> io::Result<String> {
+        let mut failed = None;
         let free = idn_common::fsutil::free_name(name, |f| {
             let disk = into.join(f);
-            self.paths.contains_key(&in_folder(folder, &disk)) || disk.exists()
+            if self.paths.contains_key(&in_folder(folder, &disk)) {
+                return true;
+            }
+            match self.seen(&disk) {
+                Ok(there) => there.is_some(),
+                Err(e) => {
+                    // (Ends the search: the name isn't used.)
+                    failed = Some(e);
+                    false
+                }
+            }
         });
-        in_folder(folder, &into.join(free))
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(in_folder(folder, &into.join(free))),
+        }
     }
 
     /// Who holds item `id` in use.
@@ -1834,6 +1932,7 @@ pub fn sha256_paced(
             break;
         }
         h.update(&buf[..n]);
+        reach::tick();
         done += n as u64;
         if bytes_per_s > 0 {
             let due = std::time::Duration::from_secs_f64(done as f64 / bytes_per_s as f64);

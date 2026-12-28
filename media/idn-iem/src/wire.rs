@@ -164,8 +164,8 @@ pub struct Entry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Audio {
     pub flow: u32,
-    /// The channel list's version (`layout` in `GET /api/v1/iem`): a phone that sees
-    /// another fetches the list again.
+    /// The version of the channel list and of the desk's part of the latency (`layout` in
+    /// `GET /api/v1/iem`): a phone that sees another fetches the description again.
     pub layout: u16,
     /// The frame's number (+1 a frame, wrapping); every part of a frame has the same.
     pub seq: u32,

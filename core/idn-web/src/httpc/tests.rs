@@ -489,6 +489,10 @@ fn a_connection_tries_the_next_address_when_one_fails() {
     let t = super::connect_any(&[dead, to], std::time::Duration::from_secs(2), None).unwrap();
     assert_eq!(t.peer_addr().unwrap(), to);
     assert!(super::connect_any(&[dead], std::time::Duration::from_secs(2), None).is_err());
+    // Within one time for all of them too.
+    let t = super::connect_within(&[dead, to], WAIT, None).unwrap();
+    assert_eq!(t.peer_addr().unwrap(), to);
+    assert!(super::connect_within(&[dead], WAIT, None).is_err());
 }
 
 /// What a [`script`] says to one request: this answer, or nothing, the connection ended.
@@ -646,6 +650,87 @@ fn a_request_is_not_sent_again_once_its_answer_began() {
     assert_eq!(e.to_string(), "enough");
     drop(kept);
     assert!(got.iter().all(|(n, ..)| n == 0));
+}
+
+/// A request with an end is over by then, though its answer goes on coming a byte at a time;
+/// and a connection kept after one has no end for the next.
+#[test]
+fn a_request_ends_when_it_must() {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/x", l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let mut c = std::io::BufReader::new(l.accept().unwrap().0);
+        let _ = read_request(&mut c);
+        let _ = c
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n");
+        while c.get_mut().write_all(b"x").is_ok() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let began = Instant::now();
+    let one = super::Ask {
+        until: Some(began + Duration::from_millis(500)),
+        ..super::Ask::get(&url, Duration::from_secs(60))
+    };
+    let e = super::open(&one, &mut |_| Ok(()))
+        .and_then(|a| a.whole(1 << 20))
+        .unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
+    assert!(began.elapsed() < Duration::from_secs(20));
+
+    let (url, got) = script(vec![vec![OK, OK]]);
+    let kept = super::Kept::default();
+    let one = super::Ask {
+        until: Some(Instant::now() + Duration::from_secs(2)),
+        kept: Some(&kept),
+        ..super::Ask::get(&url, WAIT)
+    };
+    let first = super::open(&one, &mut |_| Ok(())).unwrap();
+    assert_eq!(first.whole(1 << 20).unwrap().body, b"ok");
+    std::thread::sleep(Duration::from_millis(2100));
+    assert_eq!(ask(&kept, "GET", &url, None).unwrap().0, b"ok");
+    drop(kept);
+    assert!(got.iter().all(|(n, ..)| n == 0), "over the one kept");
+}
+
+/// A request with a stop ends once it is set, over a kept connection too, and isn't asked
+/// again over a new one.
+#[test]
+fn a_request_ends_at_its_stop() {
+    use std::io::Write;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/x", l.local_addr().unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    let set = stop.clone();
+    let server = std::thread::spawn(move || {
+        let mut c = std::io::BufReader::new(l.accept().unwrap().0);
+        read_request(&mut c).unwrap();
+        c.get_mut().write_all(OK.unwrap().as_bytes()).unwrap();
+        // The second gets nothing.
+        read_request(&mut c).unwrap();
+        set.store(true, Ordering::Relaxed);
+        assert!(read_request(&mut c).is_none(), "closed");
+        l.set_nonblocking(true).unwrap();
+        assert!(l.accept().is_err(), "asked once");
+    });
+    let kept = super::Kept::default();
+    let one = super::Ask {
+        stop: Some(&stop),
+        kept: Some(&kept),
+        ..super::Ask::get(&url, Duration::from_secs(60))
+    };
+    let first = super::open(&one, &mut |_| Ok(())).unwrap();
+    assert_eq!(first.whole(99).unwrap().body, b"ok");
+    let began = Instant::now();
+    assert!(super::open(&one, &mut |_| Ok(())).is_err());
+    assert!(began.elapsed() < Duration::from_secs(20));
+    server.join().unwrap();
 }
 
 /// Under TLS too, several requests go over one connection.

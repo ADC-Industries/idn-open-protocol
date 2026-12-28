@@ -82,10 +82,10 @@ programs_dir, place, … })`, then the services it names run from IDN's programs
   (`GET /api/v1/schema`) before it runs, from any way in (HTTP, the push channel, OSC, a
   host): an unknown name is `no such command "x"`, a field missing or of the wrong kind
   `cmd: …`, and one the command doesn't have `cmd: no such field "x"` (all 400). So is a
-  setting the desk doesn't have, deep in a patch too (`no such setting "eq.2.gian"`). What
-  stands inside an edit's `ops` and a `render`'s `format`, `fades` and `loudness` isn't
-  checked for names that mean nothing. An aux
-  bus's number may be text (`"bus": "5"`), as a form sends it.
+  setting the desk doesn't have, deep in a patch too (`no such setting "eq.2.gian"`), and a
+  name that means nothing inside an edit's `ops` or a `render`'s `format`, `fades` or
+  `loudness` (`no such field "ops.3.regoin"`, `"format.kpbs"`; a list's places from 1). A
+  `render`'s `tags` have any names. An aux bus's number may be text (`"bus": "5"`), as a form sends it.
 - **Changes need a header** a cross-site page can't send: `X-IDN-Switcher: 1`,
   `X-IDN-Mixer: 1`, `X-IDN-Display: 1`, `X-IDN-Node: 1` (Node API and Site Manager). A browser that sends
   `Origin` must be on the API's own origin.
@@ -223,11 +223,26 @@ disk can't be read now; 400 `bad_request` for the rest.
 every program goes on without what it holds, never writes over it, says so once in its log, and
 refuses what would change it with `busy` (the desk, the switcher, the display service, IDN Data
 and the OBS example: 503). It is read again before the next change and every few seconds, and
-is in force once it can be read. Read only at the start, and so back when the program starts
-again: the desk's settings and its switcher inputs, and what the switcher has loaded (inputs,
-scenes, mixes, the show …; loading a setup takes its place, the file as it was kept beside it
-as `NAME.bad-…`). These can still be changed live; they are a `state_not_saved` problem
-meanwhile.
+is in force once it can be read. What is otherwise read only at the start (the desk's settings
+and its switcher inputs, and what the switcher has loaded: inputs, scenes, mixes, the show …) is
+tried again after 2 s, then at growing waits up to 30 s, and taken without a restart; the
+same when the folder's disk is mounted only after the start and nothing was read from the folder
+before. It can be changed live meanwhile, in memory only (a program that ends before the file
+could be read loses those changes), and is a `state_not_saved` problem until it is taken. Then
+what was changed meanwhile stays and the rest comes from the file:
+
+- the desk: value by value. Settings with more channels than the desk runs are not taken; they
+  need a restart (the problem says so);
+- the switcher, once all of its files can be read: the saved inputs, scenes, mixes, timers and
+  global layers come in beside those made meanwhile. A mix or timer of a name that is here, and
+  the show, the multiview, the screens, the monitor, the chroma, clock and recordings settings
+  and each part of the program (`transition`, `stingers`, `audio`, `captions`) stay as they are
+  when they were changed. What is on air isn't touched. Of a file that didn't come in whole a
+  copy is kept beside it as `NAME.bad-…`.
+
+The event `state_unread` says that files are waited for and, with `over`, that they were taken
+and what stayed. Loading a setup meanwhile takes the place of the switcher's files, each as it was
+kept beside the new one as `NAME.bad-…`.
 
 ### The push channel
 
@@ -303,13 +318,14 @@ site's journal, which the Site Manager publishes on the broker's `idn/site/event
 | switcher | `camera_unreachable` | input, label, error (`over`) |
 | switcher | `desk_link_lost`, `desk_link` | output, desk |
 | switcher | `overloaded` | part (`compositor`, `encoder`), frame_ms, late_frames (`over`) |
-| switcher | `thread_failed` | part (`problems`, `show`, `mixes`, `program`, `shots`, `restore`, `streams`, `monitor_card`, `library` (its holds on the library's files), or the input setting saved: `filters`, `camera`, `keep_active`, `on_air_snapshot`, `delay`): a thread of the service stopped on an error and is started again, 0.1 to 5 s apart (`over` once it did its work again) |
+| switcher | `thread_failed` | part (`problems`, `show`, `mixes`, `program`, `shots`, `restore`, `streams`, `monitor_card`, `unread` (the retry of the files that couldn't be read at the start), `library` (its holds on the library's files), or the input setting saved: `filters`, `camera`, `keep_active`, `on_air_snapshot`, `delay`): a thread of the service stopped on an error and is started again, 0.1 to 5 s apart (`over` once it did its work again) |
 | switcher | `delay_short` | input, label, by (`pictures`, `memory`: what cuts it), hold_ms, reached_ms, held, held_mb, held_mb_most: an input's picture delay is cut short by the most it may hold (`over`, with input and label alone) |
 | switcher | `stream_input_lost` | input, label, state: a `stream` input that was received hasn't been for 5 s, `state` as its program says it (`over`, with input and label alone) |
 | switcher | `stream_auth_expired` | destination (the stream's id, `streams[].id`), name, error; saved (the saved destination it was started from, `destinations[].id`) where it was |
 | switcher | `stream_failed` | destination, name, error, saved as above; a recording's: file, place too; an input's own recording's: iso (the input), input_label. Also for a recording whose file wasn't finished in time as the switcher closed |
 | switcher | `dropped_frames` | destination, name, saved, file, place, iso and input_label as above, dropped, skipped_pictures, dropped_total, skipped_total |
 | switcher | `iso_reduced` | level (`half`, `paused`), why (`late_frames`, `pictures_skipped`, `disk_behind`), ids (`streams[].id`): the inputs' own recordings take fewer pictures, so that the program keeps up |
+| switcher | `state_unread` | files, error: files of what is kept between runs couldn't be read, and are tried again (`over` once they are taken, with files, kept: what was changed meanwhile and stays, `file: name`, 20 at most, kept_count, and gone: the files that hold nothing to take any more) |
 | switcher | `iso_restored` | level (`half`, `full`), why (as before; `setting`: `iso_gives_way` was set to false), ids: a step back (`over` with `full`) |
 | display | `lost` | screen, feed, reason, cause |
 | display | `other_site` | screen, feed, reason |
@@ -322,6 +338,7 @@ site's journal, which the Site Manager publishes on the broker's `idn/site/event
 | desk | `recovered` | source, label, inputs |
 | desk | `failover` | channel, name, input, backup (`over`: back on its first input) |
 | desk | `plugin_failed` | strip (`host`: the plugin host crashed and was started again, with restarts; not one that ended with no plugin in use), error, and where it is one plugin its index on the strip (from 0, as `insert` counts), name and key, as the strip's `inserts` in the state have them; scope: `plugin` (that plugin alone is out, the strip's others run; for one that can't be loaded, with `desk {"plugins_run_without_failed": true}`) or `strip` (the whole strip plays without its plugins, though one is named as the cause; with `host`: every strip), absent where every plugin still runs (its settings couldn't be saved, a change of it was refused); one event a plugin (`over`, with the same index, name and key) |
+| desk | `record_finished` | recording, and what `record_stop` answers (folder, path, seconds, ended, code, error, …): a recording stopped with `"wait": false` has its files finished (`ok`; `warning` with an `error`) |
 | desk | `recorder_failed` | folder, path, error, code (`disk_full`; `disk_gone`: not there, not answering, or answering with errors; `no_permission`; `file_too_large`; `gap_too_long`; `other`). Level `error`: the recording stopped, or (`folder` empty, `path` where it would go) one was refused because that folder's disk isn't there, a problem until it is back. A recording that stopped is kept, with its error and its last numbers in the state's `record`, until `record_stop` closes it; `warning`: it goes on, but part of it may not be on the disk |
 | desk | `disk_low` | folder, path, free_gb, free_bytes (`over`): the recording's disk, or, while nothing records, the disk the next recording goes to (`folder` empty, `path` the recordings' folder; looked at every 10 s), so it is known before `record_start`. An event when the level changes; the problem's numbers follow the disk |
 | desk | `soundcheck_late` | recording, underruns (its blocks silent since it was loaded), new (those since the problem began): the soundcheck's files could not be read in time, on a slow or busy disk or a busy machine, and those blocks played as silence. The problem's numbers follow the count (`over`: 30 s without another, or the soundcheck stopped) |
@@ -330,6 +347,7 @@ site's journal, which the Site Manager publishes on the broker's `idn/site/event
 | desk | `clock_device_missing` | device: the transmitter chosen as the clock isn't followed (not received, or stopped) for 6 s (`over`) |
 | desk | `overloaded` | part `dsp`, block_ms, period_ms, dsp_load_pct, late_blocks, slow_blocks (`over`) |
 | desk | `behind` | now, count, last_ms, worst_ms, total_ms, threshold_ms, samples_run (`now` false: times, lasted_ms, episode_worst_ms): the desk started (`now` true) or stopped (`now` false, after 1 s within the threshold) being behind, blocks started more than `behind_ms` late; on a change only; no `over` |
+| desk | `clock_held` | times (in the last minute), last_ms, last_cpu, worst_ms, worst_cpu, count, max_per_minute: the thread of the desk's clock was woken more than a block late more than `clock_held_max` times in a minute, as something else had its CPU (`over`, with count: a minute without one) |
 | desk | `iem_phone_dropped` | mix, peer, client, user, reason (`timeout`, `token`), error (why the token no longer holds; null for `timeout`) |
 | desk | `feedback` | bus, strip, name, hz, level_db, notch_db (null in `detect` mode); `over` (a ring gone, or cleared): bus, strip, name, hz |
 | desk | `render_done` | id, recording, ok, folder, files, store, library, edit, edit_rev, missing: an export is done, as the state's `render.last` has it (`info`) |
@@ -339,6 +357,7 @@ site's journal, which the Site Manager publishes on the broker's `idn/site/event
 | desk | `plugins_missing` | plugins: those of the recording's desk that couldn't be loaded on the offline desk's machine; their sound passes through |
 | desk | `moves_failed` | recording, error: a recording's mix moves, or its open mix version, can't be read or written. Those not written are kept and tried again: a problem until then (`over`, with recording alone) |
 | desk | `mix_stored`, `edit_stored` | recording, name, store (`local`, `library`): a mix version or an edit list was stored in that place (`info`) |
+| desk | `state_unread` | files, error: `desk.json` or the switcher inputs' file couldn't be read, and is tried again (`over` once it is taken, with files, kept: the values changed meanwhile, which stay, as `desk.json: channels[0].fader`, 20 at most, kept_count, and gone: the files that hold nothing to take any more) |
 | desk | `osc_client` | what (`joined`, `left`, `subscribed`, `unsubscribed`) and the sender as `osc_clients` lists it (`info`; §4) |
 | listening | `listener_dropped` | channel, peer, reason (on the Node's channel and log) |
 | Node | `join_denied`, `join_code_expired`, `join_code_burned` | none (`text` says it) |
@@ -395,7 +414,7 @@ site's journal, which the Site Manager publishes on the broker's `idn/site/event
 | Site Manager | `store_files_behind` | files, since: with the state in Postgres, the database's copy of the Site Manager's folder hasn't been up to date for two minutes (files that can't be read or sent, or a folder that lost most of its files); `files` how many are known of (0: the folder couldn't be compared), once until it is whole again (`ok`, `over`) |
 | Site Manager | `cloud_backup_failed` | machine, fingerprint, job, folder, error, failed_at, retry_at, last_ok, no_files?: a cloud backup copy failed after its last finished run (not for an outage of its storage location: that has its own event), once until it finishes again (`over` then; `gone` when the copy is no longer made); with `job` and `folder` empty, the whole backup: it is on with no storage location to copy to (none chosen, or not in the list), or its settings were damaged and set aside, once until it has one, is set again or is turned off (`over`); `no_files: true` when its machine holds no files for it now (a disk not attached, a folder emptied) |
 | Site Manager | `cloud_backup_overdue` | machine, fingerprint, job, folder, last_ok, days, since: a copy not finished for `overdue_days` (`over` when it finishes; `gone` as above) |
-| Site Manager | `cloud_backup_verify_failed`, `cloud_backup_verified` | copies, failed, files, checked, bytes, missing, mismatched, unreadable, took_ms, error, only {job, machine}, folders (the copies not whole) |
+| Site Manager | `cloud_backup_verify_failed`, `cloud_backup_verified` | copies, failed, files, checked, bytes, missing, mismatched, unnoted, unreadable, took_ms, error, only {job, machine}, folders (the copies not whole) |
 | Site Manager | `cloud_backup_restored`, `cloud_backup_restore_failed` | job, machine (its folder; "" for the Site Manager), fingerprint, mode, as_of, fetched, bytes, aside, beside_count, failed_count, error: a cloud restore ended (`info`; `error` when it couldn't be done or some files couldn't be restored; nothing for a look or one stopped) |
 | Site Manager | `storage_location_failed` | ref (the location's), name, kind, state, code, error, since, last_ok, used_by: a storage location stopped working on the Site Manager's own machine (a machine's own comes from its Node) (`error`), once until a use or a test of it works again (`ok`, `over`, `since` when the outage began); one tried out that never worked and that nothing uses is not told of |
 | Site Manager | `voice_failed` | part (`start`: Voice doesn't run; `https`: it runs without its HTTPS port; `link`: without IDN's link on the site's door), error (not for `start`: the log says why), retry_at (`start` alone: the next try then, Unix seconds): once as it begins (`error`). Each is tried again until it is there, told once then (`ok`, `over`). `start`: 5 s to 5 minutes apart; `retry_at` null: not tried again, a setting is wrong or Voice's database is damaged (`text` says what to do, then start the Site Manager again) |
@@ -413,7 +432,8 @@ reached_ms, held, held_mb, held_mb_most}`), `stream_input_lost` (level `info` fo
 never received yet, which is no event), `stream_auth_expired`,
 `stream_failed`, `stream_trouble` (`{destination, health, why}`: a stream or recording in trouble
 for more than 4 s, or at once when its rate was lowered: reconnecting, behind, nothing to send,
-pictures skipped, a disk that can't keep up; `health` `warning` or `error`, the problem's level
+an input's own recording whose input has no picture yet (one with sound alone never has: nothing is
+recorded), pictures skipped, a disk that can't keep up; `health` `warning` or `error`, the problem's level
 too; until it is well again; not one that is `stream_auth_expired` or `stream_failed`; a problem
 only, no event), `iso_reduced` (`{level, why, ids}`, as its event: until they take every picture
 again), `disk_low` (`{destination, path, free_gb, free_bytes}`: a recording's disk almost
@@ -429,7 +449,8 @@ long fetch or a silent server holding up none of the others; not one that only w
 sender, at an address the switcher listens at; a problem only), `state_not_saved`
 (`{file, error}`: a file of what the switcher keeps between runs couldn't be written, such as on
 a full disk, so a restart would bring back what it had before; until that file is saved; or one
-couldn't be read, and isn't written over; a problem only), `gpu_read_failed` (`{input, error}`,
+couldn't be read, and isn't written over until it is taken (the event `state_unread`)),
+`gpu_read_failed` (`{input, error}`,
 the input's `read_back_error`: its pictures, kept on the GPU, can't be read back from there and
 the last one read stays; a problem only), `file_failed` (`{input, path, error}`: a file, or a
 list's item, that can't be read; its last picture stays and a looped one is opened again until
@@ -454,12 +475,12 @@ only), `settings_lost` (`{file, error}`: the saved settings were damaged and set
 screens' feeds and settings, and `lan`, are the defaults; until settings are saved again; a
 problem only); desk `lost`, `failover`,
 `plugin_failed`, `recorder_failed`, `disk_low`, `soundcheck_late`, `x32_unreachable`,
-`card_lost`, `clock_device_missing`, `overloaded` (with `for_s`), `state_not_saved` (`{file, error}`: a file
+`card_lost`, `clock_device_missing`, `clock_held`, `overloaded` (with `for_s`), `state_not_saved` (`{file, error}`: a file
 of what the desk keeps between runs (its settings, its switcher inputs, the last snapshot's
 name) couldn't be written, such as on a full disk, so a restart would bring back what it had
 before; until that file is saved; or one of them, its snapshots or its presets couldn't be read,
-or another file took its place while the desk ran, such as on a disk that was mounted late, and
-isn't written over; a problem only), `state_set_aside` (`{file, kept}`: one of those files was
+or another file took its place while the desk ran, and isn't written over; its settings and its
+switcher inputs until they are taken, the event `state_unread`), `state_set_aside` (`{file, kept}`: one of those files was
 damaged as the desk started, or had a part this version can't read, and is kept beside the new
 one under the name `kept`; until the desk's next start; a problem only), `moves_failed` as its
 event; Node (`status.problems`) as its events above; Site Manager
@@ -688,9 +709,13 @@ answers; with neither it nor a `node` the outputs are sent unencrypted.
 **What is checked.** Every command's body is held against its typed form (`GET
 /api/v1/schema`) before it runs, a cue's as it fires: a field it doesn't have is refused by its
 name (`tbar: no such field "positon"`), and so is a value of another kind (`tbar: position: a
-number`); a field given as null asks for nothing. What stands inside a title, a scene's items,
-filters, a show or a global layer is checked by the command itself, which passes over names it
-doesn't know. An input may be named by its label as `input` or `camera` where the command takes
+number`); a field given as null asks for nothing. So is a name that means nothing inside a title,
+a scene's items, a global layer, filters or a show, with its place, a list's from 0
+(`scene_items: no such field "items[2].opacty"`): a title's layer and a filter take the names of
+their `type`, a cue's action those of its `do`, and the `body` of a cue's switcher command is held
+against that command as the cue is made (`show_set: show.cues[0].actions[1].body: tbar: no such
+field "positon"`). A title's `fields` have any names. A saved show, setup or template is read as
+it is: names it has beyond these are passed over. An input may be named by its label as `input` or `camera` where the command takes
 an `id`. A cue with a command there isn't is refused as it is made.
 
 A refusal's status and code: 404 `not_found` (no such input, stream, mix, setup, show…); 409
@@ -739,7 +764,9 @@ The OBS model (spec §S.3, §S.5, §S.7, §S.12):
 - **No input limit.** An input not in use doesn't receive: in use is in a scene (shown or
   hidden layers) on program, preview or a mix, on the multiview while it is drawn (at its
   tile's size), a stinger or luma pattern, recorded, heard, soloed, a network-controlled
-  camera, or `keep_active {id, on}` (kept for that input). Unused for 10 s, it disconnects.
+  camera, or `keep_active {id, on}` (kept for that input). Unused for 10 s, it disconnects;
+  one that is connected stays so while the machine's IDN Node or the site's list of sources (the Site
+  Manager's Discovery Server) is away, and for 5 s after, as it couldn't connect again meanwhile.
   State `inputs[].active` (receiving now) and `inputs[].keep_active`; `inputs[].program`
   and `preview` are its tally (shown there, through a scene too).
 - **Multiview.** `multiview_layout {tiles}` sets a layout: tiles `{kind: program|preview|
@@ -772,6 +799,26 @@ What a UI no longer works out for itself:
   by its label and keeps them over restarts. The sound that
   comes without pictures (a desk's mix, a card) has `audio {delay_ms}` (0 to 2000),
   the same whichever input shows; it holds no input's own sound.
+- **An input's sound stays with the pictures the frame synchroniser holds.** An input on the site
+  clock at the program's rate has its pictures shown up to a few frames after they came
+  (`inputs[].frame_sync_ms`; `clock {frame_sync}`, on unless set off). Its own sound is held back by
+  what it would leave ahead of them (`inputs[].frame_sync_sound_ms`, measured from the source's own
+  times, never more than the pictures wait; it is what is added to the wait the sound has anyway, its
+  lane's buffer and the frame's share, some 40 to 50 ms at 30 a second, and what a desk as the source
+  has it late beyond the input's delays is off it: 0 to a few ms beside a `frame_sync_ms` of tens is
+  usual, and doesn't say that the sound is early), in the program, streams, recordings and the Preview
+  output, beside the input's own delays. It follows a change with a 10 ms crossfade, about half a second after it. A
+  soloed input, or preview's, in the monitor is heard as it comes. Leave `sound_ms` at 0 unless the
+  source itself has its sound early or late. An input at another rate (30 a second on a 24 program) isn't
+  held: both figures stay 0, its newest picture is shown each frame, and as that one's age changes from
+  frame to frame its sound can't be with every picture (up to one of the source's pictures apart).
+- **The stream's sound changes its source without a gap**, by a cut, `audio` or a desk's feed taken
+  up. The old source plays until the new one's sound has been there for a moment (0.1 to 0.2 s after the
+  change, and the new one's delay), then the two crossfade over 10 ms. A new source that brings no
+  sound (an input not connected, a file not playing) isn't waited for, and none longer than
+  `IDN_SWITCHER_SOUND_WAIT_MS` (500; 0: changed at once) and its delay. `audio` that leaves a sound card
+  answers once the card is off the air. From one card, or pair of a card's inputs, to another there
+  is a gap still.
 - **A desk's sound is lined up by itself.** `delay_ms` is how long the sound would have to wait
   if the desk's own processing took no time: set it once, with any setting of the desk. The desk
   tells its receivers how late its noise suppression and plugins make each of its outputs, and the
@@ -805,7 +852,17 @@ What a UI no longer works out for itself:
 - State: `transition.soft` and `mixes[].transition.soft` (a wipe's edge),
   `mixes[].transition.luma` (as the program's `transition.luma`). `mixes[].dropped_frames`: the
   mix's frames not sent since it was made, the one before still being sent (`late_frames`
-  counts the program's). `preview_dropped_frames`: the preview output's since the start. (The preview output is drawn and sent on the GPU, on a thread of its own; `IDN_SWITCHER_GPU_PREVIEW=0` keeps it on the CPU.)
+  counts the program's). `late_sound_lost_ms`: the program's sound not sent since the start. After a
+  stall of the frame clock the next frame carries the sound of the frames passed over, up to a second,
+  stamped from its own start; only what is older is lost. `preview_dropped_frames`: the preview output's since the start. (The preview output is drawn and sent on the GPU, on a thread of its own; `IDN_SWITCHER_GPU_PREVIEW=0` keeps it on the CPU.)
+- The program's noise suppression (`audio {"denoise": true}`) makes its sound 20 ms older, and its time stamps say
+  so. Switched while a recording or stream runs, the sound crossfades over 10 ms; the recording then
+  brings it back to its pictures by 1 ms a second (about 20 s), as after any step of 2 to 50 ms, and
+  the log says so.
+- The Preview output's sound (on its own, not with the pictures) is stamped by the previewed input's own
+  lag, as the program's is by its: its time stamps are earlier than those of the picture sent with it.
+- `stream_add`'s `tracks`: each track is held back to the one whose sound is the oldest, so all have the
+  same moment at the same place, whatever is the program's sound and with its noise suppression on or off.
 - `iso_add` without `file`: the input's label (`_` for other characters) + `.mp4`.
 - **Where recordings go.** With `recordings_place` `"library"` (the default) and a media
   library on this machine (the Node's, asked at the start and as each recording begins; or
@@ -813,9 +870,9 @@ What a UI no longer works out for itself:
   the library's `Recordings`. With `"folder"`, without a library here, or when the switcher
   can't write there (said in the log; also while the library's disk isn't there: nothing is
   made in its empty mount point; or doesn't answer within 3 s), it goes in the switcher's own folder. That folder's disk
-  gone too (it held recordings and is now empty, on the file system the disk was mounted on;
-  not known on Windows, nor when it was away from the switcher's start), the recording is
-  refused with `busy`. `POST
+  gone too (nothing is mounted where it was when the switcher last saw the folder, in this run
+  or an earlier one, and the folder is empty or gone), the recording is
+  refused with `busy`; to record there without that disk, put any file or folder in it. `POST
   /api/v1/recordings {"recordings_place": "library" | "folder"}` sets it (kept between runs;
   one under way stays where it is) and answers `recordings_place`, `recordings_dir` and
   `recordings` (how recordings are made, below: a key not given stays as it is); the
@@ -851,7 +908,9 @@ What a UI no longer works out for itself:
   `iso_gives_way_after_s` (0 to 60, default 2), `iso_back_after_s` (1 to 3600, default 20); in the
   state under `recordings`. An input's own recording also has a quarter of the write buffer of the others
   (`gateway.file_buffer_mb`, at least 16 MB; as set when it begins), so on a disk that stalls it is the
-  first with a gap.
+  first with a gap. The setting acts only on the recordings the switcher service makes (`iso_add`):
+  those a program makes itself, from the engine's inputs (`Switcher::tap_input`) with a gateway of its
+  own, never give way by it (it can have one take fewer pictures with `InputTap::set_level`).
 - State: `streams[].reduced`: `half` or `paused` while an input's own recording gives way.
   `streams[].skipped_pictures` counts the pictures it went without, too.
 - `stream_add` with `file` (or `record`) and `iso_add` answer `file`, the full path written
@@ -872,7 +931,8 @@ What a UI no longer works out for itself:
 - Cues: `cue_add {cue?, at?}` (answers `n`), `cue_update {n, cue}` (the keys given),
   `cue_delete {n}`, `cue_move {n, to}`; these and `show_set` take `if_version` (refused if
   the show changed) and answer the new `version`; all undoable. Headers can't be fired or
-  stood by.
+  stood by. What failed of a cue's actions stays in the state's `show.error`, addresses without
+  their secrets, until the cue fires again, is changed or is removed.
 - State: `show.version`; `inputs[].summary` (a title's text, fields filled, 40
   characters); `inputs[].source.virtual.crop`/`to_crop` (`[x, y, w, h]`, the engine's);
   `streams[].kind` (`stream`|`recording`) and `streams[].sent_history` (`[{at, kbps}]`,
@@ -882,9 +942,14 @@ What a UI no longer works out for itself:
   the last item that couldn't be played, until it plays or leaves the list. A list that doesn't
   loop whose last items couldn't be played (a share away for a moment) isn't over: it goes on
   from the first of them, tried again for a minute.
-- State: `streams[].disk_cuts` (a recording: files ended and begun again because the disk
-  couldn't keep up; a warning while above 0). A stopped recording whose file couldn't be
-  finished stays in `streams` as `failed`, with `stream_failed`, until removed again.
+- State: `streams[].sound_move_ms` is how far a stream's or a recording's sound is still to be
+  moved to meet its pictures, above zero later, below earlier, by 1 ms a second (after a cut
+  between scenes whose sound waits differently, up to 50 ms); 0 while it is in its place.
+- State: `streams[].disk_cuts` (a recording: times it was cut because the disk couldn't keep
+  up; a warning while above 0). It goes up as the cut begins: the file ends there, and a new
+  one begins once the disk caught up, or none if it never does. A stopped recording whose
+  file couldn't be finished stays in `streams` as `failed`, with `stream_failed`, until
+  removed again.
 - State: `streams[].saved` is the saved destination it was started from (`destinations[].id`),
   `streams[].iso` the input it records on its own, `streams[].mix` its mix. `stream_pause` (a
   recording only) and `stream_remove` refuse an id that isn't in `streams`.
@@ -919,10 +984,17 @@ What a UI no longer works out for itself:
   `channels` (1 to 8, default 2): mono goes to both sides, and surround (5.1, 7.1) is mixed
   down to two channels. With 3 or more its source (`HOST (LABEL)`) has the stream's own
   channels, unmixed and in its order: as many as it has, or the first `channels` where it
-  has more. That is for what takes them one by one (the desk): the switcher itself, and any
-  other receiver that plays the first two, plays channels 1 and 2 alone, which in 5.1 is
-  without the centre. The state's `media` says `stream.channels` (asked for),
-  `source_channels` (the stream's) and `sent_channels` (null until sound came). Only the
+  has more. That is for what takes them one by one (the desk): any receiver
+  that plays the first two plays channels 1 and 2 alone, which in 5.1 is without the centre.
+  The switcher itself mixes them down to two for the program, its monitor and previews, its
+  meters and its recordings, where the stream says what its channels are or has six (taken as
+  5.1): left + 0.707 centre + 0.707 left surround, the right alike, the bass left out, all
+  turned down together so that nothing clips (5.1 by 7.7 dB). Other counts nothing is known
+  of play channels 1 and 2 alone, and so does any stream with `downmix: false` in `add_input`
+  (default true). The state's `media` says `stream.channels` (asked for),
+  `source_channels` (the stream's), `sent_channels` (null until sound came), `layout` (what each
+  of three or more channels is: `FL`, `FR`, `FC`, `LFE`, `BL`, `BR`, `SL`, `SR`…; null: not
+  told) and `downmix`. Only the
   stream's first sound track is taken. Over a site link, sound of more than two channels
   goes as the stream's own AAC or as 24-bit samples (about 1.2 Mbit/s a channel), also where
   stereo goes as Opus. The same for a program: `idn_ffmpeg::ingest::IngestConfig::channels`,
@@ -1047,8 +1119,10 @@ State, for drawing the desk without knowing its layout:
   15 s after it ends. In sound with quiet moments a locked lane stays locked and takes each
   step in one of them. More than 10 ms above the need it comes down up to four times as fast
   (1 ms every 1.25 s, 800 ppm), `correcting`; the latency held is then up to about 6 ms
-  behind `target_ms`.
-- When such a lane runs dry (`underruns`), `target_ms` rises by up to 2 ms, or to what was
+  behind `target_ms`. Playing by site time, `target_ms` has the consumer's own block, the age
+  of the source's blocks and the sound card's output delay in it too.
+- When such a lane runs dry (`underruns`), `target_ms` rises by up to 2 ms (from the block the
+  consumer takes at once, where that is more than `target_ms` was), or to what was
   measured to be missing when that is up to 8 ms, and doesn't come down below that for
   10 minutes. When it runs dry again (after 30 s or more of calm, and within twice that
   time) the rise is 4 ms and held for 20 minutes, then 8 ms and 40 minutes.
@@ -1123,10 +1197,20 @@ controller connected?":
 
 - **State** `waiting_for_node`: the desk started without the IDN Node whose encryption it
   uses, so its IDN outputs take no receiver until the Node answers (`--no-node`: without
-  one, and unencrypted). They then take its encryption where they are; inputs from the
-  routing matrix and the site's clock and tokens come when the desk starts again. An
-  application that hosts the desk gives it the Node with `Console::take_encryption` while
-  `Console::waits_for_node()` is true.
+  one, and unencrypted). They then take its encryption where they are, and the desk
+  takes the rest without a restart: it becomes routable (`routable`: its inputs come from the
+  routing matrix), its clock follows the site's within about a second of that being usable (as
+  its `clock` setting says), and the site's tokens are taken (until then a request with a token
+  is refused with 401; the program's network port opens once they can be checked). The machine's
+  sound rate, the site's library as the place of recordings (`Console::use_library`) and the
+  interface of the IEM flow's multicast copy come with the next start. Until the Node answers no
+  channel is put on the desk by itself, except where the host feeds it (`Console::feed`) or a
+  sound card or network-audio device does; then those with a route are. An
+  application that hosts the desk gives it the Node with `Console::take_node` while
+  `Console::waits_for_node()` is true. That stays true when something couldn't be taken (an output,
+  or the inputs while another program offers a receiver of the desk's name): call it again later.
+  `Console::take_encryption` is the same call by its earlier name. A front made at the start with
+  `Console::token_check()` takes the tokens from then on.
 
 The desk's clock and its falling behind (spec §M.39), for an application that places
 things in desk time:
@@ -1152,6 +1236,17 @@ things in desk time:
   worst_ms, total_ms, threshold_ms, samples_run}` (`times`, `lasted_ms`,
   `episode_worst_ms`: the episode's). A shorter return is part of the episode: no stop
   and start. Not a problem: no `over`, nothing in `problems`.
+- **State** `clock_held {count, worst_ms, worst_cpu, last_ms, last_cpu}`
+  (`idn_mixer::engine::ClockHeldState`), since the desk started: how often the clock's
+  thread was run later than it had asked to be, by more than a block (and more than 1 ms).
+  Something else had its CPU: another program's real-time thread, or the machine itself (a
+  virtual machine's host). `*_cpu` is the CPU the thread then ran on, from 0, to find the
+  other program by (`ps -eLo psr,cls,rtprio,comm`); Linux only, else null. The desk's own
+  log says it too, at most every 10 s, with how many there were and the latest. A clock held
+  up in the middle of a block's work isn't in it: that is a slow block (`slow_blocks`).
+- **Setting** `desk {"clock_held_max": 3}`: more such wakes than this in a minute are the
+  problem `clock_held`, over after a minute without one; 0 (a problem at the first) to 600;
+  kept with the desk, not in snapshots.
 
 Channel patches: `hpf_on` / `lpf_on` switch a filter at its last frequency (`hpf_last`,
 `lpf_last`; first 80 Hz / 12 kHz). A linked pair's second channel keeps its name, inputs
@@ -1195,7 +1290,9 @@ In-ear monitoring (spec §M.26; the wire format for phones: idn-iem.md):
   same connections, each block with its number of channels), and an Opus copy for phones, multicast (UDP 29253) and unicast (UDP 29224).
   `GET /api/v1/iem` → `{flow, layout, channels [{id, name, color, pair, side}],
   idn_source, multicast {group, port}, unicast {port, max_phones}, session, codec,
-  latency}`; channel `id` = the desk channel's number.
+  latency}`; channel `id` = the desk channel's number. `latency.desk_ms` is the desk's whole
+  part; `processing_ms` in it is what the channels' noise suppression and plugins add. A
+  change of it gives another `layout`, as a change of the channels does: ask again then.
 - **Each phone's keys:** `GET /api/v1/iem?client=<16 hex digits>` (the phone's own random
   id) adds `session {client, key, flow_key}` (64 hex digits each): what the flow's UDP
   packets are tagged with, both ways. `key` opens that phone's session alone: not the
@@ -1321,6 +1418,15 @@ name asked for made safe for the disk, with a number where it is taken (the stat
 `record.folder` has it too). `record_stop` ends it and answers how it went, as the state's
 `record`. A disk that takes nothing more is waited for 20 s: `error` says so then, and the
 files are finished once it answers, the recording being marked as made until that.
+Both wait for the disk, which on one busy with large writes takes seconds. With
+`"wait": false` neither does. `record_start` then answers once the folder is there, and
+the files are made behind the answer: what the desk plays from the answer on is recorded
+(up to 4 s of it wait for the files; more is silence, counted in `dropped_blocks`), and
+files that can't be made end the recording as an error while it runs does (`ended`,
+`code`, `recorder_failed`), its `record_stop` taking the empty folder away. `record_stop`
+then answers at once with where the recording was and `finishing: true`: it takes no more
+sound, its files are finished behind the answer, and the event `record_finished` says how
+that went (what `record_stop` answers otherwise); a new `record_start` needn't wait for it.
 `GET /api/v1/recordings` lists them. `soundcheck {"name": "Sunday" | null}` plays a recording in place of the live
 inputs, `soundcheck_transport {"action": "play" | "pause" | "locate" | "loop", "seconds",
 "on"}` moves it, and `soundcheck_live {"n", "live": true}` keeps a channel live.
@@ -1336,7 +1442,8 @@ grows. Details: `media/idn-mixer/README.md`.
 is at now, less `ago_ms` for a press that came late. `marker_add {"recording", "at"
 (seconds), "name", "color", "kind", "data"}`, `marker_set {"recording", "id", …, "at"}`
 (only the keys given change; `""` clears a colour or kind, `"data": null` the data) and
-`marker_delete {"recording", "id"}` work on any recording; a place past a finished
+`marker_delete {"recording", "id"}` work on any recording but one another desk is making (in a
+library both have: "the recording is being made: add markers on its desk"); a place past a finished
 recording's end is refused. A marker is `{id, at_samples, at_s, name, color, kind, data,
 by}`: `id` never changes and is never used again in that recording, no name gives
 "Marker N", `data` is your own JSON (at most 1 KB), `by` the caller's name. Each command
@@ -1373,7 +1480,9 @@ ended by itself before.
 Markers are in `markers.json` beside `session.json`
 (synced at each change: they survive a crash), and at the stop and after each change to a
 finished recording in each track WAV's `cue ` and `LIST`/`adtl` `labl` chunks, which
-other audio editors show. Hosted: `Console::record_marker`, `marker_add`, `marker_set`,
+other audio editors show. As long as a recording is being made, by any desk, only its recorder
+writes into its WAVs: changes made meanwhile get there once it has ended (its growing mark gone, or
+a minute without a change of its files). Hosted: `Console::record_marker`, `marker_add`, `marker_set`,
 `marker_delete`, `markers`; typed: `Command::RecordMarker`, `MarkerAdd`, `MarkerSet`,
 `MarkerDelete`.
 
@@ -1770,9 +1879,12 @@ another program) fails with that error and changes nothing. While a place's disk
 mount point: `record_start`, a `recording_move` to it and an export stored there are refused
 with `busy`. The library says so (`LIBRARY_AWAY`; its folder must be one that was opened as a
 library), and the refused recording is the problem `recorder_failed` until the disk is back.
-The desk's own folders (recordings, exports) are taken for away when they held something at
-the desk's last look and are now empty or gone, on the file system their disk was mounted on
-(not on Windows; one away since before the desk started isn't known to be). A new
+The desk's own folders (recordings, exports) are taken for away when nothing is mounted now
+where their disk was at the desk's last look, and they are empty or gone; on Windows also when
+their drive isn't there. Where each disk was mounted is kept in the file `recording-disks` of the
+desk's state folder (the switcher's in its own folder), so a disk that is away already as the
+program starts is known; not one the program never saw, nor any for a desk without a state
+folder. To use a folder without its disk from now on, put any file or folder in it. A new
 recording whose name either place has gets the next free one (`NAME (2)`); one that can't be
 started leaves no folder. An entry
 also has `growing` (the one being made is listed too), `channels` (`[{"channel", "name",
@@ -1862,12 +1974,16 @@ dynamics and plugins, before its fader; a stereo bus's two sides each on their o
 - `low_delay`: 5.3 ms late, for the room. It turns down steady noise (fans, hum, hiss) by up to
   24 dB (the amount: how far) once it has heard it for a quarter of a second. Noise that gets up
   to 12 dB louder is followed in about a second, a bigger rise by 6 dB a second after that.
-  **Learn the room before using it on music** (next point). Without that, a held sound with
-  harmonics (a sung vowel, a violin, an organ chord, a pad) is taken for noise after 2 to 3 s and
-  turned down by the full amount; only a single tone that stands alone stays (a whistle at
-  2 kHz; under about 1.5 kHz not beside a hum), and some of the noise around it comes back. Hum
-  below 400 Hz counts as noise when it is there from the start. With the room learned, every
-  sound that isn't the room's stays however long it is held:
+  A held note with harmonics (a sung vowel, a flute, an organ chord) stays: the noise is read
+  between its harmonics. **Learn the room where it is used on music all the same** (next
+  point). Without that, the lowest tones of a held note can still go down after 3 to 7 s (by up
+  to 18 dB on a note with almost no vibrato; the two lowest of a sung vowel when the channel
+  was completely silent before it), and a held sound that leaves no room between
+  its harmonics (very many notes at once, a pad, a cymbal, applause) is taken for noise after 2
+  to 3 s and turned down by the full amount, and beside a single tone that stays some of the
+  noise around it comes back. Hum below 400 Hz counts as noise when it is there from the
+  start, and so does a low note already sounding when it is switched on. With the room
+  learned, every sound that isn't the room's stays however long it is held:
 - **Learning the room** (`low_delay` only): `denoise_learn {channel | bus | group | matrix | fx,
   step}` with `step` `"start"`, a few seconds of the room with nobody speaking or playing, then
   `"stop"`. What was heard (at least half a second of sound) is then the noise, whistles too: used
@@ -2105,8 +2221,21 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
     `changes_of(since, wait, &[..])` filter by kind. `attach`, `detach`, `item_data` and
     `set_kind` take a `Rev` like `set_info_rev`. An overwrite keeps what it replaced:
     `Library::replaced(of)` lists those versions and `replaced_restore(id)` gives one
-    back. Each item says when it was last fetched or played (`Item::used`; also in
-    `duplicates`).
+    back.
+    **What is deleted of sets is kept for the trash's days** in the same list, `"deleted": true`:
+    a set (`what` `set`; with the sets under it, as `was.branch`, when they were deleted with it),
+    entries (`entries`, one version for each request, `of` their set) and a folder of a set
+    (`folder`, `of` its set, with its contents when they were deleted with it). Shown to who could
+    see the set. `replaced_restore` puts them back where they were, with their ids, order, folders
+    and `data` (`rev` says nothing then; an owned set needs its `holder`, as for any change):
+    a set (told as `made` with `"restored": true`) in the set it was in, or at the top with the
+    rights that held when that is gone, as `NAME (2)` beside one with its name by now, the sets
+    that moved up under it again; entries (answered as `{"set", "entries"}`) and folders in the
+    folder they were in, or at the set's top. What is in the set again already is left as it is.
+    Entries and folders need their set: put that back first when it is gone. Items deleted along
+    with entries (`with_items`) are in the trash on their own. The days are counted while the
+    library is looked after: a clock that jumps ends none early.
+    Each item says when it was last fetched or played (`Item::used`; also in `duplicates`).
   - Entries and folders in a set (idn-extensions.md §E.12.11.6), for a program that
     keeps presentations, playlists and the like in the library: an entry is `{"id",
     "kind", "name", "item"?, "data"?, "rev"}` (`kind` your word, 1–32 of `a-z 0-9 -`;
@@ -2208,6 +2337,11 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
     (CBOR); an index from an earlier release is brought over at the next save, the old
     one kept as `index.json.old`. `idn-node library dump FOLDER` prints it as readable
     JSON.
+    A library is open in one program at a time: `.library/open.lock` is locked while it is, and
+    another program's `LibraryServer::open` waits up to 10 s, then is refused with the code
+    `in_use`, naming the folder. A program that was killed has let go of it. Where the files
+    can't be locked (some network shares) the library opens all the same, said in the log. The
+    file held open keeps the library's disk from being unmounted: close the library first.
     While the library is open it writes only to the index it read: when another is found in
     the folder (a disk mounted there since), that one is taken in at the next look and
     `changes` answers `missed`; when the index is gone (the disk away), the items stay as
@@ -2258,7 +2392,11 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
     indexed one: the import, upload or move is refused. A library whose `.library` is such a
     link doesn't open.
   - Shared index (idn-extensions.md §E.12.11.4): an indexed share's index can be kept on
-    the share for every server indexing it (`roots {share, shared_index: true}`).
+    the share for every server indexing it (`roots {share, shared_index: true}`). Its trash is
+    one for all of them: each server whose write switch for it is on notes its own trash days in
+    the share's index, and the longest of them holds, for replaced versions too. A server whose
+    switch is off never empties it. A server's days stay noted once it is gone: turn its write
+    switch off before the folder is removed from it or its machine is retired.
   - An indexed folder out of reach keeps its items as they were, and `roots` says why in its
     `"away"`. It is out of reach when it isn't on the mount it was on when it was indexed
     (nothing is written to the disk under its mount point), when it doesn't answer within 3 s
@@ -2273,7 +2411,11 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
     folder and why): each one asks the folder first, so also in the seconds before `roots` says
     `"away"`. So are marks set or let go on its items (`marks`; those a holder has already may
     be named again) and its `shared_index` switch. Everything else in the library goes on:
-    `space` and `hello` say `"away"` only of the library's own folder.
+    `space` and `hello` say `"away"` only of the library's own folder. A folder that stops
+    answering in the middle of a change is given up once a step of that change hasn't gone on for
+    10 s (`IDN_LIBRARY_SHARE_WAIT_S`, 3 to 120): the change is refused the same way. What such a
+    step still does later is taken up once the folder answers: a file moved into the trash after
+    all is listed there with its item's title and tags, one put back is the item it was.
   - A file, or a recording's folder with all its files, moved to the trash from another disk is
     copied, and refused when that would leave less than 2 GB free. One that can't be taken from
     its place (on Windows: open in another program) stays there whole, and the request fails. A move, delete, merge, restore or replace between two disks copies
@@ -2333,15 +2475,23 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
     kinds, new ones included. An id merged into another answers as the kept item's copy.
     `state(id)` says `local`, `fetching {done,total}`, `waiting`, `missing`, `failed
     {why}` or `not_local` (`ItemState::to_json`); `path(id)` answers at once, `None` when
-    not here, and `want(id)` fetches now. A recording is a folder read in place: it isn't
+    not here, and `want(id)` fetches now. `fetch_first(ids)` gives an ordered list to fetch
+    before the other wanted items and the pinned (the next service's, in its order): it replaces
+    the whole list each time, `[]` clears it, at most 1,000 ids, one fetch at a time as ever.
+    Only the item asked for last with `want` comes before it. It answers the ids the library
+    doesn't have, as far as the cache knows; those, and items already here, are passed over.
+    `fetch_first_states()` gives the list in its order with each id's state. Its items aren't
+    pinned: what there is no room for is not fetched, from the list's end (`failed`, saying so).
+    The list is kept over a restart with the pins; what was only wanted isn't. A recording is a folder read in place: it isn't
     fetched, and one pinned stays `waiting`. `Library::prefetch` puts items of one file name
     beside each other, the first under that name and the others as `NAME (ID).EXT`. `space()` / `space_of(holder)` gives `{pinned,
     local, not_local, copies, bytes_used, cap}`. Over the cap, unpinned copies go, least
-    recently used first. Without its list (`cache.json`
+    recently used first, then those of the `fetch_first` list from its end, then the item asked
+    for last. Without its list (`cache.json`
     missing or damaged) the cache keeps the copies in its folder, and takes what is
-    pinned from its own copy of that (`cache-pins.json`); set the pins again at each start
-    all the same. While the list is there but can't be read, no copy is removed and `pins` and
-    `pin_kinds` answer `busy`; its pins are back once it can be. Such a copy is served while the item's SHA-256 isn't known; once it is, the
+    pinned and the `fetch_first` list from its own copy of that (`cache-pins.json`); set the pins again at each start
+    all the same. While the list is there but can't be read, no copy is removed and `pins`,
+    `pin_kinds` and `fetch_first` answer `busy`; its pins are back once it can be. Such a copy is served while the item's SHA-256 isn't known; once it is, the
     copy is read against it first (`waiting` meanwhile), and fetched anew when it differs.
     In a site with more than one library (the host's
     box and an IDN Node's media folder), `Library::find_on(member, fingerprint, timeout)`
@@ -2357,7 +2507,12 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
     network) is the one call that doesn't apply there. Where the library is on another
     machine than the Site Manager's, that machine's program calls
     `node.link().serve_library(&library)` and the Site Manager's program
-    `serve_library_on(Some("MACHINE"))`: the boxes' calls stay the same.
+    `serve_library_on(Some("MACHINE"))`: the boxes' calls stay the same. A stream opened to
+    it at the Site Manager itself (`GET /api/machines/{fp}/streams/site.library`) is its
+    user's: a request without a site token has their name and their role there (an
+    administrator's is an administrator's; the folders and settings need a token all the
+    same), and what they protect, hold or upload is theirs alone. Rust, for a program that
+    serves the streams itself: `idn_library::server::site_user(name, role)`.
   - A show box with its own channel (`Channel::start` with its own handler) can use that
     channel for the library: `Library::find_named_via(channel, "MyLibrary", timeout)`,
     `find_on_via` and `list_via`. The box then has one endpoint toward the library's
@@ -2523,9 +2678,15 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
       folder) go to the bucket, each at `LIBRARY/PATH (ID-RANDOM)/FILE`, each checked as an
       item's file is; its manifest, markers, waveforms, edit lists, mix versions and
       other small files stay in its folder, so it still lists and draws. The manifest,
-      markers, edit lists and mix versions go to the bucket too, as they are when the sound is
-      sent (a change made after isn't sent again): with its folder gone, a restore brings them
-      back with the sound. While the folder is there its own small files are left as they are.
+      markers, edit lists and mix versions go to the bucket too, with the sound, and again when
+      they change after: each minute they are held against what was sent, and those that changed
+      and have stayed as they are for `small_files_after` (60 s;
+      `IDN_LIBRARY_ARCHIVE_SMALL_FILES_AFTER_S`) are sent and checked, never the sound; one deleted
+      in the folder is deleted in the bucket. Saving a marker or an edit waits for none of it, and
+      what changed while the library was closed is sent after its next start. (Not while the
+      recording's objects are from a copy of a library and not taken over, below.) A failure is said
+      as that of a `copy`. With its folder gone, a restore brings them back with the sound. While
+      the folder is there its own small files are left as they are.
       With the manifest in neither place a restore fails, and the objects stay.
       `idn.library.recording` answers `"archived": true`, its facts as they were when it
       was archived (its length, tracks, format; its markers as they are now), and its
@@ -2579,6 +2740,12 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
 
       `idn.library.archive_forget_copy` (`archive_forget_copy`) makes items in both places
       `local` again, their objects deleted: `{"forgotten": [ids], "skipped"}`, nothing queued.
+      Each item's files are read first, before the answer (up to 5 minutes are waited for it; a
+      folder's go on after that, each told as `copy_forgotten`): a copy is let go of only while
+      the file here has the size and SHA-256 that were sent. It is left otherwise, with the code
+      `cloud` (the file isn't here), `copy_differs` (it has other bytes) or `busy` (its disk is
+      away, or it changed as it was read). The object is deleted a moment later, while the
+      item's file is still to be seen; until then it waits, counted in `delete_waiting`.
 
       Never sent: an item of an indexed folder (`@NAME/…`), one whose SHA-256
       isn't worked out yet, one whose new bytes are being uploaded, a recording being made or
@@ -2604,8 +2771,25 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
       a stopped try left off), checks its size and SHA-256, and puts it back at the item's place
       with its time.
     - A changed item (replaced, or its file written over in the folder) is `local` with its new
-      bytes in the same step, and the object of the old ones is deleted. Each time an item is sent
-      it gets a key of its own: nothing is written over.
+      bytes in the same step, and is sent again as any. Each time an item is sent it gets a key of
+      its own: nothing is written over.
+      - Its file changed in the folder: the object of the old bytes stays for the trash's days,
+        since the change may be damage or a mistake. `replaced` lists it as a version of the item,
+        `"in_store": true` with its `size` (`by` empty: nobody asked for it), and
+        `replaced_restore` brings it back. The item is `cloud` in the answer, and its bytes are
+        fetched as `archive_restore` does (`restored` when they are there); the changed file is
+        kept as a version (`"file": true`). Refused with nothing changed while the bucket doesn't
+        answer, when the object isn't there any more, and while the archive is set to another
+        location than the one it is in. A recording's comes back as a recording of its own beside
+        it (`NAME (2)`). An item that changes often, and is sent each time, keeps an object for
+        each of these for those days. The days are counted while the library is looked after: a
+        clock that jumps ends none early.
+      - Replaced through the library: the old bytes are a version kept here already, so the object
+        goes at once.
+      - Its file has another time but the same size: it is read first, in the background, the item
+        `both` meanwhile. With the bytes that were sent nothing changes; with others it is a changed
+        file, as above. (A recording's sound files aren't read for this: another time counts as a
+        change.)
     - Two jobs at once at most, one each way, at most `queue_max` (1000) waiting, within the
       location's speed limit. **Restores never wait for uploads**: an upload under way rests while
       there are restores and goes on after them (an S3 store: from the parts it has; a recording:
@@ -2659,7 +2843,8 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
     - The file of an item in both places gone from the folder: the item is only in the bucket
       (`archived` with `"file_gone": true`), never "missing"; the status's `problems` says how
       many once. Not while the library's disk, or one mounted in its folder that the file was on,
-      isn't there: nothing changes then.
+      isn't there: nothing changes then, and a job to archive an item whose files aren't
+      there fails with `busy`, its copy staying.
     - Objects needed no more are deleted from the location and folder they were put in, also when
       the archive has been set to another since. While that location doesn't answer or isn't on
       the machine, or the library has no archive set, the delete waits (`delete_waiting`), over
@@ -2690,8 +2875,10 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
       in is safe ten minutes later, an item opened comes back and keeps its copy, and room is
       made without uploads. A large one: `copy_after_min` 10 alone: everything in both places.
     - Deleting an archived item puts it in the trash with its object kept; once the
-      trash's days are up the object is deleted, then the entry leaves the trash (an item
-      that came from a cloud copy: its object is left, see below). A delete
+      trash's days are up the entry leaves the trash, then the object is deleted (an item
+      that came from a cloud copy: its object is left, see below); a restore asked for after
+      that is refused (`not in the trash`). While the bucket doesn't answer the object waits,
+      counted in `delete_waiting`. A delete
       the bucket refuses (versions kept, a locked object) is tried `delete_tries` (3)
       times, then left in the bucket, counted (`delete_failed`) and said once in the log.
     - Restored from a cloud copy (a new machine, or this one): an item that was in both places is
@@ -2750,14 +2937,18 @@ user's role checked, audited as theirs; needs the API), `backups_status()` and
     - Protect: `Library::protect(id)` / `unprotect(id)` (`idn.library.protect`,
       `idn.library.unprotect`) answer the item. A protected item can't be deleted (here
       or everywhere), replaced, merged away or removed by a rule (an error starting
-      `protected: kept by WHO`); archiving it is still allowed. A viewer's token can't
+      `protected: kept by WHO`); archiving it is still allowed. One attached to an item that is
+      merged isn't merged into the kept item's copy of it: it is attached to the kept item as it
+      is, still protected, and goes back with an unmerge. A viewer's token can't
       protect; an administrator, or whoever protected it (the same machine and user, by the
-      machine's key), unprotects it. One the host itself protected
-      (`LibraryServer::protect`): an administrator.
+      machine's key; at the Site Manager, the same user), unprotects it. One the host itself
+      protected (`LibraryServer::protect`), or a program on the library's machine
+      (`LibraryServer::local`, whatever user it named): an administrator.
     - The listened-to log, off by default: `lib.set_listened(true, keep_days)` (365 by
       default; a Node's own library: `IDN_LIBRARY_LISTENED=on`,
       `IDN_LIBRARY_LISTENED_KEEP_DAYS`) writes each play link made and each fetch begun:
-      who (the machine, and the user of the site token in the request: `token` of
+      who (the machine, and the user signed in at the Site Manager or of the site token in the
+      request: `token` of
       `idn.library.link`'s, and of a file fetch, which `Library::fetch` sends once
       `set_admin_token` was called; empty without a good one), when, the item, how (`link`
       or `fetch`),
@@ -3086,7 +3277,7 @@ Joining (extensions §E.10.10, idn-node.md §N.11.8):
     `join_code/wrong` and `join_code/burn`.
 - **Library:** `Authority::join_mode`, `set_join_mode`, `issue_join_code`, `join_codes`,
   `cancel_join_code`, and the events `CodeUsed`, `CodeWrong`,
-  `CodeBurned`, `PassphraseUsed`, `PassphraseWrong` and `PassphraseStopped`.
+  `CodeBurned`, `PassphraseUsed`, `PassphraseWrong`, `PassphraseStopped` and `TakenBack`.
 
 What a UI needs worked out, served (the page's logic once):
 
@@ -3588,14 +3779,17 @@ WebSocket or protocol, unchanged. Nothing is stored; a link that drops ends its 
   every machine may; `class` its side's place on the link unless the opener asked
   another).
 - **A machine's services** (what the application opens): `link().open_stream(fp,
-  service, class).await` → a `LinkStream` (`AsyncRead + AsyncWrite`), or over HTTP the
+  service, class).await` → a `LinkStream` (`AsyncRead + AsyncWrite`; the machine is told it is
+  the program itself), or over HTTP the
   WebSocket `GET /api/machines/{fp}/streams/{service}?class=realtime|normal|bulk` (port
   8080, the API key or an Operator's token; `class` normal when left out, 400 for another
   word; binary messages carry the bytes; a text message `{"class": "realtime"|"normal"|"bulk"}`
   changes the class of the application's bytes after it and is answered with the text
   message `{"class": NAME, "at": BYTES}` (the bytes sent before it); any other text
   message is answered `{"error": "class: realtime, normal or bulk"}` and otherwise
-  ignored).
+  ignored). The machine is told who opened it: `{"user": {"name", "role"}}` in the stream's
+  opening item, as signed in at the Site Manager (`key:ID` a named key, `key:link` the API
+  key; an empty name: the program itself, in-process).
 - **Classes** (`idn_link::stream::Class`: `Realtime`, `Normal`, `Bulk`): a stream's place
   on a busy link, realtime before normal before bulk (files are bulk), so a live preview
   isn't held behind a file. Both sides send in the opener's class (it goes along in the
@@ -3885,7 +4079,9 @@ recordings and (with `settings`, off by default: they may hold sign-ins such as 
 key) the daily copies its programs keep of their settings are copied each night inside the hours set: to a folder or an S3 store by
 IDN's own code (no rclone program needed; to a store 4 files at a time, 1 to 16 with
 `IDN_CLOUD_S3_UPLOADS`, all within the one speed limit), to a Google Drive, an SMB share or a raw
-rclone remote through the rclone shipped beside the programs. Files are copied in the same
+rclone remote through the rclone shipped beside the programs. Before a copy the location is
+looked at: a store or a remote that says nothing is told to be away after 60 s in all
+(`IDN_CLOUD_REACH_S`, 5 to 600), and tried again later. Files are copied in the same
 order everywhere: a changed file's old version leaves `current` only once the new one is
 whole in the destination, so a run that is stopped leaves the old or the new version there.
 A file renamed here isn't sent again to an S3 store: the store is asked to copy the object under
@@ -3898,7 +4094,11 @@ location a renamed file is copied anew. A folder location's
 `path` must be there as a folder (`{"kind": "folder", "path", "mount", "create"}`): it is
 never made unless `create` is true (default false), and then only when a copy starts and
 its `mount`, if named, is mounted; a verify or a listing never makes it (one not there
-reads as holding no copy). What is under it is made as needed. A run is held back when
+reads as holding no copy). What is under it is made as needed. It must not be in a folder it
+copies (each copy would copy the ones before it), nor a folder it copies in one of its copies,
+links followed: `cloud_backup` refuses that for the Site Manager's own machine and a Node for a
+folder a program tells it of (code `conflict`), and a job that comes to it otherwise fails at
+each run with the reason in its `last_error`, nothing written. A run is held back when
 the folder has no files at all while its copy has some, or, with 10 files or more in
 the copy, has none of them or lost more than `hold_back_percent` (0–100, default 50) of
 them: it fails, sends nothing and moves nothing away (a disk that isn't
@@ -3948,7 +4148,12 @@ settings; the status's `cloud.machines[fp].answer.has`: `library`, `recordings`,
 `settings`); one holding
 nothing is sent none and drops one it had (a copy of it that finished before stays
 watched, failing: see below). Each machine's copies go to `<folder>/<job>/<machine name
-(fingerprint)>/current`, removed files to `…/removed/<date>/<time>`; the library's copy
+(fingerprint)>/current`, removed files to `…/removed/<date>/<time>`, kept there at least
+`keep_days` full days from the end of the run that put them there. The days are counted from one
+good run to the next, not read from the folder's date: more than 8 days between two good runs, or
+a clock that went back, count as nothing (a clock that jumped far ahead deletes nothing, however
+often it runs), so such files are kept longer; what a machine that lost its working folder finds
+there counts from its first good run. The library's copy
 carries its index as `.library/index-readable.json`. A program hosting the Site Manager
 that serves its library (`serve_library`) has it copied too. The status's
 `cloud.location` is the location's id, and `cloud.location_error` why the backup can't be
@@ -4039,7 +4244,10 @@ channel, `GET /api/v1/events/recent`, `Handle::events` or the broker's `idn/site
 to tell an administrator. What each copy last did survives a restart of the Site Manager
 and of the machines; the status's `cloud.copies` lists it (`[{folder, job, machine,
 fingerprint, last_ok, failed_at, last_error, failing, overdue, since, no_files}]`) beside
-`cloud.overdue_days`.
+`cloud.overdue_days`. A machine is heard on its own copies only (those in the folder the Site
+Manager gave it); what it says of another folder is left out. A finished run it dates later
+than now (its clock is ahead) counts as finished when the Site Manager first heard of it, so the
+copy still fails and goes overdue; more than five minutes ahead, the site's log says so.
 
 A restore rehearsal: `cloud_backup_verify {job?, machine?}` (admins) reads the copies in
 the remote back without restoring them, on a thread of its own, and answers at once
@@ -4050,16 +4258,23 @@ machine's folder, its name as in the remote or its fingerprint): its files liste
 read back whole (one that can't be read is `unreadable`), and a library's copy checked
 against the index it carries (`.library/index-readable.json`): every item there must be
 in the copy (`missing`), of its size and SHA-256 (`mismatched`); an index that can't be
-fetched or read fails the copy. A folder or an S3 store is read by IDN's own code, each
+fetched or read fails the copy. Of a recording's files the index knows the sizes alone, and
+the recording may have gone on since: a sound file shorter than listed is `mismatched`, the
+others are only looked for. On an S3 store, every file of every copy is also compared with the
+SHA-256 noted with it when it was sent (one more request each): another one is `mismatched`,
+and a file with none noted is `unnoted`; both fail the copy. On a folder nothing is noted beside
+the files: a check there tells that each can be read whole, and compares its bytes with the
+SHA-256s of a library's index alone, so a file of any other copy whose bytes changed on the
+disk isn't told. A folder or an S3 store is read by IDN's own code, each
 file's SHA-256 worked out as it comes; any other remote through an rclone started for
 the check, which (without an index) also compares the hash read with the one the remote
 keeps, where it keeps one cheaply, and fetches the index into a temporary folder removed
 after. Nothing is written in the remote. The status's
 `cloud.verify` is `{running: null | {started, job, machine, done, of, copy}, last}`,
 `last` the last report: `{ok, started, took_ms, stopped, error, copies, failed, files,
-checked, bytes, missing, mismatched, unreadable, not_copied, results: [{job, machine, folder, ok,
-index, files, listed, checked, bytes, missing, mismatched, unreadable, missing_paths,
-mismatched_paths, unreadable_paths, not_copied, not_copied_files: [{path, reason}],
+checked, bytes, missing, mismatched, unnoted, unreadable, not_copied, results: [{job, machine,
+folder, ok, index, files, listed, checked, bytes, missing, mismatched, unnoted, unreadable,
+missing_paths, mismatched_paths, unnoted_paths, unreadable_paths, not_copied, not_copied_files: [{path, reason}],
 error}]}` (at most 50 paths per list). `not_copied` counts a library's items left out because
 their name differs only in its letters' case from another's (`reason`: `not copied: its name
 differs only in case from A.txt`): they are not among the `missing`, and don't fail the check. A
@@ -4067,7 +4282,8 @@ finished
 check emits `cloud_backup_verified` (`info`) or `cloud_backup_verify_failed` (`error`).
 It reads every byte of the copies, within the location's speed limit; the Site Manager's stop ends
 it promptly (a call under way ends first). A location that goes away meanwhile is waited for (up
-to a minute); one that stays away ends the check with `error` set, and the files not read by then
+to a minute, counted from the last that came of it: for a folder or an S3 store, whose requests
+wait 20 s at most for an answer meanwhile; one reached through rclone keeps rclone's own times); one that stays away ends the check with `error` set, and the files not read by then
 count neither as `checked` nor as `unreadable`. A file that a copy running meanwhile replaced or
 moved away isn't judged. The desk, the switcher and the display service also copy their settings
 once a day into `settings-backups/YYYY-MM-DD/` in their folders (14 days kept). A file over 256 MB, or one
@@ -4089,7 +4305,11 @@ keep_free?, check_files?, location? | remote? | recovery?, folder?}` (admins) br
   missing; a file that differs comes in beside the one here as "NAME (2).EXT"; nothing
   here is changed. `replace` first puts aside what differs or isn't in the copy (a
   library moves it to its trash, a plain folder into `.replaced/DATE-TIME/` inside it;
-  nothing is deleted), then brings the copy's files in.
+  nothing is deleted), then brings the copy's files in. What may still be being written is
+  never moved: a recording being made (also one begun after the restore was asked for), and a
+  file changed since the restore was asked for or in the two minutes before it would be put
+  aside. The first is left out or, like the second, named in `failed`; run the restore again
+  to replace it.
 - `stop`: stops the one running.
 
 `as_of` (`YYYY-MM-DD`, optional): the copy as it was at the end of that day by this machine's
@@ -4123,7 +4343,9 @@ before anything was changed or fetched (the library's disk is away, or its index
 written), has the reason in `failed` and in `error` too, and all is still owed.
 
 What a restore didn't fetch is kept in a list on the machine (`cloud-restore-owed.JOB.json`
-in the program's folder), and copies leave those files alone. When that list can't be read,
+in the program's folder, `cloud-restore-owed.JOB.SITE.json` on a machine in a site), and copies
+leave those files alone. The list is kept when the machine leaves its site or the backup is
+turned off, for when it copies there again; a copy for another site passes it over. When that list can't be read,
 the job's copy fails (`last_error` names the file) and a restore of the job is refused. When
 the file reads but is damaged, copies fail in the same way until the job is restored again:
 that restore goes ahead, sets the damaged file aside (`….json.bad-…`) and makes the list
@@ -4274,8 +4496,10 @@ Where the calls are:
    passphrase, machines joined) is refused at once; what goes wrong after is in `error`, and
    then the storage locations are as they were before. `restore/sources {do: "stop"}` ends it.
    A staged site that the next start did not put in place (a machine joined in between,
-   or it was staged over a week ago) is in `unused` of the same answer: `{at, reason, kept}`,
-   `reason` `machines_joined`, `too_old` or `failed`; `null` otherwise.
+   or it was staged over a week ago) is in `unused` of the same answer: `{at, reason, kept, backup}`,
+   `reason` `machines_joined`, `too_old` or `part_restored`, `backup` which backup it was (text);
+   `null` otherwise. After `part_restored` (it couldn't be put in place whole at three starts) the
+   site's folder may hold part of that backup and part of what was there: restore it again.
    With `restart: true`, restart the Site Manager: it is the lost one's site from then on, as
    after `POST /api/v1/restore`.
    - **With a recovery file nothing has to be typed again**: all its locations are kept here
@@ -4355,7 +4579,9 @@ Sending a media file to another machine (§N.25): `<media_send to="FP|NAME" path
 | file="NAME" replace="true"/>` answers `<ok to offer/>` (`offer`: the transfer's id).
 *Added 2026-11-26:* `replace="true"` replaces a finished file of the same name on the
 receiving machine once the new one is whole and its SHA-256 checked (without it: kept
-beside it as "NAME (2).EXT"); a receiver from before Beta14 refuses such an offer. The
+beside it as "NAME (2).EXT"); a receiver from before Beta14 refuses such an offer. A file that
+takes the name on the receiving machine while this one is on its way is never written over: the
+transfer ends there with `failed: …` (code `in_use`), and sent again the file goes beside it. The
 sender's `<media>` transfer (`way="out"`, by `offer`) goes `offered` → `sent` (the
 receiver fetched it all, `done` = `size`) or `failed: …`; the receiving machine's own
 (`way="in"`): `receiving` → `received` or `failed: …`.
@@ -4463,7 +4689,8 @@ if let Some(endpoint) = host::running_node() {
   such service, `PermissionDenied` refused, `ConnectionRefused` its target unreachable; the
   error carries the other side's code too, `code::code_of`);
   `serve_streams(name, class, |Incoming { service, payload, stream }| …)` serves one the
-  site opens (`class` as above) (`Incoming::from_machine()`: the machine a relayed stream comes from). Programs on the
+  site opens (`class` as above) (`Incoming::from_machine()`: the machine a relayed stream comes from;
+  `Incoming::from_user()`: the user and role one opened at the Site Manager is for). Programs on the
   machine use the local API's WebSocket `GET /streams/{service}?class=realtime|normal|bulk`
   (the API token; `class` normal when left out, 400 for another word; binary messages
   carry the bytes; a text message `{"class": ...}` changes the class of the program's
@@ -4516,7 +4743,9 @@ if let Some(endpoint) = host::running_node() {
   address as the site sees it), `site_status()`, `enrollment()` (the machine's current
   site membership, to secure the product's own senders and receivers with: the Node
   makes a new one whenever its membership starts again, so ask again rather than keep
-  it), `token_check(engine)` (a `TokenCheck` that reads the current membership at every
+  it; senders and receivers made with it take no Discovery Server from the Node: those made
+  with `node::Node::connect_to(handle.endpoint(), "NAME")`'s `secure_config()` do, and follow
+  it when the Site Manager's address or the site changes, without starting again), `token_check(engine)` (a `TokenCheck` that reads the current membership at every
   check, `.pinned()` for tokens for this machine alone), `stop()` (also on drop). The site
   clock also reaches `idn_open_protocol::node::clock` (`site_now`, `status`) in the
   process, so the product's own senders and receivers are on site time without
@@ -4608,7 +4837,9 @@ membership of the test's own. Several sites run side by side in one process.
   `feed_set`, `feed_remove`, `feed_read`, `preview`; `formats`, `download`, `download_cancel`,
   `download_forget`, `yt_dlp_update`; `send {file, to}`; `lib_item`, `lib_move`, `lib_delete`,
   `lib_trash`, `lib_restore`, `lib_folder {path}`, `lib_folder_remove {path}`, `lib_previews`. A
-  refusal is 400, but 503 for `busy`. A download's `url`
+  refusal is 400, but 503 for `busy`. A feed's `from` in the state is whole for a caller that
+  may change the feeds; a read-only token gets an address by its scheme and host alone
+  (`https://sheets.example/…`), as a key may be in the rest. A download's `url`
   is shown without its sign-in and query. One bigger than `IDN_DATA_DOWNLOAD_MAX_GB` fails
   with `too big: …`, one that leaves less than `IDN_DATA_DOWNLOAD_KEEP_FREE_GB` free with `no
   room: …`; no download reaches this machine itself, wherever its link leads. It has no push
@@ -4816,7 +5047,10 @@ an `idn-display` full screen on that screen; screens with no feed keep the deskt
     (`gpu`|`cpu`), `source_size` and `screen_size` (`[w, h]`), `frame_rate`,
     `transport` (`squic`, `quic`, `tcp`, `udp`, `multicast`, `machine`, …),
     `encrypted`, `site_trust`, `reconnects`, `decode_errors` (pictures that failed to
-    decode since the feed was set), `sync` (`{group, mode, delay_ms, late}` on a wall),
+    decode since the feed was set), `sync` (`{group, mode, delay_ms, late,
+    hold_pictures, sound_adds_ms?}` on a wall: `sound_adds_ms` is how much longer than its
+    pictures the screen's sound needs, see `audio`; left out while it plays none by the
+    site's time),
     `sound` (`{by_time, latency_ms, late_ms, lock, cost}` while it plays sound: whether
     by the site's time, whether its lane is locked to the source, and what the lane
     costs, as the desk's lanes say it (§4)), `sound_card` (`{device, state, error?}` when
@@ -4856,6 +5090,15 @@ an `idn-display` full screen on that screen; screens with no feed keep the deskt
     - `audio {device, channels, volume_db, mute}`: `device` a sound card (`""`: the
       system's; null: no sound), `channels` the feed's channels on the card's first
       outputs (default `[0, 1]`, at most 8), `volume_db` −60 to +12.
+      On a wall also `hold_pictures` (default `false`) and `hold_max_ms` (default 60, 5 to
+      200). A sound card often needs longer than the pictures do, about 20 ms, and its sound
+      is that much late. With `hold_pictures: true` the pictures of **every** screen of the
+      group wait until this screen's sound can be on time with them, at most `hold_max_ms`
+      longer than this screen's pictures need. `stats.sync.sound_adds_ms` says how much that
+      is, on or off. Both work at once, with the feed on. Off again, or once the sound stops,
+      the group's delay comes down as it always does (after 30 s, in steps). Muted sound
+      counts as playing. Only sound on the site's time (`stats.sound.by_time`) counts;
+      Android displays ignore both.
     - `fallback {after_s, show, logo, slideshow, slide_s, reconnect_cap}`: when the feed
       goes, the last picture is held `after_s` (default 5, 0 to 3600), then `show`: `logo`
       (default), `last`, `black` or `slideshow`. `logo`: a PNG or JPEG in the

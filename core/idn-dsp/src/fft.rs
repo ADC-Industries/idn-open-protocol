@@ -33,8 +33,18 @@ impl Fft {
 
     /// The transform of `re + i·im` in place, not scaled. With the two swapped it is the
     /// inverse (times the length). Both hold [`Fft::len`] points.
-    #[allow(clippy::needless_range_loop)] // six lists at once
     pub(crate) fn run(&self, re: &mut [f32], im: &mut [f32]) {
+        self.place(re, im);
+        let mut half = 1;
+        while half < self.len() {
+            half = self.pass(re, im, half);
+        }
+    }
+
+    /// [`Fft::run`]'s first step alone: each point put where the passes want it. For a long
+    /// transform done a piece at a time: this, then [`Fft::pass`] from 1 until it gives
+    /// [`Fft::len`].
+    pub(crate) fn place(&self, re: &mut [f32], im: &mut [f32]) {
         let n = self.len();
         let (re, im) = (&mut re[..n], &mut im[..n]);
         for (k, &to) in self.place.iter().enumerate() {
@@ -43,26 +53,31 @@ impl Fft {
                 im.swap(k, to);
             }
         }
-        let mut half = 1;
-        while half < n {
-            let stride = n / (2 * half);
-            for (re, im) in re
-                .chunks_exact_mut(2 * half)
-                .zip(im.chunks_exact_mut(2 * half))
-            {
-                let (re_a, re_b) = re.split_at_mut(half);
-                let (im_a, im_b) = im.split_at_mut(half);
-                for k in 0..half {
-                    let (c, s) = (self.cos[k * stride], self.sin[k * stride]);
-                    // The second half's point turned by −2πk/(2·half).
-                    let r = re_b[k] * c + im_b[k] * s;
-                    let i = im_b[k] * c - re_b[k] * s;
-                    (re_b[k], im_b[k]) = (re_a[k] - r, im_a[k] - i);
-                    (re_a[k], im_a[k]) = (re_a[k] + r, im_a[k] + i);
-                }
+    }
+
+    /// One pass of [`Fft::run`], which joins halves of `half` points: the next pass's `half`
+    /// (the length once all are done).
+    #[allow(clippy::needless_range_loop)] // six lists at once
+    pub(crate) fn pass(&self, re: &mut [f32], im: &mut [f32], half: usize) -> usize {
+        let n = self.len();
+        let (re, im) = (&mut re[..n], &mut im[..n]);
+        let stride = n / (2 * half);
+        for (re, im) in re
+            .chunks_exact_mut(2 * half)
+            .zip(im.chunks_exact_mut(2 * half))
+        {
+            let (re_a, re_b) = re.split_at_mut(half);
+            let (im_a, im_b) = im.split_at_mut(half);
+            for k in 0..half {
+                let (c, s) = (self.cos[k * stride], self.sin[k * stride]);
+                // The second half's point turned by −2πk/(2·half).
+                let r = re_b[k] * c + im_b[k] * s;
+                let i = im_b[k] * c - re_b[k] * s;
+                (re_b[k], im_b[k]) = (re_a[k] - r, im_a[k] - i);
+                (re_a[k], im_a[k]) = (re_a[k] + r, im_a[k] + i);
             }
-            half *= 2;
         }
+        2 * half
     }
 }
 

@@ -924,7 +924,7 @@ Administrators (a site user's session) or the API key:
 | `GET /api/people` | | [{`id`, `name`, `key`, `roles`, `channels`, `dispatch`, `talk_default`, `direct`, `since_ms`, `expires_ms`, `connected`}] |
 | `GET /api/sos`, `POST /api/sos/{id}/ack` | | §9 |
 | `GET /api/settings`, `POST /api/settings` | the fields to change | §11 |
-| `GET /api/status` | | sessions, `users`, talking, calls, channels, `handsets`, `people`, `frames_dropped`, `frame_bytes`, `budget_dropped`, `datagrams_dropped`, `stream_sound_dropped`, `data_dropped` (app data, §4.5), `sos`, `recordings` (`{store, waiting, waiting_bytes, last_error, uploaded, delete_failed, delete_waiting}`: see "Recordings and backups" below), `store` (`{waiting, failing_since_ms, last_error, lost}`), `set_aside` (`{files, bytes, moved}`), `recordings_cut_short`, `guests_unrecorded` ([{`limit`, `since_ms`}]: the limits on guests' recorded talk reached today, §11), `settings_error` (text or null): see "When the store fails" below |
+| `GET /api/status` | | sessions, `users`, talking, calls, channels, `handsets`, `people`, `frames_dropped`, `frame_bytes`, `budget_dropped`, `datagrams_dropped`, `stream_sound_dropped`, `data_dropped` (app data, §4.5), `sos`, `recordings` (`{store, waiting, waiting_bytes, last_error, uploaded, delete_failed, delete_waiting}`: see "Recordings and backups" below), `store` (`{waiting, failing_since_ms, last_error, lost}`), `records_unread` (records the retention can't read and leaves), `set_aside` (`{files, bytes, moved}`), `recordings_cut_short`, `guests_unrecorded` ([{`limit`, `since_ms`}]: the limits on guests' recorded talk reached today, §11), `settings_error` (text or null): see "When the store fails" below |
 | `GET /api/presence` | | the same |
 | `GET /api/recordings` | query, all optional: `since_ms`, `until_ms` (started from, and before), `channel` (id or name), `from_id` (who talked: `driver:…`, `handset:…`, `person:…` or a user's name), `handset` (id or name), `conversation` (a dispatch line's, by its driver's key, §4.4), `protected` (`1`: the protected ones only), `peaks` (`1`: each with its waveform), `limit` (200; at most 1000), `before_id` (only ids below it, for the next page back), `order` (`asc`, `desc`) | [TRANSMISSION + `duration_ms`, `loudness_db` (always there; `null` for silence or before it is worked out), and `bytes` (its file's size while its file is there, else its object's in the bucket); `object` (its key in the bucket) once it was sent there; `place` (always there: `{location, folder}`, the storage location's id and the folder its object was put in; `null` while its sound is on the Site Manager's machine, and with an `object`: the place was never noted, see below); `transcripts` (the languages of the transcripts kept of it, `[]` for none); `conversation` and `conversation_name` (always there; `null` outside a dispatch line and for an announcement); `peaks` only with `peaks=1`]: the newest `limit` that match, oldest first; newest first with `order=desc` or `before_id` (page back with the last id you got). 400 for a channel name that isn't one |
 | `GET /api/recordings/{id}/sound` | `?format=raw` (optional) | the recording as an Ogg Opus file (`audio/ogg; codecs=opus`, `inline; filename="voice-ID.opus"`): a browser's `<audio>` or any player plays it. Sent as it is read, the whole file each time (no `Range`). `format=raw`: its Opus packets as stored, each a u16 LE length then the packet (`application/octet-stream`). Read from its file while there is one, else from the `place` it was put in, whatever the setting says now. Audited (`voice.recording.sound`, with the id and `ogg` or `raw`). 404 for an unknown id, a recording whose file and object are gone, one whose location isn't in the list now, or one whose place was never noted and that isn't in the store in use (`error` says which); 502 when its place can't be read now, or gives nothing or less than the recording's size |
@@ -995,7 +995,12 @@ room of their own, so talk never pushes an SOS out. A full Site Manager publishe
 `transmissions` table of `voice/voice.redb` in the Site Manager's folder, or with a
 database store the schema `<schema>__voice`) and its sound. They are kept for the site's
 `keep_days` (§11), then the entry and the sound go together (the file, and the object in
-the bucket). Where the sound is kept is the host's setting, one of two:
+the bucket). The days are counted by Voice's own looks at the clock, once an hour, beside the
+recording's times, so a clock that jumps removes nothing: more than a day between two looks, more
+than 8 days from a stop to the next start, or a clock that went back count as no time at all, and
+what is kept stays that much longer (and a day longer at most otherwise). The same goes for
+messages, SOS alerts, notes, the log of who listened and the files set aside. A record that can't
+be read is never removed by its age (`records_unread` in the status). Where the sound is kept is the host's setting, one of two:
 
 | Store | Where the sound is | In the database's copy of the folder |
 |---|---|---|
@@ -1047,7 +1052,12 @@ line for each start with such recordings: how many were found, how many are left
 Backups: the Site Manager's own backup file (§SM.8) leaves `voice/rec/` out (it is large
 and written while talks are recorded): copy that folder beside it, or back the data folder
 up whole; an endpoint's snapshot (`POST /api/snapshot`) copies it with the rest, unless
-asked with `"voice_recordings": false` (`snapshot(dir, { voiceRecordings: false })`). With
+asked with `"voice_recordings": false` (`snapshot(dir, { voiceRecordings: false })`). A
+snapshot put back over a folder (`restore-snapshot DIR --replace`, `restoreSnapshot()`) leaves the
+recordings it doesn't hold in place: those the restored database doesn't know are listed
+again at the next start from the note beside each file (`voice/rec/ID.talk`), protected as they
+were; one without a note is moved to `voice/rec/unlisted/` and deleted there after `keep_days`.
+With
 `location` the bucket is the recordings' backup: the folder only holds those still waiting.
 
 **Who talked.** A recording's `from` is the name shown when the talk started (a handset's
@@ -1158,12 +1168,18 @@ did, since the start: those the disk didn't take whole (kept with `cut_short: tr
 kept at all when nothing could be written), those with packets left out (the log says how
 many) and those listed with `cut_short: true` at this start.
 
-A recording's file with neither an entry nor a note that can be read (an older database put
-back), or with no sound in it that can be read, is moved to
+Beside each recording's file there is a note (`voice/rec/ID.talk`: its entry, with who
+protected it and when), kept for as long as the file is there. A file whose entry the database
+doesn't have (an older database put back) is listed again from it at the next start. A
+recording's file with neither an entry nor a note that can be read, or with no sound in it that
+can be read, is moved to
 `voice/rec/unlisted/YYYY-MM-DD/` (UTC, the day it was set aside), not deleted. It is moved
 once: the same sound coming back into `voice/rec` (written again from the database's copy of
-the folder) is removed there. The file set aside goes `keep_days` after that day. The action
-is audited (`voice.recordings.set_aside`); an empty file is deleted.
+the folder) is removed there. The file set aside is deleted for good `keep_days` after that day
+(0: never), whether or not the recording was protected: protection is in the entry. The action
+is audited (`voice.recordings.set_aside`); an empty file is deleted. A file that can't be looked
+at stays where it is and is said in the log. No recording is written over a file that is there:
+it takes the next free number.
 
 The Site Manager's `GET /api/health` has the same states in `voice`, without the errors'
 texts, and names what is wrong in `voice.problems`, the recordings' disk almost full

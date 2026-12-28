@@ -36,6 +36,10 @@ pub(super) struct PlayState {
     pub(super) locate: Option<u64>,
     /// The frame position of the block last played.
     pub(super) played: u64,
+    /// The stretch played on without a jump, and those before it, each with where it ended
+    /// (the last [`STRETCHES`]).
+    pub(super) stretch: u64,
+    pub(super) stretches: VecDeque<(u64, u64)>,
     pub(super) underruns: u64,
     /// Nothing read yet since it was loaded, or since the last place asked for emptied
     /// what was read ahead: the first block is on its way, and waiting for it is not a
@@ -60,11 +64,30 @@ pub(super) struct PlayState {
     /// come, while it is followed).
     pub(super) missing: Vec<String>,
     /// The edit list it plays through (§M.37), its changes counted (the reader takes
-    /// each), and what the last change moved along the timeline (from a place on, by so
-    /// many frames): the place played goes with the sound.
+    /// each).
     pub(super) edit: Option<Arc<edit::play::Plan>>,
     pub(super) edits: u64,
-    pub(super) moved: Vec<(u64, i64)>,
+}
+
+/// The stretches played that are remembered.
+const STRETCHES: usize = 4096;
+
+/// A stretch's number: no two the same, of two soundchecks either.
+pub(super) fn new_stretch() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+impl PlayState {
+    /// Another stretch begins at frame `at`: what plays there doesn't follow what played.
+    fn jumps_to(&mut self, at: u64) {
+        if self.stretches.len() >= STRETCHES {
+            self.stretches.pop_front();
+        }
+        self.stretches.push_back((self.stretch, self.played));
+        self.stretch = new_stretch();
+        self.played = at;
+    }
 }
 
 /// A place on the timeline after `moved` (each: everything from a place on, by so many
@@ -90,6 +113,9 @@ pub struct Soundcheck {
     pub(super) rate: u32,
     /// The stretcher's hop at the rate.
     pub(super) hop: usize,
+    /// A block further than this from the one before doesn't follow it (a section's speed
+    /// takes it further than a block's length, 1.5 of it at most).
+    jump: u64,
     pub(super) st: Arc<(Mutex<PlayState>, Condvar)>,
     pub(super) stop: Arc<AtomicBool>,
     /// Blocks played, back to the reader to be freed there ([`Soundcheck::done`]).
@@ -156,6 +182,8 @@ impl Soundcheck {
                 read_at: 0,
                 locate: None,
                 played: 0,
+                stretch: new_stretch(),
+                stretches: VecDeque::with_capacity(STRETCHES),
                 underruns: 0,
                 fresh: true,
                 ended: false,
@@ -169,7 +197,6 @@ impl Soundcheck {
                 missing: session.missing(),
                 edit: None,
                 edits: 0,
-                moved: Vec::new(),
             }),
             Condvar::new(),
         ));
@@ -193,6 +220,7 @@ impl Soundcheck {
             rate,
             // (A stretcher of no tracks: its hop alone.)
             hop: Stretch::new(0, rate).hop(),
+            jump: 2 * block as u64,
             st,
             stop,
             used,
@@ -225,14 +253,26 @@ impl Soundcheck {
     /// length are then the list's timeline's. While playing, the change is heard within
     /// what is kept of the read-ahead (a few blocks), crossfaded; the place stays, but
     /// for `moved` (what the change moved along the timeline: from a place on, by so
-    /// many frames), which the place goes with.
+    /// many frames), which the place goes with, at once: [`Soundcheck::place`] is on the
+    /// new timeline when this returns. (It followed as the reader took the change, a moment
+    /// later: a place asked for in between was still on the old one.)
     pub fn set_plan(&self, plan: Option<Arc<edit::play::Plan>>, moved: &[(u64, i64)]) {
         let (lock, cv) = &*self.st;
         let mut g = lock.lock_ok();
         g.edit = plan;
         g.edits += 1;
         g.plan += 1;
-        g.moved.extend_from_slice(moved);
+        if !moved.is_empty() {
+            g.played = moved_to(moved, g.played);
+            g.read_at = moved_to(moved, g.read_at);
+            g.locate = g.locate.map(|to| moved_to(moved, to));
+            for (_, end) in g.stretches.iter_mut() {
+                *end = moved_to(moved, *end);
+            }
+            for (at, _) in g.queue.iter_mut() {
+                *at = moved_to(moved, *at);
+            }
+        }
         // (The section looped is a span of the timeline as it was: let go.)
         g.section = None;
         drop(g);
@@ -280,7 +320,7 @@ impl Soundcheck {
                     .min(g.frames.max(g.whole.unwrap_or(0)));
                 gone = std::mem::take(&mut g.queue);
                 g.locate = Some(f);
-                g.played = f;
+                g.jumps_to(f);
                 g.ended = false;
                 // Out of the section looped: let go (the reader takes it with the locate).
                 if g.section.is_some_and(|c| !(c.from..c.to).contains(&f)) {
@@ -337,7 +377,15 @@ impl Soundcheck {
         }
         match g.queue.pop_front() {
             Some((at, b)) => {
-                g.played = at;
+                // (A loop's turn, a section begun, a gap opened where it plays.)
+                if at.abs_diff(g.played) > self.jump {
+                    g.jumps_to(at);
+                } else {
+                    g.played = at;
+                }
+                // (With the lock let go: the reader woken by it had to wait for it, and
+                // the clock's next block could find it held.)
+                drop(g);
                 cv.notify_all();
                 Some(b)
             }
@@ -361,12 +409,37 @@ impl Soundcheck {
     /// (the whole status built to read them held this lock, which the desk's clock
     /// takes every block, for as long as the JSON took).
     pub fn place(&self, rate: u32) -> (u64, bool) {
-        let (played, playing) = {
+        let (at, playing, _) = self.place_in(rate);
+        (at, playing)
+    }
+
+    /// [`Soundcheck::place`], and the stretch that place is in: another one after each jump
+    /// (a locate, a loop's turn).
+    pub fn place_in(&self, rate: u32) -> (u64, bool, u64) {
+        let (played, playing, stretch) = {
             let g = self.st.0.lock_ok();
-            (g.played, g.playing)
+            (g.played, g.playing, g.stretch)
         };
-        let at = played as f64 / f64::from(self.rate) * f64::from(rate);
-        (at.round() as u64, playing)
+        (self.at_rate(played, rate), playing, stretch)
+    }
+
+    /// The stretches played, each with the place it was played to, in samples at `rate`: the
+    /// one that plays last (of those before, the last few thousand).
+    pub fn stretches(&self, rate: u32) -> Vec<(u64, u64)> {
+        let mut all: Vec<(u64, u64)> = {
+            let g = self.st.0.lock_ok();
+            let now = (g.stretch, g.played);
+            g.stretches.iter().copied().chain([now]).collect()
+        };
+        for (_, end) in &mut all {
+            *end = self.at_rate(*end, rate);
+        }
+        all
+    }
+
+    /// Frame `at` in samples at `rate`.
+    fn at_rate(&self, at: u64, rate: u32) -> u64 {
+        (at as f64 / f64::from(self.rate) * f64::from(rate)).round() as u64
     }
 
     /// The blocks not read in time so far, played as silence (the number alone, as

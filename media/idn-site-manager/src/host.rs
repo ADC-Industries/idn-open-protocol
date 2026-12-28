@@ -69,6 +69,11 @@ pub struct Config {
     pub passphrase: Option<String>,
     /// The discovery server's port (`idn_open_protocol::discovery::ds::DEFAULT_PORT`).
     pub discovery_port: u16,
+    /// Where machines reach the discovery server besides this machine's own addresses: a
+    /// container's published port, an address forwarded here. A machine follows the site to
+    /// an address announced for it only when it is this machine's own or one of these
+    /// (`idn_authority::Authority::set_public_addresses`). Empty: none.
+    pub discovery_public: Vec<std::net::SocketAddr>,
     /// The Site Manager's API on the network (HTTPS, its own certificate), on this port;
     /// `None`: none (a host that serves its own). `Some(0)`: a free port the system picks
     /// ([`Handle::api`] says which). No other port is ever tried: when this one can't be
@@ -137,6 +142,7 @@ impl std::fmt::Debug for Config {
             dir,
             passphrase: _,
             discovery_port,
+            discovery_public,
             api_port,
             announce,
             open_new_site,
@@ -155,6 +161,7 @@ impl std::fmt::Debug for Config {
             .field("dir", dir)
             .field("passphrase", &idn_common::secret::hidden(&self.passphrase))
             .field("discovery_port", discovery_port)
+            .field("discovery_public", discovery_public)
             .field("api_port", api_port)
             .field("announce", announce)
             .field("open_new_site", open_new_site)
@@ -183,6 +190,7 @@ impl Config {
             dir: dir.into(),
             passphrase: None,
             discovery_port: idn_open_protocol::discovery::ds::DEFAULT_PORT,
+            discovery_public: Vec::new(),
             api_port: None,
             announce: true,
             open_new_site: None,

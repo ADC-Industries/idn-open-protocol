@@ -320,39 +320,34 @@ impl Version {
         self.sort();
     }
 
-    /// Moves made by hand written into the version ("touch"), the hand still on them up
-    /// to sample `until` (where the touch ended, or where it is now): for each leaf they
-    /// change, the version's lines of it from their first change to `until` (their last
-    /// change, when that is later) taken out, theirs added, and the leaf released just
-    /// after unless the version held it there already. So a control set once and held
-    /// keeps its value to `until`. The same moves merged again (with more after them, or
-    /// a later `until`) leave one release.
-    pub fn merge(&mut self, overlay: &[Move], until: u64) {
-        let mut spans: BTreeMap<Keys, (u64, u64)> = BTreeMap::new();
-        for m in overlay {
-            for (k, _) in leaves(&m.set) {
-                let s = spans.entry(k).or_insert((m.at, m.at));
-                s.0 = s.0.min(m.at);
-                s.1 = s.1.max(m.at);
+    /// Moves made by hand written into the version ("touch"), the hand still on them up to
+    /// where each stretch was played to ([`Stretch::until`]: where it was located away from,
+    /// the touch ended, or it is now): for each leaf a stretch changes, the version's lines
+    /// of it from the stretch's first change to there (its last change, when that is later)
+    /// taken out, its own added, and the leaf released just after unless the version held it
+    /// there already. So a control set once and held keeps its value to there, and what lies
+    /// between two stretches stays. The same moves merged again (with more after them, or a
+    /// later `until`) leave one release a stretch.
+    pub fn merge(&mut self, overlay: &[Stretch]) {
+        let spans = spans(overlay, true);
+        // (A release of an earlier merge, just after that one's end, goes too.)
+        for (k, all) in &spans {
+            for s in all {
+                self.remove(s.from, s.to.saturating_add(1), |q| q.starts_with(k));
             }
-        }
-        for s in spans.values_mut() {
-            s.1 = s.1.max(until);
         }
         let mut release: BTreeMap<u64, Vec<Keys>> = BTreeMap::new();
-        for (k, (a, b)) in &spans {
-            // (Its release of an earlier merge, just after that one's end, goes too.)
-            self.remove(*a, b.saturating_add(1), |q| q.starts_with(k));
-            if !self.holds(k, b.saturating_add(1)) {
-                release
-                    .entry(b.saturating_add(1))
-                    .or_default()
-                    .push(k.clone());
+        for (k, all) in &spans {
+            for s in all {
+                let end = s.to.saturating_add(1);
+                if !all.iter().any(|o| o.from == end) && !self.holds(k, end) {
+                    release.entry(end).or_default().push(k.clone());
+                }
             }
         }
-        self.add(overlay.iter().map(|m| VersionLine::Set {
+        self.add(spans_moves(spans).into_iter().map(|m| VersionLine::Set {
             at: m.at,
-            set: m.set.clone(),
+            set: m.set,
         }));
         self.add(
             release

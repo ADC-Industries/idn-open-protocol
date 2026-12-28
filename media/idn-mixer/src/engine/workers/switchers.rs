@@ -130,12 +130,19 @@ pub(super) const UNLISTED_HOLD: Duration = Duration::from_secs(15);
 /// notices inputs the user took off (they stay off).
 pub(in crate::engine) fn watch_switcher_outputs(sh: &Arc<Shared>) {
     use crate::switchers::{GONE_SECS, Known, ROLE, free_pair, in_place, routes_for};
-    let browser =
+    // Where the desk's site lists its sources: the Discovery Server set for the desk, else
+    // the IDN Node's, followed; else mDNS. (Asked for without the Node's, the switchers of a
+    // site, listed there only, were never seen.)
+    let open = || {
         idn_open_protocol::discovery::shared(idn_open_protocol::discovery::BrowserConfig {
             interface: None,
             discovery_server: sh.cfg.discovery_server.clone(),
-        });
-    let browser = match browser {
+            secure: late_node::secure(sh),
+        })
+    };
+    // Opened without the Node's, which hadn't answered.
+    let mut waited = sh.late_node.waits();
+    let mut browser = match open() {
         Ok(b) => b,
         Err(e) => {
             idn_open_protocol::log::log(&format!("mixer: switchers' outputs: {e}"));
@@ -145,7 +152,7 @@ pub(in crate::engine) fn watch_switcher_outputs(sh: &Arc<Shared>) {
             return;
         }
     };
-    let started = Instant::now();
+    let mut started = Instant::now();
     let mut next = started;
     while !sh.stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(200));
@@ -153,6 +160,14 @@ pub(in crate::engine) fn watch_switcher_outputs(sh: &Arc<Shared>) {
             continue;
         }
         next = Instant::now() + Duration::from_secs(2);
+        if waited && !sh.late_node.waits() {
+            waited = false;
+            // (Its sources count as listed once it has looked for a while, as at the start.)
+            match open() {
+                Ok(b) => (browser, started) = (b, Instant::now()),
+                Err(e) => idn_open_protocol::log::log(&format!("mixer: switchers' outputs: {e}")),
+            }
+        }
         let all = browser.sources();
         // Every source's name, for a lost route's cause (§M.27), and for which routes are
         // from a switcher: once the network has been browsed for a while (before, the
@@ -240,7 +255,7 @@ pub(in crate::engine) fn watch_switcher_outputs(sh: &Arc<Shared>) {
                     continue;
                 }
                 let pair = free_pair(&routes, rx.channels(), &taken);
-                let parked = pair.map(|p| park_for(sh, p)).unwrap_or_default();
+                let parked = pair.map(|p| park_for(sh, p, name)).unwrap_or_default();
                 match pair {
                     Some(pair) => match send_routes(sh, &routes_for(rx.name(), name, pair, true)) {
                         Ok(()) => {
@@ -296,7 +311,12 @@ pub(in crate::engine) fn watch_switcher_outputs(sh: &Arc<Shared>) {
                         .get(n)
                         .is_none_or(|b| (b.inputs, b.confirmed) != (k.inputs, k.confirmed))
                 });
-            *sh.switchers.lock_ok() = saved;
+            {
+                // (The channels parked meanwhile are noted there, not in this copy.)
+                let mut now = sh.switchers.lock_ok();
+                saved.parked = std::mem::take(&mut now.parked);
+                *now = saved;
+            }
             if worth {
                 save_switchers(sh);
                 sh.version.bump();
@@ -311,7 +331,7 @@ pub(super) fn site_origins(sh: &Shared, want: bool) -> super::SiteOrigins {
     let mut g = sh.site_origins.lock_ok();
     if want
         && g.0.is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
-        && let Some(node) = &sh.cfg.node
+        && let Some(node) = late_node::node(sh)
     {
         g.0 = Some(std::time::Instant::now());
         if let Ok(r) = node.request(idn_open_protocol::xml::Element::new("site_transmitters")) {

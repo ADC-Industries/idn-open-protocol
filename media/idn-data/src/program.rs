@@ -499,7 +499,11 @@ fn serve(app: &App, r: Request, who: Option<web::Who>) -> Response {
                 let wait = if app.node.is_some() { 5 } else { 20 };
                 app.wait_change(after, Duration::from_secs(wait));
             }
-            let mut s = app.feeds.state();
+            // (An address may hold a key: whole only for who may change the feeds.)
+            let mut s = match &who {
+                Some(w) if w.may_change().is_ok() => app.feeds.state(),
+                _ => app.feeds.state_to_read(),
+            };
             if let (Some(o), Value::Object(d)) = (s.as_object_mut(), app.downloads.state()) {
                 o.extend(d);
             }
@@ -942,6 +946,30 @@ mod tests {
             }
         }
         assert!(!dir.join("media/Other").exists());
+        // A feed's address may hold a key: whole for who may change it, by its host alone for
+        // a reader. (Its host is a name that never resolves: nothing is fetched.)
+        let from = "https://feed-login:feed-pw@sheets.invalid/d/SHEET-ID/x.csv?key=SECRET";
+        app.feeds
+            .add(Feed::from_json(&json!({"name": "Scores", "from": from})).unwrap())
+            .unwrap();
+        let state = |token: &str| {
+            let r = handle(
+                &app,
+                request("GET", "/api/v1/state", Some(token), Value::Null),
+            );
+            assert_eq!(r.status, "200 OK");
+            String::from_utf8(r.body).unwrap()
+        };
+        let whole: Value = serde_json::from_str(&state(&control)).unwrap();
+        assert_eq!(whole["feeds"][0]["from"], from);
+        let shown = state(&read);
+        for secret in ["feed-login", "feed-pw", "SHEET-ID", "SECRET"] {
+            assert!(!shown.contains(secret), "{secret}: {shown}");
+        }
+        let shown: Value = serde_json::from_str(&shown).unwrap();
+        assert_eq!(shown["feeds"][0]["name"], "Scores");
+        assert_eq!(shown["feeds"][0]["from"], "https://sheets.invalid/…");
+        app.feeds.remove("Scores").unwrap();
         // An upload's place that isn't a number isn't taken for its start.
         let mut q = request("POST", "/api/v1/upload", Some(&control), Value::Null);
         q.query = "folder=&name=a.mp4&offset=12x".into();

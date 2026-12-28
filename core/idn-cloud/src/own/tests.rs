@@ -225,12 +225,18 @@ fn old_removed_days_are_deleted_newer_ones_kept() {
     write(&removed, "2001-02-03/010203/a.txt", "old", 1);
     write(&removed, "2999-01-01/010203/a.txt", "new", 1);
     write(&removed, "not-a-day/a.txt", "other", 1);
-    prune(&place, "site/job/box", 30, &|| false);
+    // Found for the first time: new, whatever its date says.
+    let mut ages = Ages::default();
+    ages.run_ended(idn_common::epoch::secs());
+    prune(&place, "site/job/box", &mut ages, 1, &|| false);
+    assert!(removed.join("2001-02-03/010203/a.txt").exists());
+    let mut ages = Ages::of(&["2001-02-03"], 30);
+    prune(&place, "site/job/box", &mut ages, 30, &|| false);
     assert!(!removed.join("2001-02-03").exists());
     assert!(removed.join("2999-01-01/010203/a.txt").exists());
     assert!(removed.join("not-a-day/a.txt").exists());
     // No `removed` at all: nothing to do, nothing made.
-    prune(&place, "site/other/box", 30, &|| false);
+    prune(&place, "site/other/box", &mut ages, 30, &|| false);
     assert!(!dest.join("site/other").exists());
     let _ = std::fs::remove_dir_all(&dest);
 }
@@ -246,9 +252,10 @@ fn an_old_days_removal_stops_when_told() {
         );
     }
     let left = || store.files.lock().unwrap().len();
-    prune(&store, "site/job/box", 30, &|| left() < 3);
+    let mut ages = Ages::of(&["2001-02-03"], 30);
+    prune(&store, "site/job/box", &mut ages, 30, &|| left() < 3);
     assert_eq!(left(), 2);
-    prune(&store, "site/job/box", 30, &|| false);
+    prune(&store, "site/job/box", &mut ages, 30, &|| false);
     assert_eq!(left(), 0);
 }
 
@@ -998,7 +1005,8 @@ fn a_real_store_takes_a_copy_keeps_what_was_removed_and_reads_back() {
     );
     assert!(place.folders("site/nothing").unwrap().is_empty());
     // The old day goes; then the whole test folder.
-    prune(place.as_ref(), "site/job/box", 30, &|| false);
+    let mut ages = Ages::of(&["2001-02-03"], 30);
+    prune(place.as_ref(), "site/job/box", &mut ages, 30, &|| false);
     assert!(place.folders("site/job/box/removed").unwrap().is_empty());
     place.remove_all("site").unwrap();
     assert!(place.folders("").unwrap().is_empty());
@@ -2214,12 +2222,13 @@ fn old_removed_days_are_deleted_through_rclone_too() {
     let stop = AtomicBool::new(false);
     let remote = folder(&root).remote().clone();
     let p = RclonePlace::new(&r, &remote, &d.join("tmp"), &stop);
-    prune(&p, base, 30, &|| false);
+    let mut ages = Ages::of(&["2001-02-03", "not-a-day"], 30);
+    prune(&p, base, &mut ages, 30, &|| false);
     let left = p.folders(&format!("{base}/removed")).unwrap();
     assert_eq!(left, ["2999-01-01", "not-a-day"]);
     // One with none: looked for, not listed.
     let before = r.methods().len();
-    prune(&p, "IDN/media/other", 30, &|| false);
+    prune(&p, "IDN/media/other", &mut ages, 30, &|| false);
     let lists = |m: &&String| *m == "operations/list";
     assert_eq!(r.methods()[before..].iter().filter(lists).count(), 1);
 }

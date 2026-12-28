@@ -212,34 +212,11 @@ pub(super) fn container_of(name: &str) -> idn_ffmpeg::gateway::Container {
 fn free_name(p: std::path::PathBuf) -> std::io::Result<NewFile> {
     // Each name is taken by making its file (empty, the recording writes over it): two
     // recordings started together found the same name free and one overwrote the other.
-    let take = |c: std::path::PathBuf| {
-        let mut new = std::fs::OpenOptions::new();
-        match new.write(true).create_new(true).open(&c) {
-            Ok(_) => Ok(Some(NewFile {
-                path: c,
-                made: true,
-                mark: None,
-            })),
-            // (A folder of that name, too: Windows says that otherwise.)
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists || c.is_dir() => Ok(None),
-            Err(e) => Err(e),
-        }
-    };
-    if let Some(made) = take(p.clone())? {
-        return Ok(made);
-    }
-    let name = p
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    for n in 2..10_000 {
-        let next = p.with_file_name(idn_common::fsutil::numbered_name(&name, n));
-        if let Some(made) = take(next)? {
-            return Ok(made);
-        }
-    }
-    let why = "every name like it is taken";
-    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, why))
+    idn_common::fsutil::take_new_file(&p).map(|path| NewFile {
+        path,
+        made: true,
+        mark: None,
+    })
 }
 
 /// A recording's folder (its disk is watched), or `None` for a stream.

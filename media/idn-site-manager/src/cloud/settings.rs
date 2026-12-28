@@ -326,10 +326,20 @@ impl State {
             _ => return Err("on: true or false".into()),
         }
         // (A plan the machines will be sent: its location can be used here.)
-        if s.on
-            && let Planned::Broken(why) = self.plan_of(s)
-        {
-            return Err(why.code.why(format!("location: {why}")));
+        match self.plan_of(s) {
+            Planned::Broken(why) if s.on => {
+                return Err(why.code.why(format!("location: {why}")));
+            }
+            // (The folders here; a machine's own are looked at there.)
+            Planned::On(plan) if plan.location.is_for(SITE_MANAGER) => {
+                for f in self.folders_here() {
+                    if s.parts.has(f.part) && f.is_there() {
+                        idn_cloud::nested::check(&plan, &f.job.source)
+                            .map_err(|e| e.said(|why| format!("location: {why}")))?;
+                    }
+                }
+            }
+            _ => {}
         }
         Ok(())
     }

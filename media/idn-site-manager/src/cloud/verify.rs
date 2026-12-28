@@ -22,9 +22,9 @@ fn summary(rep: &Report) -> String {
         );
     }
     format!(
-        "cloud backup check: {} of {} copies not whole ({} files missing, {} changed, {} \
-         unreadable)",
-        j["failed"], j["copies"], j["missing"], j["mismatched"], j["unreadable"]
+        "cloud backup check: {} of {} copies not whole ({} files missing, {} changed, {} with \
+         no SHA-256 noted, {} unreadable)",
+        j["failed"], j["copies"], j["missing"], j["mismatched"], j["unnoted"], j["unreadable"]
     )
 }
 
@@ -41,6 +41,7 @@ fn event_of(rep: &Report, only: &Only) -> (&'static str, &'static str, String, V
         "bytes",
         "missing",
         "mismatched",
+        "unnoted",
         "unreadable",
         "took_ms",
         "error",

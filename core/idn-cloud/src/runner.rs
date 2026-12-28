@@ -53,6 +53,12 @@ pub const CHECK_FILE: &str = "cloud-backup-verify.json";
 /// How long a stop asked for by a person waits for the end, so that its answer tells it
 /// (one taking longer ends by itself, and a later answer tells it).
 pub const ANSWER_WAIT: Duration = Duration::from_secs(2);
+/// How long a list told to stop is waited for before it is left to end by itself.
+const LIST_END_WAIT: Duration = Duration::from_millis(300);
+/// The most lists left to end by themselves at once: with so many, one more keeps its place
+/// until it has ended. (Each holds a thread, and one waiting for a folder of a share that is
+/// gone may do so for as long as the system does.)
+const LISTS_LEFT_MOST: usize = 4;
 /// How often a restore waiting for the copy's end looks whether it was told to stop.
 const HOLD_LOOK: Duration = Duration::from_millis(200);
 /// Who a library is told changed its files.
@@ -225,6 +231,22 @@ struct Slot {
     last_check: Value,
     /// The last list of copies: not kept over a restart.
     last_sources: Value,
+    /// The numbers of the lists stopped that haven't ended yet, their place given up
+    /// ([`Inner::leave_list`]).
+    left: Vec<u64>,
+}
+
+impl Slot {
+    /// Refused while a job runs, or once the program stops.
+    fn none_runs(&self) -> Result<(), Refusal> {
+        if self.stopped {
+            return Err(Code::NotRunning.why("the program is stopping"));
+        }
+        match &self.running {
+            Some(r) => Err(Code::Busy.why(r.what.busy())),
+            None => Ok(()),
+        }
+    }
 }
 
 /// The looks: asked for (counted), or ended.
@@ -303,6 +325,8 @@ struct Ends {
 impl Drop for Ends {
     fn drop(&mut self) {
         let mut s = self.me.slot.lock_ok();
+        // (One left to end by itself: nothing it found is told.)
+        s.left.retain(|r| *r != self.round);
         let ended = s.running.take_if(|r| r.round == self.round);
         if let Some(r) = &ended
             && let Some(last) = self.last.take()
@@ -527,10 +551,12 @@ impl Runner {
         let folder = backup::job_folders(std::slice::from_ref(&job))
             .pop()
             .unwrap_or_else(|| job.name.clone());
-        let growing = growing_recordings(&job);
+        let growing = growing_recordings(&job.name, &job.source);
         let mut exclude = job.exclude;
         exclude.extend(growing);
-        let owed = engine::owed_file(&self.0.dir, &job.name);
+        // (One running writes its own list.)
+        self.0.none_runs()?;
+        let owed = engine::owed_file_now(&self.0.dir, &plan.site, &job.name)?;
         if let Some(l) = &library {
             // (With the recordings being made, left as they are.)
             exclude.extend(engine::library_skips(l, &owed)?);
@@ -652,9 +678,7 @@ impl Runner {
                     Ok(Err(e)) => (Vec::new(), from.location.remote.hide(&e.to_string())),
                     Err(_) => (Vec::new(), "the list ended on an internal error".into()),
                 };
-                json!({"started": started, "ended": now(), "stopped": stopped,
-                    "error": error,
-                    "copies": copies.iter().map(SourceCopy::to_json).collect::<Vec<_>>()})
+                list_json(started, stopped, &error, &copies)
             })?;
         self.0.wait_ended(begun.1, ANSWER_WAIT);
         Ok(())
@@ -676,10 +700,23 @@ impl Runner {
     }
 
     /// The list being made, or the fetch of a site's backup, told to stop, and waited for
-    /// `most` at most.
+    /// `most` at most. A list whose place doesn't answer is waited for a moment only: it is
+    /// told as stopped then, and another job can begin at once, while its last request ends by
+    /// itself and nothing of it is told. (That request held every other list up until its time
+    /// limit.)
     pub fn stop_sources(&self, most: Duration) {
+        let round = self
+            .0
+            .tell_job(|r| matches!(r.what, What::Sources | What::SiteBackup));
+        let Some(round) = round else {
+            return;
+        };
+        let began = Instant::now();
+        if self.0.wait_ended(round, most.min(LIST_END_WAIT)) || self.0.leave_list(round) {
+            return;
+        }
         self.0
-            .stop_job(most, |r| matches!(r.what, What::Sources | What::SiteBackup));
+            .wait_ended(round, most.saturating_sub(began.elapsed()));
     }
 
     /// The newest backup (as of the end of the day `as_of`) in the copy of the Site Manager
@@ -941,11 +978,12 @@ impl Inner {
         };
         match (plan, key) {
             (Some(p), Some(key)) => {
+                let ready = before_run(&self.dir, &p.site, self.program.clone());
                 let begun = Backup::start_after(
                     before,
                     self.dir.join(COPY_WORK),
                     p,
-                    before_run(&self.dir, self.program.clone()),
+                    ready,
                     self.storage.clone(),
                     self.gate.clone(),
                 );
@@ -978,12 +1016,7 @@ impl Inner {
         work: impl FnOnce(&Inner, u64, &Arc<AtomicBool>, &Mutex<At>) -> Value + Send + 'static,
     ) -> Result<(u64, u64), Refusal> {
         let mut s = self.slot.lock_ok();
-        if s.stopped {
-            return Err(Code::NotRunning.why("the program is stopping"));
-        }
-        if let Some(r) = &s.running {
-            return Err(Code::Busy.why(r.what.busy()));
-        }
+        s.none_runs()?;
         s.rounds += 1;
         let running = Running {
             what,
@@ -1012,17 +1045,44 @@ impl Inner {
         Ok((started, round))
     }
 
+    /// [`Slot::none_runs`], said before anything is looked at for another job.
+    fn none_runs(&self) -> Result<(), Refusal> {
+        self.slot.lock_ok().none_runs()
+    }
+
     /// The job running told to stop when it is one `which` says, and waited for.
     fn stop_job(&self, most: Duration, which: impl Fn(&Running) -> bool) {
-        let round = {
-            let s = self.slot.lock_ok();
-            let Some(r) = s.running.as_ref().filter(|r| which(r)) else {
-                return;
-            };
-            r.stop.store(true, Ordering::Relaxed);
-            r.round
+        if let Some(round) = self.tell_job(which) {
+            self.wait_ended(round, most);
+        }
+    }
+
+    /// The job running told to stop when it is one `which` says: its number.
+    fn tell_job(&self, which: impl Fn(&Running) -> bool) -> Option<u64> {
+        let s = self.slot.lock_ok();
+        let r = s.running.as_ref().filter(|r| which(r))?;
+        r.stop.store(true, Ordering::Relaxed);
+        Some(r.round)
+    }
+
+    /// The place of the job numbered `round` given up when it is a list, told to stop and
+    /// still ending: it is told as stopped, and what it still finds is dropped with it
+    /// ([`Ends`]). Whether its place is free; not with [`LISTS_LEFT_MOST`] left already.
+    fn leave_list(&self, round: u64) -> bool {
+        let mut s = self.slot.lock_ok();
+        let Some(r) = s.running.as_ref().filter(|r| r.round == round) else {
+            return true;
         };
-        self.wait_ended(round, most);
+        if !matches!(r.what, What::Sources) || s.left.len() >= LISTS_LEFT_MOST {
+            return false;
+        }
+        let last = list_json(r.started, true, "", &[]);
+        s.running = None;
+        s.last_sources = last;
+        s.left.push(round);
+        drop(s);
+        self.ended.notify_all();
+        true
     }
 
     /// The job numbered `round` waited for, `most` at most: whether it ended.
@@ -1092,14 +1152,25 @@ impl Inner {
                     }
                 }
                 at.lock_ok().waiting = "";
+                // (What is being made by now: the wait may have been long.)
+                let mut ask = ask.clone();
+                ask.exclude.extend(match library {
+                    Some(l) => idn_library::recording::growing_excludes(l.dir()),
+                    None => growing_recordings(&asked.job, &ask.target),
+                });
+                let ask = &ask;
                 let (in_library, plain);
                 let host: &dyn Host = match library {
                     Some(l) => {
-                        in_library = engine::LibraryHost::new(l, BY).keeping_free(keep);
+                        in_library = engine::LibraryHost::new(l, BY)
+                            .keeping_free(keep)
+                            .asked_at(started);
                         &in_library
                     }
                     None => {
-                        plain = engine::Plain::new(&ask.target).keeping_free(keep);
+                        plain = engine::Plain::new(&ask.target)
+                            .keeping_free(keep)
+                            .asked_at(started);
                         &plain
                     }
                 };
@@ -1138,27 +1209,27 @@ impl Inner {
     }
 }
 
-/// The rules for the recordings being made now in the folder of `job`, when it is one of a
-/// program's recordings: half of one is not copied (it would be sent again and again as it
+/// The rules for the recordings being made now in `folder`, that of the job `job`, when it is
+/// one of a program's recordings: half of one is not copied (it would be sent again and again as it
 /// grows), nor fetched over or put aside by a restore.
-fn growing_recordings(job: &Job) -> Vec<String> {
-    if Part::of(&job.name) == Some(Part::Recordings) {
-        idn_library::recording::growing_in(&job.source)
+fn growing_recordings(job: &str, folder: &Path) -> Vec<String> {
+    if Part::of(job) == Some(Part::Recordings) {
+        idn_library::recording::growing_in(folder)
     } else {
         Vec::new()
     }
 }
 
-/// What is done before each job's run: what a restore here still owes stays as it is in
-/// the copy, which the job then says (the run fails when that can't be read or is damaged); a
-/// library's index written beside it as JSON, and its files that are in its bucket alone told
-/// from lost ones by it; a switcher's recordings left out when the library is set so; the
-/// recordings being made, a library's or a program's own, left to a later run; so is
-/// what the program says ([`Program::leave_out`]).
-fn before_run(dir: &Path, program: Arc<dyn Program>) -> BeforeRun {
-    let dir = dir.to_owned();
+/// What is done before each job's run, of a plan of the site `site`: what a restore here still
+/// owes there stays as it is in the copy, which the job then says (the run fails when that
+/// can't be read or is damaged); a library's index written beside it as JSON, and its files
+/// that are in its bucket alone told from lost ones by it; a switcher's recordings left out
+/// when the library is set so; the recordings being made, a library's or a program's own, left
+/// to a later run; so is what the program says ([`Program::leave_out`]).
+fn before_run(dir: &Path, site: &str, program: Arc<dyn Program>) -> BeforeRun {
+    let (dir, site) = (dir.to_owned(), site.to_owned());
     Arc::new(move |j: &Job| {
-        let owed = engine::owed_file(&dir, &j.name);
+        let owed = engine::owed_file_now(&dir, &site, &j.name)?;
         let mut rules = engine::owed_rules(&owed)?;
         rules.extend(program.leave_out(&j.name));
         let mut in_bucket = Vec::new();
@@ -1181,13 +1252,19 @@ fn before_run(dir: &Path, program: Arc<dyn Program>) -> BeforeRun {
             backup::put_readable_index(&j.source, index);
             rules.extend(idn_library::recording::growing_excludes(&j.source));
         }
-        rules.extend(growing_recordings(j));
+        rules.extend(growing_recordings(&j.name, &j.source));
         Ok(LeftOut {
             rules,
             warning: engine::owed_warning(&owed),
             in_bucket,
         })
     })
+}
+
+/// What is said of a list of copies that ended now ([`Runner::sources_state`]).
+fn list_json(started: u64, stopped: bool, error: &str, copies: &[SourceCopy]) -> Value {
+    json!({"started": started, "ended": now(), "stopped": stopped, "error": error,
+        "copies": copies.iter().map(SourceCopy::to_json).collect::<Vec<_>>()})
 }
 
 /// `{"do", "job", "mode", "as_of", "started"}`, and `"from"`, `"to"` where asked with.

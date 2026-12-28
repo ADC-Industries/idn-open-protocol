@@ -874,6 +874,7 @@ mod tests {
                 "desk",
                 &[
                     "recording_finished",
+                    "record_finished",
                     "recording_desk_unread",
                     "soundcheck_late",
                     "edit_stored",
@@ -961,7 +962,14 @@ mod tests {
             by_engine("desk", &["x32_unreachable"], &json!({"address": "x"})),
             by_engine("desk", &["clock_device_missing"], &json!({"device": "x"})),
             by_engine("desk", &["behind"], &json!({"now": true, "count": 1})),
+            by_engine("desk", &["clock_held"], &json!({"times": 4, "last_cpu": 3})),
             by_engine("desk", &["plugins_missing"], &json!({"plugins": []})),
+            by_engine("desk", &["state_unread"], &json!({"files": ["desk.json"]})),
+            by_engine(
+                "switcher",
+                &["state_unread"],
+                &json!({"files": ["scenes.json"]}),
+            ),
             by_engine(
                 "switcher",
                 &["iso_reduced", "iso_restored"],

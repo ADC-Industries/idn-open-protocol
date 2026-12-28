@@ -309,70 +309,60 @@ impl LibraryServer {
         let _ = std::fs::remove_dir_all(dir.join(id));
     }
 
-    /// The archived items in the trash past its days: their objects deleted (a
-    /// recording's each), then they leave the trash (a recording's small files too). An
-    /// object that isn't this library's to delete ([`crate::index::Index::may_delete_object`]) is
-    /// left, and its item leaves the trash all the same. Before them the objects no longer
-    /// needed ([`delete_unneeded`](Self::delete_unneeded)). Stops at the first the bucket
-    /// doesn't answer.
+    /// The archived items in the trash past its days let go of, then every object that is
+    /// needed no more deleted ([`delete_unneeded`](Self::delete_unneeded)); up to the first
+    /// the bucket doesn't answer.
     pub(crate) fn delete_due(&self) {
         let Some((set, bucket)) = self.archive.in_use() else {
             return;
         };
         // (The index not written: its files may still name objects it says are needed no more,
         // and are what the next start goes by.)
-        if self.index_unsaved() {
+        if self.index_unsaved() || !self.let_go_of_trash_due(&set) {
             return;
         }
-        let tries = set.delete_tries;
-        if !self.delete_unneeded(&set, &set.place(), bucket.as_ref()) {
-            return;
+        if self.delete_unneeded(&set, &set.place(), bucket.as_ref()) {
+            self.archive.owing.lock_ok().remove(&set.place());
         }
-        let due = self.index.lock_ok().archived_trash_due();
-        let waiting = due.len();
+    }
+
+    /// The archived items in the trash past its days taken out of it, and their objects (a
+    /// recording's each) noted to be deleted, in one write of the index: from then on the item
+    /// can't be restored, and nothing in the bucket is touched before. (An object was deleted
+    /// while its item could still be restored from the trash: listed, with no bytes anywhere.)
+    /// An object that isn't this library's to delete
+    /// ([`crate::index::Index::may_delete_object`]) is left, and its item leaves the trash all
+    /// the same. `false`: the index couldn't be written, and they are in the trash still.
+    fn let_go_of_trash_due(&self, set: &ArchiveSettings) -> bool {
+        let mut ix = self.index.lock_ok();
+        let due = ix.archived_trash_due();
+        if due.is_empty() {
+            return true;
+        }
+        let place = set.place();
+        let was = ix.unneeded.clone();
+        let mut left = Vec::new();
         for (id, a) in due {
-            // (Asked at each one's turn: restored from the trash meanwhile, it is kept.)
-            let ours = {
-                let ix = self.index.lock_ok();
-                if !ix.trash.contains_key(&id) {
-                    continue;
-                }
-                ix.may_delete_object(&a, &id)
+            let ours = ix.may_delete_object(&a, &id);
+            let Some(t) = ix.trash.remove(&id) else {
+                continue;
             };
-            let keys: Vec<String> = if !ours { Vec::new() } else { objects_of(&a) };
-            let mut gone = true;
-            for key in &keys {
-                match bucket.remove(key) {
-                    Ok(()) => self.archive.reader.forget(key),
-                    Err(e) => {
-                        if unreachable(&e) {
-                            self.archive
-                                .owing_here(&set.place(), waiting, bucket.as_ref(), &e);
-                            self.archive.jobs.lock_ok().last_error = Some(said(&e));
-                            return;
-                        }
-                        // (Given up on: left in the bucket, the others still deleted.)
-                        if !self.delete_refused(&id, key, &e, tries) {
-                            gone = false;
-                        }
-                    }
+            if ours {
+                for key in objects_of(&a) {
+                    ix.note_unneeded(key, Some(place.clone()));
                 }
             }
-            if gone {
-                let mut ix = self.index.lock_ok();
-                let path = ix
-                    .trash
-                    .get(&id)
-                    .filter(|t| t.entry.archived.as_ref().is_some_and(|x| x.key == a.key))
-                    .map(|t| t.entry.path.clone());
-                if let Some(path) = path {
-                    // (A recording's small files went into the trash with it.)
-                    let _ = std::fs::remove_dir_all(ix.trashed_at(&path, &id));
-                    ix.trash.remove(&id);
-                    self.saved(&ix);
-                }
-            }
+            left.push((id, t));
         }
-        self.archive.owing.lock_ok().remove(&set.place());
+        if !self.saved_whether(&ix) {
+            ix.unneeded = was;
+            ix.trash.extend(left);
+            return false;
+        }
+        for (id, t) in left {
+            // (A recording's small files went into the trash with it.)
+            ix.removed_for_good(&ix.trashed_at(&t.entry.path, &id));
+        }
+        true
     }
 }

@@ -275,13 +275,15 @@ impl LibraryServer {
         // offer: refused.)
         let mut ix = self.index.lock_ok();
         if let Some(e) = ix.holding_sha(&sha).cloned() {
-            let _ = std::fs::remove_file(&file);
+            ix.remove_file(&file);
             return Ok((e.id, true, None));
         }
         let (into, folder) = ix.folder_place(&u.folder)?;
         ix.make_folder(&into).map_err(|e| e.to_string())?;
-        let to = index::free_place(&into, &u.name);
-        crate::merge::move_file_until(&file, &to, &self.work.stop).map_err(|e| e.to_string())?;
+        let to = ix
+            .free_place_in(&into, &u.name)
+            .map_err(|e| e.to_string())?;
+        ix.move_file(&file, &to).map_err(|e| e.to_string())?;
         let rel = index::in_folder(&folder, &to);
         let e = ix.add(&rel, sha, font).map_err(|e| e.to_string())?;
         self.saved(&ix);

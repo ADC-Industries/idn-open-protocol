@@ -342,6 +342,27 @@ struct Stage {
     prev: Vec<Vec<f32>>,
     dry: Vec<Delay>,
     delay: Vec<Delay>,
+    /// Per bus channel: its way to the dry sound and back when a block is late.
+    wet: Vec<Wet>,
+}
+
+/// A chain's sound in place of the dry one, and the way between them with no step when a
+/// block of it comes late (each switch was one, of several dB with a plugin that changes
+/// the level: a click). Late, there is no more of the chain's sound to fade out: what it had
+/// over the dry sound at its last sample goes down to nothing instead. Back in time, it
+/// fades in over the dry sound, which is as late as it is ([`LineUp::dry`]). In time
+/// always, its sound is passed as it is.
+#[derive(Clone, Copy, Default)]
+struct Wet {
+    /// The last block was late.
+    late: bool,
+    /// What was heard over the dry sound at the last sample.
+    over: f32,
+    /// What goes down to nothing since the chain was late, and the samples left of that.
+    carried: f32,
+    carry: usize,
+    /// Samples left until the chain's sound is back in full.
+    back: usize,
 }
 
 /// Delays a set of channels by a stage's latency, to stay in line with it.
@@ -548,7 +569,11 @@ impl Desk {
                 })
         };
         let l = s.lead_of(i);
-        if s.channels[l].shown == Some(false) {
+        // (Settings with fewer channels than the desk was made for: none there.)
+        let Some(lead) = s.channels.get(l) else {
+            return false;
+        };
+        if lead.shown == Some(false) {
             return false;
         }
         // Its backup input counts too.
@@ -561,7 +586,7 @@ impl Desk {
                 .copied()
                 .unwrap_or(false)
         };
-        let pair = s.channels[l].link && l + 1 < s.channels.len();
+        let pair = lead.link && l + 1 < s.channels.len();
         routed(l) || routed_b(l) || pair && (routed(l + 1) || routed_b(l + 1))
     }
 

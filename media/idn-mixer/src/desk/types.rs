@@ -1044,6 +1044,11 @@ pub struct Settings {
     /// ([`BEHIND_MS_MIN`] to [`BEHIND_MS_MAX`], 5 by default): the state's `behind` and
     /// the event of the same name. Kept with the desk, not taken from snapshots.
     pub behind_ms: f32,
+    /// How many times a minute the desk's clock may be woken more than a block late (its
+    /// CPU held by something else: the state's `clock_held`) before the problem
+    /// `clock_held` says so (0 to [`CLOCK_HELD_LIMIT`], 3 by default). Kept with the desk,
+    /// not taken from snapshots.
+    pub clock_held_max: u32,
     /// The most silence a recording has written for sound lost in one go (1 to
     /// [`RECORD_GAP_LIMIT_S`] s, 60 by default): a longer gap ends the recording with an
     /// error, from the next recording. Kept with the desk, not taken from snapshots.

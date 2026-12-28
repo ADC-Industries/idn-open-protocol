@@ -25,7 +25,7 @@ impl Command {
             Command::FeedbackClear { .. } => "feedback_clear",
             Command::DenoiseLearn { .. } => "denoise_learn",
             Command::RecordStart { .. } => "record_start",
-            Command::RecordStop {} => "record_stop",
+            Command::RecordStop { .. } => "record_stop",
             Command::RecordMarker { .. } => "record_marker",
             Command::MarkerAdd { .. } => "marker_add",
             Command::MarkerSet { .. } => "marker_set",

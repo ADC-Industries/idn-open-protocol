@@ -28,7 +28,27 @@ struct Out {
     mono_r: Vec<f32>,
 }
 
+/// The converter's delay, ms: half its 32 taps, at the mix's rate.
+const CONVERTER_MS: f32 = 16.0 * 1000.0 / crate::RATE as f32;
+
+/// How long what is made next waits behind the `waiting` frames made and not played yet, at
+/// the device's `rate`, ms; through the converter if `converted`. A device that takes
+/// anything but whole 5 ms frames leaves a part of one each time.
+fn held_ms(waiting: usize, rate: u32, converted: bool) -> f32 {
+    let conversion = if converted { CONVERTER_MS } else { 0.0 };
+    waiting as f32 * 1000.0 / rate.max(1) as f32 + conversion
+}
+
 impl Out {
+    /// [`held_ms`] now, for a device at `rate`.
+    fn held_ms(&self, rate: u32) -> f32 {
+        held_ms(
+            self.l.len().saturating_sub(self.pos),
+            rate,
+            self.conv.is_some(),
+        )
+    }
+
     /// The next `frames` frames as (left, right).
     fn fill(&mut self, frames: usize, mut put: impl FnMut(usize, f32, f32)) {
         for k in 0..frames {
@@ -82,16 +102,19 @@ fn build_out<T: cpal::SizedSample + cpal::FromSample<f32> + Send + 'static>(
             // cards' are: late by a few ms, the card's buffer runs empty.
             if !asked {
                 asked = true;
+                idn_common::rt::flush_denormals();
                 if idn_common::switches::on("IDN_CARD_REALTIME") {
                     idn_common::rt::audio_this_thread_from_callback();
                 }
             }
             let ts = info.timestamp();
-            // (Until heard, and the block itself.)
+            // (Until heard, the block itself, and what waits before the next frame made.)
             let d = ts.playback.duration_since(ts.callback);
             let buffered = data.len() / ch;
             rx.set_output_latency_ms(
-                d.as_secs_f32() * 1000.0 + buffered as f32 * 1000.0 / rate as f32,
+                d.as_secs_f32() * 1000.0
+                    + buffered as f32 * 1000.0 / rate as f32
+                    + out.held_ms(rate),
             );
             let frames = data.len() / ch;
             out.fill(frames, |k, l, r| {
@@ -181,5 +204,46 @@ impl Player {
             }
         }
         Err(format!("sound output {}: {last}", name_of(&dev)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What waits between the mix and the device counts: the rest of a frame, and the
+    /// converter's 16 samples at 48 kHz.
+    #[test]
+    fn what_waits_before_the_device_counts() {
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 0.01, "{a}, not {b}");
+        // A callback of whole frames leaves nothing.
+        near(held_ms(0, 48_000, false), 0.0);
+        // 512 samples taken of three frames of 240: 208 left.
+        near(held_ms(3 * 240 - 512, 48_000, false), 4.33);
+        // Converted, with nothing left, and with half a frame at 44.1 kHz.
+        near(held_ms(0, 44_100, true), 0.33);
+        near(held_ms(110, 44_100, true), 2.83);
+    }
+
+    /// The converter's delay is the figure counted: an impulse comes out that much later.
+    #[test]
+    fn the_converter_is_as_late_as_counted() {
+        let mut conv = Resampler::new(crate::RATE, 96_000);
+        let mut x = vec![0.0f32; 480];
+        x[100] = 1.0;
+        // (What it gives out by the time each sample went in.)
+        let mut out = Vec::new();
+        let mut given = 0;
+        for (i, v) in x.iter().enumerate() {
+            conv.process(std::slice::from_ref(v), &mut out);
+            if let Some(at) = out[given..].iter().position(|v| *v > 0.5) {
+                assert!(at < 4);
+                let ms = (i - 100) as f32 * 1000.0 / crate::RATE as f32;
+                assert!((ms - CONVERTER_MS).abs() < 0.05, "{ms} ms");
+                return;
+            }
+            given = out.len();
+        }
+        panic!("the impulse never came out");
     }
 }

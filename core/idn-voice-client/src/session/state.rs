@@ -13,7 +13,7 @@ use crate::event::{Event, Transport};
 use crate::framing::datagram_message;
 use crate::mic::Mic;
 use crate::outbox::{Cmd, CmdLimits, Item, Outbox, TalkId};
-use crate::speaker::Speaker;
+use crate::speaker::{Ear, Speaker};
 use crate::uplink::Uplink;
 use idn_voice_audio::frame::uplink;
 use idn_voice_audio::hello as H;
@@ -203,6 +203,8 @@ pub(crate) struct Shared {
     pub connected: AtomicBool,
     pub state: Mutex<State>,
     pub speaker: Mutex<Speaker>,
+    /// The app's audio thread's way to it, which never waits.
+    pub ear: Ear,
     pub mic: Mutex<Mic>,
     /// The talk commands and microphone packets, in order (held while away).
     pub outbox: Mutex<Outbox>,
@@ -278,6 +280,7 @@ impl Shared {
             connected: AtomicBool::new(false),
             state: Mutex::new(state),
             speaker: Mutex::new(Speaker::new()),
+            ear: Ear::default(),
             mic,
             close,
             net: Notify::new(),

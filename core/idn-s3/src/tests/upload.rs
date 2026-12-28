@@ -203,6 +203,73 @@ fn a_stopped_upload_goes_on_from_its_parts() {
     );
 }
 
+/// An upload gone on with that the store no longer has is begun again; that one, stopped, is
+/// left to go on from as the first was.
+#[test]
+fn an_upload_begun_again_is_gone_on_with_too() {
+    let begun = |id: &str| answer("200 OK", "", &format!("<R><UploadId>{id}</UploadId></R>"));
+    let part = answer("200 OK", "ETag: \"t\"\r\n", "");
+    let gone = "<Error><Code>NoSuchUpload</Code></Error>";
+    let (endpoint, got) = local_server(vec![
+        begun("u1"),
+        part.clone(),
+        // (The second part's request is ended by its own side, here and below.)
+        part.clone(),
+        answer("404 Not Found", "", gone),
+        begun("u2"),
+        part.clone(),
+        part.clone(),
+        part,
+        answer("200 OK", "", "<CompleteMultipartUploadResult/>"),
+    ]);
+    let c = Client::new(Settings {
+        endpoint,
+        part_mb: 5,
+        ..settings()
+    })
+    .unwrap();
+    let tmp = idn_common::testing::TempDir::new("s3-begun-again");
+    let file = tmp.join("large");
+    let first = 5u64 << 20;
+    std::fs::write(&file, vec![1u8; first as usize + 9]).unwrap();
+    let mut left = None;
+    let e = c
+        .put_file_checked("large", &file, "", &mut left, &mut |done, _| done <= first)
+        .unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::Interrupted, "{e}");
+    assert_eq!(left.as_ref().unwrap().id, "u1");
+    // Gone on with, refused, begun again from the first byte, and stopped in its second part.
+    let mut again = false;
+    let e = c
+        .put_file_checked("large", &file, "", &mut left, &mut |done, _| {
+            again |= done < first;
+            !again || done <= first
+        })
+        .unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::Interrupted, "{e}");
+    assert!(again);
+    let b = left.as_ref().expect("the one begun again");
+    assert_eq!((b.id.as_str(), b.sent()), ("u2", first));
+    let mut told = Vec::new();
+    c.put_file_checked("large", &file, "", &mut left, &mut |done, _| {
+        told.push(done);
+        true
+    })
+    .unwrap();
+    assert!(left.is_none());
+    assert!(told.iter().all(|t| *t > first), "only the rest: {told:?}");
+    let mut lines = Vec::new();
+    loop {
+        let (head, body) = got.recv_timeout(Duration::from_secs(10)).unwrap();
+        lines.push(head.lines().next().unwrap_or_default().to_owned());
+        if body.starts_with(b"<CompleteMultipartUpload>") {
+            break;
+        }
+    }
+    assert!(lines.last().unwrap().contains("uploadId=u2"), "{lines:?}");
+    assert!(lines.iter().all(|l| !l.starts_with("DELETE ")), "{lines:?}");
+}
+
 /// A file's SHA-256 goes with it as metadata, for one sent in one request and one sent in
 /// parts; working it out can be stopped, before anything is sent.
 #[test]

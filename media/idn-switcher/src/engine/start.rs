@@ -12,17 +12,9 @@ impl Switcher {
             cfg.rate = DEFAULT_RATE;
         }
         let rate = cfg.rate;
-        // With the IDN Node's encryption, its Discovery Server unless one is set here, as
-        // the protocol's inputs and outputs take it (idn-node.md §N.1): the desks and IDN
-        // Data feeds of an enrolled site are listed there, not on mDNS.
-        if cfg.discovery_server.is_none() {
-            cfg.discovery_server = cfg
-                .secure
-                .as_ref()
-                .and_then(|s| s.site.as_ref())
-                .and_then(|e| e.node_machine())
-                .and_then(|m| m.discovery_server);
-        }
+        // (`cfg.discovery_server` stays the program's own setting: with the IDN Node's
+        // encryption and none set, the library's outputs, inputs and browsers follow the
+        // Node's, idn-node.md §N.1.)
         let publisher = open_publisher(&cfg, cfg.secure.clone(), cfg.discovery_server.clone())?;
         let alive = Alive::default();
         let outputs = open_outputs(&cfg, &publisher, &alive)?;
@@ -295,6 +287,8 @@ fn new_shared(
             card: Mutex::new(None),
             #[cfg(feature = "card")]
             card_change: Mutex::new(()),
+            #[cfg(feature = "card")]
+            card_on_air: AtomicBool::new(false),
         },
         routing: RoutingParts {
             routed: Arc::default(),
@@ -332,6 +326,7 @@ fn new_shared(
             usage: Mutex::new(Arc::default()),
             frame_us: AtomicU64::new(0),
             late: AtomicU64::new(0),
+            late_sound: AtomicU64::new(0),
             parts: Default::default(),
             gpu_parts: Default::default(),
             scene_parts: Default::default(),
@@ -483,11 +478,6 @@ impl Switcher {
     pub fn attach_node(&self, node: Arc<idn_open_protocol::node::Node>) -> bool {
         let sh = &self.shared;
         let secure = node.secure_config();
-        let discovery = secure
-            .site
-            .as_ref()
-            .and_then(|e| e.node_machine())
-            .and_then(|m| m.discovery_server);
         let waits = sh.waits_for_node();
         let first = {
             let mut n = sh.routing.node.lock_ok();
@@ -496,10 +486,7 @@ impl Switcher {
                 return false;
             }
             // (The first Node's stays: that one is kept.)
-            sh.routing
-                .late
-                .lock_ok()
-                .get_or_insert(LateSite { secure, discovery });
+            sh.routing.late.lock_ok().get_or_insert(secure);
             if first {
                 *n = Some(node.clone());
             }
@@ -541,10 +528,7 @@ impl Switcher {
         &self,
         secure: idn_open_protocol::secure::SecureConfig,
     ) -> io::Result<()> {
-        *self.shared.routing.late.lock_ok() = Some(LateSite {
-            secure,
-            discovery: None,
-        });
+        *self.shared.routing.late.lock_ok() = Some(secure);
         secure_outputs(&self.shared)
     }
 }

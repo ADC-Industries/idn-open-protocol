@@ -131,7 +131,18 @@ pub(super) struct HoldLine {
 impl HoldLine {
     /// `x`, the next samples at `rate`, held back `ms` in place.
     pub(super) fn run<'a>(&mut self, x: impl Iterator<Item = &'a mut f32>, ms: f32, rate: u32) {
-        let most = SOUND_DELAY_MOST as usize * rate as usize / 1000;
+        self.run_within(x, ms, SOUND_DELAY_MOST as u32, rate);
+    }
+
+    /// As [`run`](Self::run), never held back more than `most_ms`: that much is kept.
+    pub(super) fn run_within<'a>(
+        &mut self,
+        x: impl Iterator<Item = &'a mut f32>,
+        ms: f32,
+        most_ms: u32,
+        rate: u32,
+    ) {
+        let most = most_ms as usize * rate as usize / 1000;
         let hold = ((ms * rate as f32 / 1000.0).round() as usize).min(most);
         let over = (rate as usize / 100).max(1);
         if self.ring.len() != most + 1 {

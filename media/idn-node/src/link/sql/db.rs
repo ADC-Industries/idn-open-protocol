@@ -2,8 +2,12 @@
 //! (Windows' odbc32; unixODBC elsewhere with the `odbc` feature). Connections are kept
 //! between jobs and dropped after any failure, so the next job connects afresh.
 //!
-//! Every query runs with autocommit off and is rolled back afterwards: even a statement
-//! that got past the read-only check can't keep a change.
+//! Every query runs with autocommit off and is rolled back afterwards, on PostgreSQL and
+//! MySQL in a read-only transaction: a statement that got past the read-only check can't
+//! keep a change. (ODBC has no way to send one statement only. SQL Server's driver sends
+//! the text as one batch, prepared or not; PostgreSQL's splits it and runs each part. So a
+//! `COMMIT` hidden in it would end the transaction, and that there is one statement is the
+//! check's to say: made here again, now that the server says which one it is.)
 
 use super::worker::{Fail, Job, Table};
 
@@ -26,6 +30,7 @@ pub use imp::Db;
 #[cfg(any(windows, feature = "odbc"))]
 mod imp {
     use super::{Fail, Job, Table};
+    use crate::link::sql::{Dialect, read_only};
     use odbc_api::parameter::InputParameter;
     use odbc_api::{Connection, ConnectionOptions, Cursor, CursorRow, DataType, IntoParameter};
     use serde_json::Value as Json;
@@ -33,7 +38,8 @@ mod imp {
 
     #[derive(Default)]
     pub struct Db {
-        conns: HashMap<String, Connection<'static>>,
+        /// By connection string, with whose server it is.
+        conns: HashMap<String, (Connection<'static>, Dialect)>,
     }
 
     fn one_line(e: &odbc_api::Error) -> String {
@@ -71,10 +77,16 @@ mod imp {
                 for s in &job.init {
                     c.execute(s, (), t).map_err(|e| classify(&e))?;
                 }
-                self.conns.insert(job.conn.clone(), c);
+                let server = c.database_management_system_name();
+                let server = Dialect::named(&server.map_err(|e| classify(&e))?);
+                for s in server.read_only_first().0 {
+                    c.execute(s, (), t).map_err(|e| classify(&e))?;
+                }
+                self.conns.insert(job.conn.clone(), (c, server));
             }
-            let c = self.conns.get(&job.conn).unwrap();
-            let r = query(c, job);
+            let (c, server) = self.conns.get(&job.conn).unwrap();
+            read_only(&job.sql, *server).map_err(Fail::Refused)?;
+            let r = query(c, *server, job);
             if r.is_err() {
                 self.conns.remove(&job.conn);
             }
@@ -108,10 +120,13 @@ mod imp {
         Box::new(odbc_api::parameter::VarCharBox::from_string(s.to_owned()))
     }
 
-    fn query(c: &Connection<'static>, job: &Job) -> Result<Table, Fail> {
+    fn query(c: &Connection<'static>, server: Dialect, job: &Job) -> Result<Table, Fail> {
         let t = Some(job.timeout_s as usize);
         c.set_autocommit(false).map_err(|e| classify(&e))?;
         let r = (|| {
+            for s in server.read_only_first().1 {
+                c.execute(s, (), t).map_err(|e| classify(&e))?;
+            }
             for s in &job.each {
                 c.execute(s, (), t).map_err(|e| classify(&e))?;
             }

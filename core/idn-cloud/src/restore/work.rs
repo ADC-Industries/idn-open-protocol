@@ -685,7 +685,19 @@ pub(super) fn restore_with(
                 done.failed.push(disk.gone_text());
                 return Ok(done);
             }
-            for ((path, _), put) in some.iter().zip(host.aside_all(some)) {
+            // (Looked at now, not when the restore was asked for or its files were listed: a
+            // recording begun since was moved away under its desk.)
+            let mut free: Vec<(&str, bool)> = Vec::with_capacity(some.len());
+            for &(path, coming) in some {
+                match host.in_use(path) {
+                    Some(why) => done.failed.push(format!("{path}: {why}")),
+                    None => free.push((path, coming)),
+                }
+            }
+            if free.is_empty() {
+                continue;
+            }
+            for ((path, _), put) in free.iter().zip(host.aside_all(&free)) {
                 match put {
                     Ok(()) if !under(target, path).exists() => done.aside += 1,
                     Ok(()) => done

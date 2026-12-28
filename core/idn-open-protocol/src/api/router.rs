@@ -25,7 +25,15 @@ impl Router {
         let browser = crate::discovery::shared(crate::discovery::BrowserConfig {
             // The publisher's interface when one was given (its address then), else all.
             interface: (!publisher.0.host.all_interfaces).then_some(publisher.0.host.addr),
-            discovery_server: publisher.0.server.map(|a| a.to_string()),
+            // Its Discovery Server too: its own, or the IDN Node's, followed.
+            discovery_server: match &publisher.0.server {
+                ListServer::Fixed(a) => Some(a.to_string()),
+                _ => None,
+            },
+            secure: match &publisher.0.server {
+                ListServer::Node(_) => publisher.0.secure.clone(),
+                _ => None,
+            },
         })?;
         let me = output.name().to_owned();
         // The wanted source's address, looked up by name (again every half second: a

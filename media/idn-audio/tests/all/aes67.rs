@@ -199,6 +199,40 @@ fn crafted(group: Ipv4Addr) -> (Sdp, impl Fn(u32, u16, f32)) {
     (sdp, send)
 }
 
+/// A sender whose timestamps jump by 100 ms (its media clock set) with its sound going on:
+/// every sample is handed on, and the blocks after the jump are timed from it (they were
+/// timed from the first packet for good, the jump an offset that stayed).
+#[test]
+fn a_jump_of_the_senders_clock_is_followed() {
+    unsafe_node_off();
+    let (sdp, _) = crafted(Ipv4Addr::new(239, 69, 250, 12));
+    let (rx, got) = receive(&sdp, 4);
+    let tx = UdpSocket::bind("0.0.0.0:0").unwrap();
+    tx.set_multicast_ttl_v4(0).unwrap();
+    tx.set_multicast_loop_v4(true).unwrap();
+    // (The jump in the middle of a block: 21 packets of 1 ms before it, blocks of 2.)
+    for k in 0..60u16 {
+        let mut b = Vec::new();
+        encode(&[0.25; 48], Encoding::L24, &mut b);
+        let ts = u32::from(k) * 48 + if k < 21 { 0 } else { 4800 };
+        let p = rtp_packet(97, k, ts, 9, &b);
+        tx.send_to(&p, (sdp.group, sdp.port)).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    let st = rx.stats();
+    let (left, stamps) = got.lock_ok().clone();
+    assert_eq!((st.jumps, st.lost, st.late), (1, 0, 0), "{st:?}");
+    assert_eq!(left.len(), 60 * 48, "nothing left out");
+    // On the stream's own clock it goes on from now: no step of 100 ms.
+    assert!(
+        stamps
+            .windows(2)
+            .all(|w| (w[1] - w[0] - 20_000).abs() < 900_000),
+        "{stamps:?}"
+    );
+}
+
 /// One sender at a time: another on the group is left out while the first is heard, and
 /// taken once the first has been quiet for a second (a sender started again).
 #[test]

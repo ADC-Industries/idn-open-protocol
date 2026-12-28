@@ -85,11 +85,28 @@ pub struct Space {
     pub total: Option<u64>,
 }
 
+/// How long [`Place::reach`] takes at the most to say that a store, or a remote behind rclone,
+/// isn't there: one time for the connection, the answer and every look at it together. (A
+/// folder is the system's to wait for.)
+pub const REACH_MOST: Duration = Duration::from_secs(60);
+
+/// [`REACH_MOST`], or the seconds `IDN_CLOUD_REACH_S` gives.
+pub(crate) fn reach_set() -> Duration {
+    reach_of(idn_common::switches::value("IDN_CLOUD_REACH_S").as_deref())
+}
+
+/// The time the setting `v` gives: 5 to 600 s ([`REACH_MOST`] when it is none, or no number).
+fn reach_of(v: Option<&str>) -> Duration {
+    v.and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(REACH_MOST, |s| Duration::from_secs(s.clamp(5, 600)))
+}
+
 /// A place files are kept in. Each call blocks.
 pub trait Place: Send + Sync {
     /// Whether it can be reached and used now, `folder` ("" the top) looked at: a refused
     /// sign-in or a share that isn't mounted is the error ([`trouble`]). Asked before
-    /// writing: a folder set to be made is made here.
+    /// writing: a folder set to be made is made here. Over the network it is over within
+    /// [`REACH_MOST`], or what `IDN_CLOUD_REACH_S` says, all it asks together.
     fn reach(&self, folder: &str) -> io::Result<()>;
 
     /// Every file under `dir`, at any depth, given to `each`, however many pages the place
@@ -221,6 +238,13 @@ pub trait Place: Send + Sync {
         sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<Option<u64>>;
 
+    /// From the next call on, this place is waited for `most` where it says nothing. (Only
+    /// where IDN's own code waits for an answer over the network, an S3 store: a folder is the
+    /// system's to wait for, and rclone keeps times of its own.)
+    fn set_patience(&self, most: Duration) {
+        let _ = most;
+    }
+
     /// Whether a file keeps the time it is put with ([`Entry::modified`] is then the
     /// file's own); else it is when the file was put there.
     fn keeps_times(&self) -> bool;
@@ -317,6 +341,12 @@ pub trait Place: Send + Sync {
     fn kept_sha256(&self, path: &str) -> io::Result<Option<String>> {
         let _ = path;
         Ok(None)
+    }
+
+    /// Whether the place notes a file's SHA-256 with it when asked to ([`PutAs::sum`]), for
+    /// [`Place::kept_sha256`] to give.
+    fn notes_sums(&self) -> bool {
+        false
     }
 
     /// Whether the file at `path` is what was put there (`sent`), by its size and then by its
@@ -1189,6 +1219,16 @@ mod tests {
         fn keeps_times(&self) -> bool {
             false
         }
+    }
+
+    #[test]
+    fn the_time_to_reach_a_place_is_set_within_bounds() {
+        let secs = |v| reach_of(v).as_secs();
+        assert_eq!(reach_of(None), REACH_MOST);
+        assert_eq!(secs(Some("soon")), 60);
+        assert_eq!(secs(Some(" 20 ")), 20);
+        assert_eq!(secs(Some("0")), 5);
+        assert_eq!(secs(Some("99999")), 600);
     }
 
     #[test]

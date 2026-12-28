@@ -18,7 +18,15 @@
 //! - a floor is at most 16 times (12 dB) the noise; while it would be more, the noise goes
 //!   up by 6 dB a second. A fan speeding up by up to 12 dB is followed in about a second; a
 //!   vowel or chord that stands higher is not taken for one at once, but is after 2 to 3 s
-//!   (below).
+//!   (below);
+//! - a floor is at most 2 times the noise found between a held sound's harmonics. A long look
+//!   (85 ms of the sound, its frequencies 11.7 Hz apart, a new one every 85 ms; beside the
+//!   frames, so nothing comes out later for it) shows the places between them, where the
+//!   noise is still alone: at each frequency the least of what the long look holds within
+//!   280 Hz of it, each taken with its three neighbours on either side, followed over about
+//!   0.7 s, and made a mean by [`VALLEY_TO_MEAN`]. A sung vowel, a violin, an organ's chord
+//!   keep their floor at the noise so, however long they last; in noise alone it is the
+//!   noise itself and holds nothing down.
 //!
 //! **The gain.** The sound's strength against the noise is a mix of the last frame's
 //! cleaned power (98.5 %, so over about 90 ms) and what this frame has over the noise
@@ -31,15 +39,13 @@
 //! second, up to 6 dB either way. Steady tones in it (a whistle) are noise then, and
 //! everything else, however long it lasts, is sound.
 //!
-//! What it doesn't do without a learned room: a held sound whose harmonics lie closer
-//! together than about 1 kHz (a sung vowel, a violin, an organ chord: most music) fills more
-//! than half of the 17 frequencies around each of them, so none stands out; the noise creeps
-//! up to it and it is turned down by the full amount after 2 to 3 s, as is any broad steady
-//! sound. Only a tone that stands alone stays (a whistle at 2 kHz), and under about 1.5 kHz
-//! not beside a hum: there the frequencies around it are fewer, and the hum's own fill half of
-//! them. A low note already sounding when it is switched on is taken for hum until it ends.
-//! Beside a tone that stays, some of the noise around it comes back. With a learned room none
-//! of this holds: learn the room before it is used on music.
+//! What it doesn't do without a learned room: a held sound with no places between its
+//! harmonics (many notes at once whose harmonics lie closer than about 70 Hz to each other
+//! everywhere, a note bent far and fast, a cymbal, applause, a pad) is a broad steady sound
+//! as the noise is: the noise creeps up to it and it is turned down by the full amount after
+//! 2 to 3 s. A low note already sounding when it is switched on is taken for hum until it
+//! ends. Beside a tone that stays, some of the noise around it comes back. With a learned
+//! room none of this holds: learn the room where it is used on music.
 //!
 //! A frame is 256 samples at 48 kHz, a new one every 64. (Half as long would halve the
 //! delay, with its frequencies 375 Hz apart: a voice's harmonics and the noise between
@@ -107,6 +113,22 @@ const HUM_RISE: f32 = 2.0;
 /// this much each time floors are worked out (6 dB a second).
 const FAR: f32 = 16.0;
 const CREEP: f32 = 1.0299;
+
+/// The long look (this module's docs): this many frames' lengths of the sound (85 ms), its
+/// frequencies as many times closer together (11.7 Hz), begun every this many frames (85 ms).
+const LONG: usize = 16;
+const LONG_EVERY: u32 = 64;
+/// A place between a note's harmonics is looked for this many of its frequencies either
+/// side (280 Hz), each taken with this many next to it on either side.
+const VALLEY_AROUND: usize = 24;
+const VALLEY_WIDE: usize = 3;
+/// How fast the level found there follows from look to look (about 0.7 s), and the noise's
+/// mean against it (the least of many is less than their mean: in white noise 0.31 of it).
+const VALLEY_FOLLOW: f32 = 0.12;
+const VALLEY_TO_MEAN: f32 = 3.2;
+/// A floor isn't taken as higher than this many times the noise found between the
+/// harmonics.
+const VALLEY_OVER: f32 = 2.0;
 
 /// The last frame's cleaned power's part in the sound's strength against the noise.
 const STAYS: f32 = 0.985;
@@ -272,6 +294,31 @@ pub struct LowDelay {
     /// The gain's floor now, and the one asked for.
     floor: f32,
     floor_to: f32,
+    /// The long look: its transform and window, the sound it is of (the newest
+    /// [`LONG`] frames' lengths, going round from `past_at`; how many steps of it are in),
+    /// and the look in work.
+    long: Fft,
+    long_window: Vec<f32>,
+    past: Vec<f32>,
+    past_at: usize,
+    past_steps: usize,
+    long_re: Vec<f32>,
+    long_im: Vec<f32>,
+    /// Where the look in work is: 0 to begin, then its transform's next pass (`long_half`),
+    /// then what it shows read; and the frames until the next.
+    long_step: u32,
+    long_half: usize,
+    long_wait: u32,
+    /// Its power at each of its frequencies, taken with those next to it.
+    fine: Vec<f32>,
+    /// The noise between the harmonics at each frequency of the short frames, in their
+    /// levels' measure, its logarithm followed; how many looks it is from.
+    valley: Vec<f32>,
+    looks: u32,
+    /// A long look's power as a frame's level, for white noise.
+    long_to_level: f32,
+    /// Frames since the last that wasn't silent.
+    silent: usize,
 }
 
 impl LowDelay {
@@ -292,6 +339,16 @@ impl LowDelay {
         let window = (0..len)
             .map(|k| (std::f64::consts::PI * k as f64 / len as f64).sin() as f32)
             .collect();
+        let long = Fft::new(LONG * points);
+        let long_len = LONG * len;
+        let long_window: Vec<f32> = (0..long_len)
+            .map(|k| {
+                let turn = std::f64::consts::TAU * k as f64 / long_len as f64;
+                (0.5 - 0.5 * turn.cos()) as f32
+            })
+            .collect();
+        // (A frame's window squared adds up to half its length.)
+        let long_to_level = 0.5 * len as f32 / long_window.iter().map(|w| w * w).sum::<f32>();
         let mut d = LowDelay {
             rate: rate.max(1),
             step,
@@ -332,6 +389,21 @@ impl LowDelay {
             since_floors: 0,
             floor: 1.0,
             floor_to: 1.0,
+            long_re: vec![0.0; long.len()],
+            long_im: vec![0.0; long.len()],
+            fine: vec![0.0; long.len() / 2 + 1],
+            long,
+            long_window,
+            past: vec![0.0; long_len],
+            past_at: 0,
+            past_steps: 0,
+            long_step: 0,
+            long_half: 1,
+            long_wait: 0,
+            valley: vec![0.0; bins],
+            looks: 0,
+            long_to_level,
+            silent: 0,
         };
         d.set_amount(100.0);
         d.reset();
@@ -376,6 +448,9 @@ impl LowDelay {
         (self.known, self.anew) = (self.print.is_some(), true);
         // (The print's, or none.)
         self.noise.copy_from_slice(&self.print_at);
+        self.past.fill(0.0);
+        (self.past_at, self.past_steps, self.silent) = (0, 0, 0);
+        (self.long_step, self.long_half, self.long_wait, self.looks) = (0, 1, 0, 0);
     }
 
     /// Learns the room from here on: what is heard now is its noise. Nobody speaks or plays
@@ -466,6 +541,7 @@ impl LowDelay {
         self.floor += (self.floor_to - self.floor).clamp(-most, most);
         let len = self.input.len();
         let energy: f32 = self.input.iter().map(|v| v * v).sum();
+        self.look_long(energy > 0.0);
         // (Exact silence stays that, at no cost.)
         if energy > 0.0 {
             for ((r, v), w) in self.re.iter_mut().zip(&self.input).zip(&self.window) {
@@ -500,6 +576,91 @@ impl LowDelay {
         self.sum.copy_within(self.step.., 0);
         self.sum[len - self.step..].fill(0.0);
         self.input.copy_within(self.step.., 0);
+    }
+
+    /// The long look, a piece of it with each frame (its transform one pass at a time: all of
+    /// it at once was a frame many times as dear as the others). `sound`: the frame isn't
+    /// silent. Nothing of it while all it would look at is silence.
+    fn look_long(&mut self, sound: bool) {
+        // The newest step into what it looks at.
+        let (step, long_len) = (self.step, self.past.len());
+        let newest = &self.input[self.input.len() - step..];
+        self.past[self.past_at..self.past_at + step].copy_from_slice(newest);
+        self.past_at = (self.past_at + step) % long_len;
+        self.past_steps = (self.past_steps + 1).min(LONG * OVERLAP);
+        self.silent = if sound { 0 } else { self.silent + 1 };
+        if self.print.is_some() {
+            return;
+        }
+        if self.long_step == 0 {
+            if self.long_wait > 0 {
+                self.long_wait -= 1;
+                return;
+            }
+            // (Not of less than its whole length, nor of silence alone.)
+            if self.past_steps < LONG * OVERLAP || self.silent >= LONG * OVERLAP {
+                return;
+            }
+            let (old, new) = self.past.split_at(self.past_at);
+            let sound = new.iter().chain(old);
+            for ((r, v), w) in self.long_re.iter_mut().zip(sound).zip(&self.long_window) {
+                *r = v * w;
+            }
+            self.long_re[long_len..].fill(0.0);
+            self.long_im.fill(0.0);
+            self.long.place(&mut self.long_re, &mut self.long_im);
+            (self.long_step, self.long_half) = (1, 1);
+            self.long_wait = LONG_EVERY;
+            return;
+        }
+        self.long_wait = self.long_wait.saturating_sub(1);
+        if self.long_half < self.long.len() {
+            self.long_half = self
+                .long
+                .pass(&mut self.long_re, &mut self.long_im, self.long_half);
+            return;
+        }
+        self.read_long();
+        self.long_step = 0;
+    }
+
+    /// What a long look shows: at each of the frames' frequencies, the least its own
+    /// frequencies around there hold (each with those next to it). Between a held note's
+    /// harmonics that is the noise; in noise alone it is the noise too.
+    fn read_long(&mut self) {
+        let fine = self.fine.len();
+        for (f, (r, i)) in self
+            .fine
+            .iter_mut()
+            .zip(self.long_re.iter().zip(&self.long_im))
+        {
+            *f = r * r + i * i;
+        }
+        // Each with those next to it, in the transform's own place (its use is over).
+        let wide = &mut self.long_re[..fine];
+        let mut sum: f32 = self.fine[..VALLEY_WIDE.min(fine)].iter().sum();
+        for (j, w) in wide.iter_mut().enumerate() {
+            if j + VALLEY_WIDE < fine {
+                sum += self.fine[j + VALLEY_WIDE];
+            }
+            if j > VALLEY_WIDE {
+                sum -= self.fine[j - VALLEY_WIDE - 1];
+            }
+            let from = j.saturating_sub(VALLEY_WIDE);
+            let to = (j + VALLEY_WIDE + 1).min(fine);
+            *w = sum.max(0.0) / (to - from) as f32;
+        }
+        let follow = VALLEY_FOLLOW.max(1.0 / (self.looks + 1) as f32);
+        self.looks = self.looks.saturating_add(1);
+        let scale = self.long_to_level * VALLEY_TO_MEAN;
+        for (k, v) in self.valley.iter_mut().enumerate() {
+            let at = k * LONG;
+            let around =
+                &wide[at.saturating_sub(VALLEY_AROUND)..(at + VALLEY_AROUND + 1).min(fine)];
+            let least = around.iter().copied().fold(f32::MAX, f32::min);
+            let now = (least * scale).max(LEAST_NOISE).ln();
+            *v += follow * (now - *v);
+        }
     }
 
     /// The frame's spectrum looked at: the noise followed, each frequency's gain moved.
@@ -638,6 +799,10 @@ impl LowDelay {
             near.copy_from_slice(around);
             near.sort_unstable_by(f32::total_cmp);
             let mut most = STANDS_OUT * LEAST_TO_MEAN * near[near.len() / 2];
+            // (Two looks at least: the first alone jumps about.)
+            if self.looks > 1 {
+                most = most.min(VALLEY_OVER * self.valley[k].exp());
+            }
             let hum = k < self.above_hum;
             if self.anew {
                 let first = if hum { heard } else { heard.min(most) };
@@ -1039,6 +1204,97 @@ mod tests {
             mean_power(&y[48_000..90_000]),
             mean_power(&x[48_000..90_000]),
         );
+        assert!(by < -18.0, "{by:.1} dB");
+    }
+
+    /// Notes held: each its lowest frequency, its harmonics, its vibrato's part.
+    type Held = [(f64, usize, f64)];
+
+    /// Held notes with each harmonic as loud as its number says less, `notes` each its
+    /// lowest frequency, how many harmonics and how far a vibrato of 5.5 Hz bends it.
+    fn notes(rate: u32, seconds: usize, notes: &Held, amp: f64) -> Vec<f32> {
+        let mut x = vec![0.0f32; seconds * rate as usize];
+        for &(hz, harmonics, bend) in notes {
+            let mut turn = 0.0f64;
+            for (k, v) in x.iter_mut().enumerate() {
+                let t = k as f64 / f64::from(rate);
+                let now = hz * (1.0 + bend * (std::f64::consts::TAU * 5.5 * t).sin());
+                turn += std::f64::consts::TAU * now / f64::from(rate);
+                let below = (1..=harmonics).filter(|&h| hz * h as f64 <= 0.45 * f64::from(rate));
+                let sum: f64 = below.map(|h| (turn * h as f64).sin() / h as f64).sum();
+                *v += (amp * sum) as f32;
+            }
+        }
+        x
+    }
+
+    /// Without a learned room: a held note with harmonics is as loud after 13 seconds as at
+    /// its start (the noise crept up to it, and it was down by all there was after 5 to 8),
+    /// and the noise before it is down all the same. A sung vowel, a low one, a violin, a
+    /// flute, an organ's chord and a full one.
+    #[test]
+    fn a_held_note_with_harmonics_stays() {
+        let vowel = [(220.0, 20, 0.02)];
+        let low = [(130.0, 30, 0.02)];
+        let violin = [(440.0, 16, 0.015)];
+        let flute = [(880.0, 4, 0.01)];
+        let chord = [
+            (130.8, 8, 0.0),
+            (164.8, 8, 0.0),
+            (196.0, 8, 0.0),
+            (261.6, 8, 0.0),
+        ];
+        let mut full = vec![(65.4, 12, 0.0)];
+        full.extend([130.8, 164.8, 196.0, 261.6, 329.6, 392.0].map(|hz| (hz, 12, 0.0)));
+        let cases: [(&str, &Held, &[u32]); 6] = [
+            ("a sung vowel", &vowel, &RATES),
+            ("a low vowel", &low, &[48_000]),
+            ("a violin", &violin, &[48_000]),
+            ("a flute", &flute, &[48_000]),
+            ("a chord", &chord, &[48_000]),
+            ("a full chord", &full, &RATES),
+        ];
+        for (name, held, rates) in cases {
+            for &rate in rates {
+                let r = rate as usize;
+                let mut noise = white(0xabcd_1234);
+                let mut x: Vec<f32> = (0..16 * r).map(|_| 0.003 * noise()).collect();
+                for (v, t) in x[2 * r..].iter_mut().zip(notes(rate, 14, held, 0.05)) {
+                    *v += t;
+                }
+                let y = through(&mut LowDelay::new(rate), &x);
+                let by = |s: usize| {
+                    let span = s * r..(s + 1) * r - r / 10;
+                    db(mean_power(&y[span.clone()]), mean_power(&x[span]))
+                };
+                assert!(
+                    by(1) < -18.0,
+                    "{name}, {rate}: the noise by {:.1} dB",
+                    by(1)
+                );
+                for s in [3, 8, 15] {
+                    let by = by(s);
+                    assert!(by > -1.0, "{name}, {rate}: by {by:.1} dB after {} s", s - 2);
+                }
+            }
+        }
+    }
+
+    /// The noise is found again once a held note ends: down at once, as before it.
+    #[test]
+    fn the_noise_after_a_held_note_is_down_at_once() {
+        let r = 48_000;
+        let mut noise = white(0x0dd_ba11);
+        let mut x: Vec<f32> = (0..12 * r).map(|_| 0.003 * noise()).collect();
+        for (v, t) in x[2 * r..10 * r]
+            .iter_mut()
+            .zip(notes(48_000, 8, &[(220.0, 20, 0.02)], 0.05))
+        {
+            *v += t;
+        }
+        let y = through(&mut LowDelay::new(48_000), &x);
+        let span = 10 * r + r / 4..11 * r;
+        let by = db(mean_power(&y[span.clone()]), mean_power(&x[span]));
         assert!(by < -18.0, "{by:.1} dB");
     }
 }

@@ -5,7 +5,7 @@ use crate::common::{device, free_port, site, wait_connected, wait_event, wait_st
 use idn_authority::{Authority, AuthorityConfig, AuthorityEvent};
 use idn_common::testing::{TempDir, wait_for, wait_until};
 use idn_open_protocol::discovery::DiscoveryServer;
-use idn_open_protocol::trust::{Enrollment, OptionScope, TrustState};
+use idn_open_protocol::trust::{Enrollment, OptionScope, TrustState, site_answers_at};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -306,6 +306,75 @@ fn restoring_an_older_backup_keeps_devices_enrolled_and_revocations_working() {
         std::fs::read(ydir.join("crl.der")).unwrap() != before
     });
     wait_connected(&y);
+}
+
+/// An address only heard of is the site's when its authority answers there, and no other
+/// server's: another site's, one without an authority, one that says the site's public CA
+/// certificate and can't show more, one that passes the whole connection on to the site.
+#[test]
+fn a_site_is_known_at_an_address_by_its_certificate() {
+    use std::io::{Read as _, Write as _};
+    let (ours, theirs) = (
+        site("trust-at", Some("hall passphrase")),
+        site("trust-elsewhere", Some("hall passphrase")),
+    );
+    let d = device(
+        &ours.server,
+        &ours.dir.join("d"),
+        "D (App)",
+        Some("hall passphrase"),
+    );
+    wait_connected(&d);
+    let creds = d.creds().unwrap();
+    site_answers_at(ours.server.parse().unwrap(), &creds).unwrap();
+    assert!(site_answers_at(theirs.server.parse().unwrap(), &creds).is_err());
+    let plain = DiscoveryServer::start(0).unwrap();
+    let at = std::net::SocketAddr::from(([127, 0, 0, 1], plain.port()));
+    assert!(site_answers_at(at, &creds).is_err());
+    let forger = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = forger.local_addr().unwrap();
+    let ca = idn_open_protocol::trust::proto::b64(&creds.anchor.ca_der);
+    let t = std::thread::spawn(move || {
+        let (mut s, _) = forger.accept().unwrap();
+        let mut b = [0u8; 4096];
+        let _ = s.read(&mut b);
+        let _ = write!(s, "<idn_trust_ok ca=\"{ca}\"/>\0");
+        let _ = s.read(&mut b);
+        let _ = write!(s, "<idn_starttls_ok/>\0");
+        let _ = s.read(&mut b);
+    });
+    assert!(site_answers_at(at, &creds).is_err());
+    t.join().unwrap();
+    // Another address of the site's machine is its own as well.
+    #[cfg(target_os = "linux")]
+    {
+        let port = ours.server.parse::<std::net::SocketAddr>().unwrap().port();
+        site_answers_at(([127, 0, 0, 2], port).into(), &creds).unwrap();
+    }
+    // Passed on: the handshake is the site's own, the address isn't.
+    let forger = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = forger.local_addr().unwrap();
+    let real = ours.server.clone();
+    let t = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut near, _) = forger.accept().unwrap();
+            let mut far = std::net::TcpStream::connect(&real).unwrap();
+            let (mut near_w, mut far_r) = (near.try_clone().unwrap(), far.try_clone().unwrap());
+            let back = std::thread::spawn(move || {
+                let _ = std::io::copy(&mut far_r, &mut near_w);
+                let _ = near_w.shutdown(std::net::Shutdown::Both);
+            });
+            let _ = std::io::copy(&mut near, &mut far);
+            let _ = far.shutdown(std::net::Shutdown::Both);
+            back.join().unwrap();
+        }
+    });
+    let e = site_answers_at(at, &creds).unwrap_err().to_string();
+    assert!(e.contains(&ours.server), "{e}");
+    // The same forwarding, named by who runs the site (a container's published port).
+    ours.authority.set_public_addresses(vec![at]);
+    site_answers_at(at, &creds).unwrap();
+    t.join().unwrap();
 }
 
 #[test]

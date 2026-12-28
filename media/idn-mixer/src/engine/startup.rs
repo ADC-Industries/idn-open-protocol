@@ -27,7 +27,7 @@ pub(super) fn desk_as_saved(
         load_state(dir, DESK_FILE, |b| serde_json::from_slice(b).ok().map(Some)),
     );
     if let Some(Err(why)) = dir.map(kept_channels) {
-        unread.entry(DESK_FILE).or_insert_with(|| at_restart(&why));
+        unread.entry(DESK_FILE).or_insert_with(|| again(&why));
     }
     // (Each checked on its own: an embedder's bad one doesn't throw the saved one away.)
     let valid = |b: &usize| crate::desk::BLOCKS.contains(b);
@@ -79,9 +79,13 @@ fn taken<T: Default>(unread: &mut UnreadFiles, file: &'static str, read: Result<
     })
 }
 
-/// [`taken`], of a file only read at the start.
+/// [`taken`], of a file that is taken later once it can be read ([`late_settings`]).
 fn held<T: Default>(unread: &mut UnreadFiles, file: &'static str, read: Result<T, String>) -> T {
-    taken(unread, file, read.map_err(|why| at_restart(&why)))
+    taken(unread, file, read.map_err(|why| again(&why)))
+}
+
+pub(super) fn again(why: &str) -> String {
+    format!("{why}; it is tried again, and taken once it can be read")
 }
 
 pub(super) fn at_restart(why: &str) -> String {
@@ -110,6 +114,12 @@ pub(super) fn desk_output(
     )
 }
 
+/// The name of the snapshot loaded when the desk last ran, as `dir` has it.
+pub(super) fn snapshot_name(dir: Option<&std::path::Path>) -> Option<String> {
+    let name = std::fs::read_to_string(dir?.join(SNAPSHOT_FILE)).ok()?;
+    Some(name.trim().to_owned()).filter(|n| !n.is_empty())
+}
+
 /// The saved snapshots ([`load_snapshots`]).
 pub(super) fn snapshots(
     cfg: &ConsoleConfig,
@@ -122,13 +132,20 @@ pub(super) fn snapshots(
 }
 
 /// The site's tokens the desk takes: the embedder's, else checked with the Node's site
-/// membership; none without a Node.
-pub(super) fn token_check(cfg: &ConsoleConfig) -> Option<Arc<idn_web::TokenCheck>> {
+/// membership (of a desk that waits for its Node, that one's once it answers); none without a
+/// Node.
+pub(super) fn token_check(
+    cfg: &ConsoleConfig,
+    late: &late_node::LateNode,
+) -> Option<Arc<idn_web::TokenCheck>> {
     cfg.token_check.clone().or_else(|| {
-        cfg.node.as_ref().map(|n| {
-            let e = n.enrollment().clone();
+        let (now, late_one) = (cfg.node.clone(), late.node.clone());
+        (now.is_some() || late.waits()).then(|| {
             idn_web::TokenCheck::builder("desk")
-                .membership(move || Some(e.clone()))
+                .membership(move || {
+                    let node = now.as_ref().or_else(|| late_one.get())?;
+                    Some(node.enrollment().clone())
+                })
                 .build()
         })
     })
@@ -165,6 +182,7 @@ pub(super) fn shared(
     iem: iem_link::Hub,
     audit: &Arc<idn_web::audit::Audit>,
     events: Arc<idn_web::problems::Events>,
+    late_node: late_node::LateNode,
     publisher: &Publisher,
 ) -> Arc<Shared> {
     let iem_meter_hz = desk.settings().iem_meter_hz;
@@ -183,6 +201,9 @@ pub(super) fn shared(
         load_state(dir, SWITCHERS_FILE, |b| serde_json::from_slice(b).ok()),
     );
     files.set_aside(aside_before, state_files::StateFiles::aside_in(dir));
+    let late_settings = late_settings::Late::new(desk.said().settings(), |file| {
+        unread.contains_key(file) || !files.found(file)
+    });
     Arc::new(Shared {
         rate,
         said: desk.said(),
@@ -196,12 +217,14 @@ pub(super) fn shared(
         stop: AtomicBool::new(false),
         unsaved: Mutex::default(),
         unread: Mutex::new(unread),
+        late_settings,
         files,
         saving: Saving::default(),
         starting: Mutex::new(()),
         late: AtomicU64::new(0),
         start_late: WorstLate::default(),
         behind: Behind::new(behind_ms),
+        held: Held::default(),
         realtime: AtomicBool::new(false),
         clock_beat: idn_common::heartbeat::Heartbeat::new(),
         block_us: AtomicU64::new(0),
@@ -232,13 +255,7 @@ pub(super) fn shared(
         switchers_here: Mutex::new(Default::default()),
         switchers_turn: Mutex::new(()),
         // The snapshot loaded when it last ran.
-        snapshot: Mutex::new(
-            cfg.state_dir
-                .as_ref()
-                .and_then(|d| std::fs::read_to_string(d.join(SNAPSHOT_FILE)).ok())
-                .map(|n| n.trim().to_owned())
-                .filter(|n| !n.is_empty()),
-        ),
+        snapshot: Mutex::new(snapshot_name(dir)),
         locked: AtomicBool::new(false),
         presets: Mutex::new(presets),
         input_names: Mutex::new(Vec::new()),
@@ -256,7 +273,7 @@ pub(super) fn shared(
                 .and_then(saved_channel_count)
                 .unwrap_or(0),
         ),
-        places: recording::Places::new(cfg.library.clone()),
+        places: recording::Places::new(cfg.library.clone(), cfg.state_dir.as_deref()),
         restart_wanted: AtomicBool::new(false),
         round_trip_last: Mutex::new(None),
         soundcheck: BoostMutex::new(None),
@@ -279,7 +296,7 @@ pub(super) fn shared(
         edits: Default::default(),
         feedback: Mutex::new(crate::feedback::Watch::new(rate)),
         osc: Default::default(),
-        late_node: late_node::LateNode::new(&cfg),
+        late_node,
         cfg,
     })
 }
@@ -305,13 +322,13 @@ pub(super) fn cards(shared: &Arc<Shared>, input: &Arc<Mixer>) -> Option<Cards> {
 }
 
 /// Inputs: the routable receiver on the Node, and its router making a lane per
-/// transmitter (none without a Node).
+/// transmitter (none without a Node). When it fails nothing of it is left.
 pub(super) fn router(
     shared: &Arc<Shared>,
     input: &Arc<Mixer>,
     inputs: usize,
 ) -> io::Result<Option<Router>> {
-    let Some(node) = &shared.cfg.node else {
+    let Some(node) = late_node::node(shared) else {
         return Ok(None);
     };
     let labels = input_labels(&shared.said.settings(), inputs);
@@ -347,7 +364,7 @@ pub(super) fn router(
         adaptive: shared.cfg.adaptive,
         targets: Mutex::default(),
     };
-    Ok(Some(Router::start(
+    let router = Router::start(
         node.clone(),
         rx,
         RouterConfig {
@@ -356,7 +373,11 @@ pub(super) fn router(
             identify: true,
         },
         move |ev| routed.on_event(ev),
-    )?))
+    );
+    if router.is_err() {
+        *shared.receiver.lock_ok() = None;
+    }
+    router.map(Some)
 }
 
 /// What the router's callback keeps: each transmitter's lane and what is known of it.
@@ -509,9 +530,9 @@ pub(super) struct Threads {
 }
 
 /// Starts the desk's threads, in this order: the clock, the plugins' watch, audio follows
-/// video, switchers' outputs (with a Node), the X32, feedback detection. An offline desk
-/// has the first two only (it follows no switcher, reaches no X32, and has no room to
-/// feed back in), and its watch on a recording being made that it follows.
+/// video, switchers' outputs (with a Node, or one to come), the X32, feedback detection. An
+/// offline desk has the first two only (it follows no switcher, reaches no X32, and has no
+/// room to feed back in), and its watch on a recording being made that it follows.
 pub(super) fn threads(shared: &Arc<Shared>, input: &Arc<Mixer>) -> io::Result<Threads> {
     crate::said::ready();
     let clock = {
@@ -580,16 +601,20 @@ pub(super) fn threads(shared: &Arc<Shared>, input: &Arc<Mixer>) -> io::Result<Th
             .name("idn-mixer-afv".into())
             .spawn(move || watch_switcher(&shared))?
     };
-    let switcher_outputs = match &shared.cfg.node {
-        Some(_) => {
-            let shared = shared.clone();
-            Some(
-                std::thread::Builder::new()
-                    .name("idn-mixer-switchers".into())
-                    .spawn(move || watch_switcher_outputs(&shared))?,
-            )
-        }
-        None => None,
+    let switcher_outputs = if shared.cfg.node.is_some() || shared.late_node.waits() {
+        let shared = shared.clone();
+        Some(
+            std::thread::Builder::new()
+                .name("idn-mixer-switchers".into())
+                .spawn(move || {
+                    // (A Node that comes later: from then on, as with one at the start.)
+                    if late_node::wait_for_receiver(&shared) {
+                        watch_switcher_outputs(&shared);
+                    }
+                })?,
+        )
+    } else {
+        None
     };
     let x32_watch = {
         let shared = shared.clone();

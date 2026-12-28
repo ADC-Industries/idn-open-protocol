@@ -113,7 +113,7 @@ pub(super) fn kept_channels(dir: &std::path::Path) -> Result<Option<usize>, Stri
 
 /// The desk's files that are there but couldn't be read, and why. None is saved over; the
 /// snapshots, their order and the presets are read again ([`file_known`]), the desk and its
-/// switchers when it starts again.
+/// switchers taken once they can be ([`late_settings`]).
 pub(super) type UnreadFiles = BTreeMap<&'static str, String>;
 
 /// A saved file of the desk's (`file` in `dir`): empty when there is none, or a damaged one,

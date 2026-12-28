@@ -24,6 +24,15 @@ pub fn on_off_setting(key: &str, v: &str) -> Result<bool, String> {
     parse_on_off(v).ok_or_else(|| format!("{key} {:?}: on or off", v.trim()))
 }
 
+/// The first key of the JSON object `v` that isn't among `known`, for a request refused by the
+/// name it misspells. One given as null asks for nothing: passed over, as is a `v` that is no
+/// object.
+pub fn unknown_key<'a>(v: &'a serde_json::Value, known: &[&str]) -> Option<&'a str> {
+    let given = v.as_object().into_iter().flatten();
+    let mut keys = given.filter(|(_, x)| !x.is_null()).map(|(k, _)| k.as_str());
+    keys.find(|k| !known.contains(k))
+}
+
 /// `WIDTHxHEIGHT` (`x` or `X`, spaces around allowed), each 1–16384. Callers narrow it
 /// further where they need to.
 pub fn parse_size(s: &str) -> Option<(usize, usize)> {
@@ -311,6 +320,15 @@ pub fn percent_encode(s: &str, keep: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_key_nobody_knows_is_named() {
+        use super::unknown_key;
+        let v = serde_json::json!({"a": 1, "b": null, "colr": "x"});
+        assert_eq!(unknown_key(&v, &["a", "colour"]), Some("colr"));
+        assert_eq!(unknown_key(&v, &["a", "colr"]), None);
+        assert_eq!(unknown_key(&serde_json::json!([1]), &[]), None);
+    }
+
     #[test]
     fn percent_encoding() {
         use super::{percent_decode, percent_encode};

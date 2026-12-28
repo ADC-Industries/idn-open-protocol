@@ -2,7 +2,9 @@
 //! before it runs, as the desk does: a field the command doesn't have, or one of another
 //! kind, is refused, naming it. (It was passed over: the command did nothing, or something
 //! else than asked, and answered ok.) What is missing, and what a value may be, the command
-//! says itself.
+//! says itself. (What the schema leaves open, a title's layers or a show's cues: [`inside`].)
+//!
+//! [`inside`]: super::inside
 
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -61,7 +63,7 @@ pub(super) fn check(cmd: &str, v: &Value) -> Result<(), String> {
             f.held(known, x, k).map_err(|e| format!("{cmd}: {e}"))?;
         }
     }
-    Ok(())
+    super::inside::check(cmd, v).map_err(|e| format!("{cmd}: {e}"))
 }
 
 /// Whether `cmd` has the field `key`.

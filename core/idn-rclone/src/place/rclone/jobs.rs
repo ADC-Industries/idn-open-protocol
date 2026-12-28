@@ -8,8 +8,9 @@ const LOOK_FIRST: Duration = Duration::from_millis(20);
 /// The longest wait between looks at a job running.
 const LOOK_MOST: Duration = Duration::from_millis(500);
 
-/// The longest [`Place::reach`] waits for the remote's answer to one look.
-const REACH_WAIT: Duration = Duration::from_secs(120);
+/// The least a call to rclone has to be answered in, also about a job at its end (or past it:
+/// to stop it).
+const CALL_LEAST: Duration = Duration::from_secs(2);
 
 impl RclonePlace<'_> {
     /// `e` with no secret of the remote's in what it says, and its [`Trouble`] told.
@@ -79,15 +80,35 @@ impl RclonePlace<'_> {
         &self,
         stop: &AtomicBool,
         method: &str,
+        params: Value,
+        begun: &mut Option<u64>,
+        look: &mut dyn FnMut(&str) -> io::Result<()>,
+    ) -> io::Result<Value> {
+        self.job_by(None, stop, method, params, begun, look)
+    }
+
+    /// [`RclonePlace::job_known`], no call to rclone waited for past `until` when given (`look`
+    /// ends the job then).
+    fn job_by(
+        &self,
+        until: Option<Instant>,
+        stop: &AtomicBool,
+        method: &str,
         mut params: Value,
         begun: &mut Option<u64>,
         look: &mut dyn FnMut(&str) -> io::Result<()>,
     ) -> io::Result<Value> {
+        let left = || until.map(|u| u.saturating_duration_since(Instant::now()));
+        // (rclone runs on this machine: a call near the end still has the time to be answered.)
+        let ask = |method: &str, params: &Value| match left() {
+            Some(left) => self.r.call_within(method, params, left.max(CALL_LEAST)),
+            None => self.r.call(method, params),
+        };
         if stop.load(Ordering::Relaxed) {
             return Err(stopped());
         }
         params["_async"] = json!(true);
-        let started = self.r.call(method, &params).map_err(|e| self.said(e))?;
+        let started = ask(method, &params).map_err(|e| self.said(e))?;
         let id = started["jobid"].as_u64().ok_or_else(|| {
             io::Error::other(
                 self.remote
@@ -97,26 +118,23 @@ impl RclonePlace<'_> {
         *begun = Some(id);
         let group = format!("job/{id}");
         let forget = || {
-            let _ = self
-                .r
-                .call("core/stats-delete", &json!({ "group": group.as_str() }));
+            let group = json!({ "group": group.as_str() });
+            let _ = ask("core/stats-delete", &group);
         };
         let mut waits = Backoff::new(LOOK_FIRST, LOOK_MOST);
         loop {
-            let looked = if wait_unless_stopped(waits.next(), stop) {
+            let wait = left().map_or(LOOK_MOST, |l| l.max(LOOK_FIRST));
+            let looked = if wait_unless_stopped(waits.next().min(wait), stop) {
                 look(&group)
             } else {
                 Err(stopped())
             };
             if let Err(e) = looked {
-                let _ = self.r.call("job/stop", &json!({ "jobid": id }));
+                let _ = ask("job/stop", &json!({ "jobid": id }));
                 return Err(e);
             }
 
-            let s = self
-                .r
-                .call("job/status", &json!({ "jobid": id }))
-                .map_err(|e| self.said(e))?;
+            let s = ask("job/status", &json!({ "jobid": id })).map_err(|e| self.said(e))?;
             if s["finished"] == true {
                 forget();
                 return rc::job_result(method, &s).map_err(|e| self.said(e));
@@ -131,23 +149,51 @@ impl RclonePlace<'_> {
     }
 
     /// The folders of the folder rclone takes as `fs` listed, to see whether it answers: an
-    /// error when it doesn't within [`REACH_WAIT`].
-    pub(super) fn answers(&self, fs: &str) -> io::Result<()> {
-        let began = Instant::now();
-        self.list_at(fs, folders_only(), &mut |_| {
-            if began.elapsed() < REACH_WAIT {
-                return Ok(());
-            }
-            Err(told(
+    /// error when it doesn't by `until`, the end of the reach this look is part of.
+    pub(super) fn answers(&self, fs: &str, until: Instant) -> io::Result<()> {
+        let most = self.reach_most.as_secs().max(1);
+        let late = || {
+            told(
                 Trouble::NotReached,
                 format!(
-                    "rclone operations/list: no answer within {} s (the remote can't be \
-                     reached: check its address and the network)",
-                    REACH_WAIT.as_secs()
+                    "rclone operations/list: no answer within {most} s (the remote can't be \
+                     reached: check its address and the network)"
                 ),
-            ))
-        })
-        .map(drop)
+            )
+        };
+        if Instant::now() >= until {
+            return Err(late());
+        }
+        let mut in_time = |_: &str| {
+            if Instant::now() < until {
+                Ok(())
+            } else {
+                Err(late())
+            }
+        };
+        let params = json!({"fs": fs, "remote": "", "opt": folders_only()});
+        let method = "operations/list";
+        match self.job_by(
+            Some(until),
+            &self.stop,
+            method,
+            params,
+            &mut None,
+            &mut in_time,
+        ) {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            // (rclone itself gave no answer to the call in the time left.)
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                Err(late())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// [`RclonePlace::list`] of the folder rclone takes as `fs`, `look` as

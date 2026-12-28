@@ -76,7 +76,11 @@ pub(crate) fn stage(
     let devices = crate::site_lists::devices_now(dir)?;
     idn_open_protocol::backup::stage_with(&files, dir, &others(dir, &devices))?;
     let note = crate::tokens::restore_note(keep_api_keys, keep_login_tokens);
-    if let Err(e) = idn_open_protocol::backup::stage_note(dir, &note) {
+    // (Which backup it is: told if it can't be put in place.)
+    let from = format!("the backup of {}, made by {}", m.created, m.build);
+    if let Err(e) = idn_open_protocol::backup::stage_note(dir, &note)
+        .and_then(|()| idn_open_protocol::backup::stage_from(dir, &from))
+    {
         // (Said to have failed: not put in place at the next start without that choice.)
         let _ = idn_open_protocol::backup::unstage(dir);
         return Err(e);

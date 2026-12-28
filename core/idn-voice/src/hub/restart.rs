@@ -3,6 +3,7 @@
 //! acknowledged; and the site's settings while they can't be read.
 
 use super::*;
+use crate::store::Ages;
 
 /// The files in `rec/` that no entry names and that can't be listed, as the status has them
 /// (`set_aside`).
@@ -23,18 +24,21 @@ impl Hub {
     /// last stop is written, files without an entry are listed or set aside, and SOS alerts
     /// still open are dispatch's again.
     pub(super) fn take_up(&self) -> std::io::Result<()> {
-        // (No file's number given again, to a talk that would write over it: whether the
-        // files can be looked through now or not.)
-        let files = record::try_files(&self.dir);
-        for (id, _) in files.iter().flatten() {
-            self.store.numbers_after(*id);
+        // (No file's number given again. With the folder not readable now, the recordings'
+        // writer passes over the numbers it finds taken.)
+        let found = record::try_files(&self.dir);
+        if let Ok(f) = &found {
+            let unread = f.unread.iter().map(|(id, _)| *id);
+            for id in f.files.iter().map(|(id, _)| *id).chain(unread) {
+                self.store.numbers_after(id);
+            }
         }
         self.store.take_up_waiting();
         // (A file's entry may be among what waits: none is judged then. Nor is it said that
         // no sound is here with the folder not read: a waiting recording's only copy
         // elsewhere may be kept by that.)
-        match self.store.flush().and(files) {
-            Ok(files) => self.sort_files(files),
+        match self.store.flush().and(found) {
+            Ok(found) => self.sort_files(found),
             Err(e) => self.log(&format!("recordings' files not looked through: {e}")),
         }
         self.reopen_sos()
@@ -44,16 +48,26 @@ impl Hub {
         crate::log_as(self.log_name.as_deref(), &format!("voice: {msg}"));
     }
 
-    /// The files in `rec/` held against the entries: one whose entry never reached the
-    /// store (the store gone at the stop, a crash) gets it from its note and is listed; one
-    /// without either (an older database put back) is moved to `rec/unlisted/`, kept
-    /// there for `keep_days`; one whose sound is in the site's bucket already (a stop came
+    /// The files in `rec/` held against the entries: one whose entry the store doesn't have
+    /// (it never reached it: the store gone at the stop, a crash; or an older database was
+    /// put back) gets it from its note and is listed, protected as it was; one without
+    /// either (made before notes were kept, or put there by hand) is moved to
+    /// `rec/unlisted/`, kept there for `keep_days`; one whose sound is in the site's bucket already (a stop came
     /// between the upload and the file's removal) is removed. With the entries not
     /// readable, nothing is touched; nor is a file that can't be read.
-    fn sort_files(&self, files: Vec<(u64, u64)>) {
+    fn sort_files(&self, record::Found { files, unread }: record::Found) {
         let (mut moved, mut listed, mut cut_short) = (0, 0, 0);
         let mut kept = Vec::new();
-        if files.is_empty() {
+        if !unread.is_empty() {
+            let first = unread.iter().take(5);
+            let first: Vec<String> = first.map(|(id, e)| format!("{id}: {e}")).collect();
+            self.log(&format!(
+                "{} recordings' files can't be looked at: left where they are ({})",
+                unread.len(),
+                first.join("; ")
+            ));
+        }
+        if files.is_empty() && unread.is_empty() {
             self.store.no_sounds_here();
         } else {
             let entries = match self.store.transmission_ids() {
@@ -68,9 +82,8 @@ impl Hub {
                     Some(true) if self.settings_error().is_none() => {
                         record::remove(&self.dir, id);
                     }
-                    // (Its note left by a stop between the entry's write and its removal.)
+                    // (Its note stays beside it: its entry again, should the store lose it.)
                     Some(sent) => {
-                        record::remove_note(&self.dir, id);
                         if !sent {
                             kept.push(id);
                         }
@@ -165,17 +178,25 @@ impl Hub {
         found
     }
 
+    /// `t`, a recording's entry as just changed in the store, kept in its note too.
+    pub(crate) fn note_changed(&self, t: &Transmission) {
+        record::keep_note(&self.dir, t);
+    }
+
     /// The files without an entry set aside: how many there are.
     pub fn set_aside(&self) -> SetAside {
         *self.set_aside.lock_ok()
     }
 
-    /// Removes the files set aside before `before_ms` (the retention).
-    pub(crate) fn prune_set_aside(&self, before_ms: i64) {
+    /// Removes the files set aside before `before_ms`, and `keep_days` ago or longer by `ages`
+    /// (the retention).
+    pub(super) fn prune_set_aside(&self, before_ms: i64, ages: &Ages, keep_days: u32) {
         if self.set_aside().files == 0 {
             return;
         }
-        record::remove_unlisted(&self.dir, before_ms);
+        record::remove_unlisted(&self.dir, before_ms, |day| {
+            ages.aside_older_than(day, keep_days)
+        });
         let (files, bytes) = record::unlisted(&self.dir);
         let mut s = self.set_aside.lock_ok();
         (s.files, s.bytes) = (files, bytes);
@@ -381,9 +402,17 @@ mod tests {
         let h = hub(&d);
         let s = h.set_aside();
         assert_eq!((s.files, s.moved), (1, 0));
-        h.prune(&|| true);
+        h.store.set_protected(1, Some(("ann", 1))).unwrap().unwrap();
+        let now = now_ms();
+        h.prune_at(now, &|| true);
         assert_eq!(h.set_aside().files, 1);
-        h.prune_set_aside(now_ms() + 2 * 86_400_000);
+        // A clock put years ahead doesn't make it old.
+        h.prune_at(now + 3_650 * 86_400_000, &|| true);
+        assert_eq!(h.set_aside().files, 1);
+        let days = i64::from(h.settings().keep_days);
+        for n in 0..=days * 24 / 20 + 2 {
+            h.prune_at(now + n * 20 * 3_600_000, &|| true);
+        }
         assert_eq!(h.set_aside().files, 0);
         assert_eq!(record::unlisted(&d), (0, 0));
         assert!(record::path(&d, 1).exists());
@@ -440,7 +469,7 @@ mod tests {
     }
 
     /// The program ended before a running talk's entry reached the store: the next start
-    /// lists it from its note, as whose it was, and only once; its note is gone then.
+    /// lists it from its note, as whose it was, and only once; its note stays with it.
     #[test]
     fn a_talk_whose_entry_never_reached_the_store_is_listed_at_the_next_start() {
         let d = TempDir::new("voice-note");
@@ -469,9 +498,65 @@ mod tests {
             assert_eq!(t.handset.as_deref(), Some("Truck 1"));
             assert_eq!((t.frames, t.cut_short), (1, false));
             assert_eq!(h.set_aside(), super::SetAside::default());
-            assert!(record::path(&d, 5).exists() && !note.exists());
+            assert!(record::path(&d, 5).exists() && note.exists());
             assert_eq!(h.store.next_transmission().unwrap(), 6);
         }
+    }
+
+    /// An older database is put back in the place of the one that listed a recording: the
+    /// next start lists it again from its note, protected by whom and when it was, where
+    /// its file is; unprotected again, it comes back so; removed, it doesn't come back.
+    #[test]
+    fn a_recording_an_older_database_doesnt_have_is_listed_as_it_was() {
+        let d = TempDir::new("voice-note-kept");
+        drop(store(&d));
+        let empty = std::fs::read(d.join("voice.redb")).unwrap();
+        let older = || {
+            wait_for("the store closed", Duration::from_secs(10), || {
+                Store::open_with(&d, None, quick()).is_ok()
+            });
+            std::fs::write(d.join("voice.redb"), &empty).unwrap();
+        };
+        {
+            let w = record::Writer::start(&d).unwrap();
+            let talk = Transmission {
+                frames: 0,
+                ..entry(5, now_ms())
+            };
+            let mut r = w.begin(&[talk]).unwrap();
+            r.frame(&Arc::from(&[0xF8u8, 1][..]));
+            w.settle();
+        }
+        let protect = |h: &Hub, by| {
+            let t = h.store.set_protected(5, by).unwrap().unwrap();
+            h.note_changed(&t);
+        };
+        let h = hub(&d);
+        protect(&h, Some(("bea", 77)));
+        drop(h);
+        older();
+        let h = hub(&d);
+        let t = h.store.transmission(5).unwrap().unwrap();
+        assert_eq!((t.from.as_str(), t.frames, t.cut_short), ("ann", 1, false));
+        assert!(t.protected);
+        assert_eq!(
+            (t.protected_by.as_deref(), t.protected_ms),
+            (Some("bea"), Some(77))
+        );
+        assert_eq!(h.set_aside(), super::SetAside::default());
+        assert_eq!(h.store.next_transmission().unwrap(), 6);
+        protect(&h, None);
+        drop(h);
+        older();
+        let h = hub(&d);
+        let t = h.store.transmission(5).unwrap().unwrap();
+        assert!(!t.protected && t.protected_by.is_none());
+        record::remove(&d, 5);
+        drop(h);
+        older();
+        let h = hub(&d);
+        assert!(h.store.transmission(5).unwrap().is_none());
+        assert!(!d.join("rec").join("5.talk").exists());
     }
 
     /// A power cut took the end of a recording whose entry was written: the next start marks
@@ -591,6 +676,7 @@ mod tests {
         assert_eq!(h.settings_error(), None);
         assert_eq!(h.settings().keep_days, 365);
         assert_eq!(h.store.settings().unwrap().keep_days, 365);
+        h.store.aged(365);
         h.prune(&|| true);
         assert!(h.store.transmission(1).unwrap().is_some());
         assert!(h.store.listened(&all).unwrap().is_empty());

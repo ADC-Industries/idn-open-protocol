@@ -265,6 +265,16 @@ impl Spec {
     /// tags?, chapters?, store?}`. `what` is one thing or a list; `format` defaults to
     /// float WAV, `chapters` to on, `store` to `"local"`.
     pub fn from_json(v: &Value) -> Result<Spec, String> {
+        // (A misspelt name was passed over, and its default taken.)
+        for (part, known) in [
+            ("format", ["type", "bits", "kbps"].as_slice()),
+            ("loudness", &["lufs", "true_peak"]),
+            ("fades", &["in_s", "out_s"]),
+        ] {
+            if let Some(k) = idn_common::text::unknown_key(&v[part], known) {
+                return Err(format!("no such field {:?}", format!("{part}.{k}")));
+            }
+        }
         let mut what = match &v["what"] {
             Value::Array(a) => a.iter().map(What::of).collect::<Result<Vec<_>, _>>()?,
             Value::Null => vec![What::Main],
@@ -440,6 +450,15 @@ mod tests {
             (json!({"format": "aac"}), "format"),
             (json!({"format": {"type": "wav", "bits": 16}}), "bits"),
             (json!({"format": {"type": "opus", "kbps": 999}}), "kbps"),
+            (
+                json!({"format": {"type": "opus", "kpbs": 96}}),
+                "no such field \"format.kpbs\"",
+            ),
+            (
+                json!({"loudness": {"lufs": -16, "true_peek": -1}}),
+                "no such field \"loudness.true_peek\"",
+            ),
+            (json!({"fades": {"out": 2}}), "no such field \"fades.out\""),
             (json!({"from": -1}), "from"),
             (json!({"to": "end"}), "to"),
             (json!({"loudness": {"lufs": 3}}), "lufs"),

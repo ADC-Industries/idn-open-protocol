@@ -146,6 +146,12 @@ impl<'a> LibraryHost<'a> {
         self.plain.keep_free = Some(keep);
         self
     }
+
+    /// Asked for at `asked` (Unix seconds): see [`Plain::asked_at`].
+    pub fn asked_at(mut self, asked: u64) -> LibraryHost<'a> {
+        self.plain.asked = Some(asked);
+        self
+    }
 }
 
 impl Drop for LibraryHost<'_> {
@@ -191,6 +197,10 @@ impl Host for LibraryHost<'_> {
                 self.plain.aside(path, *coming)
             })
             .collect()
+    }
+
+    fn in_use(&self, path: &str) -> Option<String> {
+        self.plain.in_use(path)
     }
 
     fn free(&self, path: &str) -> String {

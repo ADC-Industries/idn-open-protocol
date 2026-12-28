@@ -480,6 +480,9 @@ pub struct DeskPatch {
     /// How late a block may start before the desk counts itself behind real time, 0.5 to 50 ms (5 by default): the state's `behind` and the `behind` event; kept with the desk, not in snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behind_ms: Option<f32>,
+    /// How many times a minute the desk's clock may be woken more than a block late before the problem `clock_held` says so, 0 to 600 (3 by default; 0: at the first); kept with the desk, not in snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_held_max: Option<u32>,
     /// The most silence a recording has written for sound lost in one go, 1 to 3600 s (60 by default); a longer gap ends the recording with an error; from the next recording; kept with the desk, not in snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record_gap_max_s: Option<u64>,

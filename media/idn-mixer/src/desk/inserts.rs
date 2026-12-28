@@ -236,6 +236,7 @@ impl Desk {
             for d in self.lineup.delay.iter_mut().chain(&mut self.lineup.dry) {
                 d.restart();
             }
+            self.lineup.wet.fill(Wet::default());
         }
         // The bus stages, and the buses lagged to line up with each; a stage with no
         // plugins now set to start afresh, as the channels'.
@@ -251,6 +252,7 @@ impl Desk {
             let lag = block + longest;
             self.lineup.lag_sums.reserve(lag, rings);
             self.lineup.lag_stream_sums.reserve(lag, rings);
+            self.lineup.lag_solo_sums.reserve(lag, rings);
         } else {
             stage_rest(&mut self.lineup.group_stage);
         }
@@ -265,6 +267,7 @@ impl Desk {
             let lag = block + longest;
             self.lineup.lag_groups.reserve(lag, rings);
             self.lineup.lag_fx.reserve(lag, rings);
+            self.lineup.lag_solo.reserve(lag, rings);
         } else {
             stage_rest(&mut self.lineup.bus_stage);
         }
@@ -303,7 +306,8 @@ impl Desk {
         self.inserts
             .expect
             .reserve(chains.saturating_sub(self.inserts.expect.len()));
-        self.said.put_plugin_latency(self.plugin_latency());
+        self.said
+            .put_plugin_latency(self.plugin_latency(), self.stage_latency(0..MAIN_CHAIN));
     }
 
     /// A stage's latency now, in samples: a block and its longest chain, while it has any.

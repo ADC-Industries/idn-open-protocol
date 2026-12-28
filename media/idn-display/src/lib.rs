@@ -172,8 +172,6 @@ struct App {
     at: Option<(i32, i32, u32, u32)>,
     /// The Node connected to since the start ([`Wake::Node`]), kept as the site's keys are.
     late_node: Option<idn_open_protocol::node::Node>,
-    /// The site's Discovery Server, to list sources from.
-    site_server: Option<String>,
     /// A screen of the display service (`--commands`, §D.8).
     cmd: Option<commands::Child>,
     /// With no window (a screen driven through KMS, `--drm-fd`): something changed and
@@ -202,10 +200,13 @@ fn source_list(
     v
 }
 
-/// Lists the network's sources: mDNS, or the site's Discovery Server.
-fn browse(server: Option<String>) -> Option<idn_open_protocol::discovery::Browser> {
+/// Lists the network's sources: mDNS, or the site's Discovery Server, followed as the IDN
+/// Node of `secure` has it.
+fn browse(
+    secure: Option<idn_open_protocol::secure::SecureConfig>,
+) -> Option<idn_open_protocol::discovery::Browser> {
     idn_open_protocol::discovery::Browser::start(idn_open_protocol::discovery::BrowserConfig {
-        discovery_server: server,
+        secure,
         ..Default::default()
     })
     .ok()
@@ -270,7 +271,7 @@ impl App {
             return;
         }
         if self.browser.is_none() {
-            self.browser = browse(self.site_server.clone());
+            self.browser = browse(self.base.as_ref().and_then(|b| b.secure.clone()));
         }
         let list = source_list(self.browser.as_ref(), &self.current);
         if list.len() < 2 {
@@ -554,13 +555,6 @@ fn run(args: Vec<String>) {
         }
     };
     let _ = PARENT_PROXY.set(proxy.clone());
-    // The site's Discovery Server, where the sources are listed when there is one.
-    let site_server = node.as_ref().and_then(|n| {
-        n.status()
-            .ok()
-            .and_then(|s| s.attr("server").map(str::to_owned))
-            .filter(|s| !s.is_empty())
-    });
     let base = receive::Config {
         source: String::new(),
         receiver_name: name.clone(),
@@ -602,7 +596,6 @@ fn run(args: Vec<String>) {
         pads: false,
         at,
         late_node: None,
-        site_server,
         cmd: commands.then(commands::Child::default),
         dirty: Default::default(),
         remode: Default::default(),

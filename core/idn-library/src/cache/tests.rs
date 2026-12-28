@@ -445,3 +445,99 @@ fn a_copy_whose_file_is_gone_is_wanted_again() {
     assert!(!st.copies.contains_key(id));
     assert_eq!(st.wanted.iter().collect::<Vec<_>>(), [id]);
 }
+
+/// What is fetched next: the item asked for last, the list to fetch first in its order, the
+/// other wanted ones, the pinned. Without a list, the wanted in the order asked for.
+#[test]
+fn a_list_to_fetch_first_comes_before_the_other_wanted_items() {
+    let dir = idn_common::testing::TempDir::new("cache-first-order");
+    let mut st = State::default();
+    let all = ["a", "b", "c", "d", "e", "f", "g"];
+    st.catalog = Some(catalog(all.map(|id| item(id, "video", 10)).to_vec()));
+    st.set_pins("show", "set", &ids(&["a"])).unwrap();
+    for id in ["b", "c", "d"] {
+        st.want(id.into());
+    }
+    let order = |st: &mut State| {
+        let mut got = Vec::new();
+        while let Some(id) = st.next_fetch(1_000) {
+            st.copies.insert(id.clone(), copy(&dir, &id, 10, 1));
+            st.wanted.retain(|w| *w != id);
+            got.push(id);
+        }
+        st.copies.clear();
+        got
+    };
+    assert_eq!(order(&mut st), ["b", "c", "d", "a"], "as asked for");
+    for id in ["b", "c", "d"] {
+        st.want(id.into());
+    }
+    let (unknown, changed) = st
+        .set_first(&ids(&["g", "nowhere", "e", "", "g", "c"]))
+        .unwrap();
+    assert_eq!((unknown, changed), (ids(&["nowhere"]), true));
+    assert_eq!(st.first, ids(&["g", "nowhere", "e", "c"]));
+    assert_eq!(order(&mut st), ["d", "g", "e", "c", "b", "a"]);
+    // The same list again changes nothing; an empty one clears it; too long a one is refused.
+    assert!(!st.set_first(&ids(&["g", "nowhere", "e", "c"])).unwrap().1);
+    let many: Vec<String> = (0..=MAX_FIRST).map(|i| i.to_string()).collect();
+    assert!(st.set_first(&many).is_err() && st.first.len() == 4);
+    assert!(st.set_first(&[]).unwrap().1);
+    assert_eq!(order(&mut st), ["a"]);
+}
+
+/// Room short: the list's end isn't fetched, and says why; its copies go after the other
+/// unpinned ones, from its end, for the item asked for now.
+#[test]
+fn the_end_of_the_list_to_fetch_first_gives_way() {
+    let dir = idn_common::testing::TempDir::new("cache-first-room");
+    let mut st = State::default();
+    let all = ["a", "b", "c", "old", "x"];
+    st.catalog = Some(catalog(all.map(|id| item(id, "video", 10)).to_vec()));
+    st.copies.insert("old".into(), copy(&dir, "old", 10, 1));
+    st.set_first(&ids(&["a", "b", "c"])).unwrap();
+    for id in ["a", "b", "c"] {
+        assert_eq!(st.next_fetch(30).as_deref(), Some(id));
+        st.copies.insert(id.into(), copy(&dir, id, 10, 2));
+        make_room(&dir, 30, &mut st);
+    }
+    assert_eq!(st.copies.keys().collect::<Vec<_>>(), ["a", "b", "c"]);
+    assert_eq!(st.next_fetch(30), None);
+    // The item asked for now takes the place of the list's last, which isn't fetched again.
+    st.want("x".into());
+    assert_eq!(st.next_fetch(30).as_deref(), Some("x"));
+    st.copies.insert("x".into(), copy(&dir, "x", 10, 3));
+    st.wanted.clear();
+    make_room(&dir, 30, &mut st);
+    assert_eq!(st.copies.keys().collect::<Vec<_>>(), ["a", "b", "x"]);
+    assert_eq!(st.next_fetch(30), None);
+    assert_eq!(
+        state_of(&dir, &st, "c"),
+        ItemState::Failed(NO_ROOM_FIRST.into())
+    );
+    assert!(matches!(state_of(&dir, &st, "a"), ItemState::Local(_)));
+    // One wanted after the list, no longer the last asked for, doesn't push it out.
+    st.want("old".into());
+    st.want("x".into());
+    assert_eq!(st.next_fetch(30), None);
+    assert_eq!(st.failed["old"].0, NO_ROOM_FIRST);
+    // Asked for now, it is fetched at once.
+    st.want("old".into());
+    assert_eq!(st.next_fetch(30).as_deref(), Some("old"));
+}
+
+/// The list to fetch first is kept as the pins are: in the cache's list, and beside it.
+#[test]
+fn the_list_to_fetch_first_is_kept() {
+    let dir = idn_common::testing::TempDir::new("cache-first-kept");
+    let mut st = State::open(&dir).unwrap();
+    st.set_first(&ids(&["b", "a"])).unwrap();
+    st.want("c".into());
+    st.save(&dir);
+    let back = State::open(&dir).unwrap();
+    assert_eq!(back.first, ids(&["b", "a"]));
+    assert_eq!(back.first_kept, ids(&["b", "a"]));
+    assert!(back.wanted.is_empty(), "wanted items are asked for anew");
+    std::fs::remove_file(dir.join(CACHE_FILE)).unwrap();
+    assert_eq!(State::open(&dir).unwrap().first, ids(&["b", "a"]));
+}

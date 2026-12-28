@@ -191,15 +191,21 @@ impl Index {
     /// on it) that neither the trash nor the versions list, listed in the trash: a stop, or an
     /// index that couldn't be written, between a file's move there and that write. (They
     /// stayed for ever, seen by no one.) As the item it was, when the index still has it and
-    /// its file is gone; else as a file not known. Whether there were any. Before the folder is
-    /// looked at. A share out of reach, or that doesn't answer, is left for the next open. (One
+    /// its file is gone; else as a file not known. Of indexed folder `only` alone, if given.
+    /// Whether there were any. Before the folder is looked at. A share out of reach, or that doesn't answer, is left for the next open. (One
     /// that hung was asked whether it is mounted, and the library never opened.)
-    pub(crate) fn take_in_trash_left(&mut self) -> bool {
+    pub(crate) fn take_in_trash_left(&mut self, only: Option<&str>) -> bool {
         /// One moved into a share's trash since may be another server's, not written yet.
         const SETTLED: u64 = 600;
         let now = idn_common::epoch::secs();
-        let mut trashes = vec![(String::new(), self.dir.join(META_DIR).join(TRASH_DIR), 0)];
+        let mut trashes = Vec::new();
+        if only.is_none() {
+            trashes.push((String::new(), self.dir.join(META_DIR).join(TRASH_DIR), 0));
+        }
         for n in self.shared_roots() {
+            if only.is_some_and(|o| o != n) {
+                continue;
+            }
             if let Some(r) = self.roots.get(&n) {
                 let dir = r.path.join(META_DIR).join(TRASH_DIR);
                 trashes.push((format!("@{n}/"), dir, SETTLED));

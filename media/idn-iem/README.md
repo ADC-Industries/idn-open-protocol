@@ -207,6 +207,7 @@ thread.
 | Part | ms |
 |---|---|
 | The desk: its block, conversion to 48 kHz at other rates, a 5 ms frame, Opus's 2.5 ms look-ahead (`latency.desk_ms`) | ~10 |
+| … and its channels' noise suppression (20 ms; the low-delay kind 5.3) and plugins (a block and the longest chain's delay), while any channel has them: every channel waits for them (`latency.processing_ms`, in `desk_ms`) | 0–25 |
 | Wi-Fi (multicast on some access points waits for the beacon: use unicast there) | 2–10 |
 | The jitter buffer: starts at 15 ms, grows on late frames, shrinks back after 10 s calm (10–100) | ~10–25 |
 | Decoding and mixing | < 1 |

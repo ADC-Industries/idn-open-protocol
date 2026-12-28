@@ -132,6 +132,7 @@ impl Entry {
                 who: p
                     .get("key")
                     .and_then(Value::as_str)
+                    .filter(|k| !k.is_empty())
                     .zip(p.get("user").and_then(Value::as_str))
                     .map(|(k, u)| (k.to_owned(), u.to_owned())),
             }),
@@ -144,7 +145,7 @@ impl Entry {
 }
 
 impl Archived {
-    fn to_json(&self) -> Value {
+    pub(super) fn to_json(&self) -> Value {
         let mut v = json!({"at": self.at, "key": self.key});
         if !self.files.is_empty() {
             v["files"] = files_json(&self.files);
@@ -167,7 +168,7 @@ impl Archived {
 
     /// `None`: not one. (A key with a control character, or none, is not one: read from a
     /// file.)
-    fn from_json(v: &Value) -> Option<Archived> {
+    pub(super) fn from_json(v: &Value) -> Option<Archived> {
         let key = v["key"]
             .as_str()
             .filter(|k| !k.is_empty() && !k.chars().any(char::is_control))?;

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// SAP's group and port (RFC 2974, the global-scope address AES67 equipment uses).
@@ -510,6 +510,24 @@ const MAX_ANNOUNCED: usize = 1024;
 /// The most streams it keeps from one address (equipment announces a few each): one
 /// machine's flood can't fill the list and keep everyone else's streams out.
 const MAX_PER_SENDER: usize = 64;
+/// The longest description it takes, in bytes: one of 64 named channels is some 2 KB, and
+/// a packet can carry 64.
+const MAX_TEXT: usize = 8 << 10;
+/// The most the streams it keeps take, in bytes ([`Announced::size`]).
+const MAX_BYTES: usize = 4 << 20;
+/// The most those of one address take.
+const MAX_BYTES_PER_SENDER: usize = 256 << 10;
+
+impl Announced {
+    /// What it takes in memory: its texts (the name and the clock are kept a second time)
+    /// and its own fields.
+    fn size(&self) -> usize {
+        self.text.len()
+            + self.sdp.name.len()
+            + self.sdp.ptp.as_ref().map_or(0, |(gm, _)| gm.len())
+            + size_of::<Announced>()
+    }
+}
 
 type Streams = HashMap<(std::net::IpAddr, u16), Announced>;
 
@@ -519,9 +537,9 @@ fn same_stream(a: &Sdp, b: &Sdp) -> bool {
 }
 
 /// One SAP packet heard from `src` into the table. Origins and hashes are the packets'
-/// own word, so the table is bounded (in all and per sender, the stale entries dropped
-/// first), and a stream is withdrawn or replaced only from the address that announced it
-/// while it is current.
+/// own word, so the table is bounded (in number and in bytes, in all and per sender, the
+/// stale entries dropped first), and a stream is withdrawn or replaced only from the
+/// address that announced it while it is current.
 fn take_announcement(
     m: &mut Streams,
     src: std::net::IpAddr,
@@ -538,18 +556,10 @@ fn take_announcement(
         m.remove(&key);
         return;
     }
-    let Ok(sdp) = Sdp::parse(&text) else { return };
-    if !m.contains_key(&key) {
-        let room = |m: &Streams| {
-            m.len() < MAX_ANNOUNCED && m.values().filter(|a| a.from == src).count() < MAX_PER_SENDER
-        };
-        if !room(m) {
-            m.retain(|_, a| a.heard.elapsed() < SAP_TIMEOUT);
-            if !room(m) {
-                return;
-            }
-        }
+    if text.len() > MAX_TEXT {
+        return;
     }
+    let Ok(sdp) = Sdp::parse(&text) else { return };
     let now = Instant::now();
     let since = m
         .values()
@@ -557,16 +567,35 @@ fn take_announcement(
         .map(|a| a.since)
         .min()
         .unwrap_or(now);
-    m.insert(
-        key,
-        Announced {
-            sdp,
-            text,
-            from: src,
-            heard: now,
-            since,
-        },
-    );
+    let new = Announced {
+        sdp,
+        text,
+        from: src,
+        heard: now,
+        since,
+    };
+    // (Beside the one it takes the place of.)
+    let room = |m: &Streams| {
+        let (mut all, mut own) = ((1, new.size()), (1, new.size()));
+        for (_, a) in m.iter().filter(|(k, _)| **k != key) {
+            let size = a.size();
+            all = (all.0 + 1, all.1 + size);
+            if a.from == src {
+                own = (own.0 + 1, own.1 + size);
+            }
+        }
+        all.0 <= MAX_ANNOUNCED
+            && all.1 <= MAX_BYTES
+            && own.0 <= MAX_PER_SENDER
+            && own.1 <= MAX_BYTES_PER_SENDER
+    };
+    if !room(m) {
+        m.retain(|_, a| a.heard.elapsed() < SAP_TIMEOUT);
+        if !room(m) {
+            return;
+        }
+    }
+    m.insert(key, new);
 }
 
 /// How long [`search`] listens unless told: a stream is announced every 30 s
@@ -590,7 +619,7 @@ pub fn search(
 
 /// Listens for SAP announcements: the streams on the network, until dropped.
 pub struct SapListener {
-    streams: Arc<Mutex<HashMap<(std::net::IpAddr, u16), Announced>>>,
+    streams: Arc<Mutex<Streams>>,
     /// Its thread, stopped and waited for with it.
     _worker: idn_common::worker::Worker,
 }
@@ -599,7 +628,7 @@ impl SapListener {
     /// Listens on `interface` (an address of this machine, [`local_address`]).
     pub fn start(interface: Ipv4Addr) -> io::Result<SapListener> {
         let sock = receiver_socket(SAP_GROUP, SAP_PORT, interface)?;
-        let streams: Arc<Mutex<HashMap<(std::net::IpAddr, u16), Announced>>> = Arc::default();
+        let streams: Arc<Mutex<Streams>> = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
         let (st, s) = (streams.clone(), stop.clone());
         let thread = std::thread::Builder::new()
@@ -621,11 +650,16 @@ impl SapListener {
         })
     }
 
-    /// The streams heard (not withdrawn, heard within 5 minutes), by name.
-    pub fn streams(&self) -> Vec<Announced> {
+    /// The streams heard, those not heard for 5 minutes let go of.
+    fn current(&self) -> MutexGuard<'_, Streams> {
         let mut m = self.streams.lock_ok();
         m.retain(|_, a| a.heard.elapsed() < SAP_TIMEOUT);
-        let mut v: Vec<Announced> = m.values().cloned().collect();
+        m
+    }
+
+    /// The streams heard (not withdrawn, heard within 5 minutes), by name.
+    pub fn streams(&self) -> Vec<Announced> {
+        let mut v: Vec<Announced> = self.current().values().cloned().collect();
         v.sort_by(|a, b| a.sdp.name.cmp(&b.sdp.name));
         v
     }
@@ -634,7 +668,7 @@ impl SapListener {
     /// comes with a new version while the old one may still be listed). Where several
     /// addresses announce one stream (the same origin and session id), the one heard first.
     pub fn newest(&self, name: &str) -> Option<Announced> {
-        by_name(&self.streams(), name)
+        by_name(self.current().values(), name).cloned()
     }
 
     /// Stream `was` (one being received, as announced then) as announced last by the address
@@ -642,18 +676,21 @@ impl SapListener {
     /// version of it, and one is taken from another address only once its own announcements
     /// are gone. Then, else, the newest of its name.
     pub fn newest_of(&self, was: &Announced) -> Option<Announced> {
-        followed(&self.streams(), was)
+        followed(self.current().values(), was).cloned()
     }
 }
 
 /// The stream `name` among `all` as announced last ([`SapListener::newest`]).
-fn by_name(all: &[Announced], name: &str) -> Option<Announced> {
+fn by_name<'a>(
+    all: impl Iterator<Item = &'a Announced> + Clone,
+    name: &str,
+) -> Option<&'a Announced> {
     let last = all
-        .iter()
+        .clone()
         .filter(|a| a.sdp.name == name)
         .max_by_key(|a| (a.sdp.version, a.heard))?;
     let first = all
-        .iter()
+        .clone()
         .filter(|a| a.sdp.name == name && same_stream(&a.sdp, &last.sdp))
         .min_by_key(|a| a.since)?;
     followed(all, first)
@@ -663,12 +700,14 @@ fn by_name(all: &[Announced], name: &str) -> Option<Announced> {
 /// one name (two senders, or two devices' default names): the one being received is kept,
 /// not swapped for whichever was heard last. (Another address's announcement of it with a
 /// higher version was followed: one packet moved a receiver to any stream.)
-fn followed(all: &[Announced], was: &Announced) -> Option<Announced> {
+fn followed<'a>(
+    all: impl Iterator<Item = &'a Announced> + Clone,
+    was: &Announced,
+) -> Option<&'a Announced> {
     let newest = |of: &dyn Fn(&Announced) -> bool| {
-        all.iter()
+        all.clone()
             .filter(|a| a.sdp.name == was.sdp.name && of(a))
             .max_by_key(|a| (a.sdp.version, a.heard))
-            .cloned()
     };
     newest(&|a| a.from == was.from && same_stream(&a.sdp, &was.sdp))
         .or_else(|| newest(&|a| same_stream(&a.sdp, &was.sdp)))
@@ -703,6 +742,37 @@ mod tests {
         // Its own withdrawal does.
         take_announcement(&mut m, real, (true, 7, real, text));
         assert!(!m.contains_key(&(real, 7)));
+    }
+
+    /// Large descriptions stay within the list's bytes, in all and for one address, and one
+    /// larger than any stream's isn't taken; a real stream is still listed.
+    #[test]
+    fn large_descriptions_cant_fill_the_memory() {
+        let ip = |n: u16| std::net::IpAddr::from([10, 1, (n >> 8) as u8, n as u8]);
+        let text = |more: usize| sdp().to_text() + "a=x-more:" + &"x".repeat(more) + "\r\n";
+        let mut m: Streams = HashMap::new();
+        take_announcement(&mut m, ip(1), (false, 1, ip(1), text(MAX_TEXT)));
+        assert!(m.is_empty());
+        let bytes = |m: &Streams, from: Option<std::net::IpAddr>| -> usize {
+            m.values()
+                .filter(|a| from.is_none_or(|f| f == a.from))
+                .map(Announced::size)
+                .sum()
+        };
+        for sender in 1..=32 {
+            for h in 0..64 {
+                take_announcement(&mut m, ip(sender), (false, h, ip(sender), text(7000)));
+            }
+            assert!(bytes(&m, Some(ip(sender))) <= MAX_BYTES_PER_SENDER);
+            // (A usual one in the place of a large one.)
+            if sender == 1 {
+                take_announcement(&mut m, ip(1), (false, 0, ip(1), sdp().to_text()));
+                assert_eq!(m[&(ip(1), 0)].text, sdp().to_text());
+                take_announcement(&mut m, ip(40), (false, 7, ip(40), sdp().to_text()));
+            }
+        }
+        assert!(bytes(&m, None) <= MAX_BYTES);
+        assert!(m.contains_key(&(ip(40), 7)));
     }
 
     fn sdp() -> Sdp {
@@ -745,7 +815,12 @@ mod tests {
             since: t0,
         };
         // The other heard last: still ours.
-        let got = followed(&[heard(&ours, 0), heard(&other, 10)], &heard(&ours, 0)).unwrap();
+        let got = followed(
+            [heard(&ours, 0), heard(&other, 10)].iter(),
+            &heard(&ours, 0),
+        )
+        .unwrap()
+        .clone();
         assert_eq!(got.sdp.group, ours.group);
         // Ours changed (a new version, another group): followed.
         let moved = Sdp {
@@ -753,11 +828,13 @@ mod tests {
             group: Ipv4Addr::new(239, 69, 12, 35),
             ..sdp()
         };
-        let all = vec![heard(&ours, 0), heard(&other, 10), heard(&moved, 5)];
-        let got = followed(&all, &heard(&ours, 0)).unwrap();
+        let all = [heard(&ours, 0), heard(&other, 10), heard(&moved, 5)];
+        let got = followed(all.iter(), &heard(&ours, 0)).unwrap();
         assert_eq!(got.sdp.group, moved.group);
         // Ours gone: the newest of its name.
-        let got = followed(&[heard(&other, 10)], &heard(&ours, 0)).unwrap();
+        let got = followed([heard(&other, 10)].iter(), &heard(&ours, 0))
+            .unwrap()
+            .clone();
         assert_eq!(got.sdp.group, other.group);
     }
 
@@ -776,26 +853,25 @@ mod tests {
         let mut m: Streams = HashMap::new();
         let origin = std::net::IpAddr::V4(sdp().origin);
         take_announcement(&mut m, real, (false, 1, origin, sdp().to_text()));
-        let was = by_name(&m.values().cloned().collect::<Vec<_>>(), &sdp().name).unwrap();
+        let was = by_name(m.values(), &sdp().name).unwrap().clone();
         // (`Instant` may stand still between two calls on some systems.)
         std::thread::sleep(Duration::from_millis(20));
         take_announcement(&mut m, forger, (false, 2, origin, forged.to_text()));
-        let all = |m: &Streams| m.values().cloned().collect::<Vec<_>>();
         assert_eq!(m.len(), 2);
-        assert_eq!(followed(&all(&m), &was).unwrap().sdp, sdp());
-        assert_eq!(by_name(&all(&m), &sdp().name).unwrap().sdp, sdp());
+        assert_eq!(followed(m.values(), &was).unwrap().sdp, sdp());
+        assert_eq!(by_name(m.values(), &sdp().name).unwrap().sdp, sdp());
         let moved = Sdp {
             version: 4,
             group: Ipv4Addr::new(239, 69, 12, 35),
             ..sdp()
         };
         take_announcement(&mut m, real, (false, 3, origin, moved.to_text()));
-        assert_eq!(followed(&all(&m), &was).unwrap().sdp, moved);
-        assert_eq!(by_name(&all(&m), &sdp().name).unwrap().sdp, moved);
+        assert_eq!(followed(m.values(), &was).unwrap().sdp, moved);
+        assert_eq!(by_name(m.values(), &sdp().name).unwrap().sdp, moved);
         // Its own withdrawn: another's is taken.
         take_announcement(&mut m, real, (true, 1, origin, String::new()));
         take_announcement(&mut m, real, (true, 3, origin, String::new()));
-        assert_eq!(followed(&all(&m), &was).unwrap().sdp, forged);
+        assert_eq!(followed(m.values(), &was).unwrap().sdp, forged);
     }
 
     #[test]

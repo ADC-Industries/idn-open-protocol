@@ -22,6 +22,7 @@ impl Dest {
         let d = Arc::new(Dest {
             id,
             target: dest,
+            first: Mutex::default(),
             counting,
             queue: Mutex::default(),
             file_buffer: (settings.file_buffer_mb as usize).saturating_mul(1_000_000),
@@ -37,6 +38,7 @@ impl Dest {
                 disk_cuts: 0,
                 skipped_pictures: 0,
                 skipping: false,
+                sound_move_us: 0,
                 paused: false,
                 adaptive: adaptive.is_some(),
                 target_kbps: (target / 1000) as u32,
@@ -110,11 +112,17 @@ impl Dest {
         match put {
             Put::Queued => {}
             Put::Full => {
-                self.status.lock_ok().dropped += 1;
+                // The cut counts here, not when the new file begins: a disk that never
+                // catches up begins none.
+                {
+                    let mut st = self.status.lock_ok();
+                    st.dropped += 1;
+                    st.disk_cuts += 1;
+                }
                 log(&format!(
                     "gateway {}: the disk can't keep up, {:.0} MB waiting: this file ends with \
                      them, a new one begins once it caught up",
-                    self.target.describe(),
+                    self.named(),
                     waiting as f64 / 1e6
                 ));
             }
@@ -124,22 +132,49 @@ impl Dest {
         false
     }
 
-    /// The URL to write: a recording whose encoder changed, or that is split, goes on in a
-    /// new file (`name-2.mp4`), the one so far left complete, instead of being overwritten.
-    /// A part's name is taken by making its file: one that is there already (an earlier
-    /// recording's) is never written over, the part gets the next number that is free.
-    /// `taken`: the part's file once taken, opened again as long as the part is the same.
+    /// How it is named in the log and its status: a recording by the file it writes.
+    fn named(&self) -> String {
+        self.status.lock_ok().target.clone()
+    }
+
+    /// The URL to write. A recording's file is a new one: its name is taken by making it, and
+    /// one that is there already (an earlier recording's) is never written over: the first
+    /// part gets the next free name (`name (2).mp4`, [`take_file`]). One whose encoder changed,
+    /// or that is split, goes on in a new file beside it (`name-2.mp4`), the one so far left
+    /// complete; a part gets the next number that is free. `taken`: the part's file once
+    /// taken, opened again as long as the part is the same.
     fn url(&self, taken: &mut Option<(u64, PathBuf)>) -> io::Result<String> {
         let part = self.part.load(Ordering::Relaxed);
-        let path = match &self.target {
-            Destination::File(path, _) if part > 0 => path,
-            d => return Ok(d.url()),
-        };
         if let Some((of, file)) = taken
             && *of == part
         {
             return Ok(file.to_string_lossy().into_owned());
         }
+        let asked = match &self.target {
+            Destination::File(path, _) | Destination::MadeFile(path, _) => path,
+            d => return Ok(d.url()),
+        };
+        if part == 0 {
+            let file = match &self.target {
+                Destination::File(..) => take_file(asked)?,
+                _ => asked.clone(),
+            };
+            let url = file.to_string_lossy().into_owned();
+            if file != *asked {
+                log(&format!(
+                    "gateway {}: there is a file of that name already: recorded to {}",
+                    self.named(),
+                    redact(&url)
+                ));
+                self.status.lock_ok().target = redact(&url);
+                *self.first.lock_ok() = Some(file.clone());
+            }
+            *taken = Some((part, file));
+            return Ok(url);
+        }
+        // (Beside the first part's file, whatever name that got.)
+        let first = self.first.lock_ok().clone();
+        let path = first.as_ref().unwrap_or(asked);
         let stem = path
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
@@ -272,7 +307,7 @@ impl Dest {
             self.status.lock_ok().video_kbps = (r / 1000) as u32;
             log(&format!(
                 "gateway {}: video at {:.1} Mbit/s (asked {:.1})",
-                self.target.describe(),
+                self.named(),
                 r as f64 / 1e6,
                 a.target as f64 / 1e6
             ));
@@ -292,10 +327,7 @@ impl Dest {
         if self.stop.load(Ordering::Relaxed) {
             self.set(State::Done);
         } else {
-            log(&format!(
-                "gateway {}: the encoding ended",
-                self.target.describe()
-            ));
+            log(&format!("gateway {}: the encoding ended", self.named()));
             self.failed("the encoding ended".into());
         }
     }
@@ -365,7 +397,7 @@ impl Dest {
         // Failed connections in a row: the wait before the next try (G4: back on air soon).
         let mut failures = 0usize;
         let mut first = true;
-        // The file of the part being written, past the first.
+        // The file of the part being written.
         let mut taken = None;
         // A recording split into parts: the packet that starts the next part (a keyframe,
         // or the first one after a stall of the disk) and that part (holding the sound
@@ -405,7 +437,7 @@ impl Dest {
                 && let Err(e) = out.open(None)
             {
                 let msg = e.to_string();
-                log(&format!("gateway {}: {msg}", self.target.describe()));
+                log(&format!("gateway {}: {msg}", self.named()));
                 self.set(State::Retrying(msg));
                 self.sleep(retry_after(failures));
                 failures += 1;
@@ -470,10 +502,10 @@ impl Dest {
                     continue;
                 }
                 // The disk fell too far behind and packets were left out before this one:
-                // this file ends here, whole, and the recording goes on in a new one.
+                // this file ends here, whole, and the recording goes on in a new one (counted
+                // when the first was left out, `offer_file`).
                 if new_file && part.wrote() {
                     self.part.fetch_add(1, Ordering::Relaxed);
-                    self.status.lock_ok().disk_cuts += 1;
                     split = Some((streams.version, p, Part::new(n_extra, streams.audio_rate)));
                     break Ok(());
                 }
@@ -522,7 +554,7 @@ impl Dest {
                 Ok(()) => {}
                 Err(e) => {
                     let msg = e.to_string();
-                    log(&format!("gateway {}: {msg}", self.target.describe()));
+                    log(&format!("gateway {}: {msg}", self.named()));
                     if self.target.is_file() {
                         self.failed(msg);
                         return;
@@ -549,7 +581,7 @@ struct Out<'a> {
     mux: Option<Muxer>,
     dest: &'a Dest,
     streams: &'a Streams,
-    /// The file of the part being written, past the first ([`Dest::url`]).
+    /// The file of the part being written ([`Dest::url`]).
     taken: &'a mut Option<(u64, PathBuf)>,
 }
 
@@ -565,7 +597,7 @@ impl Out<'_> {
         {
             log(&format!(
                 "gateway {}: {e}: opened again without its timecode",
-                self.dest.target.describe()
+                self.dest.named()
             ));
             tags.retain(|t| t.0 != "timecode");
             opened = self.dest.open_mux(&url, self.streams, &tags);
@@ -654,7 +686,7 @@ mod offer_tests {
         d.set(State::Live);
         assert!((0..MAX_QUEUED * 10).all(|_| !d.offer(pkt())));
         assert_eq!(d.queue.lock_ok().len(), MAX_QUEUED * 10);
-        assert_eq!(d.status().dropped, 0);
+        assert_eq!((d.status().dropped, d.status().disk_cuts), (0, 0));
         assert!((0..10_000).all(|_| !d.offer(pkt())));
         let dropped = d.status().dropped;
         assert!(dropped > 0);
@@ -665,6 +697,36 @@ mod offer_tests {
         assert!(!d.offer(pkt()));
         assert_eq!(d.status().dropped, dropped);
         assert!(d.queue.lock_ok().pop().unwrap().new_file);
+    }
+
+    /// A cut counts as soon as packets are left out, though the disk never catches up and no
+    /// new file begins; once for each cut, not again as the new file begins.
+    #[test]
+    fn a_cut_counts_when_packets_begin_to_be_left_out() {
+        let settings = StreamSettings {
+            file_buffer_mb: 1,
+            ..Default::default()
+        };
+        let d = testing::recording("/nowhere/x.mp4".into(), &settings);
+        d.queue.lock_ok().start();
+        d.set(State::Live);
+        let left_out = || {
+            let before = d.status().dropped;
+            (0..100_000).any(|_| {
+                d.offer(pkt());
+                d.status().dropped > before
+            })
+        };
+        assert_eq!(d.status().disk_cuts, 0);
+        assert!(left_out());
+        assert_eq!(d.status().disk_cuts, 1, "at the first one left out");
+        assert!((0..100).all(|_| !d.offer(pkt())));
+        assert_eq!(d.status().disk_cuts, 1, "the disk still behind");
+        while d.queue.lock_ok().pop().is_some() {}
+        assert!(d.offer(pkt()), "a new file");
+        assert_eq!(d.status().disk_cuts, 1, "the same cut");
+        assert!(left_out());
+        assert_eq!(d.status().disk_cuts, 2);
     }
 
     /// Only a connected stream's overflow asks the group for a keyframe and counts as
@@ -770,7 +832,8 @@ mod end_tests {
     }
 
     /// After packets were left out, the recording goes on in a new file, the first one
-    /// whole; the status says how often.
+    /// whole. (The packets are put in the queue as they are after a cut: the cut itself is
+    /// counted where they are left out, not here.)
     #[test]
     fn a_recording_goes_on_in_a_new_file_after_a_stall() {
         let dir = idn_common::testing::TempDir::new("gateway-disk-cut");
@@ -787,8 +850,9 @@ mod end_tests {
             q.push(pkt(true), false);
         }
         d.ready.notify_all();
-        wait(|| d.status().disk_cuts == 1);
+        wait(|| d.part.load(Ordering::Relaxed) == 1);
         assert_eq!(stop(&d, writer), State::Done);
+        assert_eq!(d.status().disk_cuts, 0);
         for p in [path, dir.join("service-2.mp4")] {
             assert!(std::fs::metadata(&p).unwrap().len() > 0, "{}", p.display());
         }
@@ -854,7 +918,8 @@ mod end_tests {
             }
         }
         d.ready.notify_all();
-        wait(|| d.status().disk_cuts == 2);
+        // (The second cut's part: 3, then 4 as its first name is taken.)
+        wait(|| d.part.load(Ordering::Relaxed) >= 3);
         assert_eq!(stop(&d, writer), State::Done);
         for p in &older {
             assert_eq!(std::fs::read(p).unwrap(), b"an earlier recording");
@@ -865,6 +930,58 @@ mod end_tests {
         assert_eq!(d.status().bytes, 6 * 64);
     }
 
+    /// A recording's own name taken by an earlier one: that one keeps its bytes, the new one
+    /// goes to the next free name, which the status says, its parts beside it. A file the
+    /// caller made for it is written into.
+    #[test]
+    fn a_recording_is_never_written_over_an_older_file() {
+        let dir = idn_common::testing::TempDir::new("gateway-name-taken");
+        let path = dir.join("service.mp4");
+        std::fs::write(&path, b"an earlier recording").unwrap();
+        let d = testing::recording(path.clone(), &StreamSettings::default());
+        let Some((_g, writer)) = writing(&d) else {
+            return;
+        };
+        assert_eq!(d.status().target, path.to_string_lossy());
+        {
+            let mut q = d.queue.lock_ok();
+            for new_file in [false, true] {
+                q.push(pkt(false), new_file);
+                q.push(pkt(true), false);
+            }
+        }
+        d.ready.notify_all();
+        let new = dir.join("service (2).mp4");
+        // (The second part is begun: every packet was taken.)
+        let second = dir.join("service (2)-2.mp4");
+        wait(|| second.exists() && d.queue.lock_ok().is_empty());
+        assert_eq!(stop(&d, writer), State::Done);
+        assert_eq!(std::fs::read(&path).unwrap(), b"an earlier recording");
+        assert_eq!(d.status().target, new.to_string_lossy());
+        for p in [new, dir.join("service (2)-2.mp4")] {
+            assert!(std::fs::metadata(&p).unwrap().len() > 0, "{}", p.display());
+        }
+        assert!(!dir.join("service-2.mp4").exists());
+    }
+
+    /// A file made for the recording by its caller is the one written, and no other.
+    #[test]
+    fn a_file_made_for_it_is_written_into() {
+        let dir = idn_common::testing::TempDir::new("gateway-made-file");
+        let path = take_file(&dir.join("service.mp4")).unwrap();
+        let d = Dest::new(
+            Destination::MadeFile(path.clone(), Container::Mp4),
+            None,
+            None,
+            6_000_000,
+            &StreamSettings::default(),
+            &StartClock::default(),
+        );
+        assert_eq!(d.url(&mut None).unwrap(), path.to_string_lossy());
+        assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 1);
+        assert_eq!(d.status().target, path.to_string_lossy());
+    }
+
     /// A part opened again (its encoder changed before anything was written) keeps the file
     /// it took.
     #[test]
@@ -872,7 +989,9 @@ mod end_tests {
         let dir = idn_common::testing::TempDir::new("gateway-part-again");
         let d = testing::recording(dir.join("service.mp4"), &StreamSettings::default());
         let mut taken = None;
-        assert!(d.url(&mut taken).unwrap().ends_with("service.mp4"));
+        for _ in 0..2 {
+            assert!(d.url(&mut taken).unwrap().ends_with("service.mp4"));
+        }
         d.part.store(1, Ordering::Relaxed);
         for _ in 0..2 {
             assert!(d.url(&mut taken).unwrap().ends_with("service-2.mp4"));

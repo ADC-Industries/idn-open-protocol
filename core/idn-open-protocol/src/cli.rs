@@ -182,6 +182,44 @@ pub fn node_to_send_with(
     ask_until(|| crate::node::Node::connect(app), waits, said, stop)
 }
 
+/// The machine's IDN Node for a program that goes on without it meanwhile: looked for on a
+/// thread of its own with [`node_to_send`]'s waits, and handed over once it answers.
+/// `None` where the Node is turned off for the program (`IDN_NODE=off`).
+pub fn node_later(app: &str) -> Option<std::sync::mpsc::Receiver<crate::node::Node>> {
+    if crate::node::endpoints().is_empty() {
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let name = app.to_owned();
+    let looks = std::thread::Builder::new()
+        .name("idn-node-later".into())
+        .spawn(move || {
+            if let Some(n) = node_to_send_with(&name, |_| {}, || false) {
+                let _ = tx.send(n);
+            }
+        });
+    if let Err(e) = looks {
+        eprintln!("{app}: the IDN Node isn't looked for ({e})");
+        return None;
+    }
+    Some(rx)
+}
+
+/// This program's name as it connects to the IDN Node with: its file's, without the ending.
+fn program_name() -> String {
+    // (`args_os`: `args` panics on a program name that isn't UTF-8.)
+    std::env::args_os()
+        .next()
+        .map(|a| {
+            let p = std::path::Path::new(&a);
+            p.file_stem()
+                .unwrap_or(p.as_os_str())
+                .to_string_lossy()
+                .into_owned()
+        })
+        .unwrap_or_else(|| "IDN tool".into())
+}
+
 /// `ask` until it gives something, with the waits of `waits` between; its first error to
 /// `said`. `None` once `stop` says so.
 fn ask_until<T>(
@@ -309,17 +347,7 @@ impl SecureArgs {
         let h = match &self.node {
             Some(h) => h.clone(),
             None => {
-                // (`args_os`: `args` panics on a program name that isn't UTF-8.)
-                let app = std::env::args_os()
-                    .next()
-                    .map(|a| {
-                        let p = std::path::Path::new(&a);
-                        p.file_stem()
-                            .unwrap_or(p.as_os_str())
-                            .to_string_lossy()
-                            .into_owned()
-                    })
-                    .unwrap_or_else(|| "IDN tool".into());
+                let app = program_name();
                 let asked = if self.sends {
                     Ok(node_to_send(&app)?)
                 } else {
@@ -363,12 +391,30 @@ impl SecureArgs {
                  until then it can't encrypt or join the site's sessions",
             );
         }
-        let mut c = h.secure_config();
+        Some(self.of_node(&h))
+    }
+
+    /// `node`'s encryption settings, with these options over them.
+    pub fn of_node(&self, node: &crate::node::Node) -> crate::secure::SecureConfig {
+        let mut c = node.secure_config();
         c.require |= self.require;
         if let Some(p) = &self.sticky_file {
             c.sticky = crate::secure::StickyStore::with_file(p.clone());
         }
-        Some(c)
+        c
+    }
+
+    /// The machine's IDN Node once it answers ([`node_later`]), for a tool that started
+    /// without it: `config` is what [`config_with`](Self::config_with) gave it. `None` when
+    /// it has its encryption, or was asked to do without the Node.
+    pub fn node_later(
+        &self,
+        config: Option<&crate::secure::SecureConfig>,
+    ) -> Option<std::sync::mpsc::Receiver<crate::node::Node>> {
+        if config.is_some() || self.no_node || self.trust_dir.is_some() {
+            return None;
+        }
+        node_later(&program_name())
     }
 
     fn passphrase(&self) -> Option<String> {

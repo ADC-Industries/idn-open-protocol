@@ -15,6 +15,13 @@ const SAME_TROUBLE: Duration = Duration::from_millis(2500);
 /// A recording of the program that waits for its disk with this much or more is in trouble.
 const DISK_BEHIND_MS: u32 = 1000;
 
+/// After the recordings took no pictures, one without sound shows nothing written for this
+/// long: its rate is measured every 2 s, over what came before too.
+const WRITES_AGAIN: Duration = Duration::from_secs(5);
+
+/// An input's own recording whose input has had no picture for this long says so.
+const NO_PICTURE: Duration = Duration::from_secs(3);
+
 /// What the inputs' own recordings do now, and since when all was well or not.
 #[derive(Default)]
 pub(super) struct GiveWay {
@@ -23,6 +30,8 @@ pub(super) struct GiveWay {
     trouble: Option<(Instant, Instant)>,
     /// All well (or the last step back) since.
     calm: Option<Instant>,
+    /// They took no pictures at the last look, or last did then.
+    none_at: Option<Instant>,
     /// What the trouble is, or was last.
     why: &'static str,
     /// The program's late frames, and each destination's skipped pictures, at the last look.
@@ -112,6 +121,19 @@ impl GiveWay {
         std::mem::take(&mut self.level) != TapLevel::Full
     }
 
+    /// A look `now`, before its step: whether they take no pictures until then.
+    fn note_none(&mut self, now: Instant) {
+        if self.level == TapLevel::Paused {
+            self.none_at = Some(now);
+        }
+    }
+
+    /// Whether they take no pictures `now`, or did until a moment ago ([`WRITES_AGAIN`]).
+    fn takes_none(&self, now: Instant) -> bool {
+        let lately = |t: Instant| now.saturating_duration_since(t) < WRITES_AGAIN;
+        self.level == TapLevel::Paused || self.none_at.is_some_and(lately)
+    }
+
     /// Its level while it is less than all.
     fn reduced(&self) -> Option<&'static str> {
         (self.level != TapLevel::Full).then(|| self.level.name())
@@ -174,6 +196,7 @@ impl Streams {
         // (Looked at always: the counters are the last second's when one begins.)
         let trouble = g.trouble(late, &all);
         let why = g.why;
+        g.note_none(now);
         let (event, why, text) = if ids.is_empty() {
             // (Nothing to say: the last one was stopped.)
             g.end();
@@ -263,6 +286,27 @@ impl Streams {
         Some((s.input?, s.label.clone(), s.skipped))
     }
 
+    /// What feeds the input's own recording `id` now; `None`: not one.
+    pub(super) fn iso_feed(&self, id: u64) -> Option<IsoFeed> {
+        let own = self.isos.lock_ok().get(&id).and_then(|i| match &i.tap {
+            IsoTaps::Input { tap } => {
+                let waits = tap.waits_for_picture();
+                Some((tap.ended(), waits.is_some_and(|w| w >= NO_PICTURE)))
+            }
+            _ => None,
+        });
+        // (Stopped, its file being finished: nothing feeds it, as it should be.)
+        let (ended, no_picture) = match own {
+            Some(o) => o,
+            None => self.iso_of(id).map(|_| (false, false))?,
+        };
+        Some(IsoFeed {
+            ended,
+            no_picture,
+            takes_none: self.give_way.lock_ok().takes_none(Instant::now()),
+        })
+    }
+
     /// The level of the inputs' own recordings while they give way.
     pub(super) fn iso_reduced(&self) -> Option<&'static str> {
         self.give_way.lock_ok().reduced()
@@ -338,6 +382,22 @@ mod tests {
         let got = levels(&mut g, t0 + S * 3, &looks);
         assert_eq!((got[30], got[31]), ("half", "full"));
         assert_eq!(g.reduced(), None);
+    }
+
+    /// Without pictures at the lowest level alone, and for a moment after it, whichever way
+    /// it was left.
+    #[test]
+    fn no_pictures_are_taken_at_the_lowest_level_alone() {
+        let t0 = Instant::now();
+        let mut g = GiveWay::default();
+        levels(&mut g, t0, &[true; 3]);
+        assert_eq!((g.level.name(), g.takes_none(t0 + S * 3)), ("half", false));
+        levels(&mut g, t0 + S * 3, &[true; 2]);
+        assert_eq!((g.level.name(), g.takes_none(t0 + S * 5)), ("paused", true));
+        g.note_none(t0 + S * 60);
+        assert!(g.end());
+        assert!(g.takes_none(t0 + S * 62));
+        assert!(!g.takes_none(t0 + S * 65));
     }
 
     #[test]

@@ -135,7 +135,7 @@ pub(super) fn stream_options(
     dest: &idn_ffmpeg::gateway::Destination,
 ) -> Result<idn_ffmpeg::gateway::AddOptions, String> {
     use idn_ffmpeg::gateway::{AddOptions, Destination};
-    if matches!(dest, Destination::File(..)) {
+    if dest.is_file() {
         return Ok(AddOptions::default());
     }
     let addr = match v[via].as_str().map(str::trim).filter(|s| !s.is_empty()) {
@@ -195,7 +195,7 @@ pub(super) fn health(d: &idn_ffmpeg::gateway::DestinationStatus) -> (&'static st
         State::Live if d.disk_cuts > 0 => (
             "warning",
             format!(
-                "the disk can't keep up: {} time(s) the file was ended and a new one begun, with a gap between them",
+                "the disk can't keep up: {} time(s) the recording was cut: its file ends there, and a new one begins once the disk caught up, with a gap between them",
                 d.disk_cuts
             ),
         ),
@@ -214,6 +214,44 @@ pub(super) fn health(d: &idn_ffmpeg::gateway::DestinationStatus) -> (&'static st
         ),
         _ => ("ok", String::new()),
     }
+}
+
+/// What feeds an input's own recording now.
+#[cfg(feature = "ffmpeg")]
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct IsoFeed {
+    /// Its input is gone.
+    pub(super) ended: bool,
+    /// Its input has had no picture since it began, seconds ago.
+    pub(super) no_picture: bool,
+    /// It gives way with no pictures at all, or did a moment ago: nothing may be written.
+    pub(super) takes_none: bool,
+}
+
+/// An input's own recording's health: [`health`], but that one that gives way with no pictures
+/// isn't one with nothing to send while its input is there (one whose input was removed was
+/// `ok` for as long as they gave way), and that one whose input never had a picture says that
+/// nothing is recorded (an input with sound alone left an empty file, `ok` all along).
+#[cfg(feature = "ffmpeg")]
+pub(super) fn iso_health(
+    d: &idn_ffmpeg::gateway::DestinationStatus,
+    feed: &IsoFeed,
+) -> (&'static str, String) {
+    use idn_ffmpeg::gateway::State;
+    let begins = matches!(d.state, State::Connecting) && d.reconnects == 0 && !d.paused;
+    if begins && feed.ended {
+        return ("error", "nothing is recorded: its input is gone".into());
+    }
+    if begins && feed.no_picture {
+        let why = "nothing is recorded: its input has no picture yet (its sound is recorded only with pictures)";
+        return ("warning", why.into());
+    }
+    if feed.takes_none && !feed.ended {
+        let mut d = d.clone();
+        d.paused = true;
+        return health(&d);
+    }
+    health(d)
 }
 
 /// `#rrggbb` as Y'CbCr.

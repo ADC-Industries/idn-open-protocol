@@ -52,6 +52,9 @@ pub(crate) enum What {
     Copy,
     /// Its bytes in the bucket only: sent, unless they are there, and its file removed.
     Archive,
+    /// A recording's markers, manifest, edit lists and mix versions that changed since they were
+    /// sent, sent again; its sound is in the bucket already.
+    Small,
     /// Its file brought back; `Some(true)`: its object kept, `Some(false)`: deleted, `None`:
     /// as the settings say ([`ArchiveSettings::keep_copy_on_restore`]).
     Restore(Option<bool>),
@@ -61,7 +64,7 @@ impl What {
     /// As the status, the item's `failed` and the feed say it.
     pub(crate) fn as_str(self) -> &'static str {
         match self {
-            What::Copy => "copy",
+            What::Copy | What::Small => "copy",
             What::Archive => "archive",
             What::Restore(_) => "restore",
         }
@@ -555,6 +558,12 @@ impl fmt::Display for JobError {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many items this thread asked [`LibraryServer::archive_refusal`] about.
+    pub(super) static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The refusal of an item an upload is replacing.
 fn coming_in() -> Refusal {
     Code::Busy.why("new bytes are coming in for it")
@@ -571,6 +580,8 @@ impl LibraryServer {
         busy: &Busy,
         ask: Ask<'_>,
     ) -> Option<Refusal> {
+        #[cfg(test)]
+        ASKED.set(ASKED.get() + 1);
         let no = |code: Code, why: &str| Some(code.why(why));
         let copy = matches!(ask, Ask::Copy | Ask::CopyRule);
         if e.archived.is_some() {
@@ -848,6 +859,7 @@ pub(super) fn worker(lib: Weak<LibraryServer>, stop: Arc<AtomicBool>, way: Way) 
         let r = match job.what {
             What::Copy => s.copy_one(&job.id, &halt),
             What::Archive => s.archive_one(&job.id, &halt),
+            What::Small => s.send_small(&job.id, &halt),
             What::Restore(keep) => s.restore_from_cloud(&job.id, keep, &halt),
         };
         let state = s.bucket_state();

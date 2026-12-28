@@ -49,7 +49,9 @@
 //! Each query runs in a worker process (`idn-node sql-worker`) started as the
 //! connection's identity ([`worker`]), so a hung driver or a stuck query is ended by
 //! ending the process, never by waiting on the Node. Queries are read-only: one SELECT or
-//! WITH statement ([`read_only`]), run inside a transaction that is always rolled back.
+//! WITH statement ([`read_only`]), run inside a transaction that is always rolled back, and
+//! that is read-only itself where the server has such (PostgreSQL, MySQL). SQL Server has
+//! none: there a connection with `allow_run` needs an account that may only read.
 //!
 //! `sql.run` ([`Engine::run_now`]) runs one read for its answer only: a query of the
 //! settings tried without sending anything or moving its cursor, or, on a connection that
@@ -78,7 +80,7 @@ use std::time::Duration;
 
 pub use engine::{Engine, Lane, Out, QueryState, Run, Workers};
 pub use rows::{chunks, group, iso_local, objects};
-pub use statement::read_only;
+pub use statement::{Dialect, read_only};
 pub use worker::{Fail, Job, Table};
 
 use cursor::{CursorRun, chunk_cursors, cursor_file, load_cursor, rand_u64, save_cursor};
@@ -118,10 +120,12 @@ pub fn check(cfg: &SqlConfig) -> Vec<(String, String)> {
     let mut bad = Vec::new();
     for q in &cfg.query {
         let mut why = Vec::new();
-        if !cfg.connection.iter().any(|c| c.name == q.connection) {
+        let on = cfg.connection.iter().find(|c| c.name == q.connection);
+        let dialect = on.map_or(Dialect::Other, dialect_of);
+        if on.is_none() {
             why.push(format!("no connection \"{}\"", q.connection));
         }
-        if let Err(e) = read_only(&q.sql) {
+        if let Err(e) = read_only(&q.sql, dialect) {
             why.push(e);
         }
         match q.kind {
@@ -149,7 +153,7 @@ pub fn check(cfg: &SqlConfig) -> Vec<(String, String)> {
         if !q.lines.is_empty() && q.group_by.is_empty() {
             why.push("`lines` needs `group_by`".into());
         }
-        let marks = placeholders(&q.sql);
+        let marks = placeholders(&q.sql, dialect);
         if marks != q.params.len() {
             why.push(format!(
                 "the SQL has {marks} `?` but {} parameter(s) are named",
@@ -229,14 +233,15 @@ fn odbc_value(v: &str) -> String {
 }
 
 fn is_mssql(c: &Connection) -> bool {
-    match c.dialect.as_deref() {
-        Some(d) => d.eq_ignore_ascii_case("mssql"),
-        None => c
-            .driver
-            .as_deref()
-            .or(c.connect.as_deref())
-            .is_some_and(|d| d.to_ascii_lowercase().contains("sql server")),
-    }
+    dialect_of(c) == Dialect::Mssql
+}
+
+/// Whose SQL the connection's is: as `dialect` says, else by its driver's name.
+fn dialect_of(c: &Connection) -> Dialect {
+    let named = c.dialect.as_deref().or(c.driver.as_deref());
+    named
+        .or(c.connect.as_deref())
+        .map_or(Dialect::Other, Dialect::named)
 }
 
 /// The connection string, secrets filled in.

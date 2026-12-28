@@ -778,7 +778,7 @@ impl Engine {
                     Code::TooLarge.why(format!("the SQL is over {} KiB", RUN_SQL_MOST / 1024))
                 );
             }
-            read_only(sql)?;
+            read_only(sql, dialect_of(c))?;
             let mut params = Vec::new();
             for (i, v) in body
                 .get("params")
@@ -790,7 +790,7 @@ impl Engine {
             {
                 params.push(scalar(&(i + 1).to_string(), v)?);
             }
-            let marks = placeholders(sql);
+            let marks = placeholders(sql, dialect_of(c));
             if marks != params.len() {
                 return Err(format!(
                     "the SQL has {marks} `?` but {} parameter(s) are given",

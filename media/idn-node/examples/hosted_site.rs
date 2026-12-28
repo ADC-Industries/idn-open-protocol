@@ -585,6 +585,7 @@ fn start_site(o: &Options, dir: PathBuf, spki: String, say: Say) -> io::Result<s
             dir,
             passphrase: None,
             discovery_port: o.discovery_port,
+            discovery_public: Vec::new(),
             api_port: Some(o.api_port),
             announce: o.announce,
             open_new_site: None,

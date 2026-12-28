@@ -1,8 +1,8 @@
 //! Discovery Server protocols (spec chapter 8): NUL-framed XML on TCP, the plain source
 //! protocol, and the obfuscated receiver protocol.
 
-use super::Source;
 use super::responder::Published;
+use super::{Answers, Follow, ListServer, Source};
 use crate::scramble::TABLE_K;
 use crate::xml::{self, Element};
 use idn_common::err::invalid_data as bad;
@@ -719,7 +719,9 @@ pub(crate) fn sleep_or_stop(stop: &std::sync::atomic::AtomicBool, d: Duration) -
 /// An advertiser running in the background (§8.3.3–§8.3.7). It keeps the advertisement
 /// alive across Discovery Server restarts (same id, retried every [`RETRY`]), delivers
 /// `connect` commands, and answers monitor subscriptions from a shared property table:
-/// a snapshot of the requested properties, then changes (counters every 5 s).
+/// a snapshot of the requested properties, then changes (counters every 5 s). A server that is
+/// the IDN Node's ([`ListServer::Node`]) is followed: the advertisement leaves the old one and
+/// goes to the new one, or waits while there is none.
 pub struct Advertiser {
     /// The advertised id (`receiver_id` or `source_id`).
     pub receiver_id: String,
@@ -731,6 +733,8 @@ pub struct Advertiser {
     pub props: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
     /// Whether the advertisement is currently registered with the server.
     pub connected: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the server answers: from the first registration on, whether it still holds.
+    pub(crate) answers: std::sync::Arc<Answers>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -742,13 +746,13 @@ impl Advertiser {
     pub const MAX_SUBSCRIBERS: usize = 64;
 
     /// Advertises a receiver that accepts `connect` commands, with the NDI properties.
-    pub fn start(server: SocketAddr, name: &str, typ: &str) -> io::Result<Self> {
+    pub fn start(server: impl Into<ListServer>, name: &str, typ: &str) -> io::Result<Self> {
         Ok(Self::receiver(server, name, typ, &[], true))
     }
 
     /// Advertises a source with its control port and groups, with the NDI properties.
     pub fn start_source(
-        server: SocketAddr,
+        server: impl Into<ListServer>,
         name: &str,
         port: u16,
         groups: &[String],
@@ -759,7 +763,7 @@ impl Advertiser {
     /// Advertises a receiver declaring the NDI properties plus `extras`. Without
     /// `control`, it declares no commands: monitoring only, it can't be switched remotely.
     pub fn receiver(
-        server: SocketAddr,
+        server: impl Into<ListServer>,
         name: &str,
         typ: &str,
         extras: &[(&str, &str)],
@@ -772,7 +776,7 @@ impl Advertiser {
 
     /// Advertises a source declaring the NDI properties plus `extras` (§8.3.7).
     pub fn source(
-        server: SocketAddr,
+        server: impl Into<ListServer>,
         name: &str,
         port: u16,
         groups: &[String],
@@ -784,12 +788,13 @@ impl Advertiser {
     }
 
     fn start_with(
-        server: SocketAddr,
+        server: impl Into<ListServer>,
         subject: Subject,
         receiver_id: String,
         advert: Element,
     ) -> Self {
         use std::sync::atomic::Ordering;
+        let mut list = Follow::new(server.into());
         // Bounded: any client of the server can send commands for an advertised id, and
         // advertisers that declare no `connect` (monitoring only, sources) never read them.
         let (tx, connect) = std::sync::mpsc::sync_channel(Self::CONNECT_KEPT);
@@ -804,12 +809,14 @@ impl Advertiser {
             Default::default();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let answers = std::sync::Arc::new(Answers::default());
         let thread = {
-            let (rid, props, stop, connected) = (
+            let (rid, props, stop, connected, answers) = (
                 receiver_id.clone(),
                 props.clone(),
                 stop.clone(),
                 connected.clone(),
+                answers.clone(),
             );
             let id_tag = format!("{}_id", subject.tag());
             let declared: std::collections::BTreeSet<String> = advert
@@ -824,6 +831,15 @@ impl Advertiser {
                 .unwrap_or_default();
             std::thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
+                    if !list.there() {
+                        answers.set(None);
+                    }
+                    let Some(server) = list.server() else {
+                        if list.wait(&stop, RETRY) {
+                            return;
+                        }
+                        continue;
+                    };
                     let mut s = match Session::connect_with(
                         server,
                         subject,
@@ -833,7 +849,7 @@ impl Advertiser {
                     ) {
                         Ok(s) => s,
                         Err(_) => {
-                            if sleep_or_stop(&stop, RETRY) {
+                            if list.wait(&stop, RETRY) {
                                 return;
                             }
                             continue;
@@ -843,17 +859,18 @@ impl Advertiser {
                         || s.set_timeout(Some(Duration::from_millis(250))).is_err()
                     {
                         // A server that accepts and then drops us: wait, don't hammer it.
-                        if sleep_or_stop(&stop, RETRY) {
+                        if list.wait(&stop, RETRY) {
                             return;
                         }
                         continue;
                     }
                     connected.store(true, Ordering::Relaxed);
+                    answers.set(Some(true));
                     // Each subscriber with the properties it asked for (§8.3.6.1).
                     let mut subs: Vec<(String, std::collections::BTreeSet<String>)> = Vec::new();
                     let mut sent: std::collections::BTreeMap<String, String> = Default::default();
                     let mut counters_at = std::time::Instant::now();
-                    'session: while !stop.load(Ordering::Relaxed) {
+                    'session: while !stop.load(Ordering::Relaxed) && !list.moved() {
                         match s.recv() {
                             Ok(Some(msgs)) => {
                                 for e in msgs {
@@ -942,7 +959,9 @@ impl Advertiser {
                         }
                     }
                     connected.store(false, Ordering::Relaxed);
-                    if sleep_or_stop(&stop, RETRY) {
+                    // (Left for a list elsewhere: nothing is known of that one yet.)
+                    answers.set((!list.moved()).then_some(false));
+                    if list.wait(&stop, RETRY) {
                         return;
                     }
                 }
@@ -953,6 +972,7 @@ impl Advertiser {
             connect: std::sync::Mutex::new(connect),
             props,
             connected,
+            answers,
             stop,
             thread: Some(thread),
         }
@@ -976,7 +996,8 @@ impl Drop for Advertiser {
 
 /// A source registration (§8.2.1) kept alive in the background: re-registered whenever
 /// the connection to the Discovery Server drops (server restart), every [`RETRY`].
-/// Dropping it withdraws the source.
+/// Dropping it withdraws the source. A server that is the IDN Node's ([`ListServer::Node`]) is
+/// followed: the source leaves the old one, still there or not, and signs up at the new one.
 pub struct SourceRegistration {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -984,9 +1005,10 @@ pub struct SourceRegistration {
 
 impl SourceRegistration {
     /// Starts registering `p` with `server`. Never fails: an unreachable server is retried.
-    pub fn start(server: SocketAddr, p: &Published) -> Self {
+    pub fn start(server: impl Into<ListServer>, p: &Published) -> Self {
         use std::io::Read;
         use std::sync::atomic::Ordering;
+        let mut list = Follow::new(server.into());
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let msg = source_element(
             &p.name,
@@ -1003,7 +1025,9 @@ impl SourceRegistration {
             let stop = stop.clone();
             std::thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
-                    if let Ok(mut s) = connect_server(server, Duration::from_secs(1))
+                    list.there();
+                    if let Some(server) = list.server()
+                        && let Ok(mut s) = connect_server(server, Duration::from_secs(1))
                         // A server host that vanished breaks the read below with an error,
                         // so the registration is renewed with the server when it is back.
                         && {
@@ -1021,6 +1045,12 @@ impl SourceRegistration {
                                 let _ = s.shutdown(std::net::Shutdown::Both);
                                 return;
                             }
+                            // The connection is the registration: it is closed at a server
+                            // that is no longer the site's, which may answer as before.
+                            if list.moved() {
+                                let _ = s.shutdown(std::net::Shutdown::Both);
+                                break;
+                            }
                             match s.read(&mut buf) {
                                 Ok(0) => break,
                                 Ok(_) => {}
@@ -1029,7 +1059,7 @@ impl SourceRegistration {
                             }
                         }
                     }
-                    if sleep_or_stop(&stop, RETRY) {
+                    if list.wait(&stop, RETRY) {
                         return;
                     }
                 }

@@ -1,4 +1,4 @@
-use super::owed::{OWED_EACH, keep_owed, owed_before};
+use super::owed::{OWED_EACH, keep_owed, owed_before, owed_file_now};
 use super::plan::{Alike, Here, Version, plan, several, sha256_here, state_at, todo};
 use super::work::{Disk, Miss, OUTAGE, Patience, fetch_patiently, free_among, restore_with};
 use super::*;
@@ -7,7 +7,6 @@ use crate::backup::READABLE_INDEX;
 use crate::sources::unlisted;
 use idn_rclone::FolderPlace;
 use idn_rclone::place::Entry;
-use idn_rclone::walk::modified_of;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::AtomicUsize;
@@ -488,6 +487,68 @@ fn a_restore_says_what_it_cant_do_and_ends_at_a_stop() {
     assert_eq!(beside(&target, "x/a.tar.gz"), "x/a.tar (2).gz");
 }
 
+/// A recording begun once the files here are listed isn't put aside, whether it is a folder or
+/// one file; nor is a file changed since the restore was asked for, or just before.
+#[test]
+fn what_is_being_written_is_not_put_aside() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-restore-in-use");
+    let dest = a_copy(&d);
+    let target = d.join("rec");
+    for file in ["Live/tracks/01.wav", "cam.mp4", "cam-2.mp4", "old.txt"] {
+        put(&target, file, "x", 1);
+    }
+    put(&target, "songs/b.txt", "mine!", 1);
+    std::fs::write(target.join("new.txt"), "new").unwrap();
+    /// Its recordings begin as the first file is about to be put aside.
+    struct Begins(Plain);
+    impl Host for Begins {
+        fn aside(&self, path: &str, coming: bool) -> io::Result<()> {
+            self.0.aside(path, coming)
+        }
+        fn putting_aside(&self) {
+            let at = &self.0.target;
+            idn_library::recording::mark_growing(&at.join("Live")).unwrap();
+            idn_library::recording::mark_file_growing(&at.join("cam.mp4")).unwrap();
+        }
+        fn in_use(&self, path: &str) -> Option<String> {
+            self.0.in_use(path)
+        }
+        fn free(&self, path: &str) -> String {
+            self.0.free(path)
+        }
+    }
+    let done = restore(
+        &place(&dest),
+        "IDN/media/box",
+        &target,
+        &Filter::new(&["/.library/**", "/.replaced/**"]),
+        Mode::Replace,
+        None,
+        &Begins(Plain::new(&target).asked_at(idn_common::epoch::secs())),
+        &mut |_| Ok(()),
+        &|| false,
+        None,
+    )
+    .unwrap();
+    for file in ["Live/tracks/01.wav", "cam.mp4", "cam-2.mp4", "new.txt"] {
+        assert!(target.join(file).is_file(), "{file}");
+        let named = |f: &String| f.starts_with(&format!("{file}: "));
+        assert!(done.failed.iter().any(named), "{file}: {:?}", done.failed);
+    }
+    assert_eq!((done.failed.len(), done.aside, done.fetched), (4, 2, 2));
+    assert!(!target.join("old.txt").exists());
+    assert_eq!(read(&target, "songs/b.txt").as_deref(), Some("two!!"));
+    // One whose time is far ahead of the clock was not written now.
+    put(
+        &target,
+        "ahead.txt",
+        "x",
+        idn_common::epoch::secs() + 86_400,
+    );
+    let host = Plain::new(&target).asked_at(idn_common::epoch::secs());
+    assert_eq!(host.in_use("ahead.txt"), None);
+}
+
 /// A list of what is owed that can't be read is an error each time it is asked for, and is
 /// left where it is: never nothing owed.
 #[test]
@@ -507,6 +568,30 @@ fn what_is_owed_and_cant_be_read_is_an_error() {
     assert!(owed_before(&blocked).is_err());
     assert!(owed_before(&damaged).unwrap().is_none(), "not known");
     assert!(damaged.exists(), "until the new one is there");
+}
+
+/// Each site has its own list; one made in no site becomes that of the site the machine is in
+/// next, a damaged one too.
+#[test]
+fn what_is_owed_is_kept_for_each_site() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-restore-owed-sites");
+    let keep = |site: &str, path: &str| {
+        let owed = BTreeSet::from([path.to_owned()]);
+        keep_owed(&owed_file(&d, site, "media"), &owed).unwrap();
+    };
+    keep("one", "a.txt");
+    keep("", "b.txt");
+    let of = |site: &str| owed_rules(&owed_file_now(&d, site, "media").unwrap()).unwrap();
+    assert_eq!(of(""), ["/b.txt"]);
+    for _ in 0..2 {
+        assert_eq!(of("one"), ["/a.txt", "/b.txt"]);
+        assert!(of("").is_empty() && of("two").is_empty());
+    }
+    let before = owed_file(&d, "", "media");
+    std::fs::write(&before, r#"["c.txt", "#).unwrap();
+    assert!(owed_rules(&owed_file_now(&d, "two", "media").unwrap()).is_err());
+    assert!(!before.exists());
+    assert_eq!(of("one"), ["/a.txt", "/b.txt"]);
 }
 
 /// A damaged list is set aside once a restore puts its own in its place, or owes nothing.
@@ -557,11 +642,11 @@ fn a_whole_restore_of_a_plain_folder_puts_what_it_replaces_in_its_own_folder() {
         exclude: vec!["/.library/trash/**".into()],
         mode: Mode::Replace,
         as_of: None,
-        owed: Some(owed_file(&d, "media")),
+        owed: Some(owed_file(&d, "", "media")),
         known: Known::default(),
     };
     // (What an earlier one owed ends with a restore that ends whole.)
-    std::fs::write(owed_file(&d, "media"), r#"["a.txt"]"#).unwrap();
+    std::fs::write(owed_file(&d, "", "media"), r#"["a.txt"]"#).unwrap();
     let (stop, storage) = (Arc::default(), Storage::at(&d.join("state")));
     let (p, days) = look(&storage, &ask, &stop).unwrap();
     assert_eq!((p.missing, p.differing, p.only_here), (1, 1, 0));
@@ -579,7 +664,7 @@ fn a_whole_restore_of_a_plain_folder_puts_what_it_replaces_in_its_own_folder() {
     .unwrap();
     assert_eq!((done.fetched, done.aside, done.bytes), (2, 1, 8));
     assert_eq!(done.owed, 0);
-    assert!(!owed_file(&d, "media").exists());
+    assert!(!owed_file(&d, "", "media").exists());
     assert_eq!(seen.bytes, 8);
     assert_eq!(read(&target, "songs/b.txt").as_deref(), Some("two!!"));
     // What it replaced: in `.replaced/STAMP/`, which the next look doesn't count.

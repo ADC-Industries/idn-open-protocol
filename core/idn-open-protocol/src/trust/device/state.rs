@@ -61,9 +61,16 @@ impl Enrollment {
         &self.cfg.name
     }
 
-    /// The Discovery Server hosting the authority (`host` or `host:port`).
-    pub(crate) fn discovery_server(&self) -> &str {
-        &self.cfg.discovery_server
+    /// The Discovery Server hosting the authority: the IDN Node's, followed as it changes,
+    /// or this membership's own.
+    pub(crate) fn list_server(&self) -> io::Result<crate::discovery::ListServer> {
+        use crate::discovery::ListServer;
+        Ok(match self.node_list() {
+            Some(node) => ListServer::Node(node),
+            None => ListServer::Fixed(crate::discovery::ds::server_addr(
+                &self.cfg.discovery_server,
+            )?),
+        })
     }
 
     /// Sends on the trust session; whether it went (no session: not).
@@ -115,33 +122,69 @@ impl Enrollment {
         }
     }
 
-    /// A new CRL: our own serial in it means revoked; sessions with peers revoked now are
+    /// A new CRL: our own certificate in it means revoked; sessions with peers revoked now are
     /// closed (§E.10.6). Returns false when this device itself is revoked.
     pub(super) fn apply_crl(&self, creds: &DeviceCreds, der: &[u8]) -> io::Result<bool> {
         if let Some(crl) = creds.anchor.accept_crl(der)? {
             if self.node.is_none() {
-                let _ = idn_common::fsutil::write_private(&self.path("crl.der"), der);
+                // (With what an older one lists beside it: a start reads all of it back.)
+                let _ = idn_common::fsutil::write_private(&self.path("crl.der"), &crl.der);
             }
             return Ok(self.crl_taken(creds, &crl));
         }
         Ok(true)
     }
 
+    /// The revocations this device holds, up the trust connection, unless the site is known
+    /// to have them all: a site restored from a backup takes back what its own list lacks
+    /// (§E.10.6). Looked at as the site's list comes (first thing on every connection, and at
+    /// each change) and as this device's own grows; the same lists go once a connection.
+    pub(super) fn offer_crl(&self, creds: &DeviceCreds) {
+        // (What a message has room for, in base64.)
+        const MOST: usize = (proto::MAX_MESSAGE - 64) / 4 * 3;
+        let messages: Vec<String> = {
+            let held = creds.anchor.crl.read_ok();
+            let mut offered = self.crl_offered.lock_ok();
+            if held.der.is_empty() || *offered == held.der {
+                return;
+            }
+            offered.clone_from(&held.der);
+            held.in_messages(MOST)
+                .into_iter()
+                .map(|der| format!(r#"<idn_crl crl="{}"/>"#, b64(der)))
+                .collect()
+        };
+        for m in messages {
+            if !self.trust_send(&m) {
+                return;
+            }
+        }
+    }
+
+    /// The site sent its revocation list `der`, looked at already: whether this device holds
+    /// more, which it then offers.
+    pub(super) fn site_has_crl(&self, creds: &DeviceCreds, der: &[u8]) {
+        if creds.anchor.crl.read_ok().der == der {
+            *self.crl_offered.lock_ok() = der.to_vec();
+        }
+        self.offer_crl(creds);
+    }
+
     /// What a newer revocation list means here, however it came (the trust connection,
-    /// the Node, the folder's file): this device's own serial in it, revoked (false);
+    /// the Node, the folder's file): this device's own certificate in it, revoked (false);
     /// sessions with peers it revokes closed (§E.10.6).
     pub(super) fn crl_taken(&self, creds: &DeviceCreds, crl: &super::super::pki::Crl) -> bool {
         if creds
             .anchor
             .verify_with(&creds.cert_der, false)
-            .is_ok_and(|me| crl.serials.contains(&me.serial))
+            .is_ok_and(|me| crl.revokes(&me))
         {
             self.forget_creds();
             self.set(TrustState::Revoked);
             return false;
         }
-        self.sessions.lock_ok().retain(|(serial, sock)| {
-            if crl.serials.contains(serial) {
+        self.sessions.lock_ok().retain(|(peer, sock)| {
+            if crl.revokes(peer) {
                 let _ = sock.shutdown(std::net::Shutdown::Both);
                 false
             } else {
@@ -211,11 +254,21 @@ impl Enrollment {
             Ok(a) => a,
             Err(e) => return self.set_creds_unread(Some(format!("ca.crt: {e}"))),
         };
-        if let Ok(crl) = std::fs::read(self.path("crl.der"))
-            && let Ok(Some(crl)) = anchor.accept_crl(&crl)
+        let (held, bad) = match std::fs::read(self.path("crl.der")) {
+            Ok(der) => anchor.accept_kept(&der),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (None, None),
+            Err(e) => (None, Some(e)),
+        };
+        if let Some(e) = bad {
+            crate::log::log(&format!(
+                "trust: {}: {e}: only what can be read of it counts until the site sends its list",
+                self.path("crl.der").display()
+            ));
+        }
+        if let Some(crl) = held
             && anchor
                 .verify_with(&cert, false)
-                .is_ok_and(|me| crl.serials.contains(&me.serial))
+                .is_ok_and(|me| crl.revokes(&me))
         {
             // Revoked while it was off (the list came by the link, which has no other
             // way to say so): no credentials (it started as enrolled).

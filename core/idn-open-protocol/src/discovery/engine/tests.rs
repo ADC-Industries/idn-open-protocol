@@ -9,7 +9,7 @@
 
 use super::*;
 use crate::discovery::MDNS_PORT;
-use crate::discovery::dns::{RData, TYPE_A, TYPE_ANY, TYPE_PTR, TYPE_SRV, TYPE_TXT};
+use crate::discovery::dns::{Message, RData, TYPE_A, TYPE_ANY, TYPE_PTR, TYPE_SRV, TYPE_TXT};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 

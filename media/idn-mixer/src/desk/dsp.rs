@@ -256,6 +256,7 @@ pub(super) fn stage_room(
     if stage.dry.len() != slots {
         stage.dry.resize(slots, Delay::new(stage.hz));
         stage.delay.resize(slots, Delay::new(stage.hz));
+        stage.wet.resize(slots, Wet::default());
     }
     for d in stage.dry.iter_mut().chain(&mut stage.delay) {
         d.reserve_from(most, rings);
@@ -273,10 +274,12 @@ pub(super) fn stage_rest(stage: &mut Stage) {
     for d in stage.dry.iter_mut().chain(&mut stage.delay) {
         d.restart();
     }
+    stage.wet.fill(Wet::default());
 }
 
 /// One bus stage (§M.11) on `strips` (bus strip numbers): each one's chain result in place
-/// of its signal, or its signal delayed to line up. Gives the stage's latency in samples
+/// of its signal, or its signal delayed to line up (with a fade between them when a result
+/// is late: [`Wet`]). Gives the stage's latency in samples
 /// (0 while none of its buses has plugins: nothing is delayed).
 pub(super) fn run_stage<'r>(
     stage: &mut Stage,
@@ -300,12 +303,15 @@ pub(super) fn run_stage<'r>(
     if stage.dry.len() != slots {
         stage.dry.resize(slots, Delay::new(stage.hz));
         stage.delay.resize(slots, Delay::new(stage.hz));
+        stage.wet.resize(slots, Wet::default());
     }
+    let fade = Wet::fade_len(stage.hz);
     for (si, &k) in strips.iter().enumerate() {
         let (id, first) = bus_strip(k);
         let latency = chains.get(&id).copied().unwrap_or(0);
         let r = result(id).filter(|r| r.channels == 2);
-        if r.is_none() && late(id) {
+        let missed = r.is_none() && late(id);
+        if missed {
             bus_late[k] += 1;
         }
         for side in 0..2 {
@@ -315,9 +321,7 @@ pub(super) fn run_stage<'r>(
             // for the next.
             std::mem::swap(x, &mut stage.prev[j]);
             stage.dry[j].run(x, latency as usize);
-            if let Some(r) = r {
-                x.copy_from_slice(r.channel(side));
-            }
+            stage.wet[j].run(x, r.map(|r| r.channel(side)), missed, fade);
             stage.delay[j].run(x, (longest - latency) as usize);
         }
     }

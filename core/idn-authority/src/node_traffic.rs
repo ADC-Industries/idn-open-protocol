@@ -191,6 +191,15 @@ impl Lists {
 }
 
 impl Authority {
+    /// The addresses besides its own at which machines reach this authority's Discovery
+    /// Server, as whoever runs it says: a container's published port, a router's or a load
+    /// balancer's address. A machine asks for them before it keeps an address announced for
+    /// the site ([`site_answers_at`](idn_open_protocol::trust::site_answers_at)): the
+    /// connection forwarded from there arrives at another. None at first.
+    pub fn set_public_addresses(&self, at: Vec<std::net::SocketAddr>) {
+        *self.0.public_addresses.lock_ok() = at.into_iter().map(proto::plain_address).collect();
+    }
+
     /// Sets the application's side of the Nodes' messages and streams ([`NodeTraffic`]).
     /// Without one, messages are dropped and streams refused.
     pub fn set_node_traffic(&self, t: Arc<dyn NodeTraffic>) {
@@ -251,10 +260,13 @@ impl Authority {
     /// code="…"`)
     /// once the application takes it; the rest of the connection is the application's.
     /// `place`: its place among the connections not yet known, given back once it is.
+    /// `reached`: the address the device made the connection to, which is all that a device
+    /// asks for whose first message is [`proto::ADDRESS_ASKED`].
     pub(super) fn node_stream(
         &self,
         mut s: TcpStream,
         place: Option<idn_open_protocol::access::limits::ConnSlot>,
+        reached: Option<std::net::SocketAddr>,
     ) -> io::Result<()> {
         proto::send(&mut s, "<idn_starttls_ok/>")?;
         let _ = s.set_read_timeout(None);
@@ -270,14 +282,11 @@ impl Authority {
             Code::NotSignedIn.io_as(io::ErrorKind::Other, "no client certificate")
         })?;
         // A device of the site, not revoked (in the CRL, marked, or denied).
-        let info = self.0.anchor.verify_with(&cert, true)?;
-        if !self.0.lists.lock_ok().stream_allowed(&info) {
-            return Err(Code::NotSignedIn.io_as(
-                io::ErrorKind::Other,
-                "a stream from a device not enrolled here, or revoked",
-            ));
-        }
-        drop(place);
+        let info = self.0.anchor.verify_with(&cert, false)?;
+        let allowed = self.0.anchor.verify_with(&cert, true).is_ok()
+            && self.0.lists.lock_ok().stream_allowed(&info);
+        // (One not allowed keeps its place among those not known, until it is refused.)
+        let _place = place.filter(|_| !allowed);
         tls.set_write_timeout(Some(idn_open_protocol::transport::WRITE_TIMEOUT))?;
         // Read a byte at a time (what follows the first message is the application's),
         // the whole message within [`STREAM_FIRST_WAIT`]: a device sending a byte at a
@@ -285,6 +294,25 @@ impl Authority {
         let by = std::time::Instant::now() + STREAM_FIRST_WAIT;
         let first = proto::recv_by(&mut tls, proto::MAX_PLAIN, by)?
             .ok_or_else(|| err("the stream closed before its first message"))?;
+        if first.name == proto::ADDRESS_ASKED {
+            let at = reached.ok_or_else(|| err("the address reached isn't known"))?;
+            let mut said = Element::new(proto::ADDRESS_SAID)
+                .with_attr("at", &proto::plain_address(at).to_string());
+            for a in self.0.public_addresses.lock_ok().iter() {
+                said.children
+                    .push(Element::new("also").with_attr("at", &a.to_string()));
+            }
+            // (Any device of the site's is told, one a restored site doesn't list yet or one
+            // revoked too: it follows the site to a new address by this, and is listed again,
+            // or learns of its revocation, as it signs in there.)
+            return proto::send(&mut tls, &said.to_xml());
+        }
+        if !allowed {
+            return Err(Code::NotSignedIn.io_as(
+                io::ErrorKind::Other,
+                "a stream from a device not enrolled here, or revoked",
+            ));
+        }
         let traffic = self.0.traffic.lock_ok().clone();
         let verdict = match &traffic {
             Some(t) => t.accept_stream(&info.fingerprint, &first),

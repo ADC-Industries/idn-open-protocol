@@ -17,6 +17,10 @@
 //! let _tap = gw.attach(out); // keep it: dropping it stops the feed
 //! # Ok(()) }
 //! ```
+//!
+//! A recording never writes over a file that is there: with `service.mp4` taken it goes to
+//! `service (2).mp4` ([`Destination::File`]); where it went is in its status
+//! ([`DestinationStatus::target`]).
 
 use crate::Ffmpeg;
 use crate::ffi::{self, Frame, Params, Scaler};
@@ -27,13 +31,14 @@ use idn_open_protocol::codec::{Codec, EncoderConfig, VideoEncoder};
 use std::collections::VecDeque;
 use std::io;
 use std::net::IpAddr;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 mod adapt;
 mod dest;
+mod easing;
 mod group;
 mod part;
 mod queue;
@@ -49,8 +54,26 @@ pub enum Destination {
     /// An SRT listener: `srt://host:port?…` (streamid, passphrase, latency as the
     /// platform says). Sent as MPEG-TS.
     Srt(String),
-    /// A recording.
+    /// A recording into a new file: this one, or, when the name is taken (an earlier
+    /// recording's, a folder's, an empty file's), the first of "NAME (2).EXT", "NAME (3).EXT"…
+    /// that is free. The name is taken when the file is opened, with its first picture; from
+    /// then on [`DestinationStatus::target`] says which it is.
     File(PathBuf, Container),
+    /// A recording into this very file, which the caller made for it (empty, by
+    /// [`take_file`]: its name is known before the first picture). What is in it is written
+    /// over.
+    MadeFile(PathBuf, Container),
+}
+
+/// The file for a recording that is to go to `path`, made here, empty: `path`, or its first
+/// numbered name that is free ([`idn_common::fsutil::take_new_file`]). A device or a pipe at
+/// `path` is given as it is (nothing there can be lost).
+pub fn take_file(path: &Path) -> io::Result<PathBuf> {
+    if std::fs::metadata(path).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
+        return Ok(path.to_path_buf());
+    }
+    idn_common::fsutil::take_new_file(path)
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
 }
 
 /// The file format of a recording.
@@ -67,22 +90,26 @@ impl Destination {
         match self {
             Destination::Rtmp(_) => "flv",
             Destination::Srt(_) => "mpegts",
-            Destination::File(_, Container::Mp4) => "mp4",
-            Destination::File(_, Container::Mkv) => "matroska",
+            Destination::File(_, c) | Destination::MadeFile(_, c) => match c {
+                Container::Mp4 => "mp4",
+                Container::Mkv => "matroska",
+            },
         }
     }
 
     fn url(&self) -> String {
         match self {
             Destination::Rtmp(u) | Destination::Srt(u) => u.clone(),
-            Destination::File(p, _) => p.to_string_lossy().into_owned(),
+            Destination::File(p, _) | Destination::MadeFile(p, _) => {
+                p.to_string_lossy().into_owned()
+            }
         }
     }
 
     /// The muxer's and connection's options; `via`: the local address to send from.
     fn options(&self, via: Option<IpAddr>) -> Vec<(&'static str, String)> {
         match self {
-            Destination::File(_, Container::Mp4) => {
+            Destination::File(_, Container::Mp4) | Destination::MadeFile(_, Container::Mp4) => {
                 vec![(
                     "movflags",
                     "frag_keyframe+empty_moov+default_base_moof".into(),
@@ -104,7 +131,7 @@ impl Destination {
     /// MP4 (its header holds no more), so its `date` has the rest; to the µs in Matroska.
     /// `timecode`: a timecode track in an MP4, a tag in Matroska.
     fn tags(&self, start: &FileStart) -> Vec<(&'static str, String)> {
-        let Destination::File(_, container) = self else {
+        let (Destination::File(_, container) | Destination::MadeFile(_, container)) = self else {
             return Vec::new();
         };
         let mut tags = vec![("creation_time", start.utc(6))];
@@ -117,8 +144,9 @@ impl Destination {
         tags
     }
 
-    fn is_file(&self) -> bool {
-        matches!(self, Destination::File(..))
+    /// Whether it is a recording, not a stream.
+    pub fn is_file(&self) -> bool {
+        matches!(self, Destination::File(..) | Destination::MadeFile(..))
     }
 
     /// For status and logs: the URL with stream keys hidden.
@@ -264,7 +292,9 @@ pub enum State {
 pub struct DestinationStatus {
     /// The id [`Gateway::add`] returned.
     pub id: u64,
-    /// The destination, stream keys hidden.
+    /// The destination, stream keys hidden. A recording: the path of its (first) file as it is
+    /// written, from its first picture on (until then the one asked for): not the one asked for
+    /// when that name was taken ([`Destination::File`]).
     pub target: String,
     /// What it is doing.
     pub state: State,
@@ -274,14 +304,18 @@ pub struct DestinationStatus {
     pub reconnects: u32,
     /// Packets dropped because it was too slow (then it restarts on a keyframe).
     pub dropped: u64,
-    /// A recording: times its file was ended and a new one begun because the disk
-    /// couldn't keep up ([`StreamSettings::file_buffer_mb`]); what came between the two
-    /// files is missing (counted in `dropped`).
+    /// A recording: times packets began to be left out because the disk couldn't keep up
+    /// ([`StreamSettings::file_buffer_mb`]). The file ends there, and a new one begins once
+    /// the disk caught up; what came between the two is missing (counted in `dropped`).
     pub disk_cuts: u32,
     /// Pictures its encoder skipped because it couldn't keep up (every destination of
     /// that encode misses them), and whether any were skipped in the last 10 s.
     pub skipped_pictures: u64,
     pub skipping: bool,
+    /// How far its sound is still to be moved to meet its time stamps, µs (above zero later,
+    /// below earlier; every destination of that encode alike): after a step of them it is
+    /// brought there by 1 ms a second. 0: it is in its place.
+    pub sound_move_us: i32,
     /// A recording paused ([`Gateway::set_paused`]): nothing written until resumed.
     pub paused: bool,
     /// Its bit rate follows its connection ([`AddOptions::adaptive_floor_mbps`]).
@@ -490,6 +524,7 @@ impl Gateway {
                         last_skip: Mutex::new(None),
                         started: Instant::now(),
                         heard_sound: AtomicBool::new(false),
+                        sound_move_us: AtomicI32::new(0),
                         #[cfg(feature = "gpu")]
                         gpu: self.gpu.clone(),
                         hdr: self.hdr.clone(),
@@ -518,8 +553,19 @@ impl Gateway {
     /// packets, no encode of its own — every one of them, also what the stream skipped to
     /// stay live, and across its changes of rate (the new parameter sets in band). From
     /// the next keyframe (asked for at once). Returns the recording's id; it stops when
-    /// removed, or when its stream's encoder ends.
+    /// removed, or when its stream's encoder ends. Into a new file, as [`Destination::File`].
     pub fn record(&self, of: u64, path: PathBuf, container: Container) -> io::Result<u64> {
+        self.record_to(of, Destination::File(path, container))
+    }
+
+    /// As [`record`](Self::record), to the recording `to` ([`Destination::File`] or
+    /// [`Destination::MadeFile`]; a stream is refused).
+    pub fn record_to(&self, of: u64, to: Destination) -> io::Result<u64> {
+        if !to.is_file() {
+            return Err(idn_common::err::invalid_input(
+                "a stream is recorded to a file",
+            ));
+        }
         let g = self
             .groups
             .lock_ok()
@@ -530,7 +576,7 @@ impl Gateway {
             .cloned()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such stream"))?;
         let d = Dest::new(
-            Destination::File(path, container),
+            to,
             None,
             None,
             g.bitrate.load(Ordering::Relaxed),
@@ -641,6 +687,7 @@ impl Gateway {
                     .map(|d| DestinationStatus {
                         skipped_pictures: skipped,
                         skipping,
+                        sound_move_us: g.sound_move_us.load(Ordering::Relaxed),
                         ..d.status()
                     })
                     .collect::<Vec<_>>()
@@ -830,6 +877,8 @@ struct Group {
     /// When it started, and whether the source's own sound has come (not silence put in).
     started: Instant,
     heard_sound: AtomicBool,
+    /// How far the sound is still to be moved, µs ([`DestinationStatus::sound_move_us`]).
+    sound_move_us: AtomicI32,
     /// The application's GPU, when the output tapped has its pictures there (§E.27).
     #[cfg(feature = "gpu")]
     gpu: Arc<Mutex<Option<GpuLookup>>>,
@@ -863,6 +912,7 @@ const FILE_IO_WAIT: Duration = Duration::from_secs(24 * 3600);
 /// An AAC-LC frame's samples (each sound packet's length).
 const AAC_FRAME: i64 = 1024;
 
+use easing::Easing;
 use queue::Queue;
 
 // Parameter sets with start codes (the group's check; one copy in `h264`).
@@ -917,6 +967,8 @@ fn log(m: &str) {
 struct Dest {
     id: u64,
     target: Destination,
+    /// A recording: its first file, when that isn't the one asked for (its name was taken).
+    first: Mutex<Option<PathBuf>>,
     queue: Mutex<Queue>,
     /// A recording: the most its queue holds, bytes, and how long finishing its file may
     /// take.

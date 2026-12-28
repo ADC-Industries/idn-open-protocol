@@ -8,23 +8,11 @@ impl Enrollment {
     /// Hello and `idn_trust_ok` (§E.10.2): the CA certificate, or `None` if the server is
     /// not an authority (no answer within 2 s, §E.10.3).
     pub(super) fn hello(&self, server: SocketAddr) -> io::Result<Option<(TcpStream, Vec<u8>)>> {
-        let mut s = trust_socket(server)?;
-        // Version 2: told the site's join mode, and may join with a typed code (§E.10.10).
-        proto::send(&mut s, r#"<idn_trust version="2"/>"#)?;
-        s.set_read_timeout(Some(Duration::from_secs(2)))?;
-        match proto::recv_into(&mut s, &mut Vec::new(), proto::MAX_PLAIN) {
-            Ok(Some(m)) if m.name == "idn_trust_ok" => {
-                let ca = m
-                    .attr("ca")
-                    .and_then(unb64)
-                    .ok_or_else(|| err("idn_trust_ok without a CA"))?;
-                *self.site_mode.lock_ok() = m.attr("join").and_then(crate::trust::JoinMode::parse);
-                Ok(Some((s, ca)))
-            }
-            Ok(_) => Ok(None),
-            Err(e) if crate::transport::is_poll_timeout(&e) => Ok(None),
-            Err(e) => Err(e),
-        }
+        let Some((s, ca, mode)) = authority_hello(server)? else {
+            return Ok(None);
+        };
+        *self.site_mode.lock_ok() = mode;
+        Ok(Some((s, ca)))
     }
 
     /// The next trust message from `r` (which has a short read timeout), waiting until
@@ -321,36 +309,17 @@ impl Enrollment {
         creds: &Arc<DeviceCreds>,
         stream: bool,
     ) -> io::Result<TcpStream> {
-        let Some((mut s, ca_der)) = self.hello(server)? else {
+        let Some((s, ca_der)) = self.hello(server)? else {
             return Err(err("authority not answering"));
         };
-        if Anchor::new(ca_der)?.ca_fp != creds.anchor.ca_fp {
-            return Err(err(
-                "this Discovery Server hosts a different site authority",
-            ));
-        }
-        let ask = match stream {
-            true => r#"<idn_starttls stream="true"/>"#,
-            false => "<idn_starttls/>",
-        };
-        proto::send(&mut s, ask)?;
-        s.set_read_timeout(Some(Duration::from_secs(5)))?;
-        match proto::recv_into(&mut s, &mut Vec::new(), proto::MAX_PLAIN)? {
-            Some(m) if m.name == "idn_starttls_ok" => {}
-            _ => return Err(err("authority did not accept idn_starttls")),
-        }
-        s.set_read_timeout(None)?;
-        let conn = rustls::ClientConnection::new(
-            Arc::new(creds.client_config_for(proto::TRUST_ALPN, Some("authority"))?),
-            "idn-site".try_into().map_err(err)?,
-        )
-        .map_err(err)?;
-        crate::secure::wrap(s, rustls::Connection::Client(conn))
+        enrolled_tls(s, ca_der, creds, stream)
     }
 
     /// The TLS trust connection of an enrolled device: CRLs and revocation (§E.10.6).
     pub(super) fn session(&self, server: SocketAddr, creds: Arc<DeviceCreds>) -> io::Result<()> {
         let tls = self.open_session(server, &creds, false)?;
+        // (Nothing offered on this connection yet.)
+        self.crl_offered.lock_ok().clear();
         // The channel directory (§E.12.2): announce and subscribe again on every
         // connection.
         *self.trust_writer.lock_ok() = tls.try_clone().ok();
@@ -398,6 +367,7 @@ impl Enrollment {
                     if !self.apply_crl(&creds, &der)? {
                         return Ok(());
                     }
+                    self.site_has_crl(&creds, &der);
                 }
                 "idn_directory_result" => self.apply_directory(&m, true),
                 "idn_site_transmitters" => {
@@ -446,4 +416,94 @@ impl Enrollment {
         }
         Ok(())
     }
+}
+
+/// The hello to the authority at `server`: its connection, the CA certificate it says is
+/// its site's (proven by nothing yet) and the site's join mode. `None`: no authority there
+/// (no answer within 2 s, §E.10.3).
+#[allow(clippy::type_complexity)]
+fn authority_hello(
+    server: SocketAddr,
+) -> io::Result<Option<(TcpStream, Vec<u8>, Option<crate::trust::JoinMode>)>> {
+    let mut s = trust_socket(server)?;
+    // Version 2: told the site's join mode, and may join with a typed code (§E.10.10).
+    proto::send(&mut s, r#"<idn_trust version="2"/>"#)?;
+    s.set_read_timeout(Some(Duration::from_secs(2)))?;
+    match proto::recv_into(&mut s, &mut Vec::new(), proto::MAX_PLAIN) {
+        Ok(Some(m)) if m.name == "idn_trust_ok" => {
+            let ca = m
+                .attr("ca")
+                .and_then(unb64)
+                .ok_or_else(|| err("idn_trust_ok without a CA"))?;
+            let mode = m.attr("join").and_then(crate::trust::JoinMode::parse);
+            Ok(Some((s, ca, mode)))
+        }
+        Ok(_) => Ok(None),
+        Err(e) if crate::transport::is_poll_timeout(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The TLS session of [`Enrollment::open_session`] on `s`, whose hello said `ca_der`.
+/// Given back only once the handshake is over: the server then has shown a certificate of
+/// the authority's kind from the CA of `creds`, and that it holds its key.
+fn enrolled_tls(
+    mut s: TcpStream,
+    ca_der: Vec<u8>,
+    creds: &Arc<DeviceCreds>,
+    stream: bool,
+) -> io::Result<TcpStream> {
+    if Anchor::new(ca_der)?.ca_fp != creds.anchor.ca_fp {
+        return Err(err(
+            "this Discovery Server hosts a different site authority",
+        ));
+    }
+    let ask = match stream {
+        true => r#"<idn_starttls stream="true"/>"#,
+        false => "<idn_starttls/>",
+    };
+    proto::send(&mut s, ask)?;
+    s.set_read_timeout(Some(Duration::from_secs(5)))?;
+    match proto::recv_into(&mut s, &mut Vec::new(), proto::MAX_PLAIN)? {
+        Some(m) if m.name == "idn_starttls_ok" => {}
+        _ => return Err(err("authority did not accept idn_starttls")),
+    }
+    s.set_read_timeout(None)?;
+    let conn = rustls::ClientConnection::new(
+        Arc::new(creds.client_config_for(proto::TRUST_ALPN, Some("authority"))?),
+        "idn-site".try_into().map_err(err)?,
+    )
+    .map_err(err)?;
+    crate::secure::wrap(s, rustls::Connection::Client(conn))
+}
+
+/// Whether the authority of the site of `creds` answers at `server` itself: a trust
+/// connection made there (as a dedicated stream's, so the site doesn't take the device for
+/// online), in which the authority says the address it was reached at and those its
+/// administrator named besides, one of which `server` must be, then closed. An error
+/// says what answered instead, or that nothing did. For an address only heard of (a network
+/// announcement anyone can send), before it is used for anything. (The handshake alone also
+/// succeeded at a stranger's address that passed the bytes on to the site.)
+pub fn site_answers_at(server: SocketAddr, creds: &Arc<DeviceCreds>) -> io::Result<()> {
+    let Some((s, ca_der, _)) = authority_hello(server)? else {
+        return Err(err("no site authority answers there"));
+    };
+    let mut s = enrolled_tls(s, ca_der, creds, true)?;
+    proto::send(&mut s, &Element::new(proto::ADDRESS_ASKED).to_xml())?;
+    let by = Instant::now() + Duration::from_secs(5);
+    let said = proto::recv_by(&mut s, proto::MAX_PLAIN, by);
+    let _ = s.shutdown(std::net::Shutdown::Both);
+    let said = said?
+        .filter(|m| m.name == proto::ADDRESS_SAID)
+        .ok_or_else(|| err("the site didn't say the address it was reached at"))?;
+    let at = |e: &Element| e.attr("at")?.parse::<SocketAddr>().ok();
+    let is = |a: SocketAddr| proto::plain_address(a) == proto::plain_address(server);
+    if !at(&said).is_some_and(is) && !said.children_named("also").filter_map(at).any(is) {
+        return Err(err(format!(
+            "the connection is passed on from there: the site was reached at {}; if it is \
+             forwarded there, its Site Manager's IDN_DISCOVERY_PUBLIC must name the address",
+            at(&said).map_or("no address".into(), |a| a.to_string())
+        )));
+    }
+    Ok(())
 }

@@ -40,6 +40,16 @@ fn the_channels_sent() {
     }
 }
 
+/// The channels by name, in the order they are sent.
+#[test]
+fn the_channels_are_named() {
+    // (5.1 with the two at the back, and with two at the sides; stereo with one on top.)
+    assert_eq!(speakers(0x3f, 6), ["FL", "FR", "FC", "LFE", "BL", "BR"]);
+    assert_eq!(speakers(0x60f, 6), ["FL", "FR", "FC", "LFE", "SL", "SR"]);
+    assert_eq!(speakers(0x60f, 3), ["FL", "FR", "FC"]);
+    assert_eq!(speakers(0x803, 8), ["FL", "FR", "?"]);
+}
+
 /// A file's sound as six channels, each a level of its own: every channel comes out in its
 /// place, none mixed into another, also in a layout that isn't FFmpeg's usual one for as
 /// many (four with two at the back); mixed down to two when asked for two. Uses the ffmpeg
@@ -72,6 +82,13 @@ fn a_streams_own_channels_stay_as_they_are() {
             dec.send(&p).unwrap();
             while let Ok(Some((f, _))) = dec.receive() {
                 assert_eq!(f.channels(), n);
+                let named = f.channel_mask().map(|m| speakers(m, n as u32));
+                let want: &[&str] = match layout {
+                    "5.1" => &["FL", "FR", "FC", "LFE", "BL", "BR"],
+                    "quad" => &["FL", "FR", "BL", "BR"],
+                    _ => &["FL", "FR", "FC"],
+                };
+                assert_eq!(named.as_deref(), Some(want), "{layout}");
                 let all = Resampler::own_channels(&mut own, f, 48_000).unwrap();
                 assert_eq!(all.len(), n);
                 for (k, ch) in all.iter().enumerate() {

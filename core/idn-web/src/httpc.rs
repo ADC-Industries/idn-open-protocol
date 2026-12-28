@@ -65,6 +65,9 @@ pub fn request_with(
         body,
         tls: None,
         timeout,
+        connect_all: None,
+        until: None,
+        stop: None,
         kept: None,
     };
     let answer = once(&ask, insecure, policy, None)
@@ -288,6 +291,26 @@ fn connect_any(
     let mut last = Err(bad("no address"));
     for addr in addrs {
         last = connect_stoppable(addr, timeout, stop);
+        let stopped = stop.is_some_and(|s| s.load(Ordering::Relaxed));
+        if last.is_ok() || stopped {
+            break;
+        }
+    }
+    last
+}
+
+/// [`connect_any`] within `all` for the addresses together.
+fn connect_within(
+    addrs: &[std::net::SocketAddr],
+    all: Duration,
+    stop: Option<&AtomicBool>,
+) -> io::Result<TcpStream> {
+    let since = Instant::now();
+    let mut last = Err(bad("no address"));
+    for (n, addr) in addrs.iter().enumerate() {
+        let share = all.saturating_sub(since.elapsed()) / (addrs.len() - n) as u32;
+        // (No time at all is an error of its own for a connection.)
+        last = connect_stoppable(addr, share.max(Duration::from_millis(1)), stop);
         let stopped = stop.is_some_and(|s| s.load(Ordering::Relaxed));
         if last.is_ok() || stopped {
             break;
@@ -629,6 +652,17 @@ pub struct Ask<'a> {
     pub tls: Option<&'a Arc<rustls::ClientConfig>>,
     /// How long a connection may take, and one read or write may wait.
     pub timeout: Duration,
+    /// How long a connection may take over all the addresses of the host's name together, each
+    /// given its share of what is left. `None`: `timeout` for each.
+    pub connect_all: Option<Duration>,
+    /// When the whole request must have its answer, read whole: nothing in it waits past that,
+    /// whatever `timeout` still allows (an error of kind `TimedOut`). Only the lookup of the
+    /// host's name is the system's to end; what it took counts. `None`: no such end.
+    pub until: Option<Instant>,
+    /// Ends the request while its answer is waited for or read, within a tenth of a second of
+    /// being set: its connection is closed, and it is an error. (The lookup of the host's name
+    /// and the connecting go on to their own end.) `None`: nothing does.
+    pub stop: Option<&'a Arc<AtomicBool>>,
     /// Where a connection is taken from, and left for the next request. `None`: one of its
     /// own, which the request asks the server to close.
     pub kept: Option<&'a Kept>,
@@ -644,6 +678,9 @@ impl<'a> Ask<'a> {
             body: None,
             tls: None,
             timeout,
+            connect_all: None,
+            until: None,
+            stop: None,
             kept: None,
         }
     }
@@ -676,17 +713,27 @@ pub fn open(
     if matches!(ask.method, "GET" | "HEAD" | "PUT" | "DELETE")
         && let Some(mut link) = kept.take(&door, ask.timeout)
     {
+        wire::end_at(&mut link, ask.timeout, ask.until, shared_stop(ask));
         let asked = wire::send(&mut link, &head, ask.body, &mut told, sent)
             .and_then(|()| wire::wait_answer(&mut link));
         match asked {
             Ok(()) => return wire::read_answer(link, head_only, Some(kept.keep(door))),
             Err(wire::Fail::Caller(e)) => return Err(e),
+            // (Stopped, it isn't asked again.)
+            Err(wire::Fail::Link(e)) if ask.stop.is_some_and(|s| s.load(Ordering::Relaxed)) => {
+                return Err(e);
+            }
             Err(wire::Fail::Link(_)) => {}
         }
     }
     let mut link = dial(&at, ask, false, &policy, None)?;
     wire::send(&mut link, &head, ask.body, &mut told, sent)?;
     wire::read_answer(link, head_only, Some(kept.keep(door)))
+}
+
+/// [`Ask::stop`] as a connection holds it.
+fn shared_stop(ask: &Ask<'_>) -> Option<wire::Stop<'static>> {
+    ask.stop.cloned().map(wire::Stop::Shared)
 }
 
 /// One request over a connection of its own, under `policy` ([`Policy::allow`]). `stop`: as
@@ -764,12 +811,26 @@ fn dial<'s>(
     if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
         return Err(io::Error::other(STOPPED));
     }
+    let connect_all = match ask.until {
+        Some(until) => {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(wire::too_late());
+            }
+            Some(ask.connect_all.unwrap_or(timeout).min(left))
+        }
+        None => ask.connect_all,
+    };
     // Stoppable, each of the lookup's addresses in turn.
-    let tcp = connect_any(&addrs, timeout, stop)?;
-    // Stoppable: reads of a second at a time, the stop looked at between them
+    let tcp = match connect_all {
+        Some(all) => connect_within(&addrs, all, stop)?,
+        None => connect_any(&addrs, timeout, stop)?,
+    };
+    // Stoppable: reads of a short step at a time, the stop looked at between them
     // ([`wire::Patient`]), the timeout counted across them.
+    let stop = stop.map(wire::Stop::Lent).or_else(|| shared_stop(ask));
     tcp.set_read_timeout(Some(if stop.is_some() {
-        Duration::from_secs(1).min(timeout)
+        wire::STOP_STEP.min(timeout)
     } else {
         timeout
     }))?;
@@ -782,6 +843,7 @@ fn dial<'s>(
         stop,
         timeout,
         heard: Instant::now(),
+        until: ask.until,
     };
     let conn = if at.tls {
         let config = match ask.tls {

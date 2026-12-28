@@ -87,6 +87,7 @@ mod worker;
 
 mod connect;
 mod intake;
+mod known;
 mod messages;
 mod monitor;
 mod multicast;
@@ -111,7 +112,7 @@ use plumbing::*;
 pub use plumbing::{resolve, resolve_within};
 pub use reopen::{Reopen, open_kept};
 use session::Session;
-use state::{Finding, Linking, Reporting, Router, SoundState, VideoState};
+use state::{Expected, Finding, Linking, Reporting, Router, SoundState, VideoState};
 
 /// Why a new or reconnected HX input waits (§7.1.4, §7.2).
 const HX_WAIT_NEW: &str = "new connection: the sender gives no video until its next keyframe";
@@ -142,6 +143,8 @@ struct Queue {
     /// whether a session is up to ask the source back on, and whether that session's
     /// source took `identify/1`.
     identify: Mutex<IdentifyCell>,
+    /// Whether the list the source is looked up in answers ([`Input::list_answers`]).
+    list: Mutex<Option<Arc<crate::discovery::Answers>>>,
 }
 
 /// The events of a [`Queue`], with how much sound is among them: kept as they come and go
@@ -362,6 +365,7 @@ pub(crate) enum Command {
     ParallelDecode(bool),
     Coefficients(bool),
     AudioChannels(Option<Vec<u16>>),
+    SyncSound(Option<crate::sync::SyncSound>),
     /// Ask the source to identify itself (§E.29).
     Identify(crate::ext::Identify),
     #[cfg(feature = "gpu")]
@@ -391,9 +395,8 @@ enum Incoming {
     Media(MediaKind, &'static str, Result<Frame, FrameError>, u64),
     /// A link connected in the background to the sender of a TCP session (§E.11.3).
     Upgrade(SocketAddr, Box<io::Result<crate::link::LinkClient>>),
-    /// Result of a background name resolution: (address, how it was found, whether the
-    /// discovery hint offers the link, if discovery said) or an error.
-    Resolved(Result<(SocketAddr, String, Option<bool>), String>),
+    /// Result of a background name resolution, or why the source wasn't found.
+    Resolved(Result<Found, String>),
     /// A picture decoded on the side is ready ([`Ahead`]).
     Decoded,
     /// A look for the routing source that left (§1.8): where it answers, if it does.

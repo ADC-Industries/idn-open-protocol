@@ -336,6 +336,15 @@ pub fn controls() -> Value {
         "ms",
         "lin",
     );
+    // How often a minute its clock may be woken late before that is a problem.
+    v["desk"]["clock_held_max"] = ctl(
+        0.0,
+        f64::from(crate::desk::CLOCK_HELD_LIMIT),
+        1.0,
+        f64::from(crate::desk::CLOCK_HELD_MAX),
+        "",
+        "lin",
+    );
     // The most silence a recording has written for one gap; a longer one ends it.
     v["desk"]["record_gap_max_s"] = ctl(
         1.0,

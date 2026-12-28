@@ -11,7 +11,7 @@ use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DistinguishedName, SignatureScheme};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -283,13 +283,18 @@ pub struct CertInfo {
     pub name: String,
     /// `output`, `input`, `app` or `authority`.
     pub kind: String,
+    /// Unix seconds it was issued at (`notBefore`); 0: not known.
+    pub issued: i64,
 }
 
 /// What a certificate the site CA issues is for: all that differs between the two kinds.
 enum Purpose<'a> {
-    /// A device's for `secure/2` (§E.10.5): of this kind, valid from now until 9999, for
+    /// A device's for `secure/2` (§E.10.5): of this kind, valid from `from` until 9999, for
     /// both ends of a connection.
-    Device { kind: &'a str },
+    Device {
+        kind: &'a str,
+        from: time::OffsetDateTime,
+    },
     /// A machine's for its HTTPS ports (§E.10.11): under these names and addresses, valid
     /// from an hour ago (clocks differ) for [`LAN_CERT_LIFE`], for servers only.
     Https {
@@ -372,12 +377,30 @@ impl Ca {
         name: &str,
         kind: &str,
     ) -> io::Result<(Vec<u8>, CertInfo)> {
-        let (der, serial, fp) = self.signed(device_spki, name, Purpose::Device { kind })?;
+        self.issue_after(device_spki, name, kind, None)
+    }
+
+    /// [`issue`](Self::issue) for a machine the site's revocation list names since `after`
+    /// (Unix seconds) and that is let in again: the certificate says it was issued later
+    /// than that, so the list doesn't refuse it ([`Crl::revokes`]).
+    pub fn issue_after(
+        &self,
+        device_spki: &[u8],
+        name: &str,
+        kind: &str,
+        after: Option<i64>,
+    ) -> io::Result<(Vec<u8>, CertInfo)> {
+        let now = time::OffsetDateTime::now_utc();
+        let from = after
+            .and_then(|t| time::OffsetDateTime::from_unix_timestamp(t.saturating_add(1)).ok())
+            .map_or(now, |t| t.max(now));
+        let (der, serial, fp) = self.signed(device_spki, name, Purpose::Device { kind, from })?;
         let info = CertInfo {
             serial: serial.to_vec(),
             fingerprint: fp,
             name: name.to_owned(),
             kind: kind.to_owned(),
+            issued: from.unix_timestamp(),
         };
         Ok((der, info))
     }
@@ -416,12 +439,12 @@ impl Ca {
         let now = time::OffsetDateTime::now_utc();
         let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).map_err(err)?;
         match purpose {
-            Purpose::Device { kind } => {
+            Purpose::Device { kind, from } => {
                 p.subject_alt_names = vec![
                     rcgen::SanType::URI(text(format!("urn:idn:fp:{fp}"))?),
                     rcgen::SanType::URI(text(format!("urn:idn:kind:{kind}"))?),
                 ];
-                p.not_before = now;
+                p.not_before = from;
                 p.not_after = rcgen::date_time_ymd(9999, 12, 31) + time::Duration::seconds(86_399);
                 p.extended_key_usages = vec![
                     rcgen::ExtendedKeyUsagePurpose::ClientAuth,
@@ -452,21 +475,41 @@ impl Ca {
 
     /// A CRL (§E.10.6) with this number, listing these serials.
     pub fn crl(&self, number: u64, revoked: &[Vec<u8>]) -> io::Result<Vec<u8>> {
+        self.crl_with(number, revoked, &BTreeMap::new())
+    }
+
+    /// A CRL (§E.10.6) with this number, listing these serials, and these machines by
+    /// fingerprint with the time (Unix seconds) each was revoked at: every certificate of
+    /// theirs issued until then is refused, its serial known here or not. Such an entry's
+    /// serial is [`MACHINE_ENTRY`] and the fingerprint's 32 bytes, longer than any
+    /// certificate's.
+    pub fn crl_with(
+        &self,
+        number: u64,
+        revoked: &[Vec<u8>],
+        machines: &BTreeMap<String, i64>,
+    ) -> io::Result<Vec<u8>> {
         let now = time::OffsetDateTime::now_utc();
+        let entry = |serial: &[u8], at| rcgen::RevokedCertParams {
+            serial_number: rcgen::SerialNumber::from_slice(serial),
+            revocation_time: at,
+            reason_code: None,
+            invalidity_date: None,
+        };
+        let mut revoked_certs: Vec<_> = revoked.iter().map(|s| entry(s, now)).collect();
+        for (fp, at) in machines {
+            let fp = idn_common::hex::unhex(fp)
+                .filter(|b| b.len() == 32)
+                .ok_or_else(|| err("a revoked machine's fingerprint isn't 64 hex digits"))?;
+            let at = time::OffsetDateTime::from_unix_timestamp(*at).map_err(err)?;
+            revoked_certs.push(entry(&[&[MACHINE_ENTRY][..], &fp].concat(), at));
+        }
         let p = rcgen::CertificateRevocationListParams {
             this_update: now,
             next_update: rcgen::date_time_ymd(9999, 12, 31),
             crl_number: rcgen::SerialNumber::from(number),
             issuing_distribution_point: None,
-            revoked_certs: revoked
-                .iter()
-                .map(|s| rcgen::RevokedCertParams {
-                    serial_number: rcgen::SerialNumber::from_slice(s),
-                    revocation_time: now,
-                    reason_code: None,
-                    invalidity_date: None,
-                })
-                .collect(),
+            revoked_certs,
             key_identifier_method: rcgen::KeyIdMethod::Sha256,
         };
         Ok(p.signed_by(&self.issuer()?).map_err(err)?.der().to_vec())
@@ -502,15 +545,115 @@ impl LanCert {
     }
 }
 
-/// A verified CRL: its number and revoked serials.
+/// The first byte of the serial of a CRL's entry that names a machine by its fingerprint
+/// ([`Ca::crl_with`]).
+const MACHINE_ENTRY: u8 = 1;
+
+/// The most CRLs taken from one offer of a machine ([`Anchor::read_crl`]): far more than a
+/// site is ever restored, and the signatures of few enough to check.
+const MAX_CRLS: usize = 256;
+
+/// The revocations held, from every verified CRL that brought any (§E.10.6). They only
+/// grow: a newer CRL that lacks some (the site restored from a backup) takes none back.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Crl {
-    /// `cRLNumber`; 0 = none received yet.
+    /// The newest one's `cRLNumber`; 0 = none received yet.
     pub number: u64,
     /// Revoked serial numbers.
     pub serials: BTreeSet<Vec<u8>>,
-    /// The CRL as received (for caching), empty if none.
+    /// Revoked machines by fingerprint: every certificate issued until this time (Unix
+    /// seconds) is revoked.
+    pub machines: BTreeMap<String, i64>,
+    /// The CRLs it is made of as received (for keeping and handing on), empty if none: the
+    /// newest, followed by each older one that lists what those before it don't.
     pub der: Vec<u8>,
+    /// The same, read.
+    lists: Vec<Arc<SignedCrl>>,
+}
+
+/// One CRL whose signature was checked.
+#[derive(Debug, PartialEq, Eq)]
+struct SignedCrl {
+    number: u64,
+    serials: BTreeSet<Vec<u8>>,
+    machines: BTreeMap<String, i64>,
+    der: Vec<u8>,
+}
+
+impl Crl {
+    /// Whether the certificate `info` was read from is revoked: by its serial, or by its
+    /// machine's fingerprint when it was issued before that was listed (one issued since is
+    /// of a machine let in again).
+    pub fn revokes(&self, info: &CertInfo) -> bool {
+        self.serials.contains(&info.serial)
+            || self
+                .machines
+                .get(&info.fingerprint)
+                .is_some_and(|at| info.issued <= *at)
+    }
+
+    /// The CRLs held as messages of at most `most` bytes each carry them: in one where they
+    /// fit, else each by itself (each came in a message of its own). One larger than that is
+    /// left out.
+    pub(crate) fn in_messages(&self, most: usize) -> Vec<&[u8]> {
+        if self.der.is_empty() {
+            return Vec::new();
+        }
+        if self.der.len() <= most && self.lists.len() <= MAX_CRLS {
+            return vec![self.der.as_slice()];
+        }
+        self.lists
+            .iter()
+            .map(|l| l.der.as_slice())
+            .filter(|der| der.len() <= most)
+            .collect()
+    }
+
+    /// Whether everything `l` lists is in here.
+    fn covers(&self, l: &SignedCrl) -> bool {
+        l.serials.is_subset(&self.serials)
+            && l.machines
+                .iter()
+                .all(|(fp, at)| self.machines.get(fp).is_some_and(|t| t >= at))
+    }
+
+    /// These and what `more` lists, whatever their numbers: only those CRLs are kept that
+    /// are needed for it.
+    fn with(&self, more: Vec<SignedCrl>) -> Crl {
+        let mut all = self.lists.clone();
+        all.extend(more.into_iter().map(Arc::new));
+        // (Stable: of two with one number, the one held stays first.)
+        all.sort_by_key(|l| std::cmp::Reverse(l.number));
+        let mut out = Crl::default();
+        for l in all {
+            if !out.lists.is_empty() && out.covers(&l) {
+                continue;
+            }
+            out.number = out.number.max(l.number);
+            out.serials.extend(l.serials.iter().cloned());
+            for (fp, at) in &l.machines {
+                let t = out.machines.entry(fp.clone()).or_insert(*at);
+                *t = (*t).max(*at);
+            }
+            out.der.extend_from_slice(&l.der);
+            out.lists.push(l);
+        }
+        out
+    }
+}
+
+/// The revocation lists `new` (empty: none) for the site CA `ca_der`, with what `held` (kept
+/// from before; empty: nothing) lists beside it: what a file holding `held` is given in its
+/// place. Of `held`, what can be read counts ([`Anchor::accept_kept`]). An error when `new`
+/// isn't that CA's: `held` is then to stay as it is.
+pub fn merged_crls(ca_der: &[u8], held: &[u8], new: &[u8]) -> io::Result<Vec<u8>> {
+    let anchor = Anchor::new(ca_der.to_vec())?;
+    let _ = anchor.accept_kept(held);
+    if !new.is_empty() {
+        anchor.accept_crl(new)?;
+    }
+    let der = anchor.crl.read_ok().der.clone();
+    Ok(der)
 }
 
 /// The pinned site CA and the latest CRL: what a device trusts (§E.10.4, §E.10.6).
@@ -520,7 +663,7 @@ pub struct Anchor {
     pub ca_der: Vec<u8>,
     /// Its fingerprint.
     pub ca_fp: String,
-    /// The newest verified CRL.
+    /// The revocations held.
     pub crl: RwLock<Crl>,
     /// How many certificates' signatures this one has checked.
     #[cfg(test)]
@@ -560,31 +703,86 @@ impl Anchor {
         &self.ca_fp[..16]
     }
 
-    /// Verifies a CRL from the CA. Returns it if valid and newer than the one held, after
-    /// installing it.
+    /// Verifies a CRL from the CA, or several one after another ([`Crl::der`]). Returns
+    /// all that is held now when they brought anything new (a newer one, or a revocation
+    /// not held yet, whatever the number), after installing it. Nothing held is ever let
+    /// go: a revocation missing from a newer CRL still holds.
     pub fn accept_crl(&self, der: &[u8]) -> io::Result<Option<Crl>> {
-        let (_, ca) = x509_parser::parse_x509_certificate(&self.ca_der).map_err(err)?;
-        let (_, crl) = x509_parser::parse_x509_crl(der).map_err(err)?;
-        crl.verify_signature(ca.public_key())
-            .map_err(|e| err(format!("CRL signature: {e}")))?;
-        let number = crl
-            .crl_number()
-            .and_then(|n| u64::try_from(n.clone()).ok())
-            .ok_or_else(|| err("CRL without cRLNumber"))?;
+        // (No end to their number: a file with more than some limit was refused whole, and
+        // every revocation in it forgotten. The message or file it came in has one.)
+        Ok(self.install(self.read_crls(der, usize::MAX)?))
+    }
+
+    /// [`accept_crl`](Self::accept_crl) for lists this machine kept itself: of a damaged file
+    /// the ones before the damage still count. With all that is held now when they brought
+    /// anything new, and what was wrong.
+    pub fn accept_kept(&self, der: &[u8]) -> (Option<Crl>, Option<io::Error>) {
+        let mut lists = Vec::new();
+        let bad = self.read_crls_into(der, usize::MAX, &mut lists).err();
+        (self.install(lists), bad)
+    }
+
+    fn install(&self, lists: Vec<SignedCrl>) -> Option<Crl> {
         let mut cur = self.crl.write_ok();
-        if number <= cur.number {
-            return Ok(None);
+        let now = cur.with(lists);
+        if now.der == cur.der {
+            return None;
         }
-        let serials = crl
-            .iter_revoked_certificates()
-            .map(|r| strip_zeros(r.raw_serial()).to_vec())
-            .collect();
-        *cur = Crl {
-            number,
-            serials,
-            der: der.to_vec(),
-        };
-        Ok(Some(cur.clone()))
+        *cur = now;
+        Some(cur.clone())
+    }
+
+    /// What the CRLs in `der` list, each signature checked, without installing them (the
+    /// authority looks at one a machine holds). More than 256 are refused.
+    pub fn read_crl(&self, der: &[u8]) -> io::Result<Crl> {
+        Ok(Crl::default().with(self.read_crls(der, MAX_CRLS)?))
+    }
+
+    /// The CRLs in `der`, one after another, each signature checked.
+    fn read_crls(&self, der: &[u8], most: usize) -> io::Result<Vec<SignedCrl>> {
+        let mut out = Vec::new();
+        self.read_crls_into(der, most, &mut out)?;
+        Ok(out)
+    }
+
+    /// [`read_crls`](Self::read_crls) into `out`, which holds those before the error.
+    fn read_crls_into(&self, der: &[u8], most: usize, out: &mut Vec<SignedCrl>) -> io::Result<()> {
+        let (_, ca) = x509_parser::parse_x509_certificate(&self.ca_der).map_err(err)?;
+        let mut left = der;
+        loop {
+            if out.len() >= most {
+                return Err(err("too many revocation lists in one"));
+            }
+            let (rest, crl) = x509_parser::parse_x509_crl(left).map_err(err)?;
+            crl.verify_signature(ca.public_key())
+                .map_err(|e| err(format!("CRL signature: {e}")))?;
+            let number = crl
+                .crl_number()
+                .and_then(|n| u64::try_from(n.clone()).ok())
+                .ok_or_else(|| err("CRL without cRLNumber"))?;
+            let mut l = SignedCrl {
+                number,
+                serials: BTreeSet::new(),
+                machines: BTreeMap::new(),
+                der: left[..left.len() - rest.len()].to_vec(),
+            };
+            for r in crl.iter_revoked_certificates() {
+                match strip_zeros(r.raw_serial()) {
+                    [MACHINE_ENTRY, fp @ ..] if fp.len() == 32 => {
+                        l.machines
+                            .insert(idn_common::hex::hex(fp), r.revocation_date.timestamp());
+                    }
+                    serial => {
+                        l.serials.insert(serial.to_vec());
+                    }
+                }
+            }
+            out.push(l);
+            if rest.is_empty() {
+                return Ok(());
+            }
+            left = rest;
+        }
     }
 
     /// Checks a machine's certificate for its HTTPS ports (§E.10.11): signed by this CA,
@@ -700,6 +898,7 @@ impl Anchor {
                     .unwrap_or("")
                     .to_owned(),
                 kind: String::new(),
+                issued: c.validity().not_before.timestamp(),
             };
             if let Ok(Some(san)) = c.subject_alternative_name() {
                 for n in &san.value.general_names {
@@ -724,9 +923,9 @@ impl Anchor {
 }
 
 impl Anchor {
-    /// Whether the newest CRL held lists the certificate `info` was read from.
-    fn revokes(&self, info: &CertInfo) -> bool {
-        self.crl.read_ok().serials.contains(&info.serial)
+    /// Whether the revocations held name the certificate `info` was read from.
+    pub(crate) fn revokes(&self, info: &CertInfo) -> bool {
+        self.crl.read_ok().revokes(info)
     }
 }
 
@@ -758,8 +957,8 @@ impl Checked {
         &self.info
     }
 
-    /// Whether `anchor`, what this device trusts now, takes the certificate: by the newest
-    /// CRL each time, and checked whole when it isn't the anchor that checked it last
+    /// Whether `anchor`, what this device trusts now, takes the certificate: by the
+    /// revocations held each time, and checked whole when it isn't the anchor that checked it last
     /// (another site, or this one joined again).
     pub(crate) fn still_good(&mut self, anchor: &Arc<Anchor>) -> bool {
         if Arc::ptr_eq(&self.by, anchor) {
@@ -1078,7 +1277,7 @@ mod tests {
         let (bad, _) = other.issue(&dev.spki(), "X", "app").unwrap();
         assert!(anchor.verify(&bad).is_err());
 
-        // Revocation by CRL; older or equal numbers are ignored; forged CRLs refused.
+        // Revocation by CRL; one that brings nothing new is ignored; forged CRLs refused.
         let crl1 = ca.crl(1, std::slice::from_ref(&info.serial)).unwrap();
         assert!(anchor.accept_crl(&crl1).unwrap().is_some());
         assert!(anchor.verify(&der).is_err());
@@ -1099,7 +1298,10 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        assert!(anchor.verify(&der).is_ok(), "un-revoked by a newer CRL");
+        assert!(
+            anchor.verify(&der).is_err(),
+            "still revoked: a newer CRL without it takes nothing back"
+        );
         // An older list (kept from before a revocation, or sent again by someone) doesn't
         // take the revocations of the newer one back.
         let crl5 = ca.crl(5, std::slice::from_ref(&info.serial)).unwrap();
@@ -1108,6 +1310,118 @@ mod tests {
         assert!(older.is_none(), "an older number ignored");
         assert_eq!(anchor.crl.read_ok().number, 5);
         assert!(anchor.verify(&der).is_err(), "still revoked");
+    }
+
+    /// A machine revoked by its fingerprint: every certificate it had until then is refused,
+    /// its serial listed or not; one issued as it is let in again isn't.
+    #[test]
+    fn a_machine_is_revoked_by_its_fingerprint_until_let_in_again() {
+        let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+        let anchor = Arc::new(Anchor::new(ca.cert_der()).unwrap());
+        let dev = KeyFile::generate().unwrap();
+        let (old, info) = ca.issue(&dev.spki(), "BOOTH", "app").unwrap();
+        let (other, _) = ca
+            .issue(&KeyFile::generate().unwrap().spki(), "HALL", "app")
+            .unwrap();
+        let mut held = Checked::new(&anchor, old.clone()).unwrap();
+        let at = info.issued;
+        let machines = BTreeMap::from([(dev.fingerprint(), at)]);
+        let got = anchor
+            .accept_crl(&ca.crl_with(1, &[], &machines).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.machines, machines);
+        assert!(got.serials.is_empty() && got.revokes(&info));
+        assert!(anchor.verify(&old).is_err() && !held.still_good(&anchor));
+        assert!(anchor.verify_with(&old, false).is_ok());
+        assert!(anchor.verify(&other).is_ok());
+        let (new, info) = ca
+            .issue_after(&dev.spki(), "BOOTH", "app", Some(at))
+            .unwrap();
+        assert!(info.issued > at, "in the same second too");
+        assert_eq!(anchor.verify(&new).unwrap(), info);
+        // Revoked once more: the later time counts, an older list doesn't take it back.
+        let again = BTreeMap::from([(dev.fingerprint(), info.issued)]);
+        anchor
+            .accept_crl(&ca.crl_with(2, &[], &again).unwrap())
+            .unwrap();
+        assert!(anchor.verify(&new).is_err());
+        let older = ca.crl_with(3, &[], &machines).unwrap();
+        assert!(anchor.accept_crl(&older).unwrap().is_some());
+        assert_eq!(anchor.crl.read_ok().machines, again);
+        assert!(anchor.verify(&new).is_err());
+    }
+
+    /// The lists held only grow: what a newer one lacks is kept in the CRL that had it, which
+    /// goes along wherever the lists are kept or handed on, until a newer one has it all.
+    #[test]
+    fn revocation_lists_only_grow() {
+        let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+        let anchor = || Anchor::new(ca.cert_der()).unwrap();
+        let (a, b, m) = (vec![0x11; 16], vec![0x22; 16], "ab".repeat(32));
+        let machines = BTreeMap::from([(m.clone(), 1_700_000_000)]);
+        let before = ca.crl_with(5, std::slice::from_ref(&a), &machines).unwrap();
+        // (As a site restored from a backup issues it.)
+        let restored = ca.crl(9, std::slice::from_ref(&b)).unwrap();
+        let x = anchor();
+        x.accept_crl(&before).unwrap();
+        let got = x.accept_crl(&restored).unwrap().unwrap();
+        assert_eq!(got.number, 9);
+        assert_eq!(got.serials, BTreeSet::from([a.clone(), b.clone()]));
+        assert_eq!(got.machines, machines);
+        assert_eq!(got.der, [restored.clone(), before.clone()].concat());
+        assert!(x.accept_crl(&restored).unwrap().is_none(), "nothing new");
+        assert!(x.accept_crl(&got.der).unwrap().is_none());
+        // Handed on, read back from a file, or come in the other order: the same.
+        assert_eq!(anchor().accept_crl(&got.der).unwrap().unwrap(), got);
+        assert_eq!(anchor().read_crl(&got.der).unwrap(), got);
+        let y = anchor();
+        y.accept_crl(&restored).unwrap();
+        assert_eq!(y.accept_crl(&before).unwrap().unwrap(), got);
+        let merged = |held: &[u8]| merged_crls(&ca.cert_der(), held, &restored).unwrap();
+        assert_eq!(merged(&before), got.der);
+        assert_eq!(merged(b""), restored);
+        assert_eq!(merged(b"damaged"), restored);
+        // A file cut short, or with another CA's list in it: what is before that counts.
+        let cut = &got.der[..got.der.len() - 1];
+        assert_eq!(merged(cut), restored);
+        let kept = anchor();
+        let (now, bad) = kept.accept_kept(&[&before[..], cut].concat());
+        assert_eq!(now.unwrap(), got);
+        assert!(bad.is_some());
+        // A new one that isn't the site's changes nothing, and none at all neither.
+        assert!(merged_crls(&ca.cert_der(), &before, &restored[1..]).is_err());
+        assert_eq!(merged_crls(&ca.cert_der(), &before, b"").unwrap(), before);
+        // As messages: one, or each by itself where they don't fit together.
+        assert_eq!(got.in_messages(got.der.len()), [&got.der[..]]);
+        assert_eq!(
+            got.in_messages(got.der.len() - 1),
+            [&restored[..], &before[..]]
+        );
+        assert_eq!(
+            got.in_messages(restored.len().min(before.len()) - 1).len(),
+            0
+        );
+        assert!(Crl::default().in_messages(9).is_empty());
+        // Over and over in one offer: refused before the signatures are checked for long.
+        let many = restored.repeat(MAX_CRLS + 1);
+        assert!(anchor().read_crl(&many).is_err());
+        assert!(anchor().read_crl(&many[restored.len()..]).is_ok());
+        assert_eq!(anchor().accept_crl(&many).unwrap().unwrap().der, restored);
+        for n in 0..before.len() {
+            assert!(anchor().accept_crl(&before[..n]).is_err(), "cut at {n}");
+        }
+        // One that has it all: alone again.
+        let all = ca.crl_with(10, &[a, b], &machines).unwrap();
+        assert_eq!(x.accept_crl(&all).unwrap().unwrap().der, all);
+        // A list of another CA among them, or bytes that are none: nothing taken.
+        let other = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+        let foreign = [restored.clone(), other.crl(99, &[]).unwrap()].concat();
+        let z = anchor();
+        assert!(z.accept_crl(&foreign).is_err());
+        assert!(z.accept_crl(&[restored, b"x".to_vec()].concat()).is_err());
+        assert!(z.accept_crl(b"").is_err());
+        assert_eq!(z.crl.read_ok().number, 0);
     }
 
     /// A peer's certificate is checked once; a revocation, another certificate and another
@@ -1136,9 +1450,9 @@ mod tests {
             .unwrap();
         assert!(!c.still_good(&site));
         assert!(Checked::new(&site, der.clone()).is_err());
-        // Taken off the list again, as `verify` has it.
+        // A newer list without it takes nothing back, as `verify` has it.
         site.accept_crl(&ca.crl(3, &[]).unwrap()).unwrap();
-        assert!(c.still_good(&site) && site.verify(&der).is_ok());
+        assert!(!c.still_good(&site) && site.verify(&der).is_err());
         // Another certificate in its place: checked itself.
         let before = count(&site);
         let (foreign, _) = other.issue(&dev.spki(), "BOOTH", "app").unwrap();
@@ -1150,7 +1464,6 @@ mod tests {
         let elsewhere = anchor(&other);
         assert!(!c.still_good(&elsewhere));
         assert_eq!(count(&elsewhere), 1);
-        assert!(c.still_good(&site));
         // The same CA held anew (joined again): checked once by it, its own list counts.
         let again = anchor(&ca);
         assert!(c.still_good(&again) && c.still_good(&again));

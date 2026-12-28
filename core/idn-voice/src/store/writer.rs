@@ -446,9 +446,10 @@ impl Writer {
             for i in self.pending.drain(..n) {
                 self.shared.done(i.size);
                 if let Entry::Recorded(t) = &i.entry {
-                    // (Listed: its file needs its note no more.)
+                    // (Listed: its note is its entry as written from now on, for a start
+                    // that finds an older database in this one's place.)
                     if let Some(d) = &self.dir {
-                        crate::record::remove_note(d, t.id);
+                        crate::record::keep_note(d, t);
                     }
                     for hook in [&self.to_send, &self.to_tell] {
                         if let Some(h) = hook.get() {

@@ -27,6 +27,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+mod small;
+
 /// The most keys looked at for one nothing is under; the next is taken without a look. (Each
 /// has its own random part: a store that says something is there every time is wrong.)
 const KEYS_LOOKED_AT: usize = 20;
@@ -59,18 +61,23 @@ fn small_now(dir: &Path, stop: &AtomicBool) -> Result<Vec<ArchivedFile>, JobErro
     if names.last().is_none_or(|f| f != rec::SESSION) {
         return Err(JobError::failed("the recording's manifest isn't there"));
     }
-    let one = |file: String| {
-        let at = dir.join(&file);
-        let m = std::fs::metadata(&at).map_err(|e| failed(&file, e))?;
-        let sha256 = index::sha256_of_until(&at, 0, stop).map_err(|e| failed(&file, e))?;
-        Ok(ArchivedFile {
-            file,
-            size: m.len(),
-            mtime: index::mtime_of(&m),
-            sha256,
-        })
-    };
-    names.into_iter().map(one).collect()
+    names
+        .into_iter()
+        .map(|file| small_file(dir, file, stop))
+        .collect()
+}
+
+/// Small file `file` of the recording in `dir` as it is now.
+fn small_file(dir: &Path, file: String, stop: &AtomicBool) -> Result<ArchivedFile, JobError> {
+    let at = dir.join(&file);
+    let m = std::fs::metadata(&at).map_err(|e| failed(&file, e))?;
+    let sha256 = index::sha256_of_until(&at, 0, stop).map_err(|e| failed(&file, e))?;
+    Ok(ArchivedFile {
+        file,
+        size: m.len(),
+        mtime: index::mtime_of(&m),
+        sha256,
+    })
 }
 
 /// File `file` of an item here, its file or folder at `root` ("": the item's own).
@@ -89,6 +96,53 @@ fn failed(file: &str, why: impl fmt::Display) -> JobError {
         JobError::failed(why)
     } else {
         JobError::failed(format_args!("{file}: {why}"))
+    }
+}
+
+/// Files copied beside the places they are to be put at, on another disk than they were fetched
+/// to. Those not put there are removed when this goes.
+#[derive(Default)]
+pub(super) struct Beside(Vec<(PathBuf, PathBuf)>);
+
+impl Beside {
+    /// The copies of `files` (each by its path in its item, where it is, and its place), made
+    /// with the index let go; none left when one fails, or once `stop` is set.
+    pub(super) fn made(
+        files: &[(String, PathBuf, PathBuf)],
+        stop: &AtomicBool,
+    ) -> Result<Beside, JobError> {
+        let mut made = Beside::default();
+        for (file, from, place) in files {
+            let at = crate::merge::beside(place);
+            made.0.push((place.clone(), at.clone()));
+            let time = std::fs::metadata(from).and_then(|m| m.modified()).ok();
+            crate::merge::copy_bytes(from, &at, time, stop).map_err(|e| not_put(file, e, stop))?;
+        }
+        Ok(made)
+    }
+
+    /// The copy for the place `place`.
+    fn of(&self, place: &Path) -> Option<&PathBuf> {
+        self.0.iter().find(|(p, _)| p == place).map(|(_, at)| at)
+    }
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        for (_, at) in &self.0 {
+            let _ = std::fs::remove_file(at);
+        }
+    }
+}
+
+/// A restore whose file `file` couldn't be put at its place, for `e`.
+fn not_put(file: &str, e: io::Error, stop: &AtomicBool) -> JobError {
+    if stop.load(Ordering::Relaxed) {
+        JobError::Fail(Code::Cancelled.why("stopped"))
+    } else if no_room(&e) {
+        JobError::Fail(Code::NoRoom.why(e))
+    } else {
+        failed(file, e)
     }
 }
 
@@ -137,6 +191,8 @@ struct SendTo<'a> {
     place: &'a ObjectPlace,
     /// Its job began to send them under this key before.
     begun: bool,
+    /// They are sent over what the item has there: not deleted when the job fails.
+    over: bool,
 }
 
 /// How the entry of an item whose files were sent was marked.
@@ -328,7 +384,9 @@ impl LibraryServer {
     }
 
     /// The files of `both`, each as it is now, when they are what was sent; `None`: they
-    /// aren't, and the item is only here from now on (its objects noted to be deleted).
+    /// aren't, and the item is only here from now on (its copy kept as a version). A file
+    /// that isn't there, or whose disk isn't, says nothing of the copy: the job fails, and the
+    /// copy stays.
     fn still_as_sent(
         &self,
         both: &Both,
@@ -337,10 +395,21 @@ impl LibraryServer {
     ) -> Result<Option<Vec<ArchivedFile>>, JobError> {
         let Both { want, root, copy } = both;
         let recording = want.kind == rec::KIND;
+        let there = || self.index.lock_ok().copys_disk_is_there(want);
+        there().map_err(JobError::Fail)?;
         let mut names = files_to_send(root, recording);
         let mut sent: Vec<String> = copy.files.iter().map(|f| f.file.clone()).collect();
         names.sort();
         sent.sort();
+        // (A disk mounted in the library that went away since leaves its folder empty: the sound
+        // that was on it was taken for deleted, and the only copy let go of.)
+        there().map_err(JobError::Fail)?;
+        if sent.iter().any(|f| !names.contains(f)) {
+            return Err(JobError::Fail(Code::Busy.why(
+                "some of its sound files aren't in its folder now: its copy stays (the library's \
+                 next look says whether they are gone)",
+            )));
+        }
         if names != sent {
             self.changed_since(want, None);
             return Ok(None);
@@ -381,20 +450,21 @@ impl LibraryServer {
     }
 
     /// Item `want`, in both places by the index, has other bytes here than were sent: only here
-    /// from now on, with its file as it is (`file`: its size and time, and its SHA-256).
+    /// from now on, with its file as it is (`file`: its size and time, and its SHA-256), the
+    /// copy kept as a version of it.
     fn changed_since(&self, want: &Entry, file: Option<((u64, u64), String)>) {
         // (The look finds a changed file by itself, and says so as for any.)
         self.rescan();
         let mut ix = self.index.lock_ok();
         let key = want.copy.as_ref().map(|c| c.key.as_str());
+        if let Some((at, sha)) = file {
+            ix.set_sha(&want.id, at, sha);
+        }
         let still = ix
             .get(&want.id)
             .is_some_and(|e| e.copy.as_ref().map(|c| c.key.as_str()) == key);
-        if still && ix.forget_copy(&want.id).is_some() {
+        if still && ix.copy_of_before(&want.id) {
             ix.note("changed", &want.id);
-        }
-        if let Some((at, sha)) = file {
-            ix.set_sha(&want.id, at, sha);
         }
         self.saved(&ix);
     }
@@ -498,7 +568,7 @@ impl LibraryServer {
                     && e.path == want.path
                     && e.copy.as_ref().is_some_and(|c| c.key == copy.key)
             });
-            let as_seen = seen.iter().all(|f| is_as_kept(&file_at(root, &f.file), f));
+            let as_seen = seen.iter().all(|f| ix.as_kept(&file_at(root, &f.file), f));
             let Some(was) = now.filter(|_| as_seen).cloned() else {
                 return Err(JobError::failed(
                     "it changed while it was looked at: its file stays",
@@ -534,7 +604,7 @@ impl LibraryServer {
                 self.touched(&ix);
                 return Err(JobError::failed(NOT_WRITTEN));
             }
-            self.remove_files(&want.id, root, seen);
+            self.remove_files(&ix, &want.id, root, seen);
             Ok(())
         })
     }
@@ -542,9 +612,11 @@ impl LibraryServer {
     /// `files` of item `id` (its file or folder: `root`), whose bytes are known to be in the
     /// bucket and whose entry says so on the disk, removed. (Called with the index held, and
     /// what may want them held still.)
-    fn remove_files(&self, id: &str, root: &Path, files: &[ArchivedFile]) {
+    fn remove_files(&self, ix: &index::Index, id: &str, root: &Path, files: &[ArchivedFile]) {
         for f in files {
-            if let Err(e) = std::fs::remove_file(file_at(root, &f.file)) {
+            let at = file_at(root, &f.file);
+            let p = at.clone();
+            if let Err(e) = ix.reached(&[&at], move || std::fs::remove_file(p)) {
                 let file = if f.file.is_empty() {
                     "its file"
                 } else {
@@ -653,6 +725,7 @@ impl LibraryServer {
             bucket,
             place: &place,
             begun: begun.as_ref() == Some(&key),
+            over: false,
         };
         let verified = self.send(&want.id, &root, &all, &to, stop)?;
         let to = Archived {
@@ -765,7 +838,7 @@ impl LibraryServer {
             return Marked::NotWritten;
         }
         if !stays {
-            self.remove_files(&want.id, root, &files);
+            self.remove_files(&ix, &want.id, root, &files);
         }
         why.map_or(Marked::Done, Marked::Kept)
     }
@@ -785,6 +858,8 @@ impl LibraryServer {
         let SendTo {
             key, bucket, place, ..
         } = *to;
+        // (How many of the first `n` are deleted again.)
+        let undone = |n: usize| if to.over { 0 } else { n };
         let mut by = None;
         let rested = || self.archive.jobs.lock_ok().up.paused;
         let go_on = || !stop.load(Ordering::Relaxed) && !self.work.stop.load(Ordering::Relaxed);
@@ -824,7 +899,7 @@ impl LibraryServer {
             if let Err(e) = sent {
                 let e = JobError::of(&e);
                 if matches!(e, JobError::Fail(_)) {
-                    self.take_back(bucket, key, files, i, place);
+                    self.take_back(bucket, key, files, undone(i), place);
                 }
                 return Err(e);
             }
@@ -863,7 +938,7 @@ impl LibraryServer {
                 },
             };
             if let Some(why) = bad {
-                self.take_back(bucket, key, files, i + 1, place);
+                self.take_back(bucket, key, files, undone(i + 1), place);
                 return Err(JobError::Fail(why));
             }
             before += f.size;
@@ -953,7 +1028,9 @@ impl LibraryServer {
     /// Brings archived item `id` back now (on the archive's thread), its own file and a
     /// recording's sound files the same way: each fetched beside the library (carried on
     /// from an earlier try), its size and SHA-256 checked, then all put at their places with
-    /// their times (a recording's file already there as it was kept is left). A recording whose
+    /// their times (a recording's file already there as it was kept is left, and not fetched: an
+    /// earlier try put it there). For places on another disk they are copied beside them first,
+    /// with the index let go: only renamed while it is held. A recording whose
     /// folder is gone, or has no manifest, gets its small files back too
     /// ([`Archived::small`]; one that is there is newer, and left). With `keep`
     /// (`None`: as [`ArchiveSettings::keep_copy_on_restore`] says) the item is in both places
@@ -1018,6 +1095,13 @@ impl LibraryServer {
                 f.file.as_str()
             })
         };
+        // (Less what an earlier try has put at its place. Only a recording's file is known there,
+        // by its size and time, in the recording's own folder.)
+        let fetched: Vec<ArchivedFile> = files
+            .iter()
+            .filter(|f| !(recording && is_as_kept(&file_at(&to, &f.file), f)))
+            .cloned()
+            .collect();
         // (Asked first, less what an earlier try has fetched.)
         let have = |f: &ArchivedFile| {
             let whole = tmp_of(f);
@@ -1030,7 +1114,7 @@ impl LibraryServer {
                 .max()
                 .unwrap_or(0)
         };
-        let owed = files.iter().map(|f| f.size.saturating_sub(have(f))).sum();
+        let owed = fetched.iter().map(|f| f.size.saturating_sub(have(f))).sum();
         self.fits(owed)
             .map_err(|e| JobError::Fail(Code::NoRoom.why(e)))?;
         // (They are fetched on the library's own disk: one mounted in it takes them after.)
@@ -1050,49 +1134,92 @@ impl LibraryServer {
                 ))));
             }
         }
-        self.fetch_back(&want.id, &a.key, &files, &tmp_of, &bucket, stop)?;
-        let mut ix = self.index.lock_ok();
-        let now = ix.get(&want.id).cloned();
-        let Some(now) = now.filter(|e| e.archived.as_ref().is_some_and(|x| x.key == a.key)) else {
-            return Err(fail(if recording {
-                "it changed meanwhile (deleted)"
-            } else {
-                "it changed meanwhile (moved back, deleted)"
-            }));
-        };
-        // (Moved since it was asked for: its place now.)
-        let root = ix.full(&now.path).ok_or_else(|| fail("no such folder"))?;
-        // Every place looked at first: one taken by another file stops it all. (Only a
-        // recording's file, in the recording's own folder, is known by its size and time.)
-        let here = |f: &ArchivedFile| recording && is_as_kept(&file_at(&root, &f.file), f);
-        if let Some(f) = files
-            .iter()
-            .find(|f| file_at(&root, &f.file).exists() && !here(f) && !a.small.contains(f))
-        {
-            let place = if recording {
-                format!("the place of {} in the recording's folder", f.file)
-            } else {
-                "its place in the folder".to_owned()
-            };
-            return Err(JobError::failed(format_args!(
-                "a file is at {place} now: move that away first"
-            )));
-        }
-        for f in &files {
-            let place = file_at(&root, &f.file);
-            if place.exists() {
-                continue;
+        self.fetch_back(&want.id, &a.key, &fetched, &tmp_of, &bucket, stop)?;
+        // The item as it is now, its place, and the files not at their places yet. (Moved since
+        // it was asked for: its place now.)
+        let to_put = |ix: &index::Index| -> Result<(Entry, PathBuf, Vec<ArchivedFile>), JobError> {
+            let now = ix.get(&want.id).cloned();
+            let now = now.filter(|e| e.archived.as_ref().is_some_and(|x| x.key == a.key));
+            let now = now.ok_or_else(|| {
+                fail(if recording {
+                    "it changed meanwhile (deleted)"
+                } else {
+                    "it changed meanwhile (moved back, deleted)"
+                })
+            })?;
+            let root = ix.full(&now.path).ok_or_else(|| fail("no such folder"))?;
+            // Every place looked at first: one taken by another file stops it all. (Only a
+            // recording's file, in the recording's own folder, is known by its size and time.)
+            let mut left = Vec::new();
+            for f in &files {
+                let place = file_at(&root, &f.file);
+                if ix.seen(&place).map_err(JobError::failed)?.is_none() {
+                    // (At its place when the others were fetched.)
+                    if !tmp_of(f).is_file() {
+                        return Err(failed(
+                            &f.file,
+                            "it went from its place meanwhile: try again",
+                        ));
+                    }
+                    left.push(f.clone());
+                    continue;
+                }
+                if (recording && ix.as_kept(&place, f)) || a.small.contains(f) {
+                    continue;
+                }
+                let place = if recording {
+                    format!("the place of {} in the recording's folder", f.file)
+                } else {
+                    "its place in the folder".to_owned()
+                };
+                return Err(JobError::failed(format_args!(
+                    "a file is at {place} now: move that away first"
+                )));
             }
+            Ok((now, root, left))
+        };
+        // Those whose place is on another disk copied beside it, with the index let go. (Copied
+        // with it held, a long recording held up every request to the library until it was
+        // done.)
+        let (copied_to, far) = {
+            let ix = self.index.lock_ok();
+            let (_, root, left) = to_put(&ix)?;
+            let mut far = Vec::new();
+            for f in &left {
+                let (tmp, place) = (tmp_of(f), file_at(&root, &f.file));
+                let Some(d) = place.parent() else { continue };
+                ix.make_folder(d).map_err(JobError::failed)?;
+                if ix.other_disk(&tmp, d) {
+                    far.push((f.file.clone(), tmp, place));
+                }
+            }
+            (root, far)
+        };
+        let beside = Beside::made(&far, stop)?;
+        let mut ix = self.index.lock_ok();
+        let (now, root, left) = to_put(&ix)?;
+        if !far.is_empty() && root != copied_to {
+            return Err(fail("it was moved meanwhile: try again"));
+        }
+        // (In their order: a recording's manifest last.)
+        for f in &left {
+            let place = file_at(&root, &f.file);
             if let Some(d) = place.parent() {
                 ix.make_folder(d).map_err(JobError::failed)?;
             }
-            crate::merge::move_file(&tmp_of(f), &place).map_err(|e| {
-                if no_room(&e) {
-                    JobError::Fail(Code::NoRoom.why(e))
-                } else {
-                    failed(&f.file, e)
-                }
-            })?;
+            let put = if let Some(copy) = beside.of(&place) {
+                let (from, to) = (copy.clone(), place.clone());
+                ix.reached(&[copy, &place], move || {
+                    crate::merge::put_in_place(&from, &to)
+                })
+            } else {
+                let tmp = tmp_of(f);
+                let (from, to, stop) = (tmp.clone(), place.clone(), ix.stop.clone());
+                ix.reached(&[&tmp, &place], move || {
+                    crate::merge::move_file_until(&from, &to, &stop)
+                })
+            };
+            put.map_err(|e| not_put(&f.file, e, stop))?;
         }
         // (Its bytes were read before they were put at its place.)
         let kept = keep && ix.back_as_both(&now.id, now.mtime);

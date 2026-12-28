@@ -340,25 +340,36 @@ impl SiteManager {
         service: &str,
         class: stream::Class,
     ) -> io::Result<LinkStream> {
-        self.open_stream_by(fp, service, "app", class).await
+        // (No name: the program itself, and no user of the site.)
+        let by = opened_by("", Role::Operator);
+        self.open_told(fp, service, by, "app", class).await
     }
 
-    /// [`open_stream`](Self::open_stream), audited as `user`'s.
+    /// [`open_stream`](Self::open_stream) for `user`, signed in with `role`: the machine is
+    /// told both, and it is audited as theirs.
     pub(crate) async fn open_stream_by(
         &self,
         fp: &str,
         service: &str,
         user: &str,
+        role: Role,
+        class: stream::Class,
+    ) -> io::Result<LinkStream> {
+        let by = opened_by(user, role);
+        self.open_told(fp, service, by, user, class).await
+    }
+
+    /// Opens `service` on machine `fp` with `payload`, logged and audited as `user`'s.
+    async fn open_told(
+        &self,
+        fp: &str,
+        service: &str,
+        payload: serde_json::Value,
+        user: &str,
         class: stream::Class,
     ) -> io::Result<LinkStream> {
         let r = self
-            .open_on(
-                fp,
-                service,
-                serde_json::json!({}),
-                stream::OPEN_TIMEOUT,
-                class,
-            )
+            .open_on(fp, service, payload, stream::OPEN_TIMEOUT, class)
             .await;
         let detail = match &r {
             Ok(_) => None,
@@ -685,6 +696,12 @@ impl SiteManager {
             }
         }
     }
+}
+
+/// What a machine is told of who opened a stream to it here: their name as signed in ("" the
+/// program the Site Manager runs in) and their role.
+fn opened_by(user: &str, role: Role) -> serde_json::Value {
+    serde_json::json!({"user": {"name": user, "role": role.as_str()}})
 }
 
 /// The characters of a fingerprint that tell machines of one name apart, at least.

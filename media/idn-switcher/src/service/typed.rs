@@ -51,9 +51,14 @@ pub enum Command {
         stream: Option<String>,
         /// The channels a stream's sound is sent as, 1 to 8 (default 2: stereo, surround
         /// mixed down). More than 2: the stream's own, unmixed, the first so many. The
-        /// switcher itself plays the first two.
+        /// switcher itself plays them as `downmix` says.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         channels: Option<u32>,
+        /// Whether the switcher itself plays a stream's 3 or more channels mixed down to
+        /// two (default true), where the stream says what they are or has six (taken as
+        /// 5.1); false, and any others: channels 1 and 2 alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        downmix: Option<bool>,
         /// A list of videos and pictures as one input.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         list: Option<ListSpec>,

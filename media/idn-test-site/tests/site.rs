@@ -141,3 +141,40 @@ fn sites_side_by_side_share_no_port_folder_or_machine() {
     b.stop().expect("B stops cleanly");
     assert!(!dir_a.exists() && !dir_b.exists());
 }
+
+/// A desk that runs before its Node takes the site's tokens once it is given the Node: the
+/// same check its front was made with refuses them before.
+#[test]
+fn a_desk_started_before_its_node_takes_the_sites_tokens() {
+    use idn_mixer::{Console, ConsoleConfig};
+    use std::time::Duration;
+    let site = TestSite::builder("late-desk")
+        .nodes(1)
+        .library(false)
+        .start()
+        .expect("the test site starts");
+    let node = site.node(0);
+    let desk = Console::start(ConsoleConfig {
+        name: "Late tokens".into(),
+        channels: 4,
+        mdns: Some(false),
+        secure: Some(idn_mixer::engine::waiting_config()),
+        ..Default::default()
+    })
+    .expect("the desk starts");
+    let token = site
+        .token("desk", Some(node.fingerprint()), "control")
+        .expect("a desk's token");
+    let check = desk.token_check().expect("a check from the start");
+    assert!(!check.available());
+    check.check(&token).expect_err("no site yet");
+    let program = node.connect("late desk").expect("its endpoint answers");
+    desk.take_node(std::sync::Arc::new(program))
+        .expect("the desk takes its Node");
+    idn_common::testing::wait_for("the token taken", Duration::from_secs(10), || {
+        check.check(&token).is_ok()
+    });
+    assert!(!desk.waits_for_node());
+    drop((desk, check));
+    site.stop().expect("the site stops cleanly");
+}

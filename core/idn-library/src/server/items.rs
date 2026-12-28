@@ -716,12 +716,16 @@ impl LibraryServer {
             path: path.to_owned(),
             ..Default::default()
         };
+        let silent = || format!("{}: {}", path.display(), index::reach::NO_ANSWER);
         let answers = index::reach::ask(&BTreeMap::from([(name.to_owned(), root)]));
         if answers.values().any(|a| *a == Answer::Silent) {
-            return Err(format!("{}: it doesn't answer", path.display()));
+            return Err(silent());
         }
+        let p = path.to_owned();
+        let found = index::reach::within(path, move |_| index::reach::folder_at(&p));
+        let found = found.ok_or_else(silent)?;
         let mut ix = self.index.lock_ok();
-        ix.add_root(name, path)?;
+        ix.add_root_seen(name, path, found)?;
         ix.rescan();
         self.saved(&ix);
         Ok(())
@@ -874,7 +878,8 @@ impl LibraryServer {
         Ok(e)
     }
 
-    /// How long deleted items stay in the trash (1–365 days).
+    /// How long deleted items stay in the trash (1–365 days); on a share whose index is kept
+    /// on it, the longest of the servers that may write there.
     pub fn set_trash_days(&self, days: u64) -> Result<(), String> {
         self.not_away()?;
         let mut ix = self.index.lock_ok();

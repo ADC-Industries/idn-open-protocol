@@ -3,7 +3,7 @@
 
 use idn_aoip_device::server::Server;
 use idn_common::sync::LockOk as _;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
@@ -15,7 +15,26 @@ pub enum Ask {
     Release(u16),
 }
 
-/// The thread that checks and holds the multicast flows' groups, one ask at a time: a
+/// Takes `ask` in: a flow to claim waits its turn, once however often it is asked for, and
+/// one let go no longer waits. Gives the flow let go, whose group is let go at once.
+/// (Each ask carried out in turn, a flow deleted and made again many times was checked as
+/// often, seconds each, and held up every other.)
+fn take(waiting: &mut VecDeque<u16>, ask: Ask) -> Option<u16> {
+    match ask {
+        Ask::Claim(n) => {
+            if !waiting.contains(&n) {
+                waiting.push_back(n);
+            }
+            None
+        }
+        Ask::Release(n) => {
+            waiting.retain(|w| *w != n);
+            Some(n)
+        }
+    }
+}
+
+/// The thread that checks and holds the multicast flows' groups, one flow at a time: a
 /// check waits for answers (2.4 s, longer when the group is taken), which on the main
 /// loop held up every other flow's start meanwhile. It ends when the
 /// sender is dropped: its handle is to look at, not to wait for before that.
@@ -29,14 +48,24 @@ pub fn spawn(
         .name("idn-aoip-groups".into())
         .spawn(move || {
             let mut held: BTreeMap<u16, Ipv4Addr> = BTreeMap::new();
-            for ask in rx {
-                match ask {
-                    Ask::Claim(n) => claim(&server, ip, n, &mut held, &start_tx),
-                    Ask::Release(n) => {
-                        if let Some(g) = held.remove(&n) {
-                            server.release(g);
-                        }
+            let mut waiting = VecDeque::new();
+            loop {
+                // What was asked meanwhile first; with no flow waiting, the next ask.
+                let next = if waiting.is_empty() {
+                    match rx.recv() {
+                        Ok(ask) => Some(ask),
+                        Err(_) => return,
                     }
+                } else {
+                    None
+                };
+                for ask in next.into_iter().chain(rx.try_iter()) {
+                    if let Some(g) = take(&mut waiting, ask).and_then(|n| held.remove(&n)) {
+                        server.release(g);
+                    }
+                }
+                if let Some(n) = waiting.pop_front() {
+                    claim(&server, ip, n, &mut held, &start_tx);
                 }
             }
         })?;
@@ -122,4 +151,29 @@ pub fn claim(
     }
     start_tx(i);
     server.announce();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A flow made and deleted again and again waits once, or not at all once deleted, and
+    /// keeps nobody else's place.
+    #[test]
+    fn a_flow_waits_once() {
+        let mut waiting = VecDeque::new();
+        for _ in 0..100 {
+            assert_eq!(take(&mut waiting, Ask::Claim(1)), None);
+            assert_eq!(take(&mut waiting, Ask::Release(1)), Some(1));
+        }
+        assert!(waiting.is_empty());
+        take(&mut waiting, Ask::Claim(1));
+        take(&mut waiting, Ask::Claim(2));
+        take(&mut waiting, Ask::Claim(1));
+        assert_eq!(waiting, [1, 2]);
+        // Deleted and made anew: behind the others.
+        take(&mut waiting, Ask::Release(1));
+        take(&mut waiting, Ask::Claim(1));
+        assert_eq!(waiting, [2, 1]);
+    }
 }

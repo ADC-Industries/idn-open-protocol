@@ -83,6 +83,9 @@ pub struct Stats {
     pub late: u64,
     pub duplicates: u64,
     pub dropped: u64,
+    /// Pulls of the speaker that found it held by another thread (the machine busy): the
+    /// sound faded out for them.
+    pub speaker_held: u64,
     /// The site's latency mode and frame length now, ms (`hello`, `settings`): the
     /// default of channels without their own ([`Client::channel_latency`] has a
     /// channel's).
@@ -96,8 +99,8 @@ pub struct Stats {
 /// A Voice client: one session with the server, kept across dropped links.
 ///
 /// Every method takes `&self` and may be called from any thread. [`Client::pull_speaker_f32`]
-/// (or `_i16`) is for the app's audio output thread: it decodes and mixes there, holding
-/// a lock only briefly, never waiting for the network. Events come on the library's own
+/// (or `_i16`) is for the app's audio output thread: it decodes and mixes there, never
+/// waiting for another thread or the network. Events come on the library's own
 /// threads, one at a time.
 pub struct Client {
     sh: Arc<Shared>,
@@ -424,9 +427,11 @@ impl Client {
     }
 
     /// The speaker: fills `out` with the next samples, 48 kHz mono (−1…+1), every
-    /// talker heard mixed. Silence when nobody talks. For the audio output callback.
+    /// talker heard mixed. Silence when nobody talks. For the audio output callback: it
+    /// never waits for another thread (while one keeps the speaker, the sound fades out
+    /// and then goes on from where it was: [`Stats::speaker_held`]).
     pub fn pull_speaker_f32(&self, out: &mut [f32]) {
-        self.sh.speaker.lock_ok().pull(out);
+        self.sh.ear.pull(&self.sh.speaker, out);
     }
 
     /// As [`Client::pull_speaker_f32`], 16-bit samples.
@@ -495,6 +500,7 @@ impl Client {
             late: s.late,
             duplicates: s.duplicates,
             dropped: s.dropped,
+            speaker_held: self.sh.ear.held(),
             latency,
             frame_ms,
             datagrams_out: self.sh.datagrams_out.load(Ordering::Relaxed),

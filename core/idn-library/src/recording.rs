@@ -34,7 +34,7 @@ use std::time::{Duration, SystemTime};
 mod away;
 mod folder;
 mod store;
-pub use away::{FolderSeen, library_there};
+pub use away::{DISKS_FILE, FolderSeen, library_there};
 pub(crate) use folder::parts_where;
 pub use folder::{
     DEPTH_MAX, Manifest, ManifestTrack, PARTS_MAX, RecordingFolder, part_name, part_path,

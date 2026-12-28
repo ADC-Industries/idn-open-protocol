@@ -35,7 +35,7 @@ pub const ANSWER_MAX: usize = 5000;
 pub const PLUGIN_STATE: &str = "plugin_state";
 /// The settings that are not part of a mix: kept with the desk, the IEM mixes, the
 /// headphones and how solo is heard.
-pub const NOT_MIX: [&str; 25] = [
+pub const NOT_MIX: [&str; 26] = [
     "x32",
     "clock",
     "clock_device",
@@ -48,6 +48,7 @@ pub const NOT_MIX: [&str; 25] = [
     "edit_cut_fade_ms",
     "osc_client_keep_s",
     "behind_ms",
+    "clock_held_max",
     "record_gap_max_s",
     "plugins_run_without_failed",
     "plugins_sleep",
@@ -306,6 +307,108 @@ pub fn moved(moves: Vec<Move>, place: impl Fn(&[String], u64) -> u64) -> Vec<Mov
     out
 }
 
+/// Moves made by hand while the sound played on without a jump: a locate, or a loop's turn,
+/// ends one stretch and begins another.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Stretch {
+    /// Which one it is, of those of its touch.
+    pub id: u64,
+    /// The sample it was played to (0: not known, its last move then).
+    pub until: u64,
+    pub moves: Vec<Move>,
+}
+
+/// What a hand did to a leaf from sample `from` to `to` (both in).
+struct Span {
+    from: u64,
+    to: u64,
+    moves: Vec<(u64, Value)>,
+}
+
+impl Span {
+    /// What is left of it outside `from` to `to`, played again later; `held`: with the value
+    /// it had there set again after.
+    fn without(self, from: u64, to: u64, held: bool) -> Vec<Span> {
+        if self.to < from || self.from > to {
+            return vec![self];
+        }
+        let part = |keep: &dyn Fn(u64) -> bool| -> Vec<(u64, Value)> {
+            let all = self.moves.iter().filter(|m| keep(m.0));
+            all.cloned().collect()
+        };
+        let mut out = Vec::new();
+        if self.from < from {
+            out.push(Span {
+                from: self.from,
+                to: from - 1,
+                moves: part(&|at| at < from),
+            });
+        }
+        if self.to > to {
+            let next = to + 1;
+            let mut moves = part(&|at| at > to);
+            if held
+                && moves.first().is_none_or(|m| m.0 > next)
+                && let Some((_, v)) = part(&|at| at <= to).pop()
+            {
+                moves.insert(0, (next, v));
+            }
+            out.push(Span {
+                from: next,
+                to: self.to,
+                moves,
+            });
+        }
+        out
+    }
+}
+
+/// The spans of each leaf the `stretches` change, none over another (what was played again
+/// goes by the last time): in each stretch from the leaf's first move to its last, or
+/// (`held`) to where the stretch was played to.
+fn spans(stretches: &[Stretch], held: bool) -> BTreeMap<Keys, Vec<Span>> {
+    let mut out: BTreeMap<Keys, Vec<Span>> = BTreeMap::new();
+    for s in stretches {
+        let mut by_leaf: BTreeMap<Keys, Vec<(u64, Value)>> = BTreeMap::new();
+        for m in &s.moves {
+            for (k, v) in leaves(&m.set) {
+                by_leaf.entry(k).or_default().push((m.at, v));
+            }
+        }
+        for (k, mut moves) in by_leaf {
+            moves.sort_by_key(|m| m.0);
+            let (Some(&(from, _)), Some(&(last, _))) = (moves.first(), moves.last()) else {
+                continue;
+            };
+            let to = if held { last.max(s.until) } else { last };
+            let all = out.entry(k).or_default();
+            *all = std::mem::take(all)
+                .into_iter()
+                .flat_map(|b| b.without(from, to, held))
+                .collect();
+            all.push(Span { from, to, moves });
+        }
+    }
+    out
+}
+
+/// The moves of `spans`, those at one sample as one, in order.
+fn spans_moves(spans: BTreeMap<Keys, Vec<Span>>) -> Vec<Move> {
+    let mut by_at: BTreeMap<u64, BTreeMap<Keys, Value>> = BTreeMap::new();
+    for (k, all) in spans {
+        for (at, v) in all.into_iter().flat_map(|s| s.moves) {
+            by_at.entry(at).or_default().insert(k.clone(), v);
+        }
+    }
+    by_at
+        .into_iter()
+        .map(|(at, l)| Move {
+            at,
+            set: from_leaves(l),
+        })
+        .collect()
+}
+
 /// A patch made of leaves.
 pub fn from_leaves(leaves: impl IntoIterator<Item = (Keys, Value)>) -> Value {
     fn put(t: &mut Value, keys: &[String], v: Value) {
@@ -485,7 +588,7 @@ pub fn change(before: &Settings, after: &Settings) -> Option<Value> {
         auto_park block rate outputs automix duckers afv output_delay x32 clock clock_device
         endpoints iem_mixes iem_control iem_meter_hz includes_iem feedback player_patch
         record_format recordings_place edit_history_max edit_cut_fade_ms osc_client_keep_s
-        behind_ms record_gap_max_s plugins_run_without_failed plugins_sleep
+        behind_ms clock_held_max record_gap_max_s plugins_run_without_failed plugins_sleep
         plugins_sleep_after_s
     );
     if d.is_empty() {
@@ -558,11 +661,13 @@ pub fn apply_to(s: &mut Settings, patches: &[Value]) -> Result<(), String> {
 }
 
 /// Changes as they come, written as moves: each leaf at most once in [`COALESCE_MS`] (the
-/// latest value held back meanwhile, written when its time comes).
+/// latest value held back meanwhile, written when its time comes). Where a leaf's place goes
+/// back (a locate, a section looped, a gap opened on some lanes), it starts anew there. (The
+/// next change was held back, and written after the one before, at that later place.)
 pub struct Coalescer {
     window: u64,
-    /// Each leaf's last move's sample.
-    last: HashMap<Keys, u64>,
+    /// Each leaf's last move's sample, and its last change's (written yet or not).
+    last: HashMap<Keys, (u64, u64)>,
     /// Leaves held back: each one's latest value and its sample.
     held: BTreeMap<Keys, (u64, Value)>,
 }
@@ -580,23 +685,39 @@ impl Coalescer {
     pub fn push(&mut self, at: u64, patch: &Value) -> Vec<Move> {
         let now = leaves(patch);
         let window = self.window;
+        // Those this change gives at a place before their last: what is held of them belongs
+        // to the later place, and is written there.
+        let back: Vec<Keys> = now
+            .iter()
+            .map(|(k, _)| k)
+            .filter(|k| self.last.get(*k).is_some_and(|&(_, came)| at < came))
+            .cloned()
+            .collect();
+        let mut out = self.write(back.clone());
+        for k in &back {
+            self.last.remove(k);
+        }
         // Those held whose time has come (and that this change doesn't give again).
         let due: Vec<Keys> = self
             .held
             .keys()
             .filter(|k| !now.iter().any(|(n, _)| n == *k))
-            .filter(|k| self.last.get(*k).is_none_or(|&w| w + window <= at))
+            .filter(|k| self.last.get(*k).is_none_or(|&(w, _)| w + window <= at))
             .cloned()
             .collect();
-        let mut out = self.write(due);
+        out.extend(self.write(due));
         let mut free = Vec::new();
         for (k, v) in now {
-            if self.last.get(&k).is_none_or(|&w| w + window <= at) {
-                self.held.remove(&k);
-                self.last.insert(k.clone(), at);
-                free.push((k, v));
-            } else {
-                self.held.insert(k, (at, v));
+            match self.last.get_mut(&k) {
+                Some((w, came)) if *w + window > at => {
+                    *came = at;
+                    self.held.insert(k, (at, v));
+                }
+                _ => {
+                    self.held.remove(&k);
+                    self.last.insert(k.clone(), (at, at));
+                    free.push((k, v));
+                }
             }
         }
         if !free.is_empty() {
@@ -614,8 +735,9 @@ impl Coalescer {
         for (k, (at, _)) in &mut self.held {
             *at = place(k, *at);
         }
-        for (k, at) in &mut self.last {
+        for (k, (at, came)) in &mut self.last {
             *at = place(k, *at);
+            *came = place(k, *came);
         }
     }
 
@@ -630,9 +752,10 @@ impl Coalescer {
     fn write(&mut self, keys: Vec<Keys>) -> Vec<Move> {
         let mut by_at: BTreeMap<u64, Vec<(Keys, Value)>> = BTreeMap::new();
         for k in keys {
-            if let Some((at, v)) = self.held.remove(&k) {
-                let at = self.last.get(&k).map_or(at, |&w| at.max(w + self.window));
-                self.last.insert(k.clone(), at);
+            if let Some((came, v)) = self.held.remove(&k) {
+                let last = self.last.get(&k);
+                let at = last.map_or(came, |&(w, _)| came.max(w + self.window));
+                self.last.insert(k.clone(), (at, came));
                 by_at.entry(at).or_default().push((k, v));
             }
         }
@@ -832,21 +955,17 @@ impl Log {
         self.sort();
     }
 
-    /// Moves made by hand over these ("touch"): for each leaf they change, its moves from
-    /// their first change to their last taken out, then theirs added.
-    pub fn merge(&mut self, overlay: &[Move]) {
-        let mut spans: BTreeMap<Keys, (u64, u64)> = BTreeMap::new();
-        for m in overlay {
-            for (k, _) in leaves(&m.set) {
-                let s = spans.entry(k).or_insert((m.at, m.at));
-                s.0 = s.0.min(m.at);
-                s.1 = s.1.max(m.at);
+    /// Moves made by hand over these ("touch"): for each leaf a stretch changes, its moves
+    /// from the stretch's first change to its last taken out, then theirs added. (A touch was
+    /// one span however it was located: what lay between two places, never played, went.)
+    pub fn merge(&mut self, overlay: &[Stretch]) {
+        let spans = spans(overlay, false);
+        for (k, all) in &spans {
+            for s in all {
+                self.remove(s.from, s.to, |q| q.starts_with(k));
             }
         }
-        for (k, (a, b)) in &spans {
-            self.remove(*a, *b, |q| q.starts_with(k));
-        }
-        self.add(overlay.iter().cloned());
+        self.add(spans_moves(spans));
     }
 }
 

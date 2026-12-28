@@ -473,6 +473,8 @@ fn open_lane(
         std::thread::Builder::new()
             .name("idn-router-rx".into())
             .spawn(move || {
+                // (The handler resamples into its lane on this thread.)
+                idn_common::rt::flush_denormals();
                 let mut block_map: Vec<(usize, u16)> = Vec::new();
                 // The routed channels with sound in a block (reused).
                 let mut loud: Vec<u16> = Vec::new();

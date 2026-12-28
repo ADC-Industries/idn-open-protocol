@@ -12,17 +12,47 @@ impl NodeCore {
     /// §A.3, §A.4): kept in `routes.xml`, then told to the programs offering the receivers.
     /// A machine locked by the site takes them from the Site Manager only (idn-site-manager.md §SM.3).
     pub fn apply_routes(&self, changes: &[RouteChange], from_site: bool) -> io::Result<()> {
+        // (The site first: with another one active since, its lock wasn't looked at.)
+        let site = self.settings().site;
         if !from_site && self.site_locked() {
             return Err(locked());
         }
-        self.put_routes(changes, &[])
+        self.put_routes(site.as_deref(), changes, &[])
     }
 
-    /// The routes of the site active now, read from its file and put in force.
-    pub(super) fn load_routes(&self) {
-        let _one_at_a_time = self.saving_routes.lock_ok();
-        let t = RouteTable::load(&self.site_file("routes.xml"));
-        *self.routes.lock_ok() = t;
+    /// `put` puts other settings in force, `changing` held: with another site active in them,
+    /// its routes come in force under the same hold of the routes. (They came a while after:
+    /// a change in between saved the last site's routes over the new one's.) The programs
+    /// offering receivers whose routes or latency differ there are told, one with none in the
+    /// new site too. (They weren't: each played the last site's routes until one was changed.)
+    /// The last site's floors go: only a site on the trust connection sees them to clear them.
+    /// (Over the link alone, or in no site, receivers were held late by them for good.)
+    pub(super) fn with_its_routes<T>(&self, put: impl FnOnce() -> T) -> T {
+        let (done, another, changed) = {
+            let _one_at_a_time = self.saving_routes.lock_ok();
+            let before = self.settings().site;
+            let done = put();
+            let mut changed = Vec::new();
+            let another = self.settings().site != before;
+            if another {
+                let t = RouteTable::load(&self.site_file("routes.xml"));
+                let was = std::mem::replace(&mut *self.routes.lock_ok(), t.clone());
+                changed = was.receivers();
+                changed.extend(t.receivers());
+                changed.retain(|r| was.routes(r) != t.routes(r) || was.latency(r) != t.latency(r));
+                changed.extend(std::mem::take(&mut *self.floors.lock_ok()).into_keys());
+                changed.sort();
+                changed.dedup();
+            }
+            (done, another, changed)
+        };
+        if another {
+            self.drop_sync_floors();
+        }
+        for name in changed {
+            self.push_routes(&name);
+        }
+        done
     }
 
     /// The routes kept, tried again now and then after they couldn't be read; the programs
@@ -47,9 +77,12 @@ impl NodeCore {
     /// the receivers. A save that fails leaves all of them out (a save that failed left
     /// changes in force while the answer said they failed: a bug round; and a
     /// message's latencies were put in one by one). Who reads the routes meanwhile has the
-    /// table before the change, and doesn't wait for the disk.
+    /// table before the change, and doesn't wait for the disk. `site`: the slot active as the
+    /// change was asked for; with another one active since, or while which one is active isn't
+    /// known, it is refused.
     pub(super) fn put_routes(
         &self,
+        site: Option<&str>,
         changes: &[RouteChange],
         latencies: &[(String, Option<u32>)],
     ) -> io::Result<()> {
@@ -57,6 +90,13 @@ impl NodeCore {
             // (Until the changed table is in force: the next change starts from it, and is
             // saved after it.)
             let _one_at_a_time = self.saving_routes.lock_ok();
+            // (Made in the folder of no site, and gone once the settings were read.)
+            self.settings_known()?;
+            // (The site and its table change under this hold: the path is the table's.)
+            if self.settings().site.as_deref() != site {
+                return Err(Code::Conflict
+                    .io("this machine's site was changed meanwhile: the routes are as they were"));
+            }
             let path = self.site_file("routes.xml");
             let (taken, mut t) = {
                 let mut held = self.routes.lock_ok();
@@ -135,8 +175,11 @@ impl NodeCore {
         }
     }
 
-    /// The receiver's routes (and latency), to the programs offering it.
+    /// The receiver's routes (and latency), to the programs offering it: one after the other,
+    /// so the newest are the last each gets. (Read before a switch of the site and sent after
+    /// the new site's, the last site's stayed with the receiver.)
     pub(super) fn push_routes(&self, name: &str) {
+        let _one_at_a_time = self.telling_routes.lock_ok();
         let routes = self.routes_for(name);
         {
             let owners: Vec<u64> = self
@@ -165,6 +208,7 @@ impl NodeCore {
         ms: Option<u32>,
         from_site: bool,
     ) -> io::Result<()> {
+        let site = self.settings().site;
         if !from_site && self.site_locked() {
             return Err(locked());
         }
@@ -172,7 +216,7 @@ impl NodeCore {
             return Err(idn_common::err::invalid_input("latency: no receiver"));
         }
         // (On a copy, as routes: it stayed set in memory when its save failed.)
-        self.put_routes(&[], &[(receiver.to_owned(), ms)])
+        self.put_routes(site.as_deref(), &[], &[(receiver.to_owned(), ms)])
     }
 
     /// Starts the site's file channel (media files, §N.25) once the machine is enrolled;

@@ -312,11 +312,13 @@ impl Picked {
 }
 
 /// A sound block played on the card's lane (when there is one): the channels chosen at
-/// their level, by time or by level; the lane's figures in what was seen once a second.
+/// their level, by time or by level; once a second the lane's figures in what was seen, and
+/// what it needs of a synced input's delay.
 #[inline]
 pub(super) fn on_audio(
     a: idn_open_protocol::input::AudioIn,
     lane: Option<&idn_audio::Lane>,
+    input: &Input,
     link: &Link,
     picked: &mut Picked,
     sound_last: &mut Option<std::time::Instant>,
@@ -327,7 +329,7 @@ pub(super) fn on_audio(
         // at the latency `lane_ms` gives (by level without one).
         let at =
             idn_open_protocol::audio::site_time(a.header.timestamp, a.header.metadata.as_deref());
-        lane.follow_latency(lane_ms(
+        lane.follow_delay(lane_ms(
             lane.latency_ms(),
             at.is_some(),
             a.present_site_us,
@@ -357,6 +359,16 @@ pub(super) fn on_audio(
         if sound_said.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
             *sound_said = Some(std::time::Instant::now());
             link.seen.lock_ok().sound = Some(lane.stats());
+            // What it needs of its group's delay, as its card is now, and the lane's margin
+            // by how far the delay holds that.
+            let card = lane
+                .card_need()
+                .filter(|_| at.is_some() && a.present_at.is_some());
+            let hold = *link.hold.lock_ok();
+            let sync = input.stats().sync;
+            let (sound, short) = sound_and_delay(card, hold, sync.as_ref());
+            input.set_sync_sound(sound);
+            lane.cover_margin(short);
         }
     }
 }

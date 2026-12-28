@@ -46,13 +46,14 @@ pub(crate) enum By {
     Host,
     /// A program connected to it, by its connection's number.
     Program(u64),
-    /// A machine of the site, by its key's fingerprint.
+    /// A machine of the site by its key's fingerprint, or a user of the Site Manager by
+    /// theirs ("": one nobody knows, whose hold runs out by itself).
     Machine(String),
 }
 
 impl By {
     fn of(who: &Caller) -> By {
-        if who.fingerprint.is_empty() {
+        if who.fingerprint.is_empty() && who.machine.is_empty() {
             By::Host
         } else {
             By::Machine(who.fingerprint.clone())
@@ -114,7 +115,11 @@ impl Holds {
     /// Hold `id` released, by `by` (`None`: whoever's it is). Whether there was one of theirs.
     fn release(&self, id: &str, by: Option<&By>) -> bool {
         let mut all = self.0.lock_ok();
-        let theirs = all.get(id).is_some_and(|h| by.is_none_or(|by| h.by == *by));
+        // (No key: two callers nobody knows aren't one.)
+        let known = |by: &By| !matches!(by, By::Machine(f) if f.is_empty());
+        let theirs = all
+            .get(id)
+            .is_some_and(|h| by.is_none_or(|by| known(by) && h.by == *by));
         if theirs {
             all.remove(id);
         }
@@ -241,8 +246,10 @@ impl LibraryServer {
             }
             let path = ix
                 .full(&e.path)
-                .filter(|p| p.exists())
                 .ok_or_else(|| Code::NotFound.why("the item's file isn't there now"))?;
+            if ix.seen(&path).map_err(|e| e.to_string())?.is_none() {
+                return Err(Code::NotFound.why("the item's file isn't there now"));
+            }
             let hold = self.archive.holds.take(&e.id, why, by, machine)?;
             Ok((hold, path))
         });
@@ -360,6 +367,12 @@ mod tests {
         assert!(holds.why("one").is_some());
         long_ago(&holds);
         assert!(holds.why("one").is_none() && holds.items().is_empty());
+        // (One with no key lets go of nothing: it runs out.)
+        let nobody = || By::Machine(String::new());
+        let whose = holds.take("two", "", nobody(), "Site Manager").unwrap();
+        assert!(!holds.release(&whose, Some(&nobody())));
+        long_ago(&holds);
+        assert!(holds.why("two").is_none());
         // (Heard from again: what ran out stays so.)
         holds.heard("ab");
         assert!(holds.why("one").is_none());

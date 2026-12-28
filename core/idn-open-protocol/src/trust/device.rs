@@ -24,6 +24,7 @@ mod lan;
 mod node;
 mod pairs;
 mod state;
+pub use connect::site_answers_at;
 pub use pairs::PairLease;
 
 /// What this device is, as shown in the authority's UI.
@@ -132,7 +133,7 @@ impl DirEntry {
 pub struct NodeMachine {
     /// The device name, the `HOST` in `HOST (name)`.
     pub name: Option<String>,
-    /// The Discovery Server.
+    /// The Discovery Server, as it is now (see [`Enrollment::list_address`]).
     pub discovery_server: Option<String>,
     /// The network interface (an IPv4 address of the machine).
     pub interface: Option<std::net::Ipv4Addr>,
@@ -261,8 +262,8 @@ impl TrustState {
     }
 }
 
-/// Live sessions with enrolled peers, by certificate serial, closed when revoked.
-type Sessions = Mutex<Vec<(Vec<u8>, TcpStream)>>;
+/// Live sessions with enrolled peers, by what their certificates say, closed when revoked.
+type Sessions = Mutex<Vec<(super::pki::CertInfo, TcpStream)>>;
 
 /// A relay's pairing codes from the site, by request number: (code, until, seconds left).
 /// Pairing codes answered, by request: the code, until when and the seconds left; or why
@@ -298,6 +299,9 @@ pub struct Enrollment {
     node: Option<Arc<crate::node::Conn>>,
     /// The machine's network interface as the Node has it set, if any.
     node_interface: Option<std::net::Ipv4Addr>,
+    /// The Discovery Server's address as the Node says it, now. (Without a Node: none, the
+    /// membership's own is in `cfg`.)
+    list: Arc<crate::discovery::ListAddress>,
     /// The identity for `link/1` mode `open` built from this device's key (§E.11.4).
     open_identity: std::sync::OnceLock<Arc<crate::link::Identity>>,
     /// The channel endpoint port to announce to the authority (§E.12.2), once set.
@@ -312,6 +316,9 @@ pub struct Enrollment {
     site_txs: Mutex<(Vec<SiteTx>, Option<Instant>)>,
     /// The trust connection's writer, while connected.
     trust_writer: Mutex<Option<TcpStream>>,
+    /// The revocation lists the site has or was sent on this trust connection, as this
+    /// device holds them ([`Enrollment::offer_crl`]).
+    crl_offered: Mutex<Vec<u8>>,
     cfg: EnrollmentConfig,
     key: KeyFile,
     site: RwLock<Option<Arc<SiteKey>>>,
@@ -449,12 +456,14 @@ impl Enrollment {
         Enrollment {
             node: None,
             node_interface: None,
+            list: Default::default(),
             open_identity: std::sync::OnceLock::new(),
             endpoint: Mutex::new(None),
             directory: Mutex::new(None),
             site_devices: Mutex::new(None),
             site_txs: Mutex::new((Vec::new(), None)),
             trust_writer: Mutex::new(None),
+            crl_offered: Default::default(),
             cfg,
             key,
             site: RwLock::new(None),

@@ -174,6 +174,11 @@ pub const ALL: &[Switch] = &[
         "Site Manager: the cloudflared program its tunnel runs (default: cloudflared on the PATH)",
     ),
     s(
+        "IDN_CLOUD_REACH_S",
+        Value,
+        "copies to the cloud: seconds a silent store or remote has to say it is there before a copy begins, all that is asked of it together (5 to 600, default 60)",
+    ),
+    s(
         "IDN_CLOUD_S3_UPLOADS",
         Value,
         "copies to an S3 store: files sent, or moved in it, at once (1 to 16, default 4); the plan's speed limit is for all of them together",
@@ -279,6 +284,11 @@ pub const ALL: &[Switch] = &[
         "IDN_DESK_BLOCK",
         Value,
         "the IDN Mixer: this machine's default block for a desk with none saved (32, 64, 128 or 256)",
+    ),
+    s(
+        "IDN_DISCOVERY_PUBLIC",
+        Value,
+        "Site Manager: the addresses its discovery server is reached at besides its own (a container's published port), address[:port] in numbers, comma separated (at most 8)",
     ),
     s(
         "IDN_DISPLAY_BY_TIME",
@@ -488,6 +498,16 @@ pub const ALL: &[Switch] = &[
         "package.sh, setup-windows-kit.sh: the Windows build kit's folder (default build-kit/windows)",
     ),
     s(
+        "IDN_LAB_STALL_FRAME_CLOCK",
+        Test,
+        "switcher: its frame clock's thread sleeps on purpose, `ms` or `ms/every_ms` (1-2000 ms, every 100-60000 ms, default 1000), at the start of a frame; not set or 0: never",
+    ),
+    s(
+        "IDN_LAB_STALL_TAP_WORKER",
+        Test,
+        "switcher: an input tap's worker thread sleeps on purpose, `ms`, `ms/every_ms` or `ms/every_ms/name` (as IDN_LAB_STALL_FRAME_CLOCK; with a name only the inputs whose source name or label has it); not set or 0: never",
+    ),
+    s(
         "IDN_LANE_BETWEEN",
         Default,
         "sound lanes count what a source has made since its last block into the level they hold, so the level moves with the clocks and never by a block at once",
@@ -568,6 +588,11 @@ pub const ALL: &[Switch] = &[
         "IDN Node's library: archived items bigger than this many MiB are not brought back on open, the open refused for the application to ask first (default 0: no limit)",
     ),
     s(
+        "IDN_LIBRARY_ARCHIVE_SMALL_FILES_AFTER_S",
+        Value,
+        "IDN Node's library: seconds an archived recording's changed markers, manifest, edit lists and mix versions must have stayed as they are before they are sent to the bucket again (default 60; at most 86400)",
+    ),
+    s(
         "IDN_LIBRARY_ARCHIVE_VERIFY_BEFORE_DROP",
         Default,
         "IDN Node's library: before the file of an item with a copy in the bucket is removed its SHA-256 is worked out again; off: only when its size or time has changed",
@@ -631,6 +656,11 @@ pub const ALL: &[Switch] = &[
         "IDN_LIBRARY_PLAY_WAIT_S",
         Value,
         "IDN Node's library, recordings played in a browser: how long an ask waits for its segment's coding before it is answered busy, s (default 60; 5 to 600)",
+    ),
+    s(
+        "IDN_LIBRARY_SHARE_WAIT_S",
+        Value,
+        "IDN Node's library: seconds one step of a change on an indexed folder's disk may take without going on before the folder counts as away (default 10; 3 to 120)",
     ),
     s(
         "IDN_LIB_ORPHAN_CHILD",
@@ -1186,6 +1216,16 @@ pub const ALL: &[Switch] = &[
         "switcher: allow a software GPU",
     ),
     s(
+        "IDN_SWITCHER_SOUND_WAIT_MS",
+        Value,
+        "switcher: how long the stream's sound goes on from its old source at most while the new one gets ready, ms, beside the new one's delay (default 500, 0 to 5000; 0: changed at once, silent until the new one plays)",
+    ),
+    s(
+        "IDN_SYNC_FALL_AFTER_S",
+        Value,
+        "sync: how long a group's delay is held after a receiver last needed all of it, before it comes down, s (default 30, 5 to 600)",
+    ),
+    s(
         "IDN_SYNC_MAX_NEED_MS",
         Value,
         "sync: the most a receiver may ask to wait",
@@ -1194,6 +1234,16 @@ pub const ALL: &[Switch] = &[
         "IDN_SYNC_MAX_OPEN_NEED_MS",
         Value,
         "sync: the most a receiver without the site's credentials may ask to wait, ms (default 500)",
+    ),
+    s(
+        "IDN_SYNC_RISE_AFTER",
+        Value,
+        "sync: in how many separate seconds of the last 10 pictures must have been late before a receiver needs more for it (default 2, 1 to 10)",
+    ),
+    s(
+        "IDN_SYNC_SETTLE_MS",
+        Value,
+        "sync: how long a new connection's pictures don't count in what its receiver needs, ms (default 1000, at most 10000)",
     ),
     s(
         "IDN_TEMP_LEFTOVER_S",

@@ -31,6 +31,7 @@ pub mod gpu_load;
 pub mod heartbeat;
 pub mod hex;
 pub mod jpeg;
+pub mod lab_stall;
 pub mod listened;
 pub mod log;
 pub mod machine;

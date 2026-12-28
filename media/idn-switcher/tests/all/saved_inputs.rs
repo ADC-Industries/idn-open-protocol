@@ -94,7 +94,14 @@ fn a_streams_channels_are_kept() {
     let url = "http://127.0.0.1:9/live.m3u8";
     let add = |v: Value| cmd(&svc, "add_input", v)["id"].clone();
     let two = add(json!({"stream": url, "label": "Two"}));
-    let six = add(json!({"stream": url, "label": "Six", "channels": 6}));
+    let six = add(json!({"stream": url, "label": "Six", "channels": 6, "downmix": false}));
+    let mixed = |svc: &Service, id: &Value| {
+        svc.state()["media"][id.to_string()]["stream"]["downmix"].clone()
+    };
+    assert_eq!(
+        (mixed(&svc, &two), mixed(&svc, &six)),
+        (json!(true), json!(false))
+    );
     let shown = |svc: &Service, id: &Value| {
         svc.state()["media"][id.to_string()]["stream"]["channels"].clone()
     };
@@ -106,19 +113,29 @@ fn a_streams_channels_are_kept() {
             .unwrap_err();
         assert!(e.contains("channels: "), "{bad}: {e}");
     }
+    let e = svc
+        .command("add_input", &json!({"stream": url, "downmix": 1}))
+        .unwrap_err();
+    assert!(e.contains("downmix: "), "{e}");
     assert_eq!(inputs(&svc).len(), 2);
     let saved = file(&dir, "sources.json");
     assert_eq!(saved[0]["channels"], Value::Null, "{saved}");
+    assert_eq!(saved[0]["downmix"], Value::Null, "{saved}");
     assert_eq!(saved[1]["channels"], 6, "{saved}");
+    assert_eq!(saved[1]["downmix"], false, "{saved}");
     stop(svc);
     let svc = start(&dir, &[]);
     let six = || {
         inputs(&svc)
             .into_iter()
             .find(|i| i["label"] == "Six")
-            .map(|i| shown(&svc, &i["id"]))
+            .map(|i| (shown(&svc, &i["id"]), mixed(&svc, &i["id"])))
     };
-    assert!(soon(|| six() == Some(json!(6))), "{:?}", inputs(&svc));
+    assert!(
+        soon(|| six() == Some((json!(6), json!(false)))),
+        "{:?}",
+        inputs(&svc)
+    );
     stop(svc);
 }
 

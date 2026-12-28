@@ -158,6 +158,53 @@ impl Stage {
             prev: Vec::new(),
             dry: Vec::new(),
             delay: Vec::new(),
+            wet: Vec::new(),
+        }
+    }
+}
+
+impl Wet {
+    /// The way to the dry sound, and the way back: 5 ms at `hz`, in samples.
+    pub(super) fn fade_len(hz: u32) -> usize {
+        (hz / 200).max(1) as usize
+    }
+
+    /// A block: `x` the dry sound, replaced by what is heard. `wet`: the chain's sound of
+    /// that same block, if it came; `late`: it was due and didn't. `len`: the fades'
+    /// length ([`Wet::fade_len`]).
+    pub(super) fn run(&mut self, x: &mut [f32], wet: Option<&[f32]>, late: bool, len: usize) {
+        let Some(&dry_last) = x.last() else {
+            return;
+        };
+        match wet {
+            Some(_) => self.late = false,
+            None if late => {
+                if !self.late {
+                    (self.carried, self.carry) = (self.over, len);
+                }
+                (self.late, self.back) = (true, len);
+            }
+            // (No chain, or one asleep: nothing to come back.)
+            None => (self.late, self.back) = (false, 0),
+        }
+        if self.carry == 0 && (wet.is_none() || self.back == 0) {
+            // All of it the one or the other (nearly always).
+            self.over = 0.0;
+            if let Some(w) = wet {
+                x.copy_from_slice(w);
+                self.over = x.last().map_or(0.0, |w| w - dry_last);
+            }
+            return;
+        }
+        let part = |left: usize| left as f32 / len as f32;
+        for (k, v) in x.iter_mut().enumerate() {
+            self.carry = self.carry.saturating_sub(1);
+            self.over = self.carried * part(self.carry);
+            if let Some(w) = wet {
+                self.back = self.back.saturating_sub(1);
+                self.over += (w[k] - *v) * (1.0 - part(self.back));
+            }
+            *v += self.over;
         }
     }
 }

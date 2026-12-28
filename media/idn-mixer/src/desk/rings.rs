@@ -89,9 +89,13 @@ impl Desk {
             (
                 &groups[..],
                 &x.group_stage,
-                &[&x.lag_sums, &x.lag_stream_sums],
+                &[&x.lag_sums, &x.lag_stream_sums, &x.lag_solo_sums],
             ),
-            (&mains[..], &x.bus_stage, &[&x.lag_groups, &x.lag_fx]),
+            (
+                &mains[..],
+                &x.bus_stage,
+                &[&x.lag_groups, &x.lag_fx, &x.lag_solo],
+            ),
             (
                 &last[..],
                 &x.out_stage,

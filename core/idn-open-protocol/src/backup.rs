@@ -365,7 +365,7 @@ pub fn unstage(dir: &Path) -> io::Result<()> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     };
-    for marker in [STAGED_GUARD, STAGED_APPLYING, STAGED_NOTE] {
+    for marker in [STAGED_GUARD, STAGED_APPLYING, STAGED_NOTE, STAGED_FROM] {
         gone(std::fs::remove_file(dir.join(marker)))?;
     }
     gone(std::fs::remove_dir_all(dir.join(STAGED)))
@@ -389,8 +389,11 @@ const STAGED_FOR: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 
 const STAGED_UNUSED: &str = "restore-pending.unused.json";
 
 /// The staged restore that was set aside at a start instead of put in place, if the last
-/// one was: `{"at": Unix seconds, "reason": "machines_joined" | "too_old" | "failed",
-/// "kept": the folder it was set aside in}`. Until another is staged.
+/// one was: `{"at": Unix seconds, "reason": "machines_joined" | "too_old" | "part_restored",
+/// "kept": the folder it was set aside in, "backup": which backup it was ([`stage_from`]; ""
+/// not known)}`. Until another is staged. With `machines_joined` and `too_old` nothing in the
+/// folder was changed. With `part_restored` it could not be put in place at any of its tries,
+/// and the folder may hold part of the backup and part of what was there before.
 pub fn staged_unused(dir: &Path) -> Option<serde_json::Value> {
     idn_common::fsutil::load_json(&dir.join(STAGED_UNUSED))
         .ok()
@@ -398,11 +401,12 @@ pub fn staged_unused(dir: &Path) -> Option<serde_json::Value> {
 }
 
 /// Notes why the staged restore set aside in `aside` wasn't put in place.
-fn note_unused(dir: &Path, reason: &str, aside: &Path) {
+fn note_unused(dir: &Path, reason: &str, aside: &Path, backup: &str) {
     let v = serde_json::json!({
         "at": idn_common::epoch::secs(),
         "reason": reason,
         "kept": aside.file_name().map(|n| n.to_string_lossy().into_owned()),
+        "backup": backup,
     });
     if let Err(e) = idn_common::fsutil::write(dir.join(STAGED_UNUSED), v.to_string()) {
         crate::log::log(&format!(
@@ -413,6 +417,8 @@ fn note_unused(dir: &Path, reason: &str, aside: &Path) {
 
 /// Beside a staged restore: its application's note ([`stage_note`]).
 const STAGED_NOTE: &str = "restore-pending.note";
+/// Beside a staged restore: which backup it is ([`stage_from`]).
+const STAGED_FROM: &str = "restore-pending.from";
 /// In a folder that was restored and whose application hasn't yet done what follows a
 /// restore ([`mark_renew`]): it holds the application's note.
 const RENEW_PENDING: &str = "restore-pending.renew";
@@ -421,6 +427,12 @@ const RENEW_PENDING: &str = "restore-pending.renew";
 /// it was staged): given back by [`renew_pending`] once the restore is in place.
 pub fn stage_note(dir: &Path, note: &str) -> io::Result<()> {
     idn_common::fsutil::write(dir.join(STAGED_NOTE), note)
+}
+
+/// Which backup the restore staged in `dir` is, for people (when it was made, by which
+/// build): told if it can't be put in place ([`staged_unused`]).
+pub fn stage_from(dir: &Path, backup: &str) -> io::Result<()> {
+    idn_common::fsutil::write(dir.join(STAGED_FROM), backup)
 }
 
 /// Marks `dir` as restored, with what follows a restore still to do by its application
@@ -467,6 +479,7 @@ pub fn apply_staged_with(dir: &Path, devices: &dyn Fn() -> Vec<u8>) -> io::Resul
     }
     let guard = dir.join(STAGED_GUARD);
     let applying = dir.join(STAGED_APPLYING);
+    let backup = std::fs::read_to_string(dir.join(STAGED_FROM)).unwrap_or_default();
     let tries = std::fs::read_to_string(&applying)
         .ok()
         .map(|t| t.trim().parse::<u32>().unwrap_or(1));
@@ -487,9 +500,16 @@ pub fn apply_staged_with(dir: &Path, devices: &dyn Fn() -> Vec<u8>) -> io::Resul
         let _ = std::fs::remove_file(&guard);
         let _ = std::fs::remove_file(&applying);
         let _ = std::fs::remove_file(dir.join(STAGED_NOTE));
-        note_unused(dir, "failed", &aside);
+        let _ = std::fs::remove_file(dir.join(STAGED_FROM));
+        note_unused(dir, "part_restored", &aside, &backup);
         crate::log::log(&format!(
-            "the restore staged in the panel failed {APPLY_TRIES} times: set aside in {} (the folder may be part restored)",
+            "the restore staged in the panel ({}) failed {APPLY_TRIES} times: set aside in {} \
+             (the folder may be part restored)",
+            if backup.is_empty() {
+                "a backup"
+            } else {
+                &backup
+            },
             aside.display()
         ));
         return Ok(false);
@@ -499,10 +519,12 @@ pub fn apply_staged_with(dir: &Path, devices: &dyn Fn() -> Vec<u8>) -> io::Resul
         std::fs::rename(&s, &aside)?;
         let _ = std::fs::remove_file(&guard);
         let _ = std::fs::remove_file(dir.join(STAGED_NOTE));
+        let _ = std::fs::remove_file(dir.join(STAGED_FROM));
         note_unused(
             dir,
             if same { "too_old" } else { "machines_joined" },
             &aside,
+            &backup,
         );
         crate::log::log(&format!(
             "the restore staged in the panel was not used ({}): set aside in {}",
@@ -527,6 +549,7 @@ pub fn apply_staged_with(dir: &Path, devices: &dyn Fn() -> Vec<u8>) -> io::Resul
     let _ = std::fs::remove_file(&guard);
     let _ = std::fs::remove_file(&applying);
     let _ = std::fs::remove_file(dir.join(STAGED_NOTE));
+    let _ = std::fs::remove_file(dir.join(STAGED_FROM));
     Ok(true)
 }
 
@@ -748,6 +771,29 @@ mod tests {
                 .iter()
                 .all(|(rel, _)| !rel.starts_with(STAGED))
         );
+    }
+
+    /// A staged backup that can't be put in place whole is given up after its tries, and what
+    /// is told of it says so, and which backup it was.
+    #[test]
+    fn a_restore_given_up_says_the_folder_may_be_part_restored() {
+        let to = idn_common::testing::TempDir::new("backup-part-restored");
+        std::fs::write(to.join("ca.key"), b"the site's own").unwrap();
+        // (A folder that isn't empty in the store's place: it can't be written.)
+        std::fs::create_dir_all(to.join("site.redb/x")).unwrap();
+        let file = |rel: &str| (rel.to_owned(), b"from a backup".to_vec());
+        stage(&[file("ca.key"), file("site.redb")], &to).unwrap();
+        stage_from(&to, "the backup of 2026-12-20 01:00").unwrap();
+        for _ in 0..APPLY_TRIES {
+            assert!(apply_staged(&to).is_err());
+            assert!(staged_unused(&to).is_none());
+        }
+        assert!(!apply_staged(&to).unwrap());
+        assert_eq!(std::fs::read(to.join("ca.key")).unwrap(), b"from a backup");
+        let why = staged_unused(&to).expect("noted");
+        assert_eq!(why["reason"], "part_restored");
+        assert_eq!(why["backup"], "the backup of 2026-12-20 01:00");
+        assert!(!to.join(STAGED_FROM).exists());
     }
 
     /// A backup put together here from the format's description (§SM.8), not by [`make`]:

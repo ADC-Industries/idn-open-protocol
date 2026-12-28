@@ -16,7 +16,8 @@ title's data picks the feed by name and shows its rows.
   (`?after=VERSION` waits for a change) and `POST /api/v1/<command>`: `feed_add`,
   `feed_set`, `feed_remove`, `feed_read` (read now), `preview` (an address read once, to
   see its rows before adding it). The feeds are kept in `feeds.json` in the state
-  directory.
+  directory. A read-only token sees where a feed is read from by its scheme and host alone
+  (a key may be in the rest of the address).
 - A Google Sheet must be shared with "anyone with the link" (or published to the web).
 
 **Video downloads**: `formats` looks a link up (YouTube, Vimeo, most sites, or a file's

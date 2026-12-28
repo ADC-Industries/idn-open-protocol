@@ -381,3 +381,60 @@ fn a_cue_osc_message_to_this_machine_needs_local_cue_web() {
     let m = idn_open_protocol::osc::decode(&buf[..n]).unwrap();
     assert_eq!(m[0].addr, "/next");
 }
+
+/// An outside action's error has its address without its secrets, also where the answer
+/// quotes it: the error may outlast the cue, and with it what the state hides by.
+#[test]
+fn an_actions_error_has_no_secret() {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut c, _) = l.accept().unwrap();
+        let mut got = Vec::new();
+        let mut b = [0u8; 1024];
+        while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+            match c.read(&mut b) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => got.extend_from_slice(&b[..n]),
+            }
+        }
+        let head = String::from_utf8_lossy(&got).into_owned();
+        let path = head.split(' ').nth(1).unwrap_or("");
+        let body = format!("no page {path}");
+        let _ = write!(
+            c,
+            "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        head
+    });
+    let url = format!("http://127.0.0.1:{port}/x?token=SECRET1&n=2");
+    let e = http_action("GET", &url, "", true).unwrap_err();
+    let sent = server.join().unwrap();
+    assert!(sent.contains("token=SECRET1"), "it is asked for whole");
+    let shown = format!("http://127.0.0.1:{port}/x?token=***&n=2");
+    assert_eq!(e, format!("{shown}: 404 no page /x?token=***&n=2"));
+    // Refused, not reached, and a desk's address that isn't one.
+    for local in [false, true] {
+        let e = http_action("GET", "http://127.0.0.1:9/x?key=SECRET1", "", local).unwrap_err();
+        assert!(e.starts_with("http://127.0.0.1:9/x?key=***: "), "{e}");
+        assert!(!e.contains("SECRET"), "{e}");
+    }
+    let secret = "http://me:SECRET2@h.example/x?key=SECRET1#top";
+    let hidden = hide_password(secret);
+    assert!(!hidden.contains("SECRET"), "{hidden}");
+    for (said, shown) in [
+        (
+            "me:SECRET2@h.example: no address",
+            "me:***@h.example: no address",
+        ),
+        ("GET /x?key=SECRET1 failed", "GET /x?key=*** failed"),
+        ("timed out", "timed out"),
+    ] {
+        assert_eq!(hide_quoted(said, secret, &hidden), shown);
+    }
+    let desk = json!({"do": "mixer", "url": secret, "snapshot": "Band"});
+    let e = Action::from_json(&desk).unwrap_err();
+    assert!(e.contains("me:***@") && !e.contains("SECRET"), "{e}");
+}

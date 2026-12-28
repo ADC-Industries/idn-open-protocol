@@ -945,14 +945,72 @@ fn a_job_is_copied_through_rclone_one_file_a_call() {
     assert!(matches!(run("2030-01-04/030405"), Err(Fail::Stopped)));
 }
 
+/// Copies whose clock is years past the last good one: what was set aside stays, at the first
+/// of them and at the next, and so does what they set aside themselves.
 #[test]
 fn a_clock_far_off_deletes_nothing_old() {
-    let day = 86_400;
-    let last = 20_000 * day;
-    assert!(clock_holds(0, last));
-    assert!(clock_holds(last, last) && clock_holds(last, last + 30 * day));
-    assert!(!clock_holds(last, last + 3_650 * day));
-    assert!(!clock_holds(last, last - day));
+    let d = idn_common::testing::TempDir::new("idn-cloud-backup-clock");
+    let mut plan = all_day(&d);
+    plan.keep_days = 1;
+    let base = plan.job_path("media");
+    let copy = d.join("dest").join(&base);
+    idn_common::testing::put_file(&copy, "removed/2020-01-05/010203/old.txt", "old", None);
+    idn_common::testing::put_file(&copy, "current/a.txt", "before", Some(1_000));
+    // The last good copy, by a clock of years ago.
+    let then = json!({"seen": 1_578_186_000u64, "counted": 0, "days": {"2020-01-05": 0}});
+    let id = copy_id(&plan.location.remote, &base);
+    let kept = json!({(id): {"last_ok": 1_578_186_000u64,
+        "night": "2020-01-05", "source": "", "cut_off": false, "removed": then}});
+    std::fs::create_dir_all(d.join("work")).unwrap();
+    std::fs::write(Kept::file(&d.join("work")), kept.to_string()).unwrap();
+    let runs = Arc::new(Mutex::new(0));
+    let counted = runs.clone();
+    let b = begun(
+        &d,
+        plan,
+        Arc::new(move |_: &Job| {
+            *counted.lock_ok() += 1;
+            Ok(LeftOut::default())
+        }),
+    );
+    let most = Duration::from_secs(20);
+    idn_common::testing::wait_for("the first copy", most, || *runs.lock_ok() == 1);
+    b.run_now();
+    idn_common::testing::wait_for("the second copy", most, || {
+        *runs.lock_ok() == 2 && b.status()["jobs"][0]["running"] == false
+    });
+    // (What is old goes just after the run.)
+    let old = copy.join("removed/2020-01-05/010203/old.txt");
+    let gone = || !old.exists();
+    assert!(!idn_common::testing::wait_until(
+        Duration::from_millis(500),
+        gone
+    ));
+    drop(b);
+    let days = std::fs::read_dir(copy.join("removed")).unwrap().count();
+    assert_eq!(days, 2, "what the first run replaced is there too");
+}
+
+/// A location in the folder it copies: the job fails and says so, and nothing is made there.
+#[test]
+fn a_location_in_its_own_source_is_not_copied_to() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-backup-nested");
+    let mut plan = all_day(&d);
+    let inside = d.join("media/backup");
+    plan.location.remote = Remote::Folder {
+        path: inside.to_string_lossy().into_owned(),
+        mount: None,
+        create: true,
+    };
+    let b = Backup::start(d.join("work"), plan, storage(&d)).unwrap();
+    let job = || b.status()["jobs"][0].clone();
+    idn_common::testing::wait_for("its failure", Duration::from_secs(20), || {
+        job()["last_error"] != ""
+    });
+    let why = job()["last_error"].as_str().unwrap().to_owned();
+    assert!(why.contains("outside that folder"), "{why}");
+    drop(b);
+    assert!(!inside.exists());
 }
 
 /// `plan` copied with `before` done before each run.

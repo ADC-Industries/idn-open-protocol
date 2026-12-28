@@ -102,7 +102,7 @@ impl Console {
                     "record_start" => self
                         .record_start_command(v)
                         .map(|name| json!({ "recording": name })),
-                    _ => self.record_stop(),
+                    _ => self.record_stop_command(v),
                 }
             });
             self.audit

@@ -443,6 +443,21 @@ fn frames_carry_the_site_clocks_tag_while_it_is_usable() {
     assert_eq!(clock_tag(), None);
 }
 
+/// Sound on a clock of its source's own says nothing of the site's, whatever else is said
+/// of it: a receiver takes the timestamps of a marked block as its own site time.
+#[test]
+fn sound_on_a_clock_of_its_own_is_not_marked() {
+    crate::node::clock::set_test("00-1d-00-00-00-00-5e-13");
+    let tag = crate::ext::clock_metadata("00-1d-00-00-00-00-5e-13");
+    let mark = super::output_audio::sound_mark;
+    assert_eq!(mark(false, false).as_ref(), Some(&tag));
+    assert_eq!(mark(false, true), Some(crate::ext::with_paced(tag)));
+    assert_eq!(mark(true, false), None);
+    assert_eq!(mark(true, true), None);
+    crate::node::clock::clear_here();
+    assert_eq!(mark(false, true), None);
+}
+
 #[test]
 fn capture_moments_are_stamped_on_the_clock_frames_are_stamped_with() {
     // Site time: the mapping at the moment, less TAI − UTC, in 100 ns.

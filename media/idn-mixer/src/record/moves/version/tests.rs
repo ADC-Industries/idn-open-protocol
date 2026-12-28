@@ -44,7 +44,7 @@ fn names_and_files() {
 #[test]
 fn a_version_is_read_as_written() {
     let mut v = Version::new("a", 48_000);
-    v.merge(&[fader(150, 0, -20.0), fader(220, 0, -21.0)], 0);
+    v.merge(&played(&[fader(150, 0, -20.0), fader(220, 0, -21.0)], 0));
     let text = v.text();
     assert!(text.starts_with(r#"{"at":0,"base":"moves.jsonl","rate":48000,"version":"a"}"#));
     assert_eq!(Version::parse("a", &text, 44_100), v);
@@ -57,7 +57,7 @@ fn a_version_is_read_as_written() {
 #[test]
 fn a_touch_holds_a_control_then_gives_it_back() {
     let mut v = Version::new("a", 48_000);
-    v.merge(&[fader(150, 0, -20.0), fader(320, 0, -21.0)], 0);
+    v.merge(&played(&[fader(150, 0, -20.0), fader(320, 0, -21.0)], 0));
     assert_eq!(
         v.lines.last(),
         Some(&VersionLine::Release {
@@ -92,9 +92,9 @@ fn a_touch_saved_as_it_goes_keeps_one_release() {
         fader(390, 0, -22.0),
     ];
     let mut v = Version::new("a", 48_000);
-    v.merge(&hand[..2], 0);
-    v.merge(&hand, 0);
-    v.merge(&hand, 0);
+    v.merge(&played(&hand[..2], 0));
+    v.merge(&played(&hand, 0));
+    v.merge(&played(&hand, 0));
     let releases: Vec<u64> = v
         .lines
         .iter()
@@ -114,9 +114,9 @@ fn a_touch_saved_as_it_goes_keeps_one_release() {
 fn a_control_set_and_held_keeps_its_value_to_the_touchs_end() {
     let hand = [fader(150, 0, -20.0)];
     let mut v = Version::new("a", 48_000);
-    v.merge(&hand, 200);
-    v.merge(&hand, 320);
-    v.merge(&hand, 390);
+    v.merge(&played(&hand, 200));
+    v.merge(&played(&hand, 320));
+    v.merge(&played(&hand, 390));
     let releases: Vec<u64> = v
         .lines
         .iter()
@@ -131,7 +131,7 @@ fn a_control_set_and_held_keeps_its_value_to_the_touchs_end() {
     assert_eq!(fader_at(&l, 395, 0), -3.0);
     // (A place before the last change, a loop's turn: the last change ends it.)
     let mut v = Version::new("a", 48_000);
-    v.merge(&[fader(150, 0, -20.0), fader(220, 0, -21.0)], 10);
+    v.merge(&played(&[fader(150, 0, -20.0), fader(220, 0, -21.0)], 10));
     assert_eq!(v.lines.last().map(VersionLine::at), Some(221));
 }
 
@@ -144,7 +144,7 @@ fn a_held_control_stays_held() {
         at: 50,
         set: fader(0, 0, -30.0).set,
     }]);
-    v.merge(&[fader(150, 0, -20.0)], 0);
+    v.merge(&played(&[fader(150, 0, -20.0)], 0));
     assert!(v.lines.iter().all(|l| matches!(l, VersionLine::Set { .. })));
     let l = v.over(&base(), &recorded());
     assert_eq!(fader_at(&l, 60, 0), -30.0);
@@ -373,7 +373,7 @@ fn versions_are_listed_and_kept_with_a_backup() {
     let dir = idn_common::testing::TempDir::new("mix-versions");
     let mut v = Version::new("b", 48_000);
     v.save(dir.path()).unwrap();
-    v.merge(&[fader(5, 0, -1.0)], 0);
+    v.merge(&played(&[fader(5, 0, -1.0)], 0));
     v.save(dir.path()).unwrap();
     Version::new("a", 48_000).save(dir.path()).unwrap();
     std::fs::write(dir.path().join("mix.not a name.jsonl"), "").unwrap();
@@ -393,7 +393,7 @@ fn versions_are_listed_and_moved_between_the_two_places() {
     assert_eq!(local, root.path().join("state/versions/Sunday"));
     std::fs::create_dir_all(&rec).unwrap();
     let mut a = Version::new("a", 48_000);
-    a.merge(&[fader(5, 0, -1.0)], 0);
+    a.merge(&played(&[fader(5, 0, -1.0)], 0));
     a.save(&local).unwrap();
     Version::new("b", 48_000).save(&rec).unwrap();
     assert_eq!(
@@ -431,4 +431,103 @@ fn versions_are_listed_and_moved_between_the_two_places() {
         .move_to("c", &local, &rec, false)
         .unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::NotFound);
+}
+
+/// One stretch of `moves`, played to `until`.
+fn played(moves: &[Move], until: u64) -> [Stretch; 1] {
+    [Stretch {
+        id: 0,
+        until,
+        moves: moves.to_vec(),
+    }]
+}
+
+/// Channel 1's fader lines of a version: a value, or its release.
+fn fader_lines(v: &Version) -> Vec<(u64, Option<f64>)> {
+    let line = |l: &VersionLine| match l {
+        VersionLine::Set { at, set } => (*at, set["channels"]["0"]["fader"].as_f64()),
+        VersionLine::Release { at, .. } => (*at, None),
+    };
+    v.lines.iter().map(line).collect()
+}
+
+/// A touch located back, or forward: what the version has between the two stretches stays,
+/// what was played goes, each stretch is released at its end; merged again, the same.
+#[test]
+fn what_lies_between_two_stretches_stays() {
+    let stretch = |id, at, db, until| Stretch {
+        id,
+        until,
+        moves: vec![fader(at, 0, db)],
+    };
+    let (late, early) = (
+        stretch(1, 100_000, -30.0, 104_000),
+        stretch(2, 20_000, -31.0, 23_000),
+    );
+    for hand in [[late.clone(), early.clone()], [early, late]] {
+        let mut v = Version::new("a", 1000);
+        for at in [10_000, 22_000, 60_000, 102_000, 110_000] {
+            v.add([
+                VersionLine::Set {
+                    at,
+                    set: fader(at, 0, -1.0).set,
+                },
+                VersionLine::Release {
+                    at: at + 500,
+                    paths: vec![["channels", "0", "fader"].map(str::to_owned).to_vec()],
+                },
+            ]);
+        }
+        let want = [
+            (10_000, Some(-1.0)),
+            (10_500, None),
+            (20_000, Some(-31.0)),
+            (23_001, None),
+            (60_000, Some(-1.0)),
+            (60_500, None),
+            (100_000, Some(-30.0)),
+            (104_001, None),
+            (110_000, Some(-1.0)),
+            (110_500, None),
+        ];
+        // (Saved with the first stretch alone, then with both, twice.)
+        v.merge(&hand[..1]);
+        for _ in 0..2 {
+            v.merge(&hand);
+            assert_eq!(fader_lines(&v), want);
+        }
+    }
+}
+
+/// A stretch played again over a part of one before: the last time counts there, and the
+/// value held before goes on after it; merged again, the same.
+#[test]
+fn what_is_played_again_goes_by_the_last_time() {
+    let hand = [
+        Stretch {
+            id: 1,
+            until: 200,
+            moves: vec![fader(100, 0, -10.0)],
+        },
+        Stretch {
+            id: 2,
+            until: 150,
+            moves: vec![fader(120, 0, -20.0), fader(130, 0, -21.0)],
+        },
+    ];
+    let mut v = Version::new("a", 1000);
+    v.merge(&hand[..1]);
+    for _ in 0..2 {
+        v.merge(&hand);
+        assert_eq!(
+            fader_lines(&v),
+            [
+                (100, Some(-10.0)),
+                (120, Some(-20.0)),
+                (130, Some(-21.0)),
+                (151, Some(-10.0)),
+                (201, None),
+            ]
+        );
+    }
 }

@@ -7,7 +7,7 @@ use idn_open_protocol::api::AudioOptions;
 /// One frame's sound, as it goes out with the picture that came out this frame.
 pub(super) struct FrameSound {
     /// The samples this frame carries.
-    pub(super) n: usize,
+    pub(super) span: Span,
     /// The program's sound (none for the first frame out of the GPU's pipeline).
     pub(super) audio: Option<AudioBlock>,
     /// The stamps (timecode, timestamp) of the picture going out.
@@ -37,14 +37,25 @@ impl Clock {
         stamps: (i64, i64),
         pipelined: bool,
     ) -> FrameSound {
-        let n =
-            (sh.rate() as u64 * (self.k + 1) * self.den / self.num - self.samples_sent) as usize;
-        self.samples_sent += n as u64;
+        let span = Span::of(sh.rate(), (self.num, self.den), self.k, self.samples_sent);
+        self.samples_sent += (span.gone + span.n) as u64;
+        if span.gone > 0 {
+            sh.clock
+                .late_sound
+                .fetch_add(span.gone as u64, Ordering::Relaxed);
+            self.lost_said.log(
+                &format!(
+                    "switcher: the frame clock stood still for over a second: {} ms of sound not sent",
+                    span.time(span.gone) / 10_000
+                ),
+                "such",
+            );
+        }
         let Sound {
             channels,
             offset,
             mix_sound,
-        } = self.sound.frame(sh, s, inputs, scene_defs, n, stamps);
+        } = self.sound.frame(sh, s, inputs, scene_defs, &span, stamps);
         let audio = AudioBlock::new(sh.rate(), channels);
         let now = stamps;
         // Pipelined, the frame that came out is the last one: so is its sound.
@@ -63,7 +74,7 @@ impl Clock {
             (Some(audio), stamps, offset, lost)
         };
         FrameSound {
-            n,
+            span,
             audio,
             stamps,
             offset,

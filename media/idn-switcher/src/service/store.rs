@@ -7,8 +7,8 @@
 
 use super::*;
 use idn_common::code::Code;
-use idn_common::fsutil::{Saved, read_saved};
-use std::collections::BTreeMap;
+use idn_common::fsutil::{Saved, disk_of, read_saved};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::MutexGuard;
@@ -30,8 +30,9 @@ const OPEN_FILES: &[&str] = &[
 ];
 
 /// The files read at the start and held in memory from then on ([`SETTING_FILES`] too). One
-/// that couldn't be read then is not saved this run, as what is in memory never was what it
-/// holds: it is a problem until the switcher starts again, or a setup takes its place.
+/// that couldn't be read then is not saved, as what is in memory never was what it holds: it
+/// is a problem until it is taken ([`Service::keep_unread_tried`]), or a setup takes its
+/// place.
 const HELD_FILES: &[&str] = &[
     SOURCES_FILE,
     GLOBALS_FILE,
@@ -44,6 +45,7 @@ const HELD_FILES: &[&str] = &[
     MONITOR_FILE,
     CHROMA_FILE,
     CLOCK_FILE,
+    RECORDINGS_FILE,
     super::kept_program::PROGRAM_FILE,
 ];
 
@@ -59,11 +61,28 @@ fn held(name: &str) -> bool {
     HELD_FILES.contains(&name) || SETTING_FILES.contains(&name)
 }
 
+/// What a file that couldn't be read at the start says of itself.
+fn again(why: &str) -> String {
+    format!("{why}; it is tried again, and taken once it can be read")
+}
+
+/// How many folders deep the disk mounted nearest above `dir`, or at it, is: more than before
+/// when a disk came at or under where one was, less when one went. 1: none is told.
+fn mounted_at(dir: &Path) -> usize {
+    let at = dir
+        .ancestors()
+        .find(|p| idn_common::fsutil::is_mount_point(p));
+    at.map_or(1, |p| p.components().count() + 1)
+}
+
 /// A service's folder and the files in it, each by its name (`setups/NAME.json` a setup).
 pub(super) struct Store {
     dir: PathBuf,
     /// The disk the folder was on at the start ([`disk_of`]; `None`: not known).
     disk: Mutex<Option<u64>>,
+    /// How deep the disk mounted nearest above the folder (or at it) was then
+    /// ([`mounted_at`]).
+    mounted: Mutex<usize>,
     /// Held while something kept is looked at and written: an older look never goes over a
     /// newer one. (Taken after the show's lock, never before it.)
     one: Mutex<()>,
@@ -71,6 +90,12 @@ pub(super) struct Store {
     unsaved: Mutex<BTreeMap<String, String>>,
     /// The files there that couldn't be read, and why: not written.
     unread: Mutex<BTreeMap<String, String>>,
+    /// Those of them this run doesn't take, though they can be read
+    /// ([`leave_alone`](Self::leave_alone)).
+    left: Mutex<BTreeSet<String>>,
+    /// The held files whose content was read, and those written, by this run.
+    read: Mutex<BTreeSet<String>>,
+    written: Mutex<BTreeSet<String>>,
     /// What the state shows of the files ([`shown`](Self::shown)).
     shown: Mutex<BTreeMap<&'static str, Arc<Value>>>,
     /// The service's count of changes: the clients hear of a problem that comes or goes.
@@ -91,10 +116,14 @@ impl Store {
     pub(super) fn new(dir: PathBuf, changed: Arc<AtomicU64>) -> Store {
         Store {
             disk: Mutex::new(disk_of(&dir)),
+            mounted: Mutex::new(mounted_at(&dir)),
             dir,
             one: Mutex::new(()),
             unsaved: Mutex::default(),
             unread: Mutex::default(),
+            left: Mutex::default(),
+            read: Mutex::default(),
+            written: Mutex::default(),
             shown: Mutex::default(),
             changed,
             #[cfg(test)]
@@ -160,7 +189,7 @@ impl Store {
                     say(&why);
                 }
                 let why = match held(name) {
-                    true => format!("{why}; it comes back when the switcher starts again"),
+                    true => again(&why),
                     false => why,
                 };
                 let was = self.unread.lock_ok().insert(name.to_owned(), why.clone());
@@ -169,7 +198,12 @@ impl Store {
                 }
                 return Err(why);
             }
-            Saved::Read(t) => Ok(t),
+            Saved::Read(t) => {
+                if t.is_some() && held(name) && !self.written.lock_ok().contains(name) {
+                    self.read.lock_ok().insert(name.to_owned());
+                }
+                Ok(t)
+            }
             Saved::Damaged(why) => {
                 say(&why);
                 Err(why)
@@ -194,7 +228,85 @@ impl Store {
     /// `name` holds more than what was read of it, and no copy of it could be made (`why`):
     /// it isn't written in this run.
     pub(super) fn leave_alone(&self, name: &str, why: String) {
+        self.left.lock_ok().insert(name.to_owned());
         self.unread.lock_ok().insert(name.to_owned(), why);
+        self.changed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The held files that couldn't be read and are still to be taken, and why.
+    pub(super) fn to_take(&self) -> Vec<(String, String)> {
+        let left = self.left.lock_ok().clone();
+        let unread = self.unread.lock_ok();
+        let all = unread.iter().filter(|(n, _)| held(n) && !left.contains(*n));
+        all.map(|(n, why)| (n.clone(), why.clone())).collect()
+    }
+
+    /// The folder's disk came after the start (it wasn't mounted then): when nothing was ever
+    /// read from the folder, the held files there now are those to be taken, and saves go to
+    /// that disk from then on. (With something read, the folder was moved under a running
+    /// switcher: [`same_disk`](Self::same_disk) refuses to save.)
+    pub(super) fn note_late_disk(&self) {
+        if !self.read.lock_ok().is_empty() {
+            return;
+        }
+        // (Looked at with nothing held: a share may take its time.)
+        let was = *self.disk.lock_ok();
+        let Some(now) = disk_of(&self.dir).filter(|now| Some(*now) != was) else {
+            return;
+        };
+        // (A disk that went away leaves the folder on the one above it, mounted less deep:
+        // that one didn't come, and a save there would lie beneath the disk once it is back.)
+        let deep = mounted_at(&self.dir);
+        if deep <= *self.mounted.lock_ok() {
+            return;
+        }
+        // (No save meanwhile: it would go over what is found.)
+        let _saving = self.saving();
+        let mut disk = self.disk.lock_ok();
+        if *disk != was {
+            return;
+        }
+        {
+            let mut unread = self.unread.lock_ok();
+            for name in HELD_FILES.iter().chain(SETTING_FILES) {
+                if self.is_there(name) {
+                    let why = "it came with its disk after the switcher had started";
+                    unread.insert((*name).to_owned(), again(why));
+                }
+            }
+        }
+        *disk = Some(now);
+        *self.mounted.lock_ok() = deep;
+        self.shown.lock_ok().clear();
+        self.changed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Whether something has the place of `name`, readable or not.
+    fn is_there(&self, name: &str) -> bool {
+        std::fs::symlink_metadata(self.path(name))
+            .map_or_else(|e| e.kind() != io::ErrorKind::NotFound, |_| true)
+    }
+
+    /// Whether the folder is on the disk its files are read from and saved to. (Gone with
+    /// its disk, its files would seem to be removed.)
+    pub(super) fn on_its_disk(&self) -> bool {
+        let was = *self.disk.lock_ok();
+        disk_of(&self.dir) == was
+    }
+
+    /// Whether what `name` holds was changed in this run (saved, or to be saved).
+    pub(super) fn touched(&self, name: &str) -> bool {
+        self.unsaved.lock_ok().contains_key(name) || self.written.lock_ok().contains(name)
+    }
+
+    /// `name`, which couldn't be read, is taken: it is written again from now on.
+    pub(super) fn is_taken(&self, name: &str) {
+        if self.left.lock_ok().contains(name) {
+            return;
+        }
+        self.read.lock_ok().insert(name.to_owned());
+        self.unread.lock_ok().remove(name);
+        self.forget(name);
         self.changed.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -213,7 +325,8 @@ impl Store {
 
     /// Refused when the folder is on another disk than at the start: what is there now was
     /// never read, and a save would go over it. (The disk was mounted after the start: the
-    /// setup on it was replaced by the few settings of an empty switcher.)
+    /// setup on it was replaced by the few settings of an empty switcher. One that came to a
+    /// folder nothing was read from is looked at first: [`note_late_disk`](Self::note_late_disk).)
     fn same_disk(&self) -> io::Result<()> {
         let now = disk_of(&self.dir);
         let mut disk = self.disk.lock_ok();
@@ -222,6 +335,18 @@ impl Store {
                 "the switcher's folder is on another disk than when it started: it is read, and \
                  saved in, once the switcher starts again",
             )),
+            (None, Some(_))
+                if self.read.lock_ok().is_empty()
+                    && HELD_FILES
+                        .iter()
+                        .chain(SETTING_FILES)
+                        .any(|f| self.is_there(f)) =>
+            {
+                Err(Code::Busy.io(
+                    "the switcher's folder came after the start: what is saved there is read \
+                     first",
+                ))
+            }
             // (Not there at the start, or not known: made by this save.)
             (None, Some(now)) => {
                 *disk = Some(now);
@@ -322,6 +447,7 @@ impl Store {
             idn_common::fsutil::write_private(&path, data)?;
         }
         self.forget(name);
+        self.written.lock_ok().insert(name.to_owned());
         if self.unsaved.lock_ok().remove(name).is_some() {
             idn_open_protocol::log::log(&format!("switcher: {name} is saved again"));
             self.changed.fetch_add(1, Ordering::Relaxed);
@@ -371,19 +497,6 @@ impl Saving<'_> {
     pub(super) fn keep(&self, name: &str, v: &Value) -> bool {
         self.keep_bytes(name, v.to_string().as_bytes())
     }
-}
-
-/// The disk the folder `dir` is on, as the system numbers it.
-#[cfg(unix)]
-fn disk_of(dir: &Path) -> Option<u64> {
-    use std::os::unix::fs::MetadataExt as _;
-    std::fs::metadata(dir).ok().map(|m| m.dev())
-}
-
-/// (Not told here: a disk has its letter from the start.)
-#[cfg(not(unix))]
-fn disk_of(_dir: &Path) -> Option<u64> {
-    None
 }
 
 /// A saved file read back as `T`: `None` when there is none, or (said in the log, the
@@ -439,9 +552,9 @@ mod tests {
     }
 
     /// A file that can't be read (a folder in its place) is not saved over. One held in
-    /// memory is a problem, and not saved this run even once it can be read, until a setup
-    /// takes its place (what it held copied aside); one read at each use is changed again as
-    /// soon as it can be.
+    /// memory is a problem, and not saved even once it can be read, until it is taken or a
+    /// setup takes its place (what it held copied aside); one read at each use is changed
+    /// again as soon as it can be.
     #[test]
     fn a_file_that_cant_be_read_is_not_saved_over() {
         let dir = idn_common::testing::TempDir::new("switcher-store-unread");
@@ -474,6 +587,41 @@ mod tests {
         assert_eq!(idn_common::fsutil::set_aside_copies(&scenes).len(), 1);
         assert!(s.keep(SCENES_FILE, &json!([2])));
         assert!(s.problems().is_empty());
+    }
+
+    /// The disk of a folder nothing was read from came later: its files are to be taken, not
+    /// written over, and are written once they are; the other files are at once.
+    #[test]
+    fn files_that_come_with_their_disk_are_to_be_taken() {
+        let dir = idn_common::testing::TempDir::new("switcher-store-late-disk");
+        let s = store(&dir);
+        if s.disk.lock_ok().is_none() {
+            return idn_common::testing::skip("a system that numbers its disks", "none here");
+        }
+        assert_eq!(s.list(SCENES_FILE), None);
+        assert!(s.keep(CLOCK_FILE, &json!([1])));
+        *s.disk.lock_ok() = Some(u64::MAX);
+        std::fs::write(dir.join(SCENES_FILE), "[1]").unwrap();
+        std::fs::remove_file(dir.join(CLOCK_FILE)).unwrap();
+        assert!(!s.keep(SCENES_FILE, &json!([])));
+        let names = || -> Vec<String> { s.to_take().into_iter().map(|t| t.0).collect() };
+        // The disk went, and the folder is on the one above it: that one didn't come.
+        *s.mounted.lock_ok() = usize::MAX;
+        s.note_late_disk();
+        assert!(names().is_empty() && !s.keep(CLOCK_FILE, &json!([2])));
+        *s.mounted.lock_ok() = 0;
+        s.note_late_disk();
+        assert_eq!(names(), [SCENES_FILE]);
+        assert!(!s.keep(SCENES_FILE, &json!([])));
+        assert!(s.keep(CLOCK_FILE, &json!([2])));
+        assert!(s.touched(SCENES_FILE) && s.touched(CLOCK_FILE) && !s.touched(SHOW_FILE));
+        s.is_taken(SCENES_FILE);
+        assert!(names().is_empty());
+        assert!(s.keep(SCENES_FILE, &json!([1, 2])));
+        // With something read, another disk is not saved on.
+        *s.disk.lock_ok() = Some(u64::MAX);
+        s.note_late_disk();
+        assert!(!s.keep(SCENES_FILE, &json!([])));
     }
 
     /// A folder that is on another disk than at the start isn't saved in; the files that

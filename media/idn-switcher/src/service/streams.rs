@@ -147,16 +147,14 @@ impl Streams {
         v
     }
 
-    /// A destination's health ([`health`]). An input's own recording that takes no pictures for
-    /// now isn't one with nothing to send.
+    /// A destination's health ([`health`]); an input's own recording's by what feeds it too
+    /// ([`iso_health`]).
     #[cfg(feature = "ffmpeg")]
     fn health_of(&self, d: &idn_ffmpeg::gateway::DestinationStatus) -> (&'static str, String) {
-        if self.iso_of(d.id).is_some() && self.iso_reduced().is_some() {
-            let mut d = d.clone();
-            d.paused = true;
-            return health(&d);
+        match self.iso_feed(d.id) {
+            Some(feed) => iso_health(d, &feed),
+            None => health(d),
         }
-        health(d)
     }
 
     #[cfg(feature = "ffmpeg")]
@@ -221,6 +219,7 @@ impl Streams {
             reconnects: d.reconnects as u64,
             dropped: d.dropped,
             skipped_pictures: d.skipped_pictures + self.iso_of(d.id).map_or(0, |i| i.2),
+            sound_move_ms: f64::from(d.sound_move_us) / 1000.0,
             reduced: iso
                 .filter(|_| state == "live")
                 .and_then(|_| self.iso_reduced())
@@ -465,12 +464,12 @@ impl Streams {
                 let made = self.new_recording(f)?;
                 let path = made.path().to_path_buf();
                 file = Some(made);
-                Destination::File(path, container_of(f))
+                Destination::MadeFile(path, container_of(f))
             } else {
                 return Err("give url or file".into());
             };
             if !tracks.is_empty() {
-                if !matches!(dest, Destination::File(..)) {
+                if !dest.is_file() {
                     return Err("tracks: for a file recording".into());
                 }
                 let (id, mut done) = self.add_tracks(sw, dest, &tracks, v)?;
@@ -483,7 +482,7 @@ impl Streams {
             // `via` if given; a `backup` ingest beside it, from `backup_via` (§S.30).
             let opts = stream_options(v, "via", &dest)?;
             let backup = match v["backup"].as_str().filter(|b| !b.is_empty()) {
-                Some(_) if matches!(dest, Destination::File(..)) => {
+                Some(_) if dest.is_file() => {
                     return Err("backup: for a stream".into());
                 }
                 Some(b) => {
@@ -498,7 +497,7 @@ impl Streams {
                 .map(str::trim)
                 .filter(|r| !r.is_empty())
             {
-                Some(_) if matches!(dest, Destination::File(..)) => {
+                Some(_) if dest.is_file() => {
                     return Err("record: for a stream".into());
                 }
                 // Its file checked before the stream starts (§S.17a).
@@ -515,11 +514,11 @@ impl Streams {
             }
             // What the stream sends, recorded as its encoder makes it (G4 part 3).
             if let Some((r, file)) = record {
-                let (path, c) = (file.path().to_path_buf(), container_of(&r));
+                let to = Destination::MadeFile(file.path().to_path_buf(), container_of(&r));
                 let made = self
                     .gateways()
                     .into_iter()
-                    .find_map(|g| g.record(id, path.clone(), c).ok());
+                    .find_map(|g| g.record_to(id, to.clone()).ok());
                 match made {
                     Some(rec) => {
                         self.keep_recording(rec, file, &mut reply);
@@ -863,7 +862,11 @@ impl Streams {
                 settings.file_buffer_mb = super::give_way::iso_buffer_mb(settings.file_buffer_mb);
             }
             let dest = gateway
-                .add_with(Destination::File(path, container_of(f)), settings, false)
+                .add_with(
+                    Destination::MadeFile(path, container_of(f)),
+                    settings,
+                    false,
+                )
                 .map_err(|e| e.to_string())?;
             let (split_s, split_mb) = (
                 v["split_s"].as_u64().unwrap_or(0),

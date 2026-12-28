@@ -145,6 +145,11 @@ pub const STATE: &[Row] = &[
         KEPT,
         "passphrases removed machines may know, by key id",
     ),
+    row(
+        Path("revoked.tsv"),
+        KEPT,
+        "removed machines and certificates the revocation list names",
+    ),
     row(Path("carrier-keys.txt"), KEPT, "the carrier's public keys"),
     row(Path("server.key"), SECRET, "the server's key"),
     row(Path("panel-p256.key"), SECRET, "the panel's own TLS key"),
@@ -431,6 +436,11 @@ pub const LIBRARY: &[LibraryRow] = &[
         "/.library/aside.json",
         TEMPORARY,
         "what a restore is moving to the trash now",
+    ),
+    lib(
+        "/.library/open.lock",
+        TEMPORARY,
+        "locked while a program has the library open",
     ),
     lib(
         "/.library/cloud/**",

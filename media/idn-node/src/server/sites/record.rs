@@ -14,6 +14,10 @@ pub(in crate::server) struct SiteRecord {
     pub name: String,
     /// Its server (Discovery Server) as set.
     pub server: String,
+    /// Its server was found on the network for a site joined over the link
+    /// ([`NodeCore::adopt_lan`]), not set by a person or a join there: let go of again
+    /// when it isn't reached there any more ([`NodeCore::release_lan`]).
+    pub found: bool,
     /// The address it was last reached at.
     pub last_address: Option<String>,
     /// Its passphrase key (secure/1, joining without approval).
@@ -41,6 +45,7 @@ impl std::fmt::Debug for SiteRecord {
             id,
             name,
             server,
+            found,
             last_address,
             psk: _,
             last_active,
@@ -53,6 +58,7 @@ impl std::fmt::Debug for SiteRecord {
             .field("id", id)
             .field("name", name)
             .field("server", server)
+            .field("found", found)
             .field("last_address", last_address)
             .field("psk", &idn_common::secret::hidden(&self.psk))
             .field("last_active", last_active)
@@ -108,6 +114,7 @@ impl SiteRecord {
             id: a("id"),
             name: a("name"),
             server: a("server"),
+            found: e.attr("found") == Some("true"),
             last_address: Some(a("last_address")).filter(|v| !v.is_empty()),
             psk: e
                 .attr("psk")
@@ -136,6 +143,7 @@ impl SiteRecord {
             .with_attr("id", &self.id)
             .with_attr("name", &self.name)
             .with_attr("server", &self.server)
+            .with_attr("found", if self.found { "true" } else { "false" })
             .with_attr("last_address", self.last_address.as_deref().unwrap_or(""))
             .with_attr("psk", &self.psk.map(|k| b64(&k)).unwrap_or_default())
             .with_attr("last_active", &self.last_active.to_string())
@@ -365,8 +373,13 @@ impl NodeCore {
     /// Where the active site's own files are (`routes.xml`, the audio pool): its slot, else
     /// the state folder (no site).
     pub(in crate::server) fn site_file(&self, name: &str) -> PathBuf {
-        match self.settings().site {
-            Some(slot) => self.slot_dir(&slot).join(name),
+        self.file_of(self.settings().site.as_deref(), name)
+    }
+
+    /// [`Self::site_file`] of the site in slot `site` (`None`: no site).
+    pub(in crate::server) fn file_of(&self, site: Option<&str>, name: &str) -> PathBuf {
+        match site {
+            Some(slot) => self.slot_dir(slot).join(name),
             None => self.dir.join(name),
         }
     }

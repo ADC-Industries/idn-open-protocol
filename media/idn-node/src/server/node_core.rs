@@ -123,6 +123,7 @@ impl NodeCore {
             service_changes: Default::default(),
             routes: Mutex::new(RouteTable::load(&site_files.join("routes.xml"))),
             saving_routes: Mutex::new(()),
+            telling_routes: Mutex::new(()),
             clock: Mutex::new((None, (0, 0), None)),
             clock_auto: Mutex::new((false, std::time::Instant::now())),
             clock_joined: Mutex::default(),
@@ -147,6 +148,7 @@ impl NodeCore {
             clock_ports_held: AtomicBool::new(false),
             address_looked: Mutex::default(),
             revoked_said: Mutex::default(),
+            unproven_said: Mutex::default(),
             damaged_said: Mutex::default(),
             joined_again: Mutex::default(),
             link_state: Mutex::default(),
@@ -364,7 +366,7 @@ impl NodeCore {
         if let Err(e) = sites::make_own_settings(&self.dir, &s) {
             self.log(&format!("sites: the machine's own settings: {e}"));
         }
-        {
+        self.with_its_routes(|| {
             let mut held = self.settings.lock_ok();
             s.saved_ports = Some((s.panel_port, s.lan_port));
             s.panel_port = held.panel_port;
@@ -374,11 +376,10 @@ impl NodeCore {
             }
             s.services_now = held.services_now.clone();
             *held = s;
-        }
+        });
         *self.settings_unread.lock_ok() = None;
         self.settle_lost_settings(damaged);
         self.take_server_without_slot_held();
-        self.load_routes();
         self.rebuild_member();
         self.apply_library();
         self.restart_clock();

@@ -268,6 +268,8 @@ pub(crate) fn servo_second(
                     let late = *late_sum / *late_n as f64 / 1e6;
                     stats.lock_ok().late_ms = late;
                     let jumped = late.abs() > 5.0 && !recovering;
+                    // (What is left of it once a jump is set right.)
+                    let mut off = late;
                     // (The level's own change, set right the same way: not a jump of
                     // the clock, and nothing against passing through.)
                     let own = jumped && watch.own_step(late);
@@ -292,14 +294,16 @@ pub(crate) fn servo_second(
                             // never waits behind a status reader.)
                             drop(ring);
                             let gone = cut as f64 / per_ms;
+                            off -= gone;
                             stats.lock_ok().dropped_ms += gone;
                         } else {
                             fade_in_front(&mut ring, rw, fade, fade_left);
                             pad_front(&mut ring, n);
-                            ring.padded += (n / rw.max(1)) as u64;
+                            let frames = n / rw.max(1);
+                            ring.padded += frames as u64;
+                            off += frames as f64 / per_ms;
                         }
                         *hold_until = Some(now + Duration::from_secs(2));
-                        *prev_late = None;
                         // The clock may be another now: filtered until it's steady.
                         if !own {
                             watch.leave(rate, "jump");
@@ -324,7 +328,9 @@ pub(crate) fn servo_second(
                             *drift_ppm += 0.6 * (in_force + residual - *drift_ppm);
                         }
                     }
-                    *prev_late = Some((now, late - slid, *applied_ppm));
+                    // (After a jump from the next second on: the step isn't drift, nor is
+                    // what a second it fell in the middle of didn't show of it.)
+                    *prev_late = (!jumped).then_some((now, late - slid, *applied_ppm));
                     *drift_ppm = drift_ppm.clamp(-limit, limit);
                     // (Not on what was just set right at once.)
                     // (Nor by a second the level changed in: `Watch::level`.)
@@ -344,14 +350,17 @@ pub(crate) fn servo_second(
                         // waiting, nothing ever took it, and the lane was never steady
                         // again.)
                         *relevel = None;
-                        *applied_ppm = (*drift_ppm - slew - 100.0 * late).clamp(-limit, limit);
+                        // (On what is left after a jump: with what was just cut still in
+                        // it, the lane was sent off at the largest correction for a
+                        // second, a millisecond the other way.)
+                        *applied_ppm = (*drift_ppm - slew - 100.0 * off).clamp(-limit, limit);
                         rate.set_relative(1.0 + *applied_ppm * 1e-6);
                         let steady = shared.through && !recovering && relevel.is_none();
                         // The source paced by the site clock and the consumer too: one
                         // clock, said by both, passed through once steady (still proven).
                         let trusted = *paced && shared.site_paced.load(Ordering::Relaxed);
                         if let Some(d) =
-                            watch.watch(rate, steady, *applied_ppm, late, now, true, trusted)
+                            watch.watch(rate, steady, *applied_ppm, off, now, true, trusted)
                         {
                             stats.lock_ok().calm_drift_ppm = d;
                         }

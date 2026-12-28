@@ -32,6 +32,11 @@ pub const BEHIND_MS: f32 = 5.0;
 pub const BEHIND_MS_MIN: f32 = 0.5;
 /// The largest [`Settings::behind_ms`], milliseconds (where the clock skips ahead).
 pub const BEHIND_MS_MAX: f32 = 50.0;
+/// How many times a minute the desk's clock may be woken more than a block late before that
+/// is a problem, by default ([`Settings::clock_held_max`]).
+pub const CLOCK_HELD_MAX: u32 = 3;
+/// The largest [`Settings::clock_held_max`] (the smallest is 0: a problem at the first).
+pub const CLOCK_HELD_LIMIT: u32 = 600;
 /// The most silence a recording has written for one gap by default
 /// ([`Settings::record_gap_max_s`]), seconds.
 pub const RECORD_GAP_MAX_S: u64 = 60;
@@ -324,6 +329,7 @@ impl Settings {
             edit_cut_fade_ms: crate::record::edit::play::CUT_FADE_MS,
             osc_client_keep_s: OSC_CLIENT_KEEP_S,
             behind_ms: BEHIND_MS,
+            clock_held_max: CLOCK_HELD_MAX,
             record_gap_max_s: RECORD_GAP_MAX_S,
             plugins_run_without_failed: false,
             plugins_sleep: true,
@@ -524,6 +530,7 @@ impl Settings {
         } else {
             BEHIND_MS
         };
+        self.clock_held_max = self.clock_held_max.min(CLOCK_HELD_LIMIT);
         self.record_gap_max_s = self.record_gap_max_s.clamp(1, RECORD_GAP_LIMIT_S);
         self.plugins_sleep_after_s = if self.plugins_sleep_after_s.is_finite() {
             self.plugins_sleep_after_s

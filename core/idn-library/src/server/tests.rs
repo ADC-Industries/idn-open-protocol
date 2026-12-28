@@ -220,6 +220,35 @@ fn admins_only_and_a_place_past_the_newest() {
     drop(s);
 }
 
+/// A library another program has open is refused, the folder named, and nothing in it is
+/// touched; it opens once that one lets go, also when it was killed (the lock file still there).
+#[test]
+fn a_library_open_in_another_program_is_refused() {
+    let d = idn_common::testing::TempDir::new("lib-open-elsewhere");
+    let dir = d.join("library");
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    let lock = dir.join(META_DIR).join(OPEN_LOCK);
+    // (A lock of an open of the file of its own is what another program has.)
+    let other = std::fs::File::open(&lock).unwrap();
+    assert!(matches!(
+        other.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    s.close().unwrap();
+    other.try_lock().unwrap();
+    let arriving = dir.join(META_DIR).join(INCOMING_DIR).join("up");
+    std::fs::create_dir_all(&arriving).unwrap();
+    let e = LibraryServer::open(&dir, "Lib").err().expect("refused");
+    assert_eq!(idn_common::code::code_of(&e), Code::InUse, "{e}");
+    assert!(e.to_string().contains(&dir.display().to_string()), "{e}");
+    assert!(arriving.exists());
+    drop(other);
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    assert!(!arriving.exists());
+    s.close().unwrap();
+    LibraryServer::open(&dir, "Lib").unwrap().close().unwrap();
+}
+
 /// One instance on a folder at a time: a second open waits for the first's end;
 /// `close` returns once it has ended and saved. The formats
 /// a host's users bring are taken, and a host may add endings.
@@ -3018,6 +3047,63 @@ fn a_machine_of_the_same_name_doesnt_unprotect() {
     assert!(!go(&peer(), kinds::UNPROTECT));
 }
 
+/// A protection kept with no key (a program's on this machine that named nobody) is nobody's:
+/// only an administrator takes it off. Those signed in at the Site Manager are told apart by
+/// their names, and have their role there.
+#[test]
+fn a_protection_with_no_key_is_an_administrator_s_to_take_off() {
+    let base = idn_common::testing::TempDir::new("lib-no-key");
+    let dir = base.join("library");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.mp4"), b"some video bytes").unwrap();
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    let id = s.id_of("a.mp4").unwrap();
+    let ask = json!({ "id": id }).to_string();
+    let go = |p: &Peer, kind| matches!(s.request(p, kind, ask.as_bytes()), Some(Reply::Ok(_)));
+    let nobody = Peer {
+        fingerprint: String::new(),
+        name: "Site Manager".into(),
+        kind: "app".into(),
+    };
+    let (ann, ben) = (site_user("ann", "operator"), site_user("ben", "operator"));
+    let boss = site_user("cleo", "admin");
+    let here = |op: &str, role: &str| {
+        s.local(&json!({"op": op, "id": id, "as": {"role": role}}))
+            .is_ok()
+    };
+    // By a program here, and over the site by a caller with no key.
+    for by_program in [true, false] {
+        if by_program {
+            assert!(here("protect", "admin"));
+        } else {
+            assert!(go(&nobody, kinds::PROTECT));
+        }
+        for who in [&nobody, &ann, &peer(), &site_user("", "operator")] {
+            assert!(!go(who, kinds::UNPROTECT), "{}", who.name);
+        }
+        assert!(!here("unprotect", "operator"));
+        if by_program {
+            assert!(here("unprotect", "admin"));
+        } else {
+            assert!(go(&boss, kinds::UNPROTECT));
+        }
+    }
+    // One user's isn't another's.
+    assert!(go(&ann, kinds::PROTECT));
+    let by = s.item(&id).unwrap().protected.unwrap().by;
+    assert_eq!(by, "Site Manager (ann)");
+    assert!(!go(&ben, kinds::UNPROTECT) && !go(&nobody, kinds::UNPROTECT));
+    assert!(!go(&site_user("ann", "viewer"), kinds::UNPROTECT));
+    assert!(go(&ann, kinds::UNPROTECT));
+    // One in the index with an empty key is nobody's too.
+    assert!(go(&ann, kinds::PROTECT));
+    let mut kept = s.index.lock_ok().items[&id].to_json();
+    assert_eq!(kept["protected"]["key"], "user:ann");
+    kept["protected"]["key"] = json!("");
+    let read = index::Entry::from_json(&kept).unwrap();
+    assert!(read.protected.unwrap().who.is_none());
+}
+
 /// Every request that changes something is refused to a viewer, over the site and here, but
 /// those that look at the caller's rights themselves; an operator's isn't.
 #[test]
@@ -3542,4 +3628,251 @@ fn changes_wait_for_an_indexed_folder_that_is_away() {
         let s = LibraryServer::open(&dir, "Lib").unwrap();
         assert_eq!(s.item(&x).unwrap().title, "After");
     }
+}
+
+/// A library with an item of its own and the item `x.mp4` of an indexed folder it may write in,
+/// whose trash is on the library's own disk (or its own, its index kept on it).
+struct HangingShare {
+    s: Arc<LibraryServer>,
+    own: String,
+    x: String,
+    nas: PathBuf,
+    /// New bytes for the item, on the library's machine.
+    new: PathBuf,
+    _base: idn_common::testing::TempDir,
+}
+
+impl HangingShare {
+    fn new(name: &str, shared: bool) -> HangingShare {
+        let base = idn_common::testing::TempDir::new(name);
+        let (dir, nas, new) = (base.join("library"), base.join("nas"), base.join("new.mp4"));
+        for (d, f) in [(&dir, "own.mp4"), (&nas, "x.mp4")] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join(f), f).unwrap();
+        }
+        std::fs::write(&new, b"the new bytes").unwrap();
+        let s = LibraryServer::open(&dir, "Lib").unwrap();
+        s.add_root("NAS", &nas).unwrap();
+        s.set_share("NAS", &json!({"write": true, "shared_index": shared}))
+            .unwrap();
+        let [own, x] = ["own.mp4", "@NAS/x.mp4"].map(|p| s.id_of(p).unwrap());
+        s.set_info(&x, "Titled", &["tagged".to_owned()]).unwrap();
+        HangingShare {
+            s,
+            own,
+            x,
+            nas,
+            new,
+            _base: base,
+        }
+    }
+
+    /// The change `what` asked of the share's item.
+    fn change(&self, what: &str) -> Result<(), String> {
+        let (s, x) = (&self.s, &self.x);
+        match what {
+            "move" => s.move_item(x, "@NAS/In", None).map(drop),
+            "replace" => s
+                .replace_from(x, &self.new, crate::merge::Rev::default(), "ann")
+                .map(drop),
+            "delete" => s.delete(x, "ann", None).map(drop),
+            "restore" => s.restore(x).map(drop),
+            "give back" => {
+                let ix = s.index.lock_ok();
+                let v = ix.replaced(Some(x)).first().map(|r| r.id.clone());
+                drop(ix);
+                let v = json!({"op": "replaced_restore", "id": v});
+                s.local(&v).map(drop)
+            }
+            _ => unreachable!("{what}"),
+        }
+    }
+
+    /// The change `what` while steps on the share hang, as long as `hung` lasts: refused in
+    /// time, the rest of the library going on meanwhile and after. Then the share answers.
+    fn refused(&self, what: &str, hung: index::reach::hang::HangingSteps) {
+        let most = index::reach::change_wait() + Duration::from_secs(2);
+        let others = |title: &str| {
+            let t = Instant::now();
+            assert!(self.s.item(&self.own).is_some());
+            self.s.set_info(&self.own, title, &[]).unwrap();
+            t.elapsed()
+        };
+        std::thread::scope(|scope| {
+            let asked = scope.spawn(|| {
+                let t = Instant::now();
+                (self.change(what), t.elapsed())
+            });
+            // (Some of these are asked while the change holds the index.)
+            while !asked.is_finished() {
+                let took = others("Meanwhile");
+                assert!(took < most, "{what}: another request took {took:?}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let (r, took) = asked.join().unwrap();
+            let why = r.expect_err(what);
+            assert!(why.starts_with(LIBRARY_FOLDER_AWAY), "{what}: {why}");
+            assert!(took < most, "{what}: refused after {took:?}");
+        });
+        // (The share still hangs: nothing waits for it again.)
+        let took = others("After");
+        assert!(took < Duration::from_secs(1), "{what}: {took:?} after it");
+        let t = Instant::now();
+        let why = self.change(what).unwrap_err();
+        assert!(why.starts_with(LIBRARY_FOLDER_AWAY), "{what}: {why}");
+        assert!(t.elapsed() < Duration::from_secs(1), "{what} asked again");
+
+        drop(hung);
+        idn_common::testing::wait_for("the share back", Duration::from_secs(30), || {
+            self.s.rescan();
+            self.s.roots()["shares"]["NAS"]["away"].is_null()
+        });
+    }
+
+    /// The item is at library path `@NAS/REL` with the bytes `bytes`, as the disk has it.
+    fn is_at(&self, rel: &str, bytes: &str) {
+        let at = format!("@NAS/{rel}");
+        assert_eq!(self.s.id_of(&at).as_deref(), Some(self.x.as_str()), "{at}");
+        let on_disk = std::fs::read(self.nas.join(rel)).unwrap();
+        assert_eq!(on_disk, bytes.as_bytes(), "{at}");
+    }
+}
+
+/// A share that says it is there and stops answering in the middle of a change: the change is
+/// refused in time, no other request waits longer, and once the share answers the item is as
+/// it was and the same change is made. (Such a change held the library's index, and with it
+/// every request, until the share answered.)
+#[test]
+fn a_change_whose_share_hangs_is_given_up() {
+    let h = HangingShare::new("lib-step-hangs", false);
+    let hang = || index::reach::hang::steps(&h.nas);
+
+    h.refused("move", hang());
+    h.is_at("x.mp4", "x.mp4");
+    h.change("move").unwrap();
+    h.is_at("In/x.mp4", "x.mp4");
+
+    h.refused("replace", hang());
+    h.is_at("In/x.mp4", "x.mp4");
+    h.change("replace").unwrap();
+    h.is_at("In/x.mp4", "the new bytes");
+
+    h.refused("delete", hang());
+    h.is_at("In/x.mp4", "the new bytes");
+    h.change("delete").unwrap();
+    assert!(h.s.item(&h.x).is_none());
+    assert!(!h.nas.join("In/x.mp4").exists());
+
+    h.refused("restore", hang());
+    assert!(h.s.item(&h.x).is_none());
+    assert!(!h.nas.join("In/x.mp4").exists());
+    h.change("restore").unwrap();
+    h.is_at("In/x.mp4", "the new bytes");
+}
+
+/// The same with the share hanging at the move itself, which it still makes once it answers:
+/// a file moved after all is the same item at its new place, one whose place in the trash is
+/// gone by then stays, and new bytes let go of by then change nothing.
+#[test]
+fn a_move_a_share_makes_late_is_taken_up() {
+    use idn_common::testing::wait_for;
+    let h = HangingShare::new("lib-move-late", false);
+    let hang = || index::reach::hang::moves(&h.nas);
+
+    h.refused("delete", hang());
+    h.is_at("x.mp4", "x.mp4");
+
+    h.refused("replace", hang());
+    h.is_at("x.mp4", "x.mp4");
+    h.change("replace").unwrap();
+    h.is_at("x.mp4", "the new bytes");
+
+    h.refused("move", hang());
+    wait_for("the item at its new place", Duration::from_secs(30), || {
+        h.s.rescan();
+        h.s.id_of("@NAS/In/x.mp4").as_deref() == Some(h.x.as_str())
+    });
+    h.is_at("In/x.mp4", "the new bytes");
+    assert!(h.s.id_of("@NAS/x.mp4").is_none());
+}
+
+/// Moves made late on a share with a trash of its own: the file of a delete that was refused is
+/// in the trash then with what its item had, and is put back from there under the same id; one
+/// put back is the item it was, and the trash has it no more. (The first was found gone, with
+/// nothing in the trash; the second came in as a new item.)
+#[test]
+fn a_file_moved_late_into_the_trash_or_out_of_it_keeps_its_item() {
+    let h = HangingShare::new("lib-trash-late", true);
+    let hang = || index::reach::hang::moves(&h.nas);
+    let trashed = || {
+        let ix = h.s.index.lock_ok();
+        ix.trash
+            .get(&h.x)
+            .map(|t| (t.entry.title.clone(), t.entry.tags.clone(), t.by.clone()))
+    };
+    let titled = || {
+        let i = h.s.item(&h.x).unwrap();
+        assert_eq!((i.title, i.tags), ("Titled".into(), vec!["tagged".into()]));
+    };
+
+    h.refused("delete", hang());
+    assert!(h.s.item(&h.x).is_none());
+    assert!(!h.nas.join("x.mp4").exists());
+    let had = ("Titled".into(), vec!["tagged".into()], "ann".into());
+    assert_eq!(trashed(), Some(had));
+    h.change("restore").unwrap();
+    h.is_at("x.mp4", "x.mp4");
+    titled();
+
+    h.change("delete").unwrap();
+    h.refused("restore", hang());
+    h.is_at("x.mp4", "x.mp4");
+    titled();
+    assert_eq!(trashed(), None);
+    h.change("delete").unwrap();
+    assert!(trashed().is_some());
+}
+
+/// A version's bytes given back while the share hangs are never left under a hidden name, which
+/// is cleared away after a week: the version has them still. The bytes the item had, moved into
+/// the trash late, are the item's there.
+#[test]
+fn a_version_given_back_late_keeps_its_bytes() {
+    let h = HangingShare::new("lib-version-late", true);
+    h.change("replace").unwrap();
+    h.is_at("x.mp4", "the new bytes");
+
+    h.refused("give back", index::reach::hang::moves(&h.nas));
+    let hidden = std::fs::read_dir(&h.nas).unwrap().flatten();
+    let hidden: Vec<_> = hidden
+        .map(|f| f.file_name().to_string_lossy().into_owned())
+        .filter(|f| f.ends_with(".part"))
+        .collect();
+    assert_eq!(hidden, Vec::<String>::new());
+    assert!(h.s.item(&h.x).is_none());
+    h.change("restore").unwrap();
+    h.is_at("x.mp4", "the new bytes");
+    h.change("give back").unwrap();
+    h.is_at("x.mp4", "x.mp4");
+}
+
+/// A library that stopped between the move of a file out of the trash and the write of its
+/// index: the next open has the item back, with its id, and nothing in the trash.
+#[test]
+fn a_file_put_back_before_a_stop_is_its_item() {
+    let base = idn_common::testing::TempDir::new("lib-back-stop");
+    let dir = base.join("library");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.mp4"), b"some video bytes").unwrap();
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    let id = s.id_of("a.mp4").unwrap();
+    s.set_info(&id, "Titled", &[]).unwrap();
+    s.delete(&id, "ann", None).unwrap();
+    let at = s.index.lock_ok().trashed_at("a.mp4", &id).join("a.mp4");
+    s.close().unwrap();
+    std::fs::rename(at, dir.join("a.mp4")).unwrap();
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    assert_eq!(s.id_of("a.mp4").as_deref(), Some(id.as_str()));
+    assert_eq!(s.item(&id).unwrap().title, "Titled");
+    assert!(s.index.lock_ok().trash.is_empty());
 }

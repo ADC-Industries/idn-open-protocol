@@ -187,9 +187,8 @@ impl NodeCore {
                     }
                 })
             });
-        match r {
-            Ok(()) => self.load_routes(),
-            Err(e) => self.log(&format!("sites: the server {server} set by hand: {e}")),
+        if let Err(e) = r {
+            self.log(&format!("sites: the server {server} set by hand: {e}"));
         }
     }
 }

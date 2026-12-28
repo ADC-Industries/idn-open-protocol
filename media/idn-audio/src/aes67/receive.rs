@@ -25,6 +25,13 @@ pub struct RecvStats {
     /// Packets of another payload type or size (another stream on the same group?), or from
     /// another sender than the one taken.
     pub foreign: u64,
+    /// Times the stream's timestamps did not go on from the packet before (its sender's
+    /// media clock was set, or it left time out): timed by the new ones from there.
+    pub jumps: u64,
+    /// Gaps passed over instead of played as silence: longer than a second, or more silence
+    /// than the time that has gone by has room for. The stream goes on at the next packet's
+    /// timestamp.
+    pub passed_over: u64,
     /// Blocks handed on.
     pub blocks: u64,
     /// Timestamps from the media clock on this machine's grandmaster (else from the
@@ -67,9 +74,11 @@ impl Aes67Receiver {
             .name("idn-aes67-recv".into())
             .spawn(move || {
                 idn_common::rt::audio_this_thread_from_callback();
+                idn_common::rt::flush_denormals();
                 let mut pause = idn_common::pause::Pause::new();
                 let ch = d.channels as usize;
                 let block_frames = (d.rate as usize * block_ms as usize / 1000).max(1);
+                let block_ns = block_frames as Ns * 1_000_000_000 / d.rate as Ns;
                 let mut buf = vec![0u8; 65536];
                 // Waiting packets by extended sequence number: (RTP timestamp, samples, arrival).
                 let mut waiting: BTreeMap<u64, (u32, Vec<f32>, Instant)> = BTreeMap::new();
@@ -88,6 +97,8 @@ impl Aes67Receiver {
                 // (Its address too: the numbers are easily copied.)
                 let mut source: Option<Held> = None;
                 let mut far_behind = 0u32;
+                // (Kept whoever sends: a new sender's gaps are no freer.)
+                let mut silence = SilenceLeft::new(Instant::now());
                 // The stream's clock as last announced ([`Aes67Receiver::set_clock`]).
                 let on_site_clock = || {
                     th_clock
@@ -178,11 +189,17 @@ impl Aes67Receiver {
                             let second = (d.rate as usize / frames_per_packet.max(1)).max(1);
                             let missing = (ext - want).min(1000).min(second as u64);
                             st.lock_ok().lost += missing;
-                            if ext - want > missing {
-                                // Longer than the silence: start the blocks over at this
-                                // packet (its own timestamp), not stamped as if the second
-                                // of silence covered the whole gap.
-                                st.lock_ok().lost += (ext - want) - missing;
+                            let frames = missing * frames_per_packet as u64;
+                            if ext - want > missing || !silence.take(frames, d.rate, Instant::now())
+                            {
+                                // Longer than the silence, or no time has gone by for it:
+                                // start the blocks over at this packet (its own timestamp),
+                                // not stamped as if the second of silence covered the
+                                // whole gap.
+                                let mut x = st.lock_ok();
+                                x.lost += (ext - want) - missing;
+                                x.passed_over += 1;
+                                drop(x);
                                 block.clear();
                                 block_ts = None;
                                 next_seq = Some(ext);
@@ -202,8 +219,16 @@ impl Aes67Receiver {
                             continue;
                         }
                         let (ts, samples, _) = waiting.remove(&ext).unwrap();
-                        if block_ts.is_none() {
-                            block_ts = Some(ts);
+                        match block_ts {
+                            None => block_ts = Some(ts),
+                            Some(first) => {
+                                if let Some(anew) = jumped(first, block.len() / ch, ts) {
+                                    block_ts = Some(anew);
+                                    // (On its own clock: from now again.)
+                                    own = None;
+                                    st.lock_ok().jumps += 1;
+                                }
+                            }
                         }
                         block.extend_from_slice(&samples);
                         next_seq = Some(ext + 1);
@@ -213,8 +238,8 @@ impl Aes67Receiver {
                         while block.len() - at >= block_frames * ch {
                             let whole = &block[at..at + block_frames * ch];
                             let first = block_ts.unwrap();
-                            let t =
-                                media_time(&d, first, &mut media_ext, &mut own, on_site_clock());
+                            let on = on_site_clock();
+                            let t = media_time(&d, first, &mut media_ext, &mut own, on, block_ns);
                             let mut chans = vec![Vec::with_capacity(block_frames); ch];
                             for (i, x) in whole.iter().enumerate() {
                                 chans[i % ch].push(*x);
@@ -258,6 +283,40 @@ impl Aes67Receiver {
     /// are timed by the site clock while that is this machine's grandmaster too.
     pub fn set_clock(&self, ptp: Option<(String, u8)>) {
         *self.clock.lock_ok() = ptp;
+    }
+}
+
+/// The silence that may still be made for gaps: as much as time goes by, at most a second
+/// saved up. (Each gap alone was held to a second: a sender that skipped as much with every
+/// packet had many seconds of sound made each second, and sent to every receiver.)
+struct SilenceLeft {
+    left: Duration,
+    at: Instant,
+}
+
+impl SilenceLeft {
+    const MOST: Duration = Duration::from_secs(1);
+
+    fn new(now: Instant) -> SilenceLeft {
+        SilenceLeft {
+            left: Self::MOST,
+            at: now,
+        }
+    }
+
+    /// Whether `frames` at `rate` may be made at `now`; they are then taken off.
+    fn take(&mut self, frames: u64, rate: u32, now: Instant) -> bool {
+        let gone_by = now.saturating_duration_since(self.at);
+        self.left = (self.left + gone_by).min(Self::MOST);
+        self.at = now;
+        let wanted = Duration::from_nanos(frames * 1_000_000_000 / u64::from(rate));
+        match self.left.checked_sub(wanted) {
+            Some(left) => {
+                self.left = left;
+                true
+            }
+            None => false,
+        }
     }
 }
 
@@ -305,16 +364,31 @@ fn hold(
     was
 }
 
+/// A block that begins at `first` and holds `held` samples, and the next packet's timestamp:
+/// where the block begins now, if that packet does not go on from it. What the block
+/// holds is kept and ends where the packet begins. (A block's time was counted on from the
+/// stream's first packet alone: when the sender's clock was set, every sample after it
+/// stayed off by as much for as long as the stream ran.) Two samples are let pass: a
+/// sender that rounds.
+fn jumped(first: u32, held: usize, ts: u32) -> Option<u32> {
+    let off = ts.wrapping_sub(first.wrapping_add(held as u32)) as i32;
+    (off.unsigned_abs() > 2).then(|| ts.wrapping_sub(held as u32))
+}
+
 /// A block's first sample (an RTP timestamp) as site time, and whether that is the
 /// media clock on this machine's grandmaster. On it: the full media time is the one
 /// nearest now with these low 32 bits. Else the stream's own clock from its first block
-/// (started over when it jumps over 2 s from now).
+/// (started over when it jumps over 2 s from now): its last sample came just now, so its
+/// first was taken the block's length (`block_ns`) before. (Stamped with now itself, all
+/// of the stream was a block late against its picture and against a stream by the media
+/// clock.)
 fn media_time(
     d: &Sdp,
     rtp: u32,
     ext: &mut Option<i64>,
     own: &mut Option<(i64, Ns)>,
     on_clock: bool,
+    block_ns: Ns,
 ) -> (Ns, bool) {
     let media = rtp.wrapping_sub(d.offset);
     let rate = d.rate as Ns;
@@ -331,19 +405,20 @@ fn media_time(
         None => media as i64,
     };
     *ext = Some(m);
+    let first = now - block_ns;
     let t = match *own {
         Some((m0, t0)) => {
             let t = t0 + (m - m0) as Ns * 1_000_000_000 / rate;
             if (t - now).abs() < 2_000_000_000 {
                 t
             } else {
-                *own = Some((m, now));
-                now
+                *own = Some((m, first));
+                first
             }
         }
         None => {
-            *own = Some((m, now));
-            now
+            *own = Some((m, first));
+            first
         }
     };
     (t, false)
@@ -384,6 +459,46 @@ mod tests {
         );
     }
 
+    /// Gaps are silence for as long as time has gone by for them, and no longer: a packet
+    /// every 10 ms that each claims a second has two seconds made in the first, then one a
+    /// second. Real losses, even most of a stream, are all silence.
+    #[test]
+    fn silence_is_made_no_faster_than_time_goes_by() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let mut s = SilenceLeft::new(t);
+        let made: u64 = (0..=1000)
+            .filter(|n| s.take(47_952, 48_000, t + ms(n * 10)))
+            .count() as u64;
+        assert!((10..=11).contains(&made), "{made}");
+        // Nine of ten packets lost, a gap every 10 ms; then a whole second.
+        let mut s = SilenceLeft::new(t);
+        for n in 1..500 {
+            assert!(s.take(9 * 48, 48_000, t + ms(n * 10)), "{n}");
+        }
+        assert!(s.take(48_000, 48_000, t + ms(7000)));
+        assert!(!s.take(48, 48_000, t + ms(7000)));
+        assert!(s.take(48, 48_000, t + ms(7001)));
+    }
+
+    /// A packet that goes on from the block changes nothing, through the wrap too; one that
+    /// doesn't moves the block's beginning so that what it holds ends there.
+    #[test]
+    fn a_jump_of_the_timestamps_moves_the_block() {
+        assert_eq!(jumped(1000, 0, 1000), None);
+        assert_eq!(jumped(1000, 96, 1096), None);
+        assert_eq!(jumped(u32::MAX - 47, 96, 48), None);
+        assert_eq!(jumped(1000, 96, 1098), None);
+        assert_eq!(jumped(1000, 96, 1099), Some(1003));
+        // 100 ms on, 50 ms back, and back through the wrap.
+        assert_eq!(jumped(1000, 96, 1096 + 4800), Some(5800));
+        assert_eq!(jumped(10_000, 96, 10_096 - 2400), Some(7600));
+        assert_eq!(
+            jumped(100, 0, 100u32.wrapping_sub(4800)),
+            Some(u32::MAX - 4699)
+        );
+    }
+
     fn stream(offset: u32) -> Sdp {
         Sdp {
             name: "times".into(),
@@ -417,7 +532,8 @@ mod tests {
             for offset in [0, 1000, u32::MAX - 5] {
                 let rtp = (media as u32).wrapping_add(offset);
                 let (mut ext, mut own) = (None, None);
-                let (t, on_clock) = media_time(&stream(offset), rtp, &mut ext, &mut own, true);
+                let (t, on_clock) =
+                    media_time(&stream(offset), rtp, &mut ext, &mut own, true, 10_000_000);
                 assert!(on_clock);
                 assert_eq!(t, media as Ns * SECOND / 48_000, "{media} {offset}");
                 assert_eq!((ext, own), (Some(media), None));
@@ -425,27 +541,33 @@ mod tests {
         }
     }
 
-    /// On its own clock a stream's first block is now and the ones after it follow by their
-    /// timestamps, through the wrap; one that jumps over 2 s from now is now again.
+    /// On its own clock a stream's first block began its length before now (its last sample
+    /// has just come) and the ones after it follow by their timestamps, through the wrap;
+    /// one that jumps over 2 s from now is taken as the first again.
     #[test]
     fn a_timestamp_on_the_streams_clock() {
+        const BLOCK: Ns = 3 * SECOND / 2;
         let d = stream(16);
         let (mut ext, mut own) = (None, None);
         let mut at = |rtp: u32| {
-            let (t, on_clock) = media_time(&d, rtp, &mut ext, &mut own, false);
+            let (t, on_clock) = media_time(&d, rtp, &mut ext, &mut own, false, BLOCK);
             assert!(!on_clock);
             t
         };
-        let near_now = |t: Ns| (t - tai_now().0).abs() < SECOND;
+        // (A block of 1.5 s, to tell it from the time the test takes.)
+        let near_now = |t: Ns| {
+            let age = tai_now().0 - t;
+            (BLOCK..BLOCK + SECOND / 4).contains(&age)
+        };
         // (The offset, 16, off: the media time is 0xFFFF_FFF0.)
         let first = at(0);
         assert!(near_now(first));
         // 48 and 96 samples later.
         assert_eq!(at(48), first + 1_000_000);
         assert_eq!(at(96), first + 2_000_000);
-        // Three seconds of samples at once: started over, and on from there.
-        let jumped = at(96 + 3 * 48_000);
+        // Four seconds of samples at once: started over, and on from there.
+        let jumped = at(96 + 4 * 48_000);
         assert!(near_now(jumped) && jumped < first + 2 * SECOND);
-        assert_eq!(at(144 + 3 * 48_000), jumped + 1_000_000);
+        assert_eq!(at(144 + 4 * 48_000), jumped + 1_000_000);
     }
 }

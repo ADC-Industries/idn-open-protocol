@@ -10,17 +10,22 @@
 //!   library copy) has the index fetched into a temporary file and read: every item it
 //!   lists that the copy holds (not one of another indexed folder, `@NAME/…`, nor one an
 //!   older version's index marks as not on that machine) must be there, of its size, and
-//!   of its SHA-256 where the index knows it. An index that can't be fetched or read fails
-//!   the copy;
+//!   of its SHA-256 where the index knows it (of a recording's files the index knows the
+//!   sizes alone: its sound files, which only grow, must not be shorter). An index that
+//!   can't be fetched or read fails the copy;
 //! - of two items whose names differ only in their letters' case, in a place that takes the
 //!   two for one, the copy holds one: the other is told as not copied, not as missing, and
 //!   doesn't fail the copy (its run warned of it);
 //! - every file is read back whole (its hash worked out from its bytes): one that can't
 //!   be read is `unreadable`. Without an index, the hash read is the one the remote keeps
 //!   for its files where it keeps one cheaply ([`Place::kept_sums`]), and compared with it.
+//!   In a place that notes each file's SHA-256 when it is put ([`Place::notes_sums`]: an S3
+//!   store), with an index or without, what is read is compared with that: a file with none
+//!   noted is `unnoted`, and fails the copy, as nothing says that its bytes are the ones sent.
 //!   A file that a copy running meanwhile replaced or moved away isn't judged.
 //!
-//! A place that goes away under it is waited for ([`AWAY_MOST`]); one that stays away ends the
+//! A place that goes away under it is waited for ([`AWAY_MOST`], counted from the last that came
+//! of it, so the wait for the answer that never came is a part of it); one that stays away ends the
 //! check, saying so: the files not read then count as nothing, neither read nor unreadable.
 //!
 //! Every kind of location is read the same way, as a [`Place`]: a folder and an S3 store
@@ -40,16 +45,22 @@ use idn_rclone::place::{
     Place, Sums, Trouble, on_its_way, stopped, told, trouble, wait_unless_stopped,
 };
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// At most this many paths are named in each of a copy's lists (all are counted).
 pub const NAMED_MOST: usize = 50;
-/// How long a check waits for a place that went away, in all, before it ends.
+/// How long a check waits for a place that went away, in all, before it ends: from the last
+/// that came of it.
 const AWAY_MOST: Duration = Duration::from_secs(60);
+/// How long one request waits for a place that says nothing ([`Place::set_patience`]): a part
+/// of [`AWAY_MOST`], so that it is asked again within that.
+const SILENT_MOST: Duration = Duration::from_secs(20);
 /// The first wait before it is asked again; each after it is twice as long, up to 15 s.
 const AWAY_FIRST: Duration = Duration::from_secs(1);
 /// How often one file is read when its read is cut.
@@ -95,6 +106,9 @@ pub struct CopyCheck {
     pub missing: Vec<String>,
     /// Files there of another size or hash than the index (or the remote) says.
     pub mismatched: Vec<String>,
+    /// Files read whole that have no SHA-256 noted with them, in a place that notes each
+    /// one's when it is put: whether they are what was sent can't be told.
+    pub unnoted: Vec<String>,
     /// Files there that couldn't be read back.
     pub unreadable: Vec<String>,
     /// Files the index lists that aren't copied, as their name differs only in its letters'
@@ -114,13 +128,14 @@ impl CopyCheck {
         self.error.is_empty()
             && self.missing.is_empty()
             && self.mismatched.is_empty()
+            && self.unnoted.is_empty()
             && self.unreadable.is_empty()
     }
 
     /// `{"job", "machine", "folder", "ok", "index", "files", "listed", "checked", "bytes",
-    /// "missing", "mismatched", "unreadable", "missing_paths", "mismatched_paths",
-    /// "unreadable_paths", "not_copied", "not_copied_files": [{"path", "reason"}], "error"}`:
-    /// the counts whole, at most [`NAMED_MOST`] paths each.
+    /// "missing", "mismatched", "unnoted", "unreadable", "missing_paths", "mismatched_paths",
+    /// "unnoted_paths", "unreadable_paths", "not_copied", "not_copied_files": [{"path",
+    /// "reason"}], "error"}`: the counts whole, at most [`NAMED_MOST`] paths each.
     pub fn to_json(&self) -> Value {
         let not_copied = self
             .not_copied
@@ -135,9 +150,10 @@ impl CopyCheck {
             "ok": self.ok(), "index": self.index, "files": self.files, "listed": self.listed,
             "checked": self.checked, "bytes": self.bytes,
             "missing": self.missing.len(), "mismatched": self.mismatched.len(),
-            "unreadable": self.unreadable.len(),
+            "unnoted": self.unnoted.len(), "unreadable": self.unreadable.len(),
             "missing_paths": named(&self.missing),
             "mismatched_paths": named(&self.mismatched),
+            "unnoted_paths": named(&self.unnoted),
             "unreadable_paths": named(&self.unreadable),
             "not_copied": self.not_copied.len(),
             "not_copied_files": not_copied.collect::<Vec<_>>(),
@@ -172,8 +188,8 @@ impl Report {
     }
 
     /// `{"ok", "started", "took_ms", "stopped", "error", "copies", "failed", "files",
-    /// "checked", "bytes", "missing", "mismatched", "unreadable", "not_copied", "results":
-    /// [each copy's CopyCheck::to_json]}`.
+    /// "checked", "bytes", "missing", "mismatched", "unnoted", "unreadable", "not_copied",
+    /// "results": [each copy's CopyCheck::to_json]}`.
     pub fn to_json(&self) -> Value {
         let sum = |f: &dyn Fn(&CopyCheck) -> u64| self.copies.iter().map(f).sum::<u64>();
         json!({"ok": self.ok(), "started": self.started, "took_ms": self.took_ms,
@@ -184,6 +200,7 @@ impl Report {
             "bytes": sum(&|c| c.bytes),
             "missing": sum(&|c| c.missing.len() as u64),
             "mismatched": sum(&|c| c.mismatched.len() as u64),
+            "unnoted": sum(&|c| c.unnoted.len() as u64),
             "unreadable": sum(&|c| c.unreadable.len() as u64),
             "not_copied": sum(&|c| c.not_copied.len() as u64),
             "results": self.copies.iter().map(CopyCheck::to_json).collect::<Vec<_>>()})
@@ -240,6 +257,7 @@ fn verify_place(
     progress: &mut dyn FnMut(usize, usize, &str),
 ) -> io::Result<Report> {
     let mut report = Report::default();
+    place.set_patience(SILENT_MOST);
     let folder = folder.trim_matches('/');
     let found = find_copies(place, folder, only, stop);
     if go_on(stop).is_err() {
@@ -329,6 +347,8 @@ fn check_copy(
         ..Default::default()
     };
     let current = join(&copy.folder, "current");
+    // When something last came of the place.
+    let heard = Cell::new(Instant::now());
     // Each file's size.
     let mut listed: BTreeMap<String, u64> = BTreeMap::new();
     let all = place.files(&current, &mut |e| {
@@ -337,6 +357,7 @@ fn check_copy(
         if !on_its_way(&e.path) {
             listed.insert(e.path, e.size);
         }
+        heard.set(Instant::now());
         Ok(())
     });
     go_on(stop)?;
@@ -348,16 +369,19 @@ fn check_copy(
         cc.error = format!("its files can't be listed: {e}");
         return Ok(cc);
     }
+    heard.set(Instant::now());
     cc.files = listed.len() as u64;
     // Read at the limit, a stop seen within a tenth of a second.
     let paced = |n: usize| {
         if wait_unless_stopped(limit.owe(n as u64), stop) {
+            heard.set(Instant::now());
             Ok(())
         } else {
             Err(stopped())
         }
     };
     let mut errors = Vec::new();
+    let mut failed = None;
     let mut index = None;
     // The hash the remote keeps for each file, and its kind: looked at when there is no
     // index to go by.
@@ -371,15 +395,30 @@ fn check_copy(
         });
         match got {
             Ok(items) => index = Some(items),
-            Err(e) => errors.push(format!("its index ({READABLE_INDEX}) can't be read: {e}")),
+            Err(e) => {
+                errors.push(format!("its index ({READABLE_INDEX}) can't be read: {e}"));
+                failed = Some(e);
+            }
         }
     } else {
         match place.kept_sums(&current) {
             Ok(k) => kept = k,
-            Err(e) => errors.push(format!("its files' hashes can't be listed: {e}")),
+            Err(e) => {
+                errors.push(format!("its files' hashes can't be listed: {e}"));
+                failed = Some(e);
+            }
         }
     }
     go_on(stop)?;
+    // (Each file would be waited for anew.)
+    if let Some(e) = failed.filter(may_be_away)
+        && !there_again(place, &copy.folder, stop, heard.get() + AWAY_MOST)?
+    {
+        cc.gone = lost(&e);
+        cc.error = errors.join("; ");
+        return Ok(cc);
+    }
+    heard.set(Instant::now());
     let kind = kept.as_ref().map_or("sha256", |(k, _)| k.as_str());
     let (back, same_kind) = match place.read_sums(&current, kind) {
         Ok(Some(sums)) => {
@@ -390,7 +429,15 @@ fn check_copy(
             (back, true)
         }
         Ok(None) => (
-            read_back(place, &copy.folder, &listed, &paced, stop, AWAY_MOST)?,
+            read_back(
+                place,
+                &copy.folder,
+                &listed,
+                &paced,
+                &heard,
+                stop,
+                AWAY_MOST,
+            )?,
             kind == "sha256",
         ),
         Err(e) => {
@@ -407,6 +454,8 @@ fn check_copy(
         sums,
         changed,
         unread,
+        noted,
+        unnoted,
         gone,
     } = back;
     if let Some(e) = &gone {
@@ -431,7 +480,12 @@ fn check_copy(
         cc.not_copied = as_named_there(items, &listed);
     }
     listed.retain(|p, _| judged(p));
-    let kept = kept.filter(|_| same_kind).map(|(_, s)| s);
+    let kept = if place.notes_sums() {
+        Some(noted)
+    } else {
+        kept.filter(|_| same_kind).map(|(_, s)| s)
+    };
+    cc.unnoted = unnoted.into_iter().collect();
     compare(&mut cc, &listed, index.as_deref(), &sums, kept.as_ref());
     cc.error = errors.join("; ");
     Ok(cc)
@@ -451,22 +505,29 @@ struct Back {
     changed: BTreeSet<String>,
     /// Those that are there and couldn't be read.
     unread: BTreeSet<String>,
+    /// The SHA-256 noted with each that was read whole, in a place that notes them.
+    noted: Sums,
+    /// Those read whole there that have none noted.
+    unnoted: BTreeSet<String>,
     /// The place went away before the end, and stayed away.
     gone: Option<io::Error>,
 }
 
 /// Each file of `listed` (path, size) of the copy in `folder` read whole, `paced` told each
-/// piece. A place that goes away is waited for, `most` in all each time. (Each file left was
-/// called unreadable then, with the copy as good as ever.)
+/// piece and noting in `heard` when it came. A place that goes away is waited for, `most` in all
+/// each time, counted from then. (Each file left was called unreadable then, with the copy as
+/// good as ever.)
 fn read_back(
     place: &dyn Place,
     folder: &str,
     listed: &BTreeMap<String, u64>,
     paced: &dyn Fn(usize) -> io::Result<()>,
+    heard: &Cell<Instant>,
     stop: &AtomicBool,
     most: Duration,
 ) -> Result<Back, Halted> {
     let current = join(folder, "current");
+    let notes = place.notes_sums();
     let mut back = Back::default();
     for (path, size) in listed {
         let at = join(&current, path);
@@ -474,7 +535,13 @@ fn read_back(
         loop {
             let mut sha = ring::digest::Context::new(&ring::digest::SHA256);
             let mut came = 0u64;
-            let read = place.read(&at, &mut |b| {
+            // (Asked before the file is read, and failing as the read does.)
+            let mut noted = None;
+            let asked = match notes {
+                true => place.kept_sha256(&at).map(|n| noted = n),
+                false => Ok(()),
+            };
+            let mut sink = |b: &[u8]| {
                 // (Not the file listed, whatever follows: one without end was read for ever.)
                 came += b.len() as u64;
                 if came > *size {
@@ -482,19 +549,36 @@ fn read_back(
                 }
                 sha.update(b);
                 paced(b.len())
-            });
+            };
+            let read = asked.and_then(|()| place.read(&at, &mut sink));
             go_on(stop)?;
             let again = match read {
                 Ok(n) if n == Some(*size) => {
+                    heard.set(Instant::now());
                     let sum = idn_common::hex::hex(sha.finish().as_ref());
+                    let same = |n: &String| n.eq_ignore_ascii_case(&sum);
+                    // (Another file put there since it was asked: not judged.)
+                    if notes
+                        && !noted.as_ref().is_some_and(same)
+                        && place.kept_sha256(&at).is_ok_and(|now| now != noted)
+                    {
+                        back.changed.insert(path.clone());
+                        break;
+                    }
+                    if let Some(n) = noted {
+                        back.noted.insert(path.clone(), n);
+                    } else if notes {
+                        back.unnoted.insert(path.clone());
+                    }
                     back.sums.insert(path.clone(), sum);
                     break;
                 }
                 Err(e) if may_be_away(&e) => {
-                    if !there_again(place, folder, stop, most)? {
+                    if !there_again(place, folder, stop, heard.get() + most)? {
                         back.gone = Some(e);
                         return Ok(back);
                     }
+                    heard.set(Instant::now());
                     // (This file alone refused: no use in asking for it again.)
                     trouble(&e) != Trouble::Refused
                 }
@@ -515,25 +599,29 @@ fn read_back(
     Ok(back)
 }
 
-/// Whether the copy in `folder` can be listed, asked again with growing waits for `most`.
+/// Whether the copy in `folder` can be listed, asked at least once, and again with growing
+/// waits until `until`. No request waits past that for a place that says nothing, where the
+/// place can be told so. (The read cut off had waited its minute, and so did each look.)
 fn there_again(
     place: &dyn Place,
     folder: &str,
     stop: &AtomicBool,
-    most: Duration,
+    until: Instant,
 ) -> Result<bool, Halted> {
-    let began = Instant::now();
-    let mut waits = Backoff::new(AWAY_FIRST.min(most), Duration::from_secs(15));
+    let left = || until.saturating_duration_since(Instant::now());
+    let mut waits = Backoff::new(AWAY_FIRST, Duration::from_secs(15));
     loop {
+        place.set_patience(left().min(SILENT_MOST));
         if copy_there(place, folder).is_ok() {
+            place.set_patience(SILENT_MOST);
             return Ok(true);
         }
         go_on(stop)?;
-        if began.elapsed() >= most {
-            return Ok(false);
-        }
-        if !wait_unless_stopped(waits.next(), stop) {
+        if !wait_unless_stopped(waits.next().min(left()), stop) {
             return Err(Halted);
+        }
+        if left().is_zero() {
+            return Ok(false);
         }
     }
 }
@@ -542,8 +630,10 @@ fn there_again(
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Indexed {
     path: String,
-    /// Its size, where the index is sure of it (a recording's files may have grown since).
+    /// Its size, where the index is sure of it (a recording's files may have changed since).
     size: Option<u64>,
+    /// The least it can be: a recording's sound file only grows.
+    least: u64,
     sha256: Option<String>,
 }
 
@@ -552,8 +642,10 @@ struct Indexed {
 /// older version's index marks as not held on its machine (`"away": true`), nor those
 /// `archived`, whose files are in the library's bucket (each was called missing, and the
 /// copy not whole). An item that is a recording is a folder: each of its `files`
-/// (`{"file", …}`) is looked for in it, not the folder as a file (which called every
-/// recording kept in a library missing).
+/// (`{"file", "size", …}`) is looked for in it, not the folder as a file (which called every
+/// recording kept in a library missing). The index is written before the copy is made, and a
+/// recording may go on meanwhile: its sound files may be longer than listed, never shorter,
+/// and its other files (its markers, its edits) of any size. No SHA-256 is listed for them.
 fn index_items(bytes: &[u8]) -> io::Result<Vec<Indexed>> {
     let v: Value = serde_json::from_slice(bytes)
         .map_err(|e| idn_common::err::invalid_data(format!("not JSON: {e}")))?;
@@ -571,16 +663,24 @@ fn index_items(bytes: &[u8]) -> io::Result<Vec<Indexed>> {
         }
         if x["kind"] == "recording" {
             let files = x["files"].as_array().into_iter().flatten();
-            out.extend(files.filter_map(|f| f["file"].as_str()).map(|f| Indexed {
-                path: join(path, f),
-                size: None,
-                sha256: None,
+            out.extend(files.filter_map(|f| {
+                let file = f["file"].as_str()?;
+                let sound = Path::new(file)
+                    .extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case("wav"));
+                Some(Indexed {
+                    path: join(path, file),
+                    size: None,
+                    least: f["size"].as_u64().filter(|_| sound).unwrap_or(0),
+                    sha256: None,
+                })
             }));
             continue;
         }
         out.push(Indexed {
             path: path.to_owned(),
             size: Some(x["size"].as_u64().unwrap_or(0)),
+            least: 0,
             // (One just moved: its SHA-256 was still to be checked, so says nothing.)
             sha256: x["sha256"]
                 .as_str()
@@ -673,7 +773,7 @@ fn compare(
             .as_deref()
             .zip(sums.get(&it.path))
             .is_some_and(|(want, got)| !want.eq_ignore_ascii_case(got));
-        if it.size.is_some_and(|s| s != *size) || other_hash {
+        if it.size.is_some_and(|s| s != *size) || *size < it.least || other_hash {
             mismatched.insert(it.path.clone());
         }
     }

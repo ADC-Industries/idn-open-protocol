@@ -146,6 +146,7 @@ mod tests {
             stop: None,
             timeout: WAIT,
             heard: Instant::now(),
+            until: None,
         }));
         (link, l.accept().unwrap().0)
     }

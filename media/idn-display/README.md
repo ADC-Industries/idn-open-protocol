@@ -53,7 +53,10 @@ idn-display --service [--port N] [--lan-port N] [--no-lan] [--state-dir DIR] [--
   The picture stays until the new feed's first one, so changing it shows no black.
 - `settings` sets rotation, overscan, fit / fill / stretch, the sound (card, channels,
   level), what to show when the feed goes (the last picture, then the site's logo after
-  5 s by default) and a video wall's tile with its bezels; `identify` shows a screen's
+  5 s by default) and a video wall's tile with its bezels. On a wall, `"audio":
+  {"hold_pictures": true, …}` (off by default) makes the group's pictures wait until this
+  screen's sound can be on time with them, at most `hold_max_ms` (60) longer; the state's
+  `stats.sync.sound_adds_ms` says how much that is, on or off. `identify` shows a screen's
   number and name; `GET /api/v1/thumbnail?screen=1` is a JPEG of what it shows.
 - `tv` drives the TV behind a screen over HDMI-CEC (Linux with a CEC adapter; the
   service's user in the `video` group): `{"screen": 1, "power": "on", "input": true}`

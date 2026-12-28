@@ -217,6 +217,7 @@ impl Aes67Sender {
                 // A packet a millisecond: real-time, asked before its time is counted (the
                 // ask can take a moment).
                 idn_common::rt::audio_this_thread();
+                idn_common::rt::flush_denormals();
                 let mut pause = idn_common::pause::Pause::new();
                 let to = SocketAddrV4::new(d.group, d.port);
                 let per = d.frames_per_packet() as i64;

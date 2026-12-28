@@ -14,7 +14,7 @@ impl Clock {
         rs: &State,
         inputs: &BTreeMap<u32, Arc<Slot>>,
         scene_defs: &BTreeMap<u32, Vec<crate::scene::Item>>,
-        n: usize,
+        span: &Span,
         stamps: (i64, i64),
     ) {
         if let Some(po) = &sh.outs.preview_out {
@@ -23,7 +23,7 @@ impl Clock {
                 .preview
                 .and_then(|p| sound_of(p, scene_defs, inputs).first().map(|h| h.0));
             self.preview
-                .frame(po, sh, rs, inputs, &self.black, n, sound, stamps);
+                .frame(po, sh, rs, inputs, &self.black, span, sound, stamps);
         }
     }
 
@@ -262,12 +262,12 @@ fn send_program_picture(
 
 /// ISO recording: each tapped input's newest picture, stamped as this program frame
 /// (`stamps`: its files line up with the program's), with its own sound since the last
-/// frame (at its own rate, else the program's, `program_rate`), held back as its pictures
-/// are.
+/// frame (at its own rate, else the program's), held back as its pictures are. After a stall
+/// of the frame clock (`span`) that sound begins as long before the frame.
 pub(in crate::engine) fn iso_frame(
     inputs: &BTreeMap<u32, Arc<Slot>>,
     stamps: (i64, i64),
-    program_rate: u32,
+    span: &Span,
 ) {
     for slot in inputs.values() {
         let mut iso = slot.rec.iso.lock_ok();
@@ -284,27 +284,19 @@ pub(in crate::engine) fn iso_frame(
         let Some(pic) = slot.pics.latest.lock_ok().clone() else {
             continue;
         };
-        let rate = rate.unwrap_or(program_rate);
+        let rate = rate.unwrap_or(span.rate).max(1);
+        let early = stalled_for(audio.first().map_or(0, Vec::len), rate, span);
+        let at = (stamps.0 - early, stamps.1 - early);
         // A tap that is behind skips the picture but not the sound: kept, it goes with
-        // the next one (it went with the picture: gaps in the ISO's sound and drift),
-        // up to 2 s.
-        iso.retain_mut(|(_, tx, carry, state)| {
-            let mut sound = std::mem::take(carry);
-            if sound.len() < audio.len() {
-                sound.resize(audio.len(), Vec::new());
-            }
-            for (c, a) in sound.iter_mut().zip(&audio) {
-                c.extend_from_slice(a);
-            }
-            match tx.try_send((pic.clone(), sound, rate, stamps.0, stamps.1)) {
+        // the next one (it went with the picture: gaps in the ISO's sound and drift), with the
+        // time it was taken at.
+        iso.retain_mut(|(_, tx, owed, state)| {
+            state.picture();
+            let (sound, at) = owed.with(audio.clone(), rate, at);
+            match tx.try_send((pic.clone(), sound, rate, stamps, at)) {
                 Ok(()) => true,
-                Err(std::sync::mpsc::TrySendError::Full((_, mut sound, ..))) => {
-                    let most = rate as usize * 2;
-                    for c in &mut sound {
-                        let over = c.len().saturating_sub(most);
-                        c.drain(..over);
-                    }
-                    *carry = sound;
+                Err(std::sync::mpsc::TrySendError::Full((_, sound, _, _, at))) => {
+                    owed.keep(sound, at);
                     state.skip();
                     true
                 }
@@ -312,6 +304,13 @@ pub(in crate::engine) fn iso_frame(
             }
         });
     }
+}
+
+/// How much earlier than the frame `span` is of the `n` samples at `rate` begin that came for
+/// it, 100 ns: by what they are longer than a frame, after a stall of the frame clock.
+fn stalled_for(n: usize, rate: u32, span: &Span) -> i64 {
+    let long = n as i64 * 10_000_000 / i64::from(rate) - span.time(span.own());
+    long.clamp(0, span.early())
 }
 
 pub(in crate::engine) fn planar(planes: Arc<Vec<Plane>>, w: usize, h: usize) -> PlanarFrame {

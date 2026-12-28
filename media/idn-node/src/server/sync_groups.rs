@@ -144,6 +144,11 @@ impl NodeCore {
         self.change_sync_groups(|g| g.set_site(group, ms));
     }
 
+    /// The site's floors go: another site is the active one, or none.
+    pub(super) fn drop_sync_floors(&self) {
+        self.change_sync_groups(|g| g.site.clear());
+    }
+
     /// Once a second: the needs of programs that stopped saying them go, and in no site
     /// its floors (nobody would clear them).
     pub(super) fn sync_groups_tick(&self) {

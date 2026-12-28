@@ -106,6 +106,7 @@ impl Desk {
             .map(|(_, &l)| l)
             .max()
             .unwrap_or(0);
+        let fade = Wet::fade_len(self.hz);
         for i in 0..n {
             let l = s.lead_of(i);
             if !chain_tier {
@@ -116,11 +117,17 @@ impl Desk {
             let latency = self.inserts.chains.get(&id).copied();
             self.chans.pre[i].copy_from_slice(&self.lineup.prev[i]);
             self.lineup.dry[i].run(&mut self.chans.pre[i], latency.unwrap_or(0) as usize);
-            match result(id).filter(|r| (r.channels as usize) > i - l) {
-                Some(r) => self.chans.pre[i].copy_from_slice(r.channel(i - l)),
-                None if i == l && late(id) => self.metering.meters.channel_late[i] += 1,
-                None => {}
+            let r = result(id).filter(|r| (r.channels as usize) > i - l);
+            let missed = r.is_none() && late(id);
+            if missed && i == l {
+                self.metering.meters.channel_late[i] += 1;
             }
+            self.lineup.wet[i].run(
+                &mut self.chans.pre[i],
+                r.map(|r| r.channel(i - l)),
+                missed,
+                fade,
+            );
             self.lineup.delay[i].run(
                 &mut self.chans.pre[i],
                 (longest - latency.unwrap_or(0)) as usize,
@@ -314,6 +321,9 @@ impl Desk {
         self.lineup
             .lag_stream_sums
             .run(&mut self.bus.buses[STREAM..STREAM + 2], lag);
+        // (The soloed channels too: heard together with a bus listened to, they may be the
+        // same sound.)
+        self.lineup.lag_solo_sums.run(&mut self.bus.solo, lag);
         // Groups and FX returns: their faders, then into the main bus.
         let returns = s
             .groups
@@ -437,6 +447,7 @@ impl Desk {
         self.lineup
             .lag_fx
             .run(&mut self.bus.buses[fx_out(0)..fx_out(FX)], lag);
+        self.lineup.lag_solo.run(&mut self.bus.solo, lag);
     }
 
     /// The main bus's noise suppression, fader, dim and mono; the aux and stream buses'

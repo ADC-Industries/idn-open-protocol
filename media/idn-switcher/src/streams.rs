@@ -4,6 +4,7 @@
 //! local port like any input. The program is started again if it ends, and stops when the
 //! switcher does (its standard input closes, `--parent-pipe`).
 
+use crate::downmix::Downmix;
 use idn_common::supervisor::{ChildSpec, Event, Keeper};
 use idn_common::sync::LockOk as _;
 use std::path::{Path, PathBuf};
@@ -32,6 +33,9 @@ pub struct StreamStatus {
     /// The channels its sound has, and those it is sent as (`None`: no sound yet).
     pub source_channels: Option<u64>,
     pub sent_channels: Option<u64>,
+    /// What each channel sent is, of three or more (`FL`, `FR`, `FC`, `LFE`, `BL`…; `None`:
+    /// fewer, or the stream doesn't tell).
+    pub layout: Option<Vec<String>>,
 }
 
 /// The channels a stream's sound is sent as unless more are asked for (stereo), and the
@@ -53,6 +57,7 @@ pub struct StreamIn {
     port: u16,
     channels: u32,
     status: Arc<Mutex<StreamStatus>>,
+    downmix: Arc<Downmix>,
 }
 
 impl StreamIn {
@@ -75,6 +80,8 @@ impl StreamIn {
             ..Default::default()
         }));
         let st = status.clone();
+        let downmix = Arc::new(Downmix::default());
+        let told = downmix.clone();
         // (The address goes in its environment: everyone on the machine can read a program's
         // command line, the password or key in it too. Its lines can quote the address: a
         // password in it stays out of the log.)
@@ -114,6 +121,11 @@ impl StreamIn {
                         s.receivers = v["receivers"].as_u64().unwrap_or(0);
                         s.source_channels = v["source_channels"].as_u64();
                         s.sent_channels = v["sent_channels"].as_u64();
+                        s.layout = v["layout"].as_array().map(|l| {
+                            let name = |x: &serde_json::Value| x.as_str().unwrap_or("").to_owned();
+                            l.iter().map(name).collect()
+                        });
+                        told.said(s.source_channels, s.layout.as_deref());
                         if s.state == "receiving" {
                             kept.ran_well();
                         }
@@ -136,6 +148,7 @@ impl StreamIn {
             port,
             channels,
             status,
+            downmix,
         })
     }
 
@@ -147,6 +160,11 @@ impl StreamIn {
     /// The channels its sound was asked to be sent as.
     pub fn channels(&self) -> u32 {
         self.channels
+    }
+
+    /// How the switcher itself plays three or more channels of it.
+    pub fn downmix(&self) -> &Arc<Downmix> {
+        &self.downmix
     }
 
     /// How it is doing.
@@ -170,7 +188,7 @@ mod tests {
             &exe,
             format!(
                 "#!/bin/sh\necho x >> {c}\n\
-                 echo 'status {{\"state\":\"receiving\",\"video\":\"h264 1280x720\",\"pictures\":25,\"reconnects\":1,\"receivers\":1,\"source_channels\":6,\"sent_channels\":2}}' >&2\n\
+                 echo 'status {{\"state\":\"receiving\",\"video\":\"h264 1280x720\",\"pictures\":25,\"reconnects\":1,\"receivers\":1,\"source_channels\":6,\"sent_channels\":2,\"layout\":[\"FL\",\"FR\"]}}' >&2\n\
                  sleep 1\necho 'idn-codec: the stream ended' >&2\n",
                 c = count.display()
             ),
@@ -195,6 +213,7 @@ mod tests {
         assert_eq!(st.video.as_deref(), Some("h264 1280x720"));
         assert_eq!((st.pictures, st.reconnects, st.receivers), (25, 1, 1));
         assert_eq!((st.source_channels, st.sent_channels), (Some(6), Some(2)));
+        assert_eq!(st.layout, Some(vec!["FL".to_owned(), "FR".to_owned()]));
         wait_for("its end, with the reason", within, || {
             s.status().state == "stopped: the stream ended"
         });

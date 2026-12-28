@@ -469,7 +469,8 @@ impl Index {
     }
 
     /// `set_delete {id, holder?, with_children?}` → `{"deleted": [ids]}`. Its items stay;
-    /// the sets under it move up into its place (`with_children`: deleted with it).
+    /// the sets under it move up into its place (`with_children`: deleted with it). What is
+    /// deleted is kept as a version ([`keep_deleted_set`](Self::keep_deleted_set)).
     pub(super) fn set_delete(&mut self, who: &Caller, v: &Value) -> Result<Value, String> {
         let id = v["id"].as_str().unwrap_or("").to_owned();
         let s = self.set_to_change(who, v, &id)?.clone();
@@ -501,6 +502,8 @@ impl Index {
                 .cloned()
                 .collect()
         };
+        let under = with_children.then(|| &branch[1..]);
+        self.keep_deleted_set(who, &s, into.as_deref(), rights.as_ref(), under);
         if let Some(list) = self.set_siblings(into.as_deref()) {
             let pos = list.iter().position(|x| *x == id);
             list.retain(|x| *x != id);

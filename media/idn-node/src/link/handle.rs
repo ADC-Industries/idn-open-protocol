@@ -63,18 +63,24 @@ pub fn serve_library_on(
             return;
         };
         // Who opened it: the machine the Site Manager relayed it from, as its link
-        // there says; else the Site Manager's own program.
-        let (fingerprint, name) = inc
-            .from_machine()
-            .unwrap_or_else(|| (String::new(), "Site Manager".to_owned()));
-        let rt = crate::link::client::runtime().handle().clone();
-        let rt2 = rt.clone();
-        rt.spawn_blocking(move || {
-            let from = idn_open_protocol::channel::Peer {
+        // there says; else who is signed in at the Site Manager, as that says. (Neither:
+        // nobody known, and nothing kept or held here is theirs.)
+        let from = match (inc.from_machine(), inc.from_user()) {
+            (Some((fingerprint, name)), _) => idn_open_protocol::channel::Peer {
                 fingerprint,
                 name,
                 kind: "app".into(),
-            };
+            },
+            (None, Some((user, role))) => idn_library::server::site_user(&user, &role),
+            (None, None) => idn_open_protocol::channel::Peer {
+                fingerprint: String::new(),
+                name: "Site Manager".into(),
+                kind: "app".into(),
+            },
+        };
+        let rt = crate::link::client::runtime().handle().clone();
+        let rt2 = rt.clone();
+        rt.spawn_blocking(move || {
             let mut s = WithTimeout(Blocking::new(inc.stream, rt2), Blocking::set_read_timeout);
             if let Err(e) = library.serve_stream(&from, &mut s)
                 && e.kind() != io::ErrorKind::UnexpectedEof

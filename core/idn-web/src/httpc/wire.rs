@@ -5,6 +5,7 @@
 use super::{Answer, STOPPED, bad, too_long};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,25 @@ pub const STEP: usize = 64 << 10;
 
 /// The most an answer's status line and headers may be, together.
 const HEAD_MAX: usize = 64 << 10;
+
+/// How long one read waits before a stop is looked at.
+pub(super) const STOP_STEP: Duration = Duration::from_millis(100);
+
+/// What ends a request while its answer is waited for: lent to it, or shared with it (a
+/// connection that may be kept outlives its caller).
+pub(super) enum Stop<'s> {
+    Lent(&'s AtomicBool),
+    Shared(Arc<AtomicBool>),
+}
+
+impl Stop<'_> {
+    fn is_set(&self) -> bool {
+        match self {
+            Stop::Lent(s) => s.load(Ordering::Relaxed),
+            Stop::Shared(s) => s.load(Ordering::Relaxed),
+        }
+    }
+}
 
 fn cut() -> io::Error {
     io::Error::new(io::ErrorKind::UnexpectedEof, "http: the answer was cut off")
@@ -26,27 +46,67 @@ fn cut() -> io::Error {
 /// would go round for good. The time with nothing counts across reads.)
 pub(super) struct Patient<'s> {
     pub inner: TcpStream,
-    pub stop: Option<&'s AtomicBool>,
+    pub stop: Option<Stop<'s>>,
     pub timeout: Duration,
     pub heard: Instant,
+    /// When the request under way must be over ([`super::Ask::until`]).
+    pub until: Option<Instant>,
+}
+
+/// The error of a request that isn't over when it must be ([`super::Ask::until`]).
+pub(super) fn too_late() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "http: no whole answer in time")
+}
+
+/// The other side said nothing for `timeout`: told as that (the system's own words for it,
+/// "resource temporarily unavailable", say nothing to a person).
+fn silent(timeout: Duration) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("http: no answer for {} s", timeout.as_secs().max(1)),
+    )
+}
+
+impl Patient<'_> {
+    /// The next read or write waits no longer than what is left; an error once nothing is.
+    fn in_time(&self) -> io::Result<()> {
+        let Some(until) = self.until else {
+            return Ok(());
+        };
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(too_late());
+        }
+        let wait = left.min(self.timeout).max(Duration::from_millis(1));
+        // (With a stop: a short step at a time.)
+        let read = match self.stop {
+            Some(_) => wait.min(STOP_STEP),
+            None => wait,
+        };
+        self.inner.set_read_timeout(Some(read))?;
+        self.inner.set_write_timeout(Some(wait))
+    }
 }
 
 impl Read for Patient<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
+            self.in_time()?;
             match self.inner.read(buf) {
                 Err(e)
-                    if self.stop.is_some()
-                        && matches!(
-                            e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                        ) =>
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
                 {
-                    if self.stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                    if self.stop.as_ref().is_some_and(Stop::is_set) {
                         return Err(io::Error::other(STOPPED));
                     }
-                    if self.heard.elapsed() >= self.timeout {
-                        return Err(e);
+                    // (Read in steps only with a stop or an end set: otherwise one read
+                    // waited the whole time.)
+                    let stepped = self.stop.is_some() || self.until.is_some();
+                    if !stepped || self.heard.elapsed() >= self.timeout {
+                        return Err(silent(self.timeout));
                     }
                 }
                 Ok(n) => {
@@ -61,6 +121,7 @@ impl Read for Patient<'_> {
 
 impl Write for Patient<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.in_time()?;
         self.inner.write(buf)
     }
 
@@ -111,6 +172,30 @@ impl Write for Conn<'_> {
 
 /// A connection and what was read of it ahead.
 pub(super) type Link<'s> = BufReader<Conn<'s>>;
+
+/// The next request on `link` waits up to `timeout` for each read, must be over by `until`, and
+/// ends once `stop` is set; `None`: it has no such end (whatever the one before it had).
+pub(super) fn end_at<'s>(
+    link: &mut Link<'s>,
+    timeout: Duration,
+    until: Option<Instant>,
+    stop: Option<Stop<'s>>,
+) {
+    let p = match link.get_mut() {
+        Conn::Plain(p) => p,
+        Conn::Tls(s) => &mut s.sock,
+        #[cfg(test)]
+        Conn::Script(_) => return,
+    };
+    p.timeout = timeout;
+    p.until = until;
+    if stop.is_some() {
+        // (Left as it was, the read ends at its timeout all the same.)
+        let _ = p.inner.set_read_timeout(Some(STOP_STEP.min(timeout)));
+    }
+    p.stop = stop;
+    p.heard = Instant::now();
+}
 
 /// Whether `link`, on which nothing is asked, is still open with nothing come on it, made
 /// ready for a request that waits up to `timeout`. (A server that ended it, or said something

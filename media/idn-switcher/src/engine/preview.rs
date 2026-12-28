@@ -11,6 +11,9 @@ use crate::frame::Sampling::S422;
 /// the thread its pictures go to (none without a preview output).
 pub(super) struct PreviewOut {
     from: Vec<(u32, u32)>,
+    /// Where its lane is in the input's time, and the last lags between it and its picture.
+    place: Place,
+    lags: Lags,
     pictures: Option<PreviewSender>,
 }
 
@@ -20,6 +23,8 @@ impl PreviewOut {
         let size = (sh.cfg.width, sh.cfg.height);
         PreviewOut {
             from: Vec::new(),
+            place: Place::default(),
+            lags: Lags::default(),
             pictures: sh
                 .outs
                 .preview_out
@@ -36,10 +41,10 @@ impl PreviewOut {
         }
     }
 
-    /// This frame's preview picture (`black` for an empty bus) handed to its thread, and `n`
-    /// samples of `sound`'s (an input's) sent to `po`, both stamped `stamps`. No picture while
-    /// nothing takes them, but for the very first: one on the GPU was read back every frame
-    /// for nobody.
+    /// This frame's preview picture (`black` for an empty bus) handed to its thread, and
+    /// `span`'s samples of `sound`'s (an input's) sent to `po`, the picture stamped `stamps` and
+    /// the sound by its own age ([`sound_age`](Self::sound_age)). No picture while nothing takes
+    /// them, but for the very first: one on the GPU was read back every frame for nobody.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn frame(
         &mut self,
@@ -48,7 +53,7 @@ impl PreviewOut {
         s: &State,
         inputs: &BTreeMap<u32, Arc<Slot>>,
         black: &Arc<Frame>,
-        n: usize,
+        span: &Span,
         sound: Option<u32>,
         stamps: (i64, i64),
     ) {
@@ -69,6 +74,10 @@ impl PreviewOut {
             .map(|(i, slot)| (i, sound_latency_ms(slot)))
             .into_iter()
             .collect();
+        if want != self.from {
+            self.place = Place::default();
+            self.lags.clear();
+        }
         follow(
             &sh.sound.preview_mixer,
             inputs,
@@ -79,8 +88,10 @@ impl PreviewOut {
         if self.from.is_empty() {
             return;
         }
-        let mut buf = vec![0f32; n * 2];
-        sh.sound.preview_mixer.fill(&mut buf);
+        let slot = self.from.first().and_then(|(id, _)| inputs.get(id));
+        let (skip, off) = slot.map_or((span.plain(), 0), |slot| self.sound_age(slot, span));
+        let mut buf = vec![0f32; span.n * 2];
+        take_span(&sh.sound.preview_mixer, &mut buf, 2, span, skip);
         let block = AudioBlock::new(
             sh.rate(),
             (0..2)
@@ -89,11 +100,32 @@ impl PreviewOut {
         );
         // (On its own, never with the picture: one its thread can't take loses no sound.)
         let opts = idn_open_protocol::api::AudioOptions {
-            timecode: Some(stamps.0),
-            timestamp: Some(stamps.1),
+            timecode: Some(stamps.0 + off),
+            timestamp: Some(stamps.1 + off),
             ..Default::default()
         };
         let _ = po.send_audio(block, opts);
+    }
+
+    /// How `slot`'s lane is brought to `span`'s first sample, and how far from the preview's
+    /// picture that belongs, 100 ns: by the input's own lag, as the program's sound by its. (It
+    /// had its picture's stamp, though it waited in its lane for 30 to 40 ms at 30 a second:
+    /// receivers that go by the stamps played it that much late.)
+    pub(super) fn sound_age(&mut self, slot: &Slot, span: &Span) -> (Skip, i64) {
+        let front = {
+            let lane = slot.sound.preview_lane.lock_ok();
+            lane.as_ref().and_then(|(lane, latency_ms, tail)| {
+                Some((lane_front(lane, (*tail)?), *latency_ms))
+            })
+        };
+        if span.extra == 0 {
+            let picture = slot.sound.picture_ts.load(Ordering::Relaxed);
+            let lag = front.and_then(|(at, latency_ms)| lag_of(at, latency_ms, picture));
+            self.lags.add(picture, lag);
+        }
+        let skip = self.place.step(front.map(|f| f.0), span);
+        let lag = self.lags.middle().unwrap_or(0);
+        (skip, lag - input_lined_up(slot).stamp() - span.early())
     }
 }
 

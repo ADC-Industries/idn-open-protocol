@@ -40,7 +40,7 @@ pub use items::read_catalog;
 use items::*;
 use parts::*;
 use previews::*;
-pub use requests::{ADMIN_ENGINE, Caller, NO_DOWNLOADS, NO_LINKS, NO_THUMBS};
+pub use requests::{ADMIN_ENGINE, Caller, NO_DOWNLOADS, NO_LINKS, NO_THUMBS, site_user};
 pub(crate) use requests::{event_json, refuse_unknown_fields};
 #[cfg(test)]
 use uploads::*;
@@ -129,6 +129,12 @@ type KeptMeta = (Option<Stamp>, Arc<BTreeMap<String, Value>>);
 /// fingerprint, its name) and when it last said so.
 type Holds = BTreeMap<(String, String), (String, String, Instant)>;
 
+/// Whether what is held by the key `who` is `from`'s. (Never with no key: two callers nobody
+/// knows aren't one.)
+fn held_by_them(who: &str, from: &Peer) -> bool {
+    !who.is_empty() && who == from.fingerprint
+}
+
 /// The recordings with a list among `holds` still held, and the name of a machine it is open
 /// on.
 fn held_open(holds: &Holds) -> BTreeMap<String, String> {
@@ -156,6 +162,8 @@ pub struct LibraryServer {
     looks: Looks,
     /// Its folder as held in [`OPEN_DIRS`] (let go at the end of its `Drop`).
     held: PathBuf,
+    /// Its folder as held against other programs ([`hold_folder`]; let go with `held`).
+    folder_lock: Option<std::fs::File>,
     /// Checks the site token a change to the folders or settings carries
     /// ([`set_admin_check`](Self::set_admin_check)); `None`: no such change over the site.
     admins: Mutex<Option<Arc<idn_web::TokenCheck>>>,
@@ -194,6 +202,65 @@ static OPEN_DIRS: Mutex<std::collections::BTreeSet<PathBuf>> =
 static OPEN_DIRS_CHANGED: Condvar = Condvar::new();
 /// How long `open` and `close` wait for an instance's end.
 const OPEN_WAIT: Duration = Duration::from_secs(10);
+
+/// The file in the library's [`META_DIR`] that is locked while a program has the library open.
+/// It stays there, empty, once it isn't.
+const OPEN_LOCK: &str = "open.lock";
+/// How long `open` waits for another program to let go of the folder (one that is closing).
+const PROGRAM_WAIT: Duration = if cfg!(test) {
+    Duration::from_secs(1)
+} else {
+    OPEN_WAIT
+};
+
+/// The library's folder `dir` held for this program until what this gives is dropped, or the
+/// program ends however it does (the system lets go of a file lock then); refused
+/// ([`Code::InUse`]) while another program has the library open. (Two programs each wrote the
+/// index as they had it, over the other's.) `None`: files there can't be locked (not every
+/// share takes it), said in the log, and the library opens without.
+fn hold_folder(dir: &Path) -> io::Result<Option<std::fs::File>> {
+    use std::fs::{File, OpenOptions, TryLockError};
+    let path = dir.join(META_DIR).join(OPEN_LOCK);
+    if !idn_common::fsutil::stays_inside(dir, &path) {
+        return Err(led_out(&path));
+    }
+    let without = |e: io::Error| {
+        idn_open_protocol::log::log(&format!(
+            "library: {}: can't be locked ({e}): another program opening the library too isn't \
+             refused",
+            path.display()
+        ));
+    };
+    let mut o = OpenOptions::new();
+    o.write(true).create(true).truncate(false);
+    // (Made by another user's program: read, it can be locked as well.)
+    let file = match o.open(&path).or_else(|e| File::open(&path).map_err(|_| e)) {
+        Ok(f) => f,
+        Err(e) => {
+            without(e);
+            return Ok(None);
+        }
+    };
+    let end = Instant::now() + PROGRAM_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::WouldBlock) if Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(Code::InUse.io(format!(
+                    "the library at {} is open in another program (close it there first)",
+                    dir.display()
+                )));
+            }
+            Err(TryLockError::Error(e)) => {
+                without(e);
+                return Ok(None);
+            }
+        }
+    }
+}
 
 /// Waits until no library is open in `dir` or below it: for a test's folder to be removed,
 /// which a library still closing on its own thread would write into again.
@@ -386,7 +453,8 @@ impl Drop for LibraryServer {
             idn_open_protocol::log::log(&format!("library: saving its index: {e}"));
         }
         self.save_facts();
-        // Its folder free for the next instance (all written first).
+        // Its folder free for the next instance (all written first), and for other programs.
+        drop(self.folder_lock.take());
         OPEN_DIRS.lock_ok().remove(&self.held);
         OPEN_DIRS_CHANGED.notify_all();
     }
@@ -489,7 +557,10 @@ impl LibraryServer {
     /// The library at `dir` (made if missing) for the machine named `name`: its index read
     /// and brought up to date, its background work started.
     /// One open at a time on a folder in a program: while another instance on it is still
-    /// open (or ending), this waits up to 10 s for its end, then refuses.
+    /// open (or ending), this waits up to 10 s for its end, then refuses. So too while
+    /// another program on this machine has it open, where files in the folder can be locked;
+    /// both with [`Code::InUse`]. (On a share it depends on the share whether another
+    /// machine's counts.)
     /// Its own folder in it ([`META_DIR`]) must be there itself, not a link out of `dir`.
     pub fn open(dir: &Path, name: &str) -> io::Result<Arc<LibraryServer>> {
         let own = dir.join(META_DIR);
@@ -501,13 +572,10 @@ impl LibraryServer {
         {
             let mut open = open_dirs_wait(OPEN_WAIT, |o| !o.contains(&held));
             if !open.insert(held.clone()) {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!(
-                        "the library at {} is still open in this program (close the other first)",
-                        dir.display()
-                    ),
-                ));
+                return Err(Code::InUse.io(format!(
+                    "the library at {} is still open in this program (close the other first)",
+                    dir.display()
+                )));
             }
         }
         // (Let go again if the open fails below.)
@@ -521,6 +589,8 @@ impl LibraryServer {
             }
         }
         let mut holding = Holding(Some(held.clone()));
+        // (Before anything in it is touched: the uploads under way may be another program's.)
+        let folder_lock = hold_folder(dir)?;
         // Uploads left by an earlier run: their tokens ended with it.
         let _ = std::fs::remove_dir_all(dir.join(META_DIR).join(INCOMING_DIR));
         remove_old_sync(dir);
@@ -539,9 +609,10 @@ impl LibraryServer {
             ));
             ix.save_whole()?;
         }
-        // (Before the look: what a stop left in the trash unlisted.)
+        // (Before the look: what a stop left in the trash unlisted, or put back from it.)
         let mut changed = ix.take_in_aside_note();
-        changed |= ix.take_in_trash_left();
+        changed |= ix.take_in_trash_left(None);
+        changed |= ix.take_in_put_back(None);
         changed |= ix.rescan();
         // Items a restore this program ended under was bringing back: listed as coming
         // then, not any more (told, for those that go by the changes).
@@ -584,6 +655,7 @@ impl LibraryServer {
             work: Work::new(stop),
             looks: Looks::default(),
             held,
+            folder_lock,
             admins: Mutex::new(None),
             kept_out: Mutex::default(),
             previews: PreviewCopies {
@@ -806,6 +878,7 @@ impl LibraryServer {
             // (One back has its own index read before anything of it is changed.)
             self.follow_shares(false, index::shared::Wait::No);
         }
+        self.settle_late();
         let ix = self.index.lock_ok();
         roots.keys().try_for_each(|n| ix.root_in_reach(n))
     }
@@ -992,6 +1065,20 @@ impl LibraryServer {
         self.index.lock_ok().answered(&answers)
     }
 
+    /// What changes given up on a folder that hung did after all taken up, where it answers
+    /// again ([`Index::settle_late`]). (Asked before.)
+    fn settle_late(&self) {
+        let mut ix = self.index.lock_ok();
+        if !ix.has_late() {
+            return;
+        }
+        let changed = ix.settle_late();
+        // (A note kept for them is needed no more once that is written.)
+        if (!changed || self.saved_whether(&ix)) && !ix.has_late() && !self.index_unsaved() {
+            ix.forget_aside_note();
+        }
+    }
+
     /// The index files on the shares read again where others changed them, what they changed
     /// taken in, and what this server changed since written there (`whole`: whole; `wait`:
     /// how for another server writing now). The disks are read and written with the index
@@ -1043,6 +1130,7 @@ impl LibraryServer {
             // (One back has its own index read before its files are looked at.)
             self.follow_shares(false, index::shared::Wait::No);
         }
+        self.settle_late();
         let ((dir, roots), out) = {
             let ix = self.index.lock_ok();
             (ix.look_at(), ix.outs())
@@ -1140,7 +1228,7 @@ impl LibraryServer {
         let key = (id.to_owned(), name.to_owned());
         match self.inbound.holds.lock_ok().get(&key) {
             Some((who, by, at)) if at.elapsed() < crate::recording::HOLD_FOR => {
-                return (*who != from.fingerprint).then(|| by.clone());
+                return (!held_by_them(who, from)).then(|| by.clone());
             }
             _ => {}
         }
@@ -1155,7 +1243,8 @@ impl LibraryServer {
     /// while it goes on saying so) unless another machine holds one or a desk on this
     /// machine has it open; those it held and names no more are let go. Each list held
     /// by another machine is marked in the recording's folder for the desks here
-    /// ([`crate::recording::hold_mark`]).
+    /// ([`crate::recording::hold_mark`]). Each user of the Site Manager ([`site_user`]) is
+    /// one of their own here; a caller with no key holds nothing.
     pub fn recording_hold(&self, from: &Peer, v: &Value) -> Result<Value, String> {
         use crate::recording as rec;
         self.may_change()?;
@@ -1178,7 +1267,7 @@ impl LibraryServer {
             .iter()
             .filter(|((i, n), (who, _, at))| {
                 at.elapsed() >= rec::HOLD_FOR
-                    || (i == id && *who == from.fingerprint && !open.contains(n))
+                    || (i == id && held_by_them(who, from) && !open.contains(n))
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -1190,12 +1279,12 @@ impl LibraryServer {
                 rec::hold_clear(&d, &k.1);
             }
         }
-        if !viewer {
+        if !viewer && !from.fingerprint.is_empty() {
             for n in &open {
                 let key = (id.to_owned(), n.clone());
                 let free = holds
                     .get(&key)
-                    .is_none_or(|(who, ..)| *who == from.fingerprint);
+                    .is_none_or(|(who, ..)| held_by_them(who, from));
                 if free && !here.contains(n) {
                     holds.insert(
                         key,
@@ -1208,7 +1297,7 @@ impl LibraryServer {
         for ((i, n), (who, by, _)) in holds.iter() {
             if i == id {
                 rec::hold_mark(&dir, n, by);
-                held.push(json!({"name": n, "by": by, "mine": *who == from.fingerprint}));
+                held.push(json!({"name": n, "by": by, "mine": held_by_them(who, from)}));
             }
         }
         let me = self.name.lock_ok().clone();

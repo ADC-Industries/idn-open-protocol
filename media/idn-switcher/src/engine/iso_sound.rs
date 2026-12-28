@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 /// Sound past its time that nobody took is let go after this long.
 const KEPT: Duration = Duration::from_secs(1);
 
-/// The silence put in at the start comes in blocks of this length.
+/// The silence put in at the start comes in blocks of this length, and one of what is left.
 const QUIET: Duration = Duration::from_millis(10);
 
 /// One block as it came.
@@ -40,11 +40,17 @@ impl IsoSound {
     /// recording.
     pub(super) fn push(&mut self, channels: &[Vec<f32>], rate: u32, delay: Duration, now: Instant) {
         if !std::mem::replace(&mut self.started, true) {
-            let pieces = delay.as_millis() / QUIET.as_millis();
-            let samples = (u64::from(rate) * QUIET.as_millis() as u64 / 1000) as usize;
-            for k in 0..pieces as u32 {
+            // (To the sample: whole pieces alone made 30 ms of a delay of 33.)
+            let mut left = (delay.as_nanos() * u128::from(rate) / 1_000_000_000) as usize;
+            let piece = (u128::from(rate) * QUIET.as_nanos() / 1_000_000_000) as usize;
+            for k in 0.. {
+                let samples = left.min(piece);
+                if samples == 0 {
+                    break;
+                }
+                left -= samples;
                 // (A machine started less than the delay ago has no such moment: none.)
-                let Some(came) = now.checked_sub(delay - QUIET * k) else {
+                let Some(came) = now.checked_sub(delay.saturating_sub(QUIET * k)) else {
                     break;
                 };
                 self.blocks.push_back(Block {
@@ -150,6 +156,36 @@ mod tests {
         assert_eq!(frame, 60, "1.2 s");
         // 1.2 s of samples before it (the first frame's silence came with it).
         assert!(at.abs_diff(57_600) <= 960, "{at}");
+    }
+
+    /// The silence at the start is as long as the delay to the sample, one that isn't a whole
+    /// number of its pieces too.
+    #[test]
+    fn the_starting_silence_is_as_long_as_the_delay() {
+        // (Well after the machine's start: there is such a moment as the delay ago.)
+        let t0 = Instant::now() + MS * 5000;
+        for (rate, delay, want) in [
+            (48_000, MS * 33, 1584),
+            (48_000, MS * 9, 432),
+            (48_000, MS * 200, 9600),
+            (48_000, Duration::from_micros(16_667), 800),
+            (44_100, MS * 33, 1455),
+            (48_000, Duration::ZERO, 0),
+        ] {
+            let mut s = IsoSound::default();
+            s.push(&[vec![1.0; 480], vec![1.0; 480]], rate, delay, t0);
+            let (_, c) = s.due(delay, t0 + delay);
+            for side in &c {
+                assert_eq!(side.iter().position(|v| *v == 1.0), Some(want), "{delay:?}");
+                assert_eq!(side.len(), want + 480);
+            }
+            assert_eq!(c.len(), 2);
+            // What stands before the sound is due as its time comes, piece by piece.
+            let mut s = IsoSound::default();
+            s.push(&[vec![1.0; 480]], rate, delay, t0);
+            let at_once = s.due(delay, t0).1.first().map_or(0, Vec::len);
+            assert!(at_once <= rate as usize / 100 + 480);
+        }
     }
 
     /// Sound nobody takes doesn't pile up, and one of another rate goes on its own.

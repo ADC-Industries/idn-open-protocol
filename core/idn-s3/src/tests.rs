@@ -66,6 +66,73 @@ fn settings_are_checked_and_the_secret_is_never_shown() {
     refused(|s| s.timeout = Duration::ZERO, "timeout");
 }
 
+/// A store that takes connections and never answers is given up after the time set.
+#[test]
+fn a_silent_store_is_waited_for_as_long_as_told() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let c = Client::new(Settings {
+        endpoint: format!("http://{}", l.local_addr().unwrap()),
+        ..settings()
+    })
+    .unwrap();
+    c.clone().set_patience(Duration::from_millis(200));
+    let began = std::time::Instant::now();
+    assert!(c.check().is_err());
+    assert!(began.elapsed() < Duration::from_secs(20), "not the minute");
+}
+
+/// A client with an end is done by then, whatever the settings let each wait take; the one it
+/// was made from has none.
+#[test]
+fn a_clients_requests_are_over_by_the_end_given() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let c = Client::new(Settings {
+        endpoint: format!("http://{}", l.local_addr().unwrap()),
+        ..settings()
+    })
+    .unwrap();
+    let began = std::time::Instant::now();
+    let ended = c.until(began + Duration::from_millis(300));
+    let e = ended.check().unwrap_err();
+    assert!(
+        matches!(
+            e.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ),
+        "{e}"
+    );
+    // (Past it: nothing is asked any more.)
+    assert_eq!(ended.check().unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert!(began.elapsed() < Duration::from_secs(20), "not the minute");
+    assert!(c.until.is_none());
+}
+
+/// A listing a silent store is asked for ends when it is stopped, and its connection with it.
+#[test]
+fn a_listing_of_a_silent_store_ends_at_a_stop() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let c = Client::new(Settings {
+        endpoint: format!("http://{}", l.local_addr().unwrap()),
+        ..settings()
+    })
+    .unwrap()
+    .stopped_by(stop.clone());
+    let asked = std::thread::spawn(move || c.list_folders("a"));
+    let (mut end, _) = l.accept().unwrap();
+    // (Asked: it waits for the answer from here on.)
+    assert!(end.read(&mut [0u8; 16]).unwrap() > 0);
+    let began = std::time::Instant::now();
+    stop.store(true, Ordering::Relaxed);
+    let e = asked.join().unwrap().unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::Interrupted, "{e}");
+    assert!(began.elapsed() < Duration::from_secs(5), "not the minute");
+    end.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut rest = Vec::new();
+    end.read_to_end(&mut rest)
+        .expect("the connection is closed");
+}
+
 #[test]
 fn a_refusal_says_the_status_and_the_stores_code() {
     let a = idn_web::httpc::Answer {

@@ -686,10 +686,12 @@ fn an_overwritten_set_comes_back_from_its_version() {
     lib.close().unwrap();
     let lib = LibraryServer::open(&dir, "Sets").unwrap();
     assert_eq!(versions(&lib, &admin), before);
-    // The set gone: its versions shown only to an administrator, and none given back.
+    // The set gone: those shown only to an administrator, and none given back; the deleted set
+    // to who could see it.
     ask(&lib, &admin, kinds::SET_DELETE, json!({"id": s})).unwrap();
-    assert!(versions(&lib, &ann).is_empty());
-    assert_eq!(versions(&lib, &admin).len(), 2);
+    let v = versions(&lib, &ann);
+    assert_eq!((v.len(), &v[0]["deleted"]), (1, &json!(true)));
+    assert_eq!(versions(&lib, &admin).len(), 3);
     let left = before[0]["id"].as_str().unwrap().to_owned();
     let e = lib
         .replaced_restore(&admin, &left, Rev::default(), None)
@@ -2300,4 +2302,224 @@ fn a_set_changed_during_a_restore_keeps_the_items_still_coming() {
         strs(&one(&lib, &op, set)["items"]),
         vec![ids[1].clone(), ids[2].clone()]
     );
+}
+
+/// The versions of set `s` that say what was deleted, newest first, as `w` sees them.
+fn deleted(lib: &LibraryServer, w: &Caller, s: &str) -> Vec<Value> {
+    let v = lib.replaced(w, Some(s))["versions"].clone();
+    let all = v.as_array().unwrap().iter();
+    all.filter(|r| r["deleted"] == true).cloned().collect()
+}
+
+/// Version `r` given back by `w`.
+fn back(lib: &LibraryServer, w: &Caller, r: &Value) -> Result<Value, String> {
+    lib.replaced_restore(w, &id_of(r), Rev::default(), None)
+}
+
+/// What of set answer `v` a delete must not lose: its name, items, order, folders and entries
+/// with their data.
+fn held(v: &Value) -> Vec<Value> {
+    let k = ["name", "items", "layout", "folders", "entries", "children"];
+    k.iter().map(|k| v[*k].clone()).collect()
+}
+
+/// A deleted set comes back with the sets under it, over a restart too: its place, order,
+/// folders and the programs' data; the version is no longer kept then.
+#[test]
+fn a_deleted_set_comes_back_whole() {
+    let base = idn_common::testing::TempDir::new("lib-sets-deleted");
+    let (lib, ids, dir) = library(&base);
+    let op = who("operator", "ann");
+    let first = make(&lib, &op, json!({"name": "First"}));
+    let s = make(&lib, &op, json!({"name": "Sunday"}));
+    let last = make(&lib, &op, json!({"name": "Last"}));
+    let under = make(&lib, &op, json!({"name": "Songs", "parent": s}));
+    let deep = make(&lib, &op, json!({"name": "Old", "parent": under}));
+    for (set, ids) in [(&s, &ids[..2]), (&deep, &ids[2..])] {
+        let v = json!({"id": set, "how": "set", "ids": ids});
+        ask(&lib, &op, kinds::SET_ITEMS, v).unwrap();
+    }
+    let f = folder(&lib, &op, &s, "Songs", "");
+    let v = json!({"set": s, "kind": "deck", "name": "Talk", "data": {"slide": 3}, "folder": f});
+    entry(&lib, &op, v);
+    let v = json!({"set": s, "kind": "deck", "name": "Welcome", "at": 0});
+    entry(&lib, &op, v);
+    let before = whole(&lib, &op, &s);
+    let before_deep = whole(&lib, &op, &deep);
+
+    let v = json!({"id": s, "with_children": true});
+    let v = ask(&lib, &op, kinds::SET_DELETE, v).unwrap();
+    assert_eq!(strs(&v["deleted"]).len(), 3);
+    lib.close().unwrap();
+    let lib = LibraryServer::open(&dir, "Sets").unwrap();
+    let kept = deleted(&lib, &op, &s);
+    assert_eq!((kept.len(), &kept[0]["what"]), (1, &json!("set")));
+    assert!(back(&lib, &who("viewer", "val"), &kept[0]).is_err());
+
+    let now = back(&lib, &op, &kept[0]).unwrap();
+    assert_eq!(now["id"], json!(s));
+    assert_eq!(held(&whole(&lib, &op, &s)), held(&before));
+    assert_eq!(held(&whole(&lib, &op, &deep)), held(&before_deep));
+    assert_eq!(one(&lib, &op, &deep)["parent"], json!(under));
+    let all = ask(&lib, &op, kinds::SETS, json!({})).unwrap();
+    assert_eq!(strs(&all["top"]), [first, s.clone(), last]);
+    let made = told(&lib, &s).pop().unwrap();
+    assert_eq!(
+        (&made["what"], &made["restored"]),
+        (&json!("made"), &json!(true))
+    );
+    assert!(deleted(&lib, &op, &s).is_empty());
+    assert!(back(&lib, &op, &kept[0]).is_err());
+    lib.close().unwrap();
+    let ix = Index::load(&dir).unwrap();
+    assert!(ix.sets.contains_key(&s) && ix.replaced.is_empty());
+}
+
+/// A set deleted alone comes back over the sets that moved up, beside one that has its name by
+/// now under the next free one, and at the top when the set it was in is gone, with who could
+/// see it as before.
+#[test]
+fn a_deleted_set_comes_back_beside_its_name() {
+    let base = idn_common::testing::TempDir::new("lib-sets-deleted-name");
+    let (lib, _, _) = library(&base);
+    let (admin, ann, bob) = (
+        who("admin", ""),
+        who("operator", "ann"),
+        who("operator", "bob"),
+    );
+    let rights = json!({"see": ["ann"], "edit": ["ann"]});
+    let year = make(&lib, &ann, json!({"name": "Year", "rights": rights}));
+    let s = make(&lib, &ann, json!({"name": "May", "parent": year}));
+    let kid = make(&lib, &ann, json!({"name": "Week 1", "parent": s}));
+    ask(&lib, &ann, kinds::SET_DELETE, json!({"id": s})).unwrap();
+    assert_eq!(one(&lib, &ann, &kid)["parent"], json!(year));
+    make(&lib, &ann, json!({"name": "may", "parent": year}));
+    // Not one who couldn't see it.
+    assert!(deleted(&lib, &bob, &s).is_empty());
+    let kept = deleted(&lib, &ann, &s);
+    assert!(back(&lib, &bob, &kept[0]).is_err());
+    let now = back(&lib, &ann, &kept[0]).unwrap();
+    assert_eq!(
+        (&now["name"], &now["parent"]),
+        (&json!("May (2)"), &json!(year))
+    );
+    assert_eq!(strs(&now["children"]), std::slice::from_ref(&kid));
+    assert_eq!(one(&lib, &ann, &kid)["parent"], json!(s));
+
+    // The set above gone too.
+    let v = json!({"id": s, "with_children": true});
+    ask(&lib, &ann, kinds::SET_DELETE, v).unwrap();
+    let kept = deleted(&lib, &ann, &s);
+    let v = json!({"id": year, "with_children": true});
+    ask(&lib, &admin, kinds::SET_DELETE, v).unwrap();
+    let now = back(&lib, &ann, &kept[0]).unwrap();
+    assert_eq!(now["parent"], Value::Null);
+    assert_eq!(now["rights"], rights);
+    assert!(ask(&lib, &bob, kinds::SETS, json!({"id": s})).is_err());
+    lib.close().unwrap();
+}
+
+/// Deleted entries, and a deleted folder with and without its contents, come back in their
+/// places with their data.
+#[test]
+fn deleted_entries_and_folders_come_back_in_place() {
+    let base = idn_common::testing::TempDir::new("lib-sets-deleted-parts");
+    let (lib, ids, dir) = library(&base);
+    let op = who("operator", "ann");
+    let s = make(&lib, &op, json!({"name": "Sunday"}));
+    let f = folder(&lib, &op, &s, "Songs", "");
+    let g = folder(&lib, &op, &s, "Old songs", &f);
+    let mut made = Vec::new();
+    for (n, at) in [
+        ("1", ""),
+        ("2", ""),
+        ("3", ""),
+        ("4", f.as_str()),
+        ("5", g.as_str()),
+    ] {
+        let v = json!({"set": s, "kind": "deck", "name": n, "data": {"n": n}, "folder": at});
+        made.push(entry(&lib, &op, v));
+    }
+    let v = json!({"id": s, "how": "add", "ids": [ids[0]], "folder": g});
+    ask(&lib, &op, kinds::SET_ITEMS, v).unwrap();
+    let before = whole(&lib, &op, &s);
+    // (Entries: but for their revisions and times, which go up.)
+    let parts = |v: &Value| -> Vec<Value> {
+        let mut e = v["entries"].clone();
+        for x in e.as_array_mut().unwrap() {
+            let x = x.as_object_mut().unwrap();
+            x.remove("rev");
+            x.remove("changed");
+        }
+        vec![
+            e,
+            v["layout"].clone(),
+            v["folders"].clone(),
+            v["items"].clone(),
+        ]
+    };
+
+    let v = json!({"set": s, "ids": [made[0], made[1], made[4]]});
+    ask(&lib, &op, kinds::SET_ENTRY_DELETE, v).unwrap();
+    let kept = deleted(&lib, &op, &s);
+    assert_eq!((kept.len(), &kept[0]["what"]), (1, &json!("entries")));
+    let v = back(&lib, &op, &kept[0]).unwrap();
+    assert_eq!(v["entries"].as_array().unwrap().len(), 3);
+    assert_eq!(parts(&whole(&lib, &op, &s)), parts(&before));
+
+    for with_contents in [true, false] {
+        let v = json!({"set": s, "id": f, "with_contents": with_contents});
+        ask(&lib, &op, kinds::SET_FOLDER_DELETE, v).unwrap();
+        assert_ne!(parts(&whole(&lib, &op, &s)), parts(&before));
+        let kept = deleted(&lib, &op, &s);
+        assert_eq!((kept.len(), &kept[0]["what"]), (1, &json!("folder")));
+        assert_eq!(kept[0]["was"]["name"], "Songs");
+        back(&lib, &op, &kept[0]).unwrap();
+        assert_eq!(
+            parts(&whole(&lib, &op, &s)),
+            parts(&before),
+            "{with_contents}"
+        );
+    }
+    // (Written as it is held.)
+    let ix = Index::load(&dir).unwrap();
+    assert_eq!(ix.sets[&s], lib.index.lock_ok().sets[&s]);
+
+    // Not into a set that is gone, until that is back.
+    let v = json!({"set": s, "ids": [made[2]]});
+    ask(&lib, &op, kinds::SET_ENTRY_DELETE, v).unwrap();
+    let part = deleted(&lib, &op, &s).remove(0);
+    ask(&lib, &op, kinds::SET_DELETE, json!({"id": s})).unwrap();
+    let e = back(&lib, &who("admin", ""), &part).unwrap_err();
+    assert!(e.contains("put it back first"), "{e}");
+    let all = deleted(&lib, &op, &s);
+    let set = all.iter().find(|r| r["what"] == "set").unwrap();
+    back(&lib, &op, set).unwrap();
+    back(&lib, &op, &part).unwrap();
+    assert_eq!(parts(&whole(&lib, &op, &s)), parts(&before));
+    lib.close().unwrap();
+}
+
+/// A deleted set is gone for good after the trash's days, and not before.
+#[test]
+fn a_deleted_set_goes_after_the_trash_days() {
+    let base = idn_common::testing::TempDir::new("lib-sets-deleted-days");
+    let (lib, _, _) = library(&base);
+    let op = who("operator", "ann");
+    let s = make(&lib, &op, json!({"name": "Sunday"}));
+    ask(&lib, &op, kinds::SET_DELETE, json!({"id": s})).unwrap();
+    {
+        let mut ix = lib.index.lock_ok();
+        // (Its date alone, a clock that jumped, ends nothing.)
+        ix.replaced.values_mut().for_each(|r| r.at = 1_710_000_000);
+        ix.purge_trash();
+        ix.trash_age.counted += ix.trash_days() * 86_400 - 3600;
+        ix.purge_trash();
+        assert_eq!(ix.replaced.len(), 1);
+        ix.trash_age.counted += 3600;
+        ix.purge_trash();
+        assert!(ix.replaced.is_empty());
+    }
+    assert!(deleted(&lib, &op, &s).is_empty());
+    lib.close().unwrap();
 }

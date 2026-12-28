@@ -649,9 +649,10 @@ impl NodeCore {
             .with_attr("id", &rq.id)
             .with_attr("handle", &handle);
         if kind == "audio_rx" {
+            let _one_at_a_time = self.telling_routes.lock_ok();
             let routes = self.routes_for(&name);
-            // Also as an event: a registration sent again after a reconnect isn't
-            // waited for, and the program still needs its routes.
+            // Also as an event, which the program goes by: a registration sent again after
+            // a reconnect isn't waited for, and a change may go out before this answer.
             self.tell(cid, &routes);
             reply = reply.with_child(routes);
         }

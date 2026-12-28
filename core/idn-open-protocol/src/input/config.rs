@@ -43,6 +43,9 @@ pub struct InputConfig {
     /// Ask for the older SpeedHQ format. Only for testing very old senders.
     pub legacy: bool,
     /// Look names up with this Discovery Server (`host` or `host:port`) instead of mDNS.
+    /// `None` (the default): the IDN Node's when `secure` has its membership, asked for at
+    /// each look (it may change, come or go while the input runs), else mDNS. While the server
+    /// doesn't answer, a source is tried where this process last reached it.
     pub discovery_server: Option<String>,
     /// The IPv4 address of the network interface to use for discovery and multicast.
     /// `None`: all interfaces.
@@ -119,8 +122,8 @@ pub struct InputConfig {
     ///
     /// [`precise`]: InputConfig::precise
     pub coefficients: bool,
-    /// With [`discovery_server`](InputConfig::discovery_server) set: report this input's
-    /// live status there (source, frames per second, drops, encryption) for site-wide
+    /// With a Discovery Server ([`discovery_server`](InputConfig::discovery_server)): report
+    /// this input's live status there (source, frames per second, drops, encryption) for site-wide
     /// monitoring with [`Monitor`](crate::discovery::Monitor). It can't be switched to
     /// another source remotely. Default: on.
     pub monitoring: bool,
@@ -237,6 +240,17 @@ pub struct InputConfig {
 }
 
 impl InputConfig {
+    /// The Discovery Server names are looked up with, now: its own, else the IDN Node's as
+    /// it is at this moment; `None`: mDNS.
+    pub(super) fn list_now(&self) -> Option<String> {
+        let node = || {
+            crate::discovery::node_address(self.secure.as_ref())?
+                .get()
+                .0
+        };
+        self.discovery_server.clone().or_else(node)
+    }
+
     /// Whether this input may want pictures above 8 bits: what it tells an IDN source
     /// (`x_idn_precise`, §E.7).
     pub(crate) fn wants_precise(&self) -> bool {

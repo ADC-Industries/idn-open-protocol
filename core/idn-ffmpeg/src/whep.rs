@@ -89,7 +89,8 @@ pub struct ViewerConfig {
     pub password: Option<String>,
     /// 1080p's bit rate, Mbit/s (default 4; scaled by picture area).
     pub mbps_1080p: Option<f64>,
-    /// The Discovery Server to list sources from; `None`: mDNS.
+    /// The Discovery Server to list sources from; `None`: the IDN Node's when `secure` has its
+    /// membership (followed as it changes), else mDNS.
     pub discovery_server: Option<String>,
     /// This machine's identity, to receive site-secured sources.
     pub secure: Option<idn_open_protocol::secure::SecureConfig>,
@@ -315,6 +316,7 @@ impl Viewer {
         let browser = idn_open_protocol::discovery::shared(BrowserConfig {
             interface: None,
             discovery_server: cfg.discovery_server.clone(),
+            secure: cfg.secure.clone(),
         })
         .ok();
         let stop = Arc::new(AtomicBool::new(false));

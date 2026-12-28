@@ -4,10 +4,13 @@
 //!
 //! A copy counts only while the item's file is the one that was sent: its size, time and
 //! SHA-256 (a recording: its sound files). Every way an item gets other bytes goes through
-//! [`Index::put`] or the look at the folder, and both let go of a copy of other bytes in the
-//! same step: the item is `local` again and the object noted to be deleted.
+//! [`Index::put`] or the look at the folder, and both take a copy of other bytes from it in the
+//! same step: the item is `local` again and the copy kept as a version of it for the trash's days
+//! ([`Index::keep_old_copy`]). A file that has only another time is read first
+//! ([`Entry::copy_waits`]).
 
 use super::*;
+use idn_common::code::{Code, Refusal};
 use idn_rclone::walk::device_of;
 
 /// An item's bytes only in the library's folder.
@@ -90,9 +93,10 @@ impl Entry {
         })
     }
 
-    /// Whether its copy, if it has one, is of the bytes it has by its record. (A
-    /// recording's can't be told so: its files are looked at.)
-    fn copy_is_its_own(&self) -> bool {
+    /// Whether its copy, if it has one, is of the bytes it has by its record: not told by its
+    /// file's time while that file is still to be read. (A recording's can't be told so: its
+    /// files are looked at.)
+    pub(super) fn copy_is_its_own(&self) -> bool {
         let Some(a) = &self.copy else {
             return true;
         };
@@ -100,8 +104,21 @@ impl Entry {
             return a.files.iter().all(|f| !f.file.is_empty());
         }
         matches!(&a.files[..], [f] if f.file.is_empty()
-            && (f.size, f.mtime) == (self.size, self.mtime)
+            && f.size == self.size
+            && (f.mtime == self.mtime || self.unsettled)
             && self.sha256.as_ref().is_some_and(|s| s.eq_ignore_ascii_case(&f.sha256)))
+    }
+
+    /// Whether its file has another time than the one that was sent, its size the same, and is
+    /// still to be read to say whether its copy is of its bytes.
+    pub(super) fn copy_waits(&self) -> bool {
+        self.unsettled
+            && self.kind != crate::recording::KIND
+            && self.copy_is_its_own()
+            && self
+                .copy
+                .as_ref()
+                .is_some_and(|a| a.files.iter().any(|f| f.mtime != self.mtime))
     }
 
     /// Its file, read to have the bytes it had, has another time now: its copy is of that
@@ -312,27 +329,85 @@ impl Index {
         })
     }
 
+    /// Refused while the disk that `e`, an item in both places, had its file on isn't at its
+    /// folder: what is missing there says nothing of the file. (Not known which it was: `Ok`.)
+    pub(crate) fn copys_disk_is_there(&self, e: &Entry) -> Result<(), Refusal> {
+        let was = e.copy.as_ref().and_then(|a| a.disk.as_ref());
+        let recording = e.kind == crate::recording::KIND;
+        if was.is_none() || self.disk_of_item(&e.path, recording).as_ref() == was {
+            return Ok(());
+        }
+        Err(Code::Busy.why("the disk its file is on isn't there now: its copy stays"))
+    }
+
+    /// The copy `a` of item `id`, which has other bytes now, kept as a version of it
+    /// ([`Replaced::in_store`]): its objects stay in the bucket for the trash's days, and are
+    /// deleted once the version is gone ([`purge_trash`](Self::purge_trash)). Nothing is ever
+    /// sent over them: each upload has a key of its own.
+    pub(crate) fn keep_old_copy(&mut self, a: &Archived, id: &str) {
+        let Some(e) = self.items.get(id) else {
+            return self.let_go_of_copy(a, id);
+        };
+        let mut was = e.to_json();
+        was["size"] = json!(a.bytes(e.size));
+        if let [f] = &a.files[..]
+            && f.file.is_empty()
+        {
+            was["mtime"] = json!(f.mtime);
+            was["sha256"] = json!(f.sha256);
+        }
+        if let Some(o) = was.as_object_mut() {
+            // (Those say something of the file it has now.)
+            for k in ["unsettled", "sha_here", "ends", "archived"] {
+                o.remove(k);
+            }
+        }
+        was["store"] = a.to_json();
+        if let Some((location, folder)) = &self.archive_place {
+            was["store"]["location"] = json!(location);
+            was["store"]["folder"] = json!(folder);
+        }
+        self.keep_replaced("item", id, was, "");
+    }
+
     /// The objects of `a`, a copy of item `id` that it needs no more, noted to be deleted:
     /// those that are this library's to delete ([`may_delete_object`](Self::may_delete_object)).
     pub(crate) fn let_go_of_copy(&mut self, a: &Archived, id: &str) {
+        self.note_objects(a, id, None);
+    }
+
+    /// [`let_go_of_copy`](Self::let_go_of_copy); `item`: deleted only while that item has its
+    /// bytes elsewhere ([`has_its_bytes`](Self::has_its_bytes)).
+    fn note_objects(&mut self, a: &Archived, id: &str, item: Option<&str>) {
         if !self.may_delete_object(a, id) {
             return;
         }
         let place = self.archive_place.clone();
         for key in objects_of(a) {
-            self.note_unneeded(key, place.clone());
+            self.note_unneeded_of(key, place.clone(), item.map(str::to_owned));
         }
     }
 
-    /// Item `id`'s copy let go of when it is of other bytes than the item has now: the item
-    /// is only here again, its objects noted to be deleted. Whether it was.
+    /// Item `id`'s copy taken from it when it is of other bytes than the item has now: the
+    /// item is only here again, the copy kept as a version of it. Whether it was.
     pub(super) fn drop_stale_copy(&mut self, id: &str) -> bool {
         let Some(e) = self.items.get(id).filter(|e| e.copy.is_some()) else {
             return false;
         };
         let stale = !e.copy_is_its_own()
             || (e.kind == crate::recording::KIND && self.sound_now(e) == SoundNow::Changed);
-        stale && self.forget_copy(id).is_some()
+        stale && self.copy_of_before(id)
+    }
+
+    /// Item `id`, whose file has other bytes than were sent, has no copy any more: what it had
+    /// is kept as a version ([`keep_old_copy`](Self::keep_old_copy)). Whether it had one.
+    pub(crate) fn copy_of_before(&mut self, id: &str) -> bool {
+        let Some(a) = self.items.get_mut(id).and_then(|e| e.copy.take()) else {
+            return false;
+        };
+        self.keep_old_copy(&a, id);
+        self.recount(id);
+        true
     }
 
     /// Archived item `id` in both places from now on: its file, read to have its bytes, is at
@@ -384,6 +459,15 @@ impl Index {
         Some(a)
     }
 
+    /// [`forget_copy`](Self::forget_copy) as someone asked, item `id`'s file just read and found
+    /// good: its objects are deleted only while that file is still to be seen then.
+    pub(crate) fn forget_copy_asked(&mut self, id: &str) -> Option<Archived> {
+        let a = self.items.get_mut(id)?.copy.take()?;
+        self.note_objects(&a, id, Some(id));
+        self.recount(id);
+        Some(a)
+    }
+
     /// `e` as it is about to be an item: without a copy of other bytes. What it had then.
     pub(super) fn without_stale_copy(e: &mut Entry) -> Option<Archived> {
         if e.archived.is_none() && e.copy_is_its_own() {
@@ -417,7 +501,8 @@ impl Index {
     /// in is on the disk it was on, and it isn't there. Not while that disk is away, nor when
     /// it isn't known which it was, nor while a restore may still bring it.
     pub(super) fn known_gone(&self, e: &Entry) -> bool {
-        if self.restoring {
+        // (Nor of one in an indexed folder, whose disk is never known: not even looked at.)
+        if self.restoring || e.path.starts_with('@') {
             return false;
         }
         let recording = e.kind == crate::recording::KIND;
@@ -468,7 +553,9 @@ impl Index {
         let (away, kept): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.gone)
             .into_iter()
             .partition(|(e, _, back)| {
-                *back && e.copy.is_some() && self.full(&e.path).is_some_and(|f| !f.exists())
+                // (One whose indexed folder doesn't answer may be there.)
+                let gone = |f: PathBuf| matches!(self.seen(&f), Ok(None));
+                *back && e.copy.is_some() && self.full(&e.path).is_some_and(gone)
             });
         self.gone = kept;
         for (e, ..) in away {
@@ -490,7 +577,7 @@ impl Index {
 
     /// Every item's objects this library's own from now on, to delete once it needs them no
     /// more, those of items taken from a copy of a library ([`Archived::from_copy`]) too:
-    /// those here, in the trash and kept aside. How many items that changed.
+    /// those here, in the trash, kept aside and kept as versions. How many that changed.
     pub(crate) fn take_over(&mut self) -> usize {
         let own = |e: &mut Entry| {
             let mut any = false;
@@ -510,6 +597,12 @@ impl Index {
         let mut n = ids.len();
         for e in trashed.chain(aside) {
             n += usize::from(own(e));
+        }
+        for r in self.replaced.values_mut().filter(|r| r.in_store()) {
+            let taken = r.was["store"]
+                .as_object_mut()
+                .and_then(|s| s.remove("from_copy"));
+            n += usize::from(taken.is_some());
         }
         // (What is written of them is what changed.)
         for id in ids {
@@ -570,8 +663,14 @@ impl Index {
         if e.copy.is_none() || self.known(&e.id) {
             return;
         }
-        let Some(path) = self.free_place_for(&e.path) else {
-            return;
+        let path = match self.free_place_asked(&e.path) {
+            Ok(Some(p)) => p,
+            Ok(None) => return,
+            // (Its indexed folder doesn't answer: kept aside still.)
+            Err(_) => {
+                self.gone.push_back((e, idn_common::epoch::secs(), false));
+                return;
+            }
         };
         e.path = path;
         self.put_as_cloud(e);

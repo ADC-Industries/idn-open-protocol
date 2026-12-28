@@ -151,7 +151,8 @@ int64_t idn_voice_channel_id(const IdnVoiceClient *client, const char *name);
 /* How the client is doing, as JSON: {"transport": "quic"|"websocket"|null, "talking",
  * "latency": "standard"|"low"|"datagram", "frame_ms", "streams", "packets",
  * "buffered_ms", "target_ms", "mic_held", "mic_dropped", "lost", "stalls", "late",
- * "duplicates", "dropped", "datagrams_out", "datagrams_in"}. NULL for a NULL handle.
+ * "duplicates", "dropped", "speaker_held", "datagrams_out", "datagrams_in"}. NULL for a
+ * NULL handle.
  * Free with idn_voice_free_string. */
 char *idn_voice_stats_json(const IdnVoiceClient *client);
 

@@ -174,7 +174,7 @@ impl State {
             .map(|f| f.job)
     }
 
-    fn folders_here(&self) -> Vec<Folder> {
+    pub(super) fn folders_here(&self) -> Vec<Folder> {
         let mut all = vec![self.site_folder()];
         all.extend(
             self.served_library()

@@ -5,7 +5,6 @@ use super::bucket::{forget_upload, owe_removal};
 use super::transcripts::transcripts_of_key;
 use super::writer::ENTRY_SIZE;
 use super::*;
-use std::collections::BTreeMap;
 
 impl Transmission {
     /// Who talked ([`crate::hub::Who::key`]).

@@ -13,20 +13,17 @@ impl Input {
             sc.input_scope
                 .get_or_insert_with(|| cfg.receiver_name.clone());
         }
-        // With the IDN Node's encryption, its Discovery Server and interface unless set
-        // here (spec/extensions/idn-node.md §N.1).
+        // With the IDN Node's encryption, its interface unless set here (spec/extensions/
+        // idn-node.md §N.1). (Its Discovery Server too, asked for at each look: it may
+        // change, [`InputConfig::list_now`].)
         if let Some(m) = cfg
             .secure
             .as_ref()
             .and_then(|s| s.site.as_ref())
             .and_then(|e| e.node_machine())
+            && cfg.interface.is_none()
         {
-            if cfg.discovery_server.is_none() {
-                cfg.discovery_server = m.discovery_server;
-            }
-            if cfg.interface.is_none() {
-                cfg.interface = m.interface;
-            }
+            cfg.interface = m.interface;
         }
         // The program's own choice, else the machine's (§N.13), else on.
         cfg.parallel_decode = Some(
@@ -47,6 +44,7 @@ impl Input {
             media_lost: Arc::default(),
             spare_rgba: Mutex::default(),
             identify: Mutex::default(),
+            list: Mutex::default(),
         });
         let (cmd, cmd_rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -121,6 +119,17 @@ impl Input {
     /// Current counters and connection details.
     pub fn stats(&self) -> InputStats {
         self.queue.stats_now()
+    }
+
+    /// Whether the site's list of sources (the Discovery Server this input looks its source
+    /// up in) answers, as the input's monitoring connection to it finds. While it doesn't
+    /// (the Site Manager stopped, restarted or updated; tried again every 2 s) no source can
+    /// be looked up; an input that is connected goes on. `None`: not known, as the input has
+    /// no such list (a source given by its address, on this process's own outputs, or found
+    /// with mDNS), is not monitored ([`InputConfig::monitoring`]), or hasn't reached the
+    /// list yet.
+    pub fn list_answers(&self) -> Option<bool> {
+        self.queue.list.lock_ok().as_ref()?.get()
     }
 
     /// Tells the source whether it is on program (live) and/or preview, so cameras can
@@ -204,6 +213,15 @@ impl Input {
         let _ = self.cmd.send(Command::AudioChannels(channels));
     }
 
+    /// Says how a synced input's sound is played by time on a card here
+    /// ([`SyncSound`](crate::sync::SyncSound)): what it needs of the group's delay is then
+    /// measured ([`SyncStats::sound_adds_ms`](crate::sync::SyncStats::sound_adds_ms)) and,
+    /// where asked, counted in the need. `None`: no sound is played (any more). Call it again
+    /// when anything of it changes. Nothing without [`InputConfig::sync`].
+    pub fn set_sync_sound(&self, sound: Option<crate::sync::SyncSound>) {
+        let _ = self.cmd.send(Command::SyncSound(sound));
+    }
+
     /// Switches decoding two pictures at once on or off
     /// ([`InputConfig::parallel_decode`]).
     pub fn set_parallel_decode(&self, on: bool) {
@@ -281,8 +299,9 @@ fn note_command(cfg: &mut InputConfig, tally: &mut (bool, bool), c: &Command) {
         Command::Coefficients(on) => cfg.coefficients = *on,
         #[cfg(feature = "gpu")]
         Command::GpuOff => cfg.gpu = None,
-        // (For the source of that moment only.)
-        Command::Metadata(_) | Command::Identify(_) => {}
+        // (For the source of that moment only; the sound's need comes again with each of
+        // its blocks.)
+        Command::Metadata(_) | Command::Identify(_) | Command::SyncSound(_) => {}
     }
 }
 

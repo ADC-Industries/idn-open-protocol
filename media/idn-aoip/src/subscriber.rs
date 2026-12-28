@@ -127,7 +127,8 @@ fn group_socket(ip: Ipv4Addr, group: Ipv4Addr, port: u16) -> std::io::Result<Udp
     Ok(s.into())
 }
 
-/// One flow-control request from a fresh socket, its reply within 3 s (§6.1).
+/// One flow-control request from a fresh socket, its reply within 3 s (§6.1): only from the
+/// address asked.
 fn ask(ip: Ipv4Addr, to: SocketAddr, req: &[u8], opcode: u16) -> Option<(u16, Vec<u8>)> {
     let s = UdpSocket::bind((ip, 0)).ok()?;
     s.send_to(req, to).ok()?;
@@ -137,8 +138,10 @@ fn ask(ip: Ipv4Addr, to: SocketAddr, req: &[u8], opcode: u16) -> Option<(u16, Ve
     while let Some(left) = until.checked_duration_since(Instant::now()) {
         s.set_read_timeout(Some(left.max(Duration::from_millis(1))))
             .ok()?;
-        let (n, _) = s.recv_from(&mut buf).ok()?;
-        if let Some((r, body)) = flowctl::parse_reply(&buf[..n], seq, opcode) {
+        let (n, from) = s.recv_from(&mut buf).ok()?;
+        if from.ip() == to.ip()
+            && let Some((r, body)) = flowctl::parse_reply(&buf[..n], seq, opcode)
+        {
             return Some((r, body.to_vec()));
         }
     }
@@ -796,6 +799,33 @@ impl Pass<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An answer from another address than the one asked is passed over, though its number
+    /// fits. (Linux: every 127.x address is there.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_answer_counts_only_from_the_address_asked() {
+        let bind = |last| UdpSocket::bind((Ipv4Addr::new(127, 0, 0, last), 0)).unwrap();
+        let (asked, other) = (bind(1), bind(2));
+        let to = asked.local_addr().unwrap();
+        let answering = std::thread::spawn(move || {
+            let mut b = [0u8; 64];
+            let (n, from) = asked.recv_from(&mut b).unwrap();
+            assert_eq!(n, 10);
+            // The request again with its result set: refused by the other, then taken.
+            b[9] = 0x30;
+            other.send_to(&b[..n], from).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            b[9] = 1;
+            asked.send_to(&b[..n], from).unwrap();
+        });
+        let req = [0x12, 0, 0, 10, 0, 7, 1, 0, 0, 0];
+        assert_eq!(
+            ask(Ipv4Addr::LOCALHOST, to, &req, 0x0100),
+            Some((1, Vec::new()))
+        );
+        answering.join().unwrap();
+    }
 
     #[test]
     fn retry_after_backs_off_to_the_resolve_period() {

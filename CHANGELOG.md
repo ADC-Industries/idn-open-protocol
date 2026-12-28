@@ -34,6 +34,765 @@ people who integrate against the crate. Newest first.
   out.frame_rate = (30000, 1001);
   ```
 
+## [v0.4.57-Beta92] — 2026-12-28 (pre-release)
+
+### Added
+
+- **Displays in step: a display's sound may make its group's pictures wait, so both are exactly in step.**
+  A sound card often needs about 20 ms more than the pictures do, and its sound was that much late. The
+  screen setting `audio.hold_pictures` (off by default) counts it in the group's delay, for every screen
+  of the group, at most `audio.hold_max_ms` (default 60, 5 to 200) more; both can be changed while it
+  plays. The state's `stats.sync.sound_adds_ms` says how much it is, on or off. Sound on the site clock
+  only. Rust: `Input::set_sync_sound`, `sync::SyncSound`, `SyncStats::sound_need_ms` and `sound_adds_ms`,
+  `audio::Lane::card_need` and `cover_margin`.
+- **Desk: `record_start` and `record_stop` answer without waiting for the disk, with
+  `"wait": false`.** Both waited until the recording's files were made or finished, seconds on a
+  disk busy with large writes. `record_start {"wait": false}` answers once the folder is there:
+  the files are made behind the answer, what the desk plays from then on is recorded (4 s of it
+  wait for the files at most), and files that can't be made end the recording as an error while
+  it runs does. `record_stop {"wait": false}` answers at once with where the recording was and
+  `finishing: true`; the new event `record_finished` has how its end went. Without `wait` both are
+  as before. Rust: `Console::record_start_as`, `Console::record_stop_later`, `record::Setup::later`.
+- **`IDN_SYNC_SETTLE_MS`**: how long the pictures of a new connection don't count in what a display of a
+  sync group needs (default 1000 ms, at most 10,000; 0: all count). Read on the display's machine.
+- **Library cache: a list to fetch first.** A program could only ask for items one by one, fetched in
+  the order asked for. `Cache::fetch_first(ids)` gives an ordered list (the items of the next service,
+  say) fetched before the other wanted items and the pinned; only the item asked for last with `want`
+  comes before it. Each call replaces the list, an empty one clears it, and the answer is the ids the
+  library doesn't have. When space is short the list's end gives way first. It is kept over a restart,
+  as the pins are; `Cache::fetch_first_states()` gives it with each item's state.
+- **`idn_ffmpeg::gateway`**: `Destination::MadeFile` (a recording into a file the caller made),
+  `take_file` (makes one under a free name), `Gateway::record_to`, `Destination::is_file` public.
+  `idn_common::fsutil::take_new_file`.
+- **`cloud_backup_verify` says `unnoted`** (and `unnoted_paths`): files in an S3 store with no SHA-256
+  noted with them, which fail the check. Rust: `CopyCheck::unnoted`, `Place::notes_sums`.
+- **Voice says how many of its records it can't read**: `records_unread` in its status and in the
+  health's `voice`, with the problem `voice_records_unread`. Rust: `Store::records_unread`;
+  `record::Written::id`, the number a recording's file has.
+- **`PathSink::new_file`** (`idn_open_protocol::channel`): a sink that never replaces a file, for an
+  application that receives files under names it picked itself; its `finish` fails with `in_use` when
+  the name was taken meanwhile. `idn_common::fsutil::put_in_place_new`.
+- **Desk and switcher: settings that couldn't be read at the start are taken without a restart.** The
+  desk's settings and switcher inputs, and the switcher's saved setup, that are there but can't be read
+  (a share not mounted yet, a passing error) are tried again after 2 s, then at growing waits up to 30 s,
+  and taken once they can be read; the same when the disk of their folder is mounted only after the
+  start. What was changed meanwhile stays, the rest comes from the file. Event `state_unread` (`files`,
+  `error`; `over` with `kept` and `kept_count`: what stayed); the problem `state_not_saved` until then.
+  Rust: `ConsoleConfig::state_retry`, `SwitcherConfig::state_retry`, `idn_common::fsutil::disk_of`.
+- **Desk: a clock whose CPU something else holds is said.** When the clock's thread is run more than a
+  block after its time (another program's real-time thread on its CPU, a virtual machine's host), the
+  state's `clock_held` counts it (`count`, `worst_ms`, `last_ms`, and on Linux the CPU: `worst_cpu`,
+  `last_cpu`) and the desk's log names how late and which CPU, at most every 10 s. More than
+  `desk {"clock_held_max": 3}` a minute is the problem and event `clock_held` (`over` after a minute
+  without). Rust: `ClockHeldState`, `idn_common::rt::cpu_now`.
+- **Rust: the site's Discovery Server as the Node says it now**: `Enrollment::list_address()` (with how
+  often it changed) and `Enrollment::wait_list_address(seen, timeout)`; `node_machine()` gives the one of
+  now too. `discovery::ListServer` (none, a fixed one, or the Node's, followed) and
+  `discovery::ListAddress`.
+- **Desk: `Console::take_node`** gives a desk that started before its Node all it takes from it (see
+  Fixed). `Console::take_encryption` does the same now.
+- **`IDN_LAB_STALL_FRAME_CLOCK` and `IDN_LAB_STALL_TAP_WORKER`** (for tests only, off by default): hold
+  up one thread of the switcher on purpose, its frame clock's or an input tap's worker, to measure what
+  a late thread does without loading the machine. `40/500` sleeps 40 ms every 500 ms (`40`: every
+  1000 ms); for the tap `40/500/CAM 1` holds up only inputs with that in their source name or label. The
+  log says so at the thread's start. Rust: `idn_common::lab_stall::Stall`.
+
+### Changed
+
+- **Desk: a desk that waits for its Node puts no channel on the desk by itself**, as which inputs have a
+  route isn't known yet; it put every one there for good. Those that a sound card, a network-audio device
+  or the host (`Console::feed`) feeds are put there as before. Its `Console::token_check()` is there from
+  the start and refuses every token (401) until the Node answers; it was `None`, and a token a request on
+  this machine carried was ignored.
+- **Breaking: a deleted set, folder of a set or entry is kept for the trash's days.** `set_delete`,
+  `set_folder_delete` and `set_entry_delete` removed them at once, with their order, folders and the
+  programs' `data`. They are now versions in `replaced`, `"deleted": true` with `what` `set`, `entries`
+  or `folder`, shown to who could see the set, and `replaced_restore` puts them back where they were
+  with their ids: a set with the sets under it when they were deleted with it, as `NAME (2)` when its
+  name is taken by now, at the top when the set it was in is gone. Gone for good after the library's
+  trash days. A program that lists `replaced` finds these beside the versions of overwrites: `what` has
+  two new values. Data that must go at once doesn't: it stays in the library's index for those days. The
+  event of a set put back is `set_changed` `made` with `"restored": true`. Rust: `Replaced::deleted`.
+- **Breaking: the archived copy of a file that changed is kept for the trash's days.** When the file of
+  an item in both places (here and in the library's bucket) was changed in the folder, the object of its
+  old bytes was deleted within a minute or two, though the change may have been damage and that object
+  the only good copy. It now stays in the bucket for the library's trash days (30 unless set), listed by
+  `replaced` as a version of the item (`"in_store": true`, `size`), and `replaced_restore` brings it back
+  to the item's place: the item is `cloud` until it is fetched (`restored`), and the changed file is kept
+  as a version. A recording's comes back as one of its own beside it. The bucket holds these objects
+  longer than before: count on room for them. A file given another time only, with the size and SHA-256
+  that were sent, now keeps its copy: nothing is deleted and nothing sent again. A replace through the
+  library still deletes the old object at once (the old bytes are kept as a version in the library).
+  Rust: `Replaced::in_store`; `Index::purge_trash` answers whether anything changed.
+- **Low-delay noise suppression keeps most held notes without a learned room.** A held note with
+  harmonics (a sung vowel, a flute, an organ chord) was taken for noise after 2 to 3 s
+  and turned down by up to 24 dB unless the room had been learned. The noise is now read between
+  the harmonics as well (a longer look beside the short frames, which adds no delay): such notes
+  come out as they went in for as long as they last, and steady or rising noise goes down as
+  before. Still taken for noise without a learned room: a held sound with no room between its
+  harmonics (a pad, a cymbal, applause, very many notes at once), and the lowest tones of a
+  held note: by up to 18 dB after 3 to 7 s on a note with almost no vibrato, and the two
+  lowest of a sung vowel when the channel was completely silent before it. A learned room
+  keeps them. The delay stays 5.3 ms.
+- **Switcher: a stream input with 3 or more `channels` is mixed down to stereo where the switcher
+  itself plays or records it.** It played channels 1 and 2 alone, so a 5.1 stream lost its centre, which
+  carries the speech. Where the stream says what its channels are, or has six (taken as 5.1), the
+  centre and the surrounds now go into left and right 3 dB down, the bass is left out, and the whole is
+  turned down so that nothing clips. The source on the network keeps the stream's own channels.
+  `add_input` takes `downmix: false` for channels 1 and 2 alone, as before; the state's
+  `media[id].stream` has `downmix` and `layout`. Rust: `IngestStatus::layout`,
+  `FrameRef::channel_mask`, `idn_switcher::downmix`.
+- **Breaking: `archive_forget_copy` lets go of a copy only while the item's file is here with the
+  bytes that were sent.** It went by the index alone: with the file gone, or its disk away, and no
+  look at the folder since, the only good copy was deleted. Each item's files are now read before the
+  answer, whole; an item whose file isn't here (`cloud`), has other bytes (`copy_differs`), changes
+  meanwhile or whose disk is away (`busy`) is in `skipped` and keeps its copy. The object itself is
+  deleted only while that file is still to be seen. `Library::archive_forget_copy` waits up to 5
+  minutes for the answer.
+- **Breaking: a library already open in another program is refused.** Two programs on one library
+  folder (a Node, and an application with a library of its own) each wrote the index as they had it,
+  over the other's changes. The folder is now held by a lock on `.library/open.lock` for as long as
+  the library is open: a second `LibraryServer::open` waits up to 10 s, then fails with `in_use` and
+  names the folder, as a second one in the same program does (now with that code too). The system lets
+  go of the lock when a program ends, killed too. While a library is open its disk can't be unmounted.
+- **Breaking: a gateway's recording never writes over a file that is there.** `Destination::File` (and
+  `Gateway::record`) emptied an existing file of that name with the first picture: a program that names
+  its recordings by the day and was started again lost the morning's. It now goes to the next free name
+  (`service (2).mp4`), its later parts beside it (`service (2)-2.mp4`), and
+  `DestinationStatus::target` says the path really written: read it there, not from what you asked for.
+  An application that makes an empty file first to take the name passes it as
+  `Destination::MadeFile(path, container)`; with `File` its recording goes beside it. A `match` over
+  `Destination` has one more case. So do `idn codec record SOURCE FILE` and `--record FILE` of `send`
+  and `play`: `record` prints the file it writes.
+- **Breaking (Rust): `sidecar::put_snapshot` returns a `SnapshotRestored`** (`files`,
+  `recordings_kept`, `recordings_left`, `set_aside`; `said()`: its lines for a person), not the number
+  of files. `restore_snapshot` still returns the number, and logs the rest.
+- **Breaking: a staged site restore given up after three failed starts has the `reason`
+  `part_restored`** in `unused` of `restore/sources` (it was `failed`), and every entry says which
+  `backup` it was. Rust: `backup::stage_from`, for an application that stages restores itself.
+- **Breaking: a misspelt name inside a request is refused.** Switcher: inside `title`, `add_input`'s and
+  `title_template`'s `title`, `scene_items`' `items`, `global_layer`'s `layer`, `filters`, and `show_set`,
+  `cue_add` and `cue_update` (a cue's switcher command with its `body` too), by its place:
+  `scene_items: no such field "items[2].opacty"`. A layer or filter with a setting of another type is
+  refused too (`radius` on a title's text). Desk: inside `edit`'s `ops` (`no such field "ops.3.regoin"`)
+  and `render`'s `format`, `fades` and `loudness`. They were passed over, and the default taken. Files
+  saved before are read as ever. Rust: `idn_common::text::unknown_key`.
+- **Switcher: `recordings.json` that can't be read is not written over,** as the other files of its setup.
+- **Breaking (Rust): types and signatures that changed with entries under Added and Fixed.** Desk:
+  `Command::RecordStart` and `Command::RecordStop` have a field `wait: Option<bool>` (`None`: as before;
+  JSON needs nothing); `record::moves::Log::merge` and `Version::merge` take `&[Stretch]`. Cloud:
+  `restore::owed_file(dir, site, job)`, `forget_owed` is gone, `Plan` has a field `site`. Voice:
+  `record::remove_unlisted` is no longer public. Core: `discovery::engine::Heard::rx` is a `Responses`
+  (`recv_timeout` as before, and `dropped`); `trust::proto::relayed_message` takes the address reached
+  as well; `pki::Crl` has `machines`, `CertInfo` has `issued`; a `match` on `AuthorityEvent` meets the
+  new `TakenBack`.
+- **Breaking (Rust): `discovery::BrowserConfig` has a field `secure`**: with the Node's
+  (`node.secure_config()`) and no `discovery_server`, the browser uses the Node's Discovery Server and
+  follows it. Written out in full, add `secure: None` or `..Default::default()`.
+- **Breaking (Rust): `idn_plugin_kit::NetConfig::server` is only the server set in the settings**; the
+  Node's is no longer copied into it (the library takes it with `secure`, and follows it). The same goes
+  for the `discovery_server` of the switcher and of `idn-codec view` and `listen`.
+- **Rust:** `discovery::ds::Advertiser` and `SourceRegistration` take `impl Into<ListServer>` where they
+  took a `SocketAddr`, which goes on working.
+
+### Fixed
+
+- **Desk: a channel fed with `Console::feed` is heard on a desk with a Node.** With the routes
+  known (a Node, a sound card, a network-audio device) only routed inputs and a card's counted
+  as in use: a fed input's channel stayed not active and silent, whatever `shown` said. A fed
+  input counts as in use for as long as its feed exists (until `feed_stop`): its channel is
+  active when shown, within about 250 ms of the first `feed` call, and one not placed yet goes
+  on the desk as with a route.
+- **Switcher: a muted input no longer decides where a scene's sound is stamped.** The program's
+  sound is stamped by one input of the scene, kept while it is on air. One that was heard before
+  and is muted in the scene cut in (a clip as the picture, a desk as the sound) stayed that
+  input; after the first cut away and back the heard one was, and a stream's or recording's
+  sound moved by 5 to 10 ms, at 1 ms a second, and stayed there. The heard input is it from the
+  start now; muting an input on air moves the sound once.
+- **Switcher: after a stall of a second or more, the last second of sound is sent.** The frame after it
+  carried a second of the sound passed over and its own share on top, a block longer than an output
+  takes: it was refused whole, without a word, so program, streams, recordings, mixes and monitor lost
+  all of it and a recording cut the whole stall out. The second now includes the frame's own share
+  (`audio.late_sound_lost_ms` counts a frame more).
+
+- **A store that says nothing is told as that.** A request that heard nothing for its time limit ended
+  with the system's own words ("Resource temporarily unavailable (os error 11)"), in a look, a list or a
+  copy. It is "http: no answer for 60 s" now, with the limit that ran out. And an error from opening a
+  place that comes after a stop no longer marks the place as failed.
+
+- **Desk: a source routed onto an input a switcher's output had come onto by itself is heard.** The desk parks
+  the channels of the inputs it puts a switcher's output on, so it isn't in the mix by itself. They stayed
+  parked when another source was routed there: the input had its name and its sound, the channel's `active`
+  was false and nothing of it was in the mix. The channel now goes on the desk with that source, as on any
+  other input; one the user parked stays parked, and a linked pair waits until the switcher's output is off both its
+  inputs. The output replaced is off the desk until `switcher_input` brings it in again, as when its
+  routes are removed. A desk that parked such a channel before this version doesn't know it did: put it on
+  the desk once (`channel {"shown": true}`).
+- **Desk: while it waits for its Node, only the channels in use are said to be.** The state's `active` was
+  true for every channel that wasn't parked, those nothing had ever been routed to among them, until the
+  Node answered. It is true for the channels that are on the desk by their saved settings (`shown`) and
+  for those the host feeds. A channel fed for the first time meanwhile is heard within a quarter of a second.
+- **Switcher: the sound after a scene without sound is in its place at once.** While nothing on air had sound,
+  the silence was stamped as if its source had no delay. Back at a source that has one (a desk's noise
+  suppression, a camera whose sound is behind its pictures), recordings and streams took the sound a few ms
+  off its place and brought it back by 1 ms a second. The silence now keeps the stamps of the sound before
+  it. Between sources with different delays the difference is brought back as before.
+- **Desk: a plugin's block that comes late no longer clicks.** The dry sound took its place from one sample to
+  the next, and the plugin's sound came back as suddenly: two steps, of several dB with a compressor, an EQ or a
+  reverb that changes the level. The sound now goes over to the dry one in 5 ms, and back in 5 ms, on channels
+  and buses; the dry sound is delayed as the plugins delay theirs, so the two are in line. Nothing changes
+  while every block is in time; the late ones are counted as before.
+- **Voice client: the speaker's callback never waits for another thread.** It took a lock that the network's
+  thread, the status and the volume take too. On a busy phone one of them could be set aside while it held the
+  lock, the callback came late and the sound clicked. It now looks for 0.1 ms at most; then the sound fades out over
+  2.5 ms, and goes on from where it was, faded in. `Stats::speaker_held` (`speaker_held` in
+  `idn_voice_stats_json`) counts it.
+- **Sound threads: a long fade to silence costs no more than sound does.** The tail of a reverb or a fade ends in
+  numbers so small that a processor works on them many times slower. Only the desk's clock, the plugins' chains
+  and one kind of card output took them as zero. Every sound card's own thread, the desk's output and in-ear
+  threads, the audio routes, AES67 and the network-audio device, the switcher's and the display's sound and the
+  phones' player do now. The difference is far below anything a card can play.
+- **Desk: a chain of plugins that stops answering can't hold up the others through the log.** The plugin
+  host's real-time thread wrote a line to standard error when a chain missed its block, ended or came back:
+  with that output a pipe nobody read, the write waited and every plugin on the desk went dry; with it closed,
+  the plugin host ended. Another thread writes the lines now, and says how many were lost when it couldn't
+  keep up.
+- **Desk: the in-ear flow never waits for the network card.** Its real-time thread sent each packet with a
+  call that waits while the socket's send buffer is full, so a stuck network held up the ears' sound for
+  every phone and the desk's in-ear output. A packet there is no room for is now lost alone and counted
+  (`iem.send_errors`). Rust: `idn_common::net::dont_wait`.
+- **Desk: a virtual soundcheck's reader is woken with its lock let go.** The desk's clock woke it for every
+  block while it still held the lock they share: the reader ran into it at once, and could then be holding it
+  when the clock came for its next block. The track player did it right already.
+- **Switcher: an input's own recording begins with silence as long as its delay.** It was made of whole
+  10 ms pieces, so a delay of 33 ms had 30 and the sound began up to 9 ms early. It is now exact to the
+  sample. (A delay changed while recording is as before: it leaves a gap or a burst.)
+- **Switcher: the Preview output's sound has its own time stamps.** It had its picture's, though it is 30 to
+  40 ms older at 30 frames a second: a receiver or recording that goes by them had it that much late. It is
+  now stamped by the previewed input's own lag, as the program's sound is by its.
+- **Switcher: an input's own recording on an overloaded machine keeps its sound in place.** Sound its
+  worker couldn't take yet was stamped with the frame it was written with: held up for more than about
+  0.4 s, the recording had a hole of 133 ms or more and then lost as much sound; with a worker always a
+  little behind, its sound went about a frame late. It now has the time it was taken at (on its own,
+  before the picture it goes with: `Switcher::tap_input`). What is dropped past 2 s is said in the log.
+- **Switcher: a recording's sound tracks line up.** The inputs' tracks had the program sound's time stamps
+  though each has waited its own time: 20 ms early against tracks 1–2 with the program's noise suppression
+  on, 30 to 45 ms late with a desk's or a card's sound, or none, as the program's. Each track now goes by
+  its own sound's age and is held back to the oldest one's. Noise suppression switched while recording
+  moves only the program's track, by a crossfade.
+- **Switcher: the program's noise suppression goes on and off without a hole.** Switched on, it left 20 ms
+  of silence in the program; switched off, the sound jumped on by 20 ms. The sound now crossfades to its
+  new place over 10 ms, plays unsuppressed until there is suppressed sound, and is stamped for what it is
+  all the while.
+- **Switcher: the sound beside a source of half the program's frames is stamped evenly.** With a source of
+  30 pictures a second in a program of 60 (25 in 50), each block of the program's sound was stamped a frame
+  (16.7 ms) further on or back than the one before, in turn: the time of a picture was compared with the sound
+  again when it was shown a second time. A recording's sound was brought to the middle of the two, 8 ms
+  off, and with sound tracks it was moved to and fro with every frame. The Preview output's likewise. Each
+  picture now counts once.
+- **A recording's or stream's sound no longer swings after a cut.** Where the sound's time stamps moved by a
+  few ms (a cut to another scene and back), about one such step in eight at 60 frames a second had the sound
+  run 1250 ppm fast for 6 s, then as much slow, 7 ms to and fro, for as long as the recording or stream ran:
+  it was moved until it was seen in its place, and went past that between two looks. How far it has to go is
+  now measured and counted down: it goes there once and stays. `streams[].sound_move_ms` in the switcher's
+  state (`DestinationStatus::sound_move_us`) says what is left.
+- **A recording's or stream's sound that has to move by up to 50 ms does so at 1 ms a second.** After such a
+  step (the switcher's noise suppression switched, a cut between inputs of different delays) it moved at
+  0.52 ms a second at 25 frames a second and 0.63 at 30, so 20 ms took 31 to 37 s and not 20. The log says
+  that it does so and how far off the sound is.
+- **Switcher: the sound after a stall of the frame clock is in its place.** On an overloaded machine that
+  passed over more than 100 ms of frames, the sound of all of them went out stamped as the next frame's,
+  late by the whole stall: a stall of 300 ms left a hole of 300 ms in recordings and streams, and as much
+  live sound was lost after it. It is now stamped from where its first sample belongs, on the program,
+  mixes, sound tracks, Preview, monitor and the inputs' own recordings, whatever the stall's length, and
+  an input that kept only part of it has silence where the rest was. A recording no longer takes a stall
+  of half a second or more out of the pictures' time alone (`gateway.cut_stops`), which put all later
+  sound off by it. Of a longer stall the last second is kept as before; what is lost is in the log and in
+  the state's `late_sound_lost_ms`.
+- **Sound lanes: a consumer that is held up finds the sound it missed.** A lane that plays by its buffer's
+  level (its source on another clock) cut itself back to its start level once it was 250 ms over it, also
+  when nothing was too much and only its consumer was late: a stall of the switcher's frame clock of 300 ms
+  left about 250 ms of silence in recordings and streams, a click at each end. What a consumer has not come
+  for is now kept for it, up to a second. A burst from the network is cut as before, and what is cut is in
+  the lane's `dropped_ms`.
+- **Displays in step (`SyncDelay::Auto`): one stall no longer holds a group two seconds behind for half an
+  hour.** On a busy machine a few late pictures within one second raised the whole group's delay, up to the
+  2,000 ms cap, and it came down by one frame every 30 s. Lateness now counts once it was seen in two
+  separate seconds of the last ten (`IDN_SYNC_RISE_AFTER` on the display's machine, default 2, 1 to 10), and
+  30 s after a display last needed all of the delay (`IDN_SYNC_FALL_AFTER_S` on the sending machine, 5 to
+  600) it comes down every 3 s by a quarter of what it is too much, at least a frame, never below the need.
+- **A jump of the site's time is taken out of the sound once.** A lane that plays by site time and found
+  itself more than 5 ms off cut that, then ran at up to 1000 ppm for a second for what it had just cut, a
+  millisecond the other way, and pulled that back in. And where site time stepped in the middle of a second,
+  the lane cut the part that second showed and then the rest, or learned a small step as its clock's drift.
+  It is now one crossfaded cut or run of silence of the whole of it, and the lane keeps the
+  speed it had. Up to 5 ms is pulled in smoothly, as before.
+- **AES67 in: a stream on its own clock is stamped with the time its sound was taken.** Its first block
+  was given the moment its last sample came, so the whole stream said it was a block later than it was
+  (10 ms, 2 ms with low latency) for whoever lines it up with a picture. The block's length is now taken
+  off, at the start and when the stream's clock is started over.
+- **AES67 in: a jump of the stream's timestamps is followed.** When a sender's media clock was set (a new
+  grandmaster, a restart that kept its sequence numbers), the sound went on timed from the stream's first
+  packet: 50 or 100 ms off for as long as it ran, or a receiver stalled by as much. The blocks are now
+  timed from the packet the jump came with, and no sample is left out. New in the `idn audio aes67 recv`
+  line: `jumps`; Rust: `RecvStats::jumps`.
+- **AES67 in: a stream on another clock than the site's is no longer sent as site time.** Its timestamps
+  run on the stream's own clock, but they were marked with the site's: receivers played it by them, and it
+  drifted from the other sources by the two clocks' difference (50 ppm: 3 ms a minute) until it was put
+  right by a jump. It now goes out without the mark and receivers play it by the buffer's level, as any
+  sender without a site clock; a stream on the site's own grandmaster is as before. Rust:
+  `AudioOptions::own_clock`.
+- **A source that comes too late for its group's target is heard after 0.2 s.** A lane that plays by site
+  time at its group's 40 ms, needs 10 ms itself and whose sound comes 40.1 ms old was silent for about
+  six seconds: each 0.2 s its own 10 ms grew by 1 ms, and the target played at stayed where it was. The
+  target it plays at is now raised, by what is missing and 1 ms.
+- **An adapting lane at a device that takes much sound at once answers its first underrun.** At a consumer
+  that takes 33 ms at a time (a video frame of sound), a lane whose target was 10 ms held those 33 anyway,
+  and each underrun raised the 10 by 2 ms: it ran dry eleven times or more before anything changed. The
+  raise now starts from what is held. A lane that never runs dry has the target it had.
+- **Adapting lanes that play by site time count the sound device's output delay.** A lane at a sound card
+  that is heard 5 ms after its callback settled 5 ms short of what it needed (10.2 ms held, 15.5 needed)
+  and ran dry until the underruns had raised it there, again each time it came back down. The delay is now
+  part of the need, and of the start guess; a delay that wanders by less than 1 ms moves nothing. A lane at
+  a device without such a delay, and one that plays by its level, is as before.
+- `idn router` started before the machine's IDN Node answered published its sources unencrypted for as
+  long as it ran (their names and addresses readable on the network; no sound or pictures). It now waits
+  for the Node as the other sending programs do, and says so; `--no-node` is as before.
+- `idn recv` started while the machine's IDN Node didn't answer was refused by a site's sources ("not a
+  member of this site") for as long as it ran, also once the Node was back. It now looks for the Node
+  meanwhile and opens the source again with the site's identity once it answers; a source that plays
+  without it goes on until it is lost. `--no-node` is as before. Rust: `cli::node_later`,
+  `SecureArgs::node_later`, `SecureArgs::of_node`.
+- **Switcher: a cut while the machine's IDN Node is away shows the scene with its sources.** Inputs unused
+  for 10 s were let go then too, and couldn't connect again until the Node was back (it signs for every
+  new encrypted connection), so a scene came up without them. Now those connected stay so while the Node
+  is away, and are let go as usual 5 s after it is back. Until then they go on using the network and the
+  decoder. Rust: `Node::is_up`.
+- **Switcher: the same while the Site Manager is away.** Inputs unused for 10 s were let go, and couldn't
+  connect again until it was back: their names couldn't be looked up. Those connected now stay so while the
+  site's list of sources (its Discovery Server) doesn't answer, and for 5 s after. Rust:
+  `Input::list_answers`.
+- **A source received before is found again while the Site Manager is away.** With the site's list of
+  sources (its Discovery Server) not answering, an input opened or reconnecting by name failed until it was
+  back. It now tries the address where the same program last reached that source. What is there must
+  announce the same name (and, in a site, prove to be of the site, as ever), or it is left at once. A list
+  that answers counts for more: a source that moved is found where it is now, one the list doesn't have
+  isn't tried. A program that hasn't received the source since it started still waits for the list.
+- **Synced displays: their sound no longer drops out each time the group's delay moves.** At each move of
+  over 2 ms the sound card's lane forgot the margin its underruns had taught it, and ran dry until it
+  had learned it again. It keeps it now. Rust: `audio::Lane::follow_delay`.
+- **Switcher on the site clock, 30 pictures a second or fewer: the sound of a desk or another machine
+  had a hole of a few ms at the end of every picture.** The switcher takes a picture's sound at once, and
+  the lane's margin against underruns counted on the 10 ms set, not on what is held, so it never got past
+  one picture (33 ms) and the lane ran dry each time (`audio.lane.underruns` counting all the time). The
+  margin now counts on top of what the device takes at once, for every lane with a latency set: a few
+  underruns after a source starts, then none.
+- **Desk: started before its Node, it takes everything once the Node answers.** It took only the
+  encryption: its inputs from the routing matrix and the site's tokens came with the next start. Now it
+  becomes the Node's routable receiver, brings switchers' outputs in, takes the site's tokens (the
+  program's network port opens then), and tells its events and folders through the Node, with nothing that
+  runs interrupted; its clock follows the site's. The `idn mixer` program does it by itself; a host calls
+  `Console::take_node` while `Console::waits_for_node` says so, which stays true until all is taken. The
+  machine's sound rate, the site's library as the recordings' place and the IEM multicast copy's interface
+  still come with the next start.
+- **In-ear mixes: the delay shown counts the desk's noise suppression and plugins.** `latency.desk_ms` of
+  `GET /api/v1/iem`, and the `latency_ms` a phone shows from it, said about 10 ms while noise suppression on
+  any channel made the flow 30 ms late, more with plugins on a channel. Both are counted now (new:
+  `latency.processing_ms`), and the flow's `layout` changes with them, so phones take the new figure by
+  themselves. Only the figure was wrong: nothing is heard later than before.
+- **In-ear player on a computer (`play`): the output's delay counts what waits for the card.** With a card
+  that takes anything but whole 5 ms frames, up to 5 ms of the mix waits between two callbacks, and
+  a card not at 48 kHz adds the converter's 0.33 ms: `output_ms` and `latency_ms` left both out.
+- **Desk headphones: a soloed channel and a bus listened to are in line.** With plugins on a group, an FX
+  return, the main mix or an aux bus the solo was heard earlier than the buses, by a block and the
+  plugins' delay (5 ms and more with both), hollow where the same channel was in both. The solo now waits
+  as the buses do: with such plugins it comes that much later than before.
+- **Switcher: an input's sound is held back with the pictures its frame synchroniser holds.** It left
+  the switcher one to two frames ahead of them (25 to 60 ms at 30 fps) for whoever plays sound as it
+  arrives, on the Preview output and in the input's own recording. It is now held back by what it would
+  be ahead, on the program, streams, recordings, sound tracks and the Preview output; its stamps say the
+  same as before. The program's sound, and the monitor while it plays the stream's, come that much later;
+  a soloed input doesn't. **A `sound_ms` set on an input to make up for this has to be taken back.** New in
+  the state: `inputs[].frame_sync_sound_ms`. Rust: `audio::Lane::is_playing`.
+- **Switcher: no frame of silence shortly after the sound's source changed.** With a site clock, a source's
+  sound was held for one frame of the program (16.7 ms at 60 a second) when it began, a few ms less than
+  taking a whole frame at once needs. It ran dry until it had learnt that, each time with a frame of
+  silence, often only after the crossfade and up to a second after the change. What the frame, the
+  resampler and the source's blocks need is now held from the start, about what it had come to before
+  (20.5 ms at 60 a second). Rust: `audio::LaneConfig::cover_start`.
+- **Switcher: no more silence when the stream's sound goes to another source.** A cut, `audio` or a
+  desk's feed taken up left 60 to 150 ms without sound: the old source was let go at once, and the new
+  one's buffer was empty. The old one now plays until the new one is ready, 0.1 to 0.2 s after the change
+  (and the new one's delay), then they crossfade over 10 ms. A source that brings no sound isn't waited
+  for. `audio` that leaves a sound card answers once the card is off the air. Still with a gap: from one
+  sound card to another. New: `IDN_SWITCHER_SOUND_WAIT_MS` (500; 0: changed at once).
+- Voice: a recording made after the copy of the database that was put back is no longer set
+  aside and deleted after `keep_days`: each recording's note (`voice/rec/ID.talk`) now stays
+  beside its file, holds its entry with who protected it and when, and the next start lists the
+  recording again from it. Files without a note are set aside as before; recordings whose
+  sound was already sent to the site's storage have no file here and are not listed again.
+- **Library: a share that stops answering in the middle of a change no longer holds every library
+  request.** A delete, move, restore, replace or upload under way on it kept the library's index until the
+  share answered, and everything else asked of the library waited with it. Now each step of a change on an
+  indexed folder's disk is given up once it hasn't gone on for 10 s (`IDN_LIBRARY_SHARE_WAIT_S`, 3 to
+  120), and the change is refused as for a folder that is away (`busy`). A step that still takes effect
+  later is taken up when the folder answers: a file that reached the trash after all is listed there with
+  its item's title and tags (one being merged is merged; one whose bytes were being replaced is in the
+  trash with those it had), and one put back is the item it was, with its id.
+- **Library: a stop in the middle of a restore from the trash keeps the item.** When the program ended
+  between the file's move back and the write of the index, the file came in as a new item and the trash
+  kept one with nothing to put back. The next open has the item back now, with its id.
+- **Library: a version's bytes given back are never left under a name that is cleared away.** They were
+  renamed beside the item's place first; a stop just then left them there, listed as a version without
+  bytes, and they were removed after a week. They now go straight to the item's place.
+- **Archive: a restore to another disk no longer holds the library while it copies.** An item whose
+  folder is on a disk mounted in the library was copied there with the index held, and every request
+  waited until it was done; stopping the restore didn't end that copy. It is now made beside its place
+  with the index let go, ends when the job is stopped, and is only renamed at the end.
+- **Archive: a recording's restore tried again goes on from the files already in its folder.** It fetched
+  them a second time and asked for room for them, so it could be refused with `no_room` for files that
+  were there.
+- **Archive: the rules ask the disk about few items.** The rule of days, and the one that makes room,
+  looked at the files of every item with the index held, before the tests that need no disk; on a slow
+  disk the library waited meanwhile. Only those that may be due are looked at now, one at a time, and to
+  make room only as many as it takes.
+- **Switcher: a recording's `disk_cuts` counts as the cut begins.** It went up only with the first packet
+  of the new file, so on a disk that never caught up it stayed 0 while packets were left out. Now it goes
+  up as soon as they are, once for each cut, and the stream's `health` says so. Rust:
+  `DestinationStatus::disk_cuts`.
+- **Node: a machine joined by token is reached on its Site Manager's own network too.** Its Node had a
+  membership from the join, and only a Node without one looked for the site on the network, so it stayed
+  "over the link" there: not in the Discovery Server's directory, its programs finding sources by
+  announcing. Now it looks every 30 s, takes the address of the one Site Manager that announces its site,
+  and connects there with the certificate it has. The link stays. An address found
+  this way is let go of once it hasn't answered for 30 s while the link is up (the machine left that
+  network): the site is reached over the link alone again, and looked for anew a minute later. A machine
+  whose server was only found takes a revocation told over the link, as one over the link alone does.
+- **A display that joins a sync group no longer raises the group's delay for minutes.** With the automatic
+  delay its need was taken from its first pictures, late by the connection's start, and the whole group
+  went to over 300 ms. Now the pictures of a connection's first second don't count; a display that stays
+  late counts after that. Meanwhile it plays at the group's delay and drops what comes too late for it.
+- **Archive: a recording's later markers and edits reach its cloud copy.** Its manifest, markers, edit
+  lists and mix versions were sent once, with the sound; with its folder lost, a restore brought them
+  back as they were then. One that changes is now sent again, by itself, once it has stayed as it is
+  for `small_files_after` (60 s; `IDN_LIBRARY_ARCHIVE_SMALL_FILES_AFTER_S`), checked as the first time;
+  one deleted is deleted in the bucket. The sound isn't sent, no save waits for it, and what changed
+  while the library was closed is found at its next start. Rust: `ArchiveSettings::small_files_after`.
+- **Cloud backup: a silent location is told to be away after 60 s, before a copy begins.** An S3 store
+  that said nothing took a minute for the connection and another for the answer; a remote behind rclone
+  two minutes for each look at it. One time now holds for all that is asked together, `IDN_CLOUD_REACH_S`
+  (5 to 600 s, default 60), and rclone tries no longer than that for a connection. The same look is made
+  by a location's test, a listing of the copies and after a file that failed. Rust: `S3Place::reach_within`,
+  `RclonePlace::reach_within`, `place::REACH_MOST`, `Calls::call_within`, `idn_s3::Client::until`,
+  `httpc::Ask::until`.
+- **Restore: a list of the copies that is stopped no longer holds up the next one.** With a store that took
+  the connection and never answered, `restore/sources {do: "stop"}` (the Node's `op: "stop"`) left the list's
+  last request to run out its minute, and until then every other list, look or restore was refused as `busy`.
+  The request to an S3 store now ends with the stop, its connection closed. Where a request can't be ended (a
+  folder of a share that is gone, rclone holding its answer, a connection still being made), the list is left
+  after 0.3 s to end by itself, four at most at once, and nothing it still finds is told. A look, a restore
+  and a check stopped while they wait for an S3 store's listing end at once too. Rust: `httpc::Ask::stop`.
+- **Cloud backup: a check whose S3 store goes silent ends within its minute.** It took two: the read
+  under way waited a minute for the answer that never came, and only then did the minute the check
+  waits for the store begin, its first look at the store waiting a whole minute as well. The minute is
+  now counted from the last that came of the store, a request waits 20 s at most, and none past the
+  end. Rust: `Place::set_patience`, `idn_s3::Client::set_patience`, and `httpc::Ask::connect_all` (one
+  time for all the addresses of a host's name).
+- **Archive: an item restored from the trash at its last moment never comes back without its bytes.**
+  Once the trash's days of an archived item were up, its object was deleted from the bucket first and
+  the item left the trash after: restored in between, it was listed again with no bytes anywhere. It
+  now leaves the trash and has its object noted in one write of the index, and the object is deleted
+  after that; a restore that comes later is refused with `not in the trash`. While the bucket doesn't
+  answer the item is out of the trash already and its object waits (`delete_waiting`).
+- **Archive: a recording's copy stays when its disk goes away.** A recording on a disk mounted inside
+  the library's folder, in both places and queued to be archived: with the disk gone before its job
+  came, its empty folder was taken for a changed recording and the copy in the bucket, by then the
+  only one within reach, was let go of and deleted. Such a job now fails with `busy` and the copy
+  stays, also when only some of its sound files are missing.
+- **Library: a share's trash is kept for the longest days of the servers that share its index.** Each
+  server went by its own setting, so one set to 1 day emptied for good what another, set to 30, still
+  promised to give back; a server with its write switch off did it too. Each server that may write to
+  the share now notes its trash days in the share's index (`servers`, new there), the longest of them
+  holds, for replaced versions too, and a server that may not write there never empties it.
+- **Library: the first changes after the index was written whole survive a power cut.** They go into a
+  new journal file, whose bytes were synced to the disk but not the folder that names it: a power cut
+  soon after could leave no journal at all. The folder is now synced as the file is made.
+- **Cloud backup: deleted and replaced files are kept their full `keep_days`.** The dated folders in
+  `removed/` were counted from the start of their local date read as UTC, so they went up to a day
+  too early: with `keep_days` 1, a run in the evening west of UTC deleted what it had just set aside.
+  Their age is now the time counted between the copy's good runs since the run that filled them, in
+  any time zone.
+- **Cloud backup: a clock that is ahead no longer empties `removed/`.** The guard held for one run
+  only, and let a jump of up to 60 days pass. More than 8 days between two good runs, or a clock that
+  went back, now count as no time at all, at that run and at every later one. A machine that was off
+  that long keeps the files that much longer.
+- **Cloud backup: a folder location inside a folder it copies is refused**, and so is a folder to copy
+  inside the location's copies: such a copy copied itself, more at each run. `cloud_backup` and a
+  Node told of a program's folder refuse it (`conflict`); a job that meets it at a run fails and says
+  why. Rust: `idn_cloud::nested::check`.
+- **Library: an archived item's staged copy is checked before it is used again.** One left from before
+  a restart was served if its size was right; its SHA-256 is now looked at too, once, and a wrong one
+  is fetched again.
+- **Cloud backup: a check of an S3 store compares every file with the SHA-256 noted when it was sent.**
+  Without a library's index (recordings, the site's own copies) a file was only read, so one whose
+  bytes were damaged at the same size passed. With an index, a recording's sound file shorter than
+  listed is now told too. On a folder a check still tells only what can be read (docs/MEDIA-API.md).
+- **`idn-site-manager restore-snapshot DIR --replace` (and `restoreSnapshot()`) deletes nothing.** It
+  emptied the state folder before it copied, and Voice's recordings that the snapshot didn't hold were
+  gone. What is there is now moved into `restore-pending.before-DATE-TIME` in the folder and left for
+  you to delete (the command names it; it holds the site's keys); a copy that fails puts it all back;
+  Voice's recordings that the snapshot doesn't hold stay in place, and are counted. There must be room
+  for the snapshot beside the state that is there.
+- **Site Manager: a staged restore given up after three failed starts no longer says "the site is as it
+  was".** Its files may be part in place: the host is told that the folder may be part restored, which
+  backup it was, and to restore it again.
+- **Voice: the retention no longer deletes what it can't read.** Messages, SOS records, notes and the
+  entries of who listened that this version can't read (damaged, or written by a newer one before
+  the program was put back) counted as old and were deleted at its next run. They are kept, counted
+  (`records_unread`) and said in the log.
+- **Voice: a clock that jumps deletes nothing.** With the clock far ahead, the next run of the
+  retention removed every recording that isn't protected, the messages, SOS records, notes and files
+  set aside, and the recordings' objects in the storage location; what was recorded while the clock
+  was far behind went once it was put right. The days are now also counted by the hour between
+  Voice's own looks at the clock; a jump counts as no time. After this update what is there is kept
+  for the site's `keep_days` once more. Rust: `record::remove_unlisted` is no longer public.
+- **Voice: a new recording never empties an earlier one's file.** When the recordings' folder couldn't
+  be looked through at the start, a number could be given again and its file was emptied. The file is
+  now made only under a free number. And one file in `voice/rec` that can't be looked at no longer
+  keeps the start from taking up all the others.
+- **Voice's health says that files set aside are deleted after `keep_days`**, not that they are kept.
+- **Node: a file sent by another machine is never put over one that took its name meanwhile.** The
+  name was picked when the transfer began, and a file copied, uploaded or downloaded under it while
+  the transfer ran was replaced without a word. The transfer now fails with `in_use`; sent again, the
+  file goes beside the other as `NAME (2).EXT`. With `replace="true"` only a file that was there when
+  the transfer began is replaced.
+- **Mixer: markers are never written into a WAV that is still being recorded.** With two desks on one
+  library, a marker added on one to the recording the other was making was written into its growing
+  track files, which were cut there: a piece of each track's sound could be lost, or all after it be
+  noise. The same could happen on one desk in the seconds after a stop on a slow disk. The marker
+  commands are now refused for a recording another desk is making, on every desk and not only an
+  offline one, and markers go into the WAVs only once the recording has ended.
+- **A restore from the cloud in place of what is here (`replace`) never moves a file that is being
+  written.** What it may not touch was settled when it was asked for, and used after it had waited for
+  the copy under way and listed the whole copy: a recording begun meanwhile was moved into
+  `.replaced/` while its desk went on writing it, its later parts at the old place. It now looks again
+  as it begins and just before each file is put aside: a recording being made, and any file changed
+  since the restore was asked for or in the two minutes before, stays where it is and is named in
+  `failed`.
+- **What a cut-off restore still owes is no longer forgotten with the plan.** A machine that left its
+  site and came back, changed to another site it remembers and back, or whose cloud backup was turned
+  off and on, had dropped the list of the files not yet fetched: its next copy took them for deleted
+  here and moved them out of the copy's `current`, to be deleted after `keep_days`. The list is now
+  kept for each site (`cloud-restore-owed.JOB.SITE.json`), and the copy's `warning` goes on naming
+  what is owed until the restore is run to its end. For integrators of `idn-cloud`: `Plan` has
+  `site`, `restore::owed_file` takes the site, and `restore::forget_owed` is gone.
+- **Desk and switcher: a recordings folder's disk that is away as the program starts is noticed, and
+  on Windows at all.** Where the disk of each recordings (and exports) folder is mounted is kept in the
+  file `recording-disks` beside the program's settings; while nothing is mounted there and the folder is
+  empty or gone, a recording is refused with `busy` instead of going onto the system's disk. So it is
+  for a folder that was still empty when its disk went, and on Windows for a drive that isn't there.
+  Something put in the folder makes it used without its disk. Rust: `FolderSeen::kept_in`,
+  `idn_library::recording::DISKS_FILE`, `idn_common::fsutil::is_mount_point`.
+- **Switcher on Windows: a folder whose disk changed under it is no longer saved in.** It was noticed on
+  Linux and macOS only.
+- **Running programs follow a change of the site's Discovery Server.** They took its address once, at
+  their start: when the Site Manager's machine got another address, or the machine joined, left or
+  switched site, their outputs were missing from the site's list and their inputs found no source by name
+  until each was started again. Now outputs sign up at the new one, are announced on mDNS while there is
+  none, and stop being so once there is one; inputs that look for their source ask the new one; source
+  lists follow without going empty. Connections that play go on. A Discovery Server set for the program
+  itself stays. The site link (`idn-codec link`) and `idn send` still take it at their start.
+- **Mixer: the desk sees the site's switchers and sources.** It looked for them with mDNS only, though in
+  a site they are listed at the Discovery Server: switchers' outputs weren't brought onto desk inputs, and
+  the routing view's `network` was empty or short.
+- **Cloud backup and archive: an upload in parts begun again can be gone on with too.** When a store no
+  longer had an upload that was stopped or cut off, the file was sent anew; that second upload, stopped or
+  cut off in turn, was forgotten: the next try sent every part again, and its parts stayed in the bucket,
+  paid for. Now it is kept as the first was: gone on with, or withdrawn.
+- **Desk: a touch begun while an edit closes or opens a gap keeps the mix version whole.** With
+  `moves_record` turned on while an `edit_ops` with `ripple` was still being written, the touch's first moves
+  stayed at their places from before the edit, and its end could take out what the mix version had for
+  those controls over the length of the gap. Now the touch begins once the edit is done: `moves_record`
+  answers that much later. So it was for what a touch already under way changed while the edit was being
+  written: each of its moves now lies where it was heard, on the timeline after the edit.
+- **Desk: a control moved after a locate back is written where it was moved.** While `moves_record` was on,
+  the first change of a control touched before the locate was written 10 ms after its last one, at the later
+  place; so it was after a section's loop went round, and after an edit that opened a gap on some tracks
+  only. Now each lies at its own place.
+- **Desk: a touch located elsewhere keeps the automation it didn't play.** With `moves_record` on, a control
+  moved at 100 s and, after a locate back, at 20 s lost all its moves in between, and so after a locate
+  forward. Now each stretch played replaces what lies in it alone; one played twice counts as the last time.
+  The files are as before. Rust: `record::moves::Stretch`, which `Log::merge` and `Version::merge` take.
+- **Desk: another recording loaded during a touch.** A control moved and held was released at its last move,
+  not where the recording was at the load. Now the touch ends and is written before the other one is loaded.
+- **Switcher: an input's own recording whose input was removed says so while recordings give way.** With
+  the inputs' own recordings at `half` or `paused` its `health` stayed `ok` though nothing more was
+  written. Now it is `error` ("nothing to send") at every level. One that takes no pictures for now stays
+  `ok`, for a moment after it takes them again too.
+- **Switcher: an input with sound alone recorded on its own no longer looks well.** `iso_add` of an input
+  that never has a picture (a desk's mix, a monitor's output) left a file with nothing in it, its `health`
+  `ok`. After 3 s without a first picture `health` is now `warning` and `why` says that nothing is
+  recorded, also for a camera that isn't there yet; it is `ok` once pictures come. Rust:
+  `InputTap::waits_for_picture`, `InputTap::ended`.
+- **Node: a route changed while the machine switches site no longer overwrites the other site's
+  routes.** A route or a receiver's latency set on the machine in that moment saved the last site's
+  routes over those kept for the new one, and was answered as made. Now the new site's routes come in
+  force together with the site: a change goes to the site that is active, and one asked for just before
+  the switch is refused with `conflict`. While the machine's settings can't be read, a route change is
+  refused with `busy`, as a change of the settings is; it was answered as made, and gone once they were
+  read.
+- **Node: crash reports go at once when a machine is joined again over its link.** The link can be up
+  some seconds before the machine's membership has its new certificate (joined again by token after a
+  revocation). The reports then waited out what was left of the last link's tries, up to five minutes, and
+  those sent just before the last connection was lost weren't offered again. Now they go as soon as the
+  certificate is there.
+- **Node: receivers get the new site's routes when the machine switches site.** Programs that were running
+  kept playing the routes of the site before until one was changed or they connected to the Node again.
+  Now each receiver whose routes or latency differ is told at the switch, also when the new site has no
+  route for it.
+- **Node: a machine revoked and joined again by token over its link alone is in its site again without a
+  restart.** Its Node never looked at the new certificate: its programs had no site trust, and after a
+  minute it was marked revoked again and its link ended. Now it takes the new certificate as it joins.
+- **Node: a receiver never ends up with older routes than those in force.** A route changed just as the
+  machine switched site, or as the receiver's program registered it, could reach the program after the
+  newer routes, or be put back by the registration's answer, and stayed so until the next change. Now
+  they are told in one order, the newest last. Rust: `AudioReceiver` takes its routes from the Node's
+  `routes` messages only, no longer from the answer to its registration.
+- **Node: the delay floors a site set don't follow the machine into another site.** The floors of
+  receivers' and displays' sync groups stayed at a switch of the site: 10 s or more until the new Site
+  Manager cleared them, for good at a site reached over the link alone, receivers' also in no site.
+  Sound and pictures were held back for a group that wasn't there. Now they go at the switch, and the
+  programs are told (one set from a program on the machine goes too); the new site sets its own.
+- **Library: a protection set by a program on its machine is an administrator's to take off again.** An
+  operator who opened the machine's library through the Site Manager could take it off, as neither had a
+  machine's key and two empty ones counted as the same. And all who came that way counted as one machine:
+  one could let go of the edit lists another held, or take up their upload. Now no key is nobody's, and the
+  Site Manager tells the machine who opens a stream (`{"user": {"name", "role"}}` in its opening item):
+  each user is their own there, with their role (an administrator's requests need no token but for the
+  folders and settings). Rust: `Incoming::from_user`, `idn_library::server::site_user`.
+- **Storage: more of a sign-in is hidden in errors and logs.** Options of a free rclone remote that hold
+  a secret under another name (`key_pem`, `passphrase`, `access_grant`, `headers`, `connection_string`,
+  `sse_customer_key_base64`, cookies, session ids and the like) were shown as they were, had an error of
+  rclone's repeated them. Another value of one is no longer another place, as with a password.
+  Hidden too: the secrets of a remote in another's options (its quotes doubled), and what signs in within
+  an address (`scheme://user:password@host`), in an option or anywhere in the text. A location whose
+  inner remote is on another server now counts as another place; it didn't when that had a sign-in.
+- **Node.js: `inboxDone`, `inboxReject`, `deadLetter`, `retryDeadLetter` and `resolveDeadLetter` encode the
+  number they put in the path.** A text handed on unchecked could choose another route under it.
+- **Node: a forged announcement of the site on the network no longer moves the machine's list of
+  sources.** While the Site Manager was out of reach, or the site was reached over the link alone, any
+  device on the network that announced itself with the site's (public) id was kept as the site's server
+  before it had shown anything. The trust connection there failed, but the machine's programs announced and looked
+  up their sources at that address meanwhile. Now the Node first makes the trust handshake there, checked against the
+  site's CA; an address where the site doesn't answer changes nothing and is said once in the log. With
+  several announced, the one where the site answers is taken. Rust: `trust::site_answers_at`.
+- **Node: a write can't be hidden in a read-only SQL query any more.** The check that lets only one
+  SELECT or WITH statement through ended comments and strings where some servers don't: with a comment in
+  a comment, or PostgreSQL's `$$…$$`, a `COMMIT` and a `DELETE` passed as text, and the rollback after the
+  query had nothing left to undo. Someone who may send commands to a machine could so write to a database
+  on a connection with `allow_run`. Now a query is read as its server reads it (PostgreSQL, SQL
+  Server, MySQL; as every one of them when the server isn't known), and one with a comment or string not closed is
+  refused. The worker checks again once the server has said what it is, and on PostgreSQL and MySQL the
+  transaction itself is read-only: a function that writes fails there. SQL Server has no such
+  transaction: give a connection with `allow_run` an account that may only read. Rust:
+  `sql::read_only` takes a `sql::Dialect`.
+- **Trust: a machine revoked by its fingerprint is refused by every machine of the site.** The list the
+  machines get named revoked certificates by serial number only. A machine whose certificate the Site
+  Manager no longer knew (restored from a backup, then told by the application whom to refuse) was kept
+  out by the Site Manager alone: the other machines went on taking its connections. Now the list names
+  revoked and denied machines by fingerprint as well, and every check of a peer's certificate refuses the
+  ones issued until then; a machine let in again gets a newer certificate and is taken. The
+  list names up to 6000 machines this way: `POST /api/revocations/apply` answers `unlisted` with how many
+  had no room. The authority keeps them in `revoked.tsv`, a new part of its lists. Rust: `pki::Crl` has
+  `machines`, `CertInfo` has `issued`, `Ca::crl_with`, `Ca::issue_after`, `Authority::unlisted`.
+- **Trust: a machine never forgets a revocation.** A newer revocation list took the place of the one a
+  machine had: a site restored from a backup sent one without what was revoked since, and its machines
+  took those certificates again. Now the lists only grow: what a newer one lacks is kept beside it, in
+  memory and on disk, until a newer one names it all.
+- **Site Manager: a restore no longer loses the revocations made after the backup for good.** A site
+  restored from a backup let in the machines revoked since, and nothing said so. Now every machine offers
+  the revocation list it holds: as its link connects (`crl` in its hello), and on the LAN up its trust
+  connection (`idn_crl`) when the site's list lacks any of it. The Site Manager takes back
+  what its own list lacks: only what the site's CA signed, with the audit line `revocations.taken_back`. Until such
+  a machine connects, those revoked since still count as let in: the restore commands, the log of the first
+  start and docs/HOSTING.md say so, and that an application with its own list must apply it again.
+  Rust: `Authority::take_back`, `AuthorityEvent::TakenBack`.
+- **Trust: a damaged or foreign revocation list costs no revocation held.** A machine that joined its site
+  again could start over from the list the site gave then, a list that wasn't the site's could take the place of the one kept on
+  disk, and a kept file cut short counted for nothing. Now a join keeps what the machine had, only the
+  site's own lists are written, and of a damaged file everything before the damage counts.
+- **Remote site: a silent peer no longer holds a place of its Discovery Server for good.** A peer that said
+  the trust hello and then nothing kept its connection after the main site had closed it, and a few
+  addresses could so take every place: no machine there found sources or reached the site's authority. Now
+  the connection ends with the site's side of it, and when the first message after the hello hasn't come
+  within 30 s. Connections of machines not signed in yet are at most 192, 24 from one address.
+- **Node: an address announced for the site is kept only when it is the site's own.** A computer on the
+  network that announced itself as the site and passed the check's connection on to the real Site Manager was
+  kept as the site's address, and this machine's programs then asked it for their sources. Now the Site
+  Manager says, inside the checked connection, the address it was reached at (a remote site's Discovery
+  Server: its own), and any other address is not used. A site reached through a forwarded port (a
+  container's published one) whose forwarded address is announced names it in the new setting
+  `IDN_DISCOVERY_PUBLIC` (`address[:port]`, comma separated), or an address announced anew isn't followed;
+  an address already kept, set by hand or got by joining is used as before. A machine and its Site Manager
+  must both have this version, or a new address isn't followed; a remote site's end too. Rust:
+  `trust::proto::vouched` and `relayed_message` take the address reached; `Authority::set_public_addresses`,
+  `host::Config::discovery_public`.
+- **IDN Data: a read-only token no longer sees the keys in feeds' addresses.** The state gave every feed's
+  `from` whole to any token, with a private sheet's id, a password or a key in it. A caller that may not
+  change the feeds now gets an address by its scheme and host alone (`https://sheets.example/…`), as
+  errors and the audit name it; one that may change them gets it whole. Rust: `Feeds::state_to_read`.
+- **Network audio device: a flood of mDNS answers no longer fills the memory or hides the devices.** Any
+  computer on the network could make `idn-aoip` hold about 1 GB of answers its device list hadn't read yet,
+  which it then read at under two a second: real devices' announcements and goodbyes were lost, or taken
+  many minutes late. What waits is now at most 4 MB, 1 MB of it from one address, the oldest let go of
+  first and counted in the log; the addresses are read in turn, and looking up devices that only gave their
+  name no longer holds up the others. Rust: `discovery::engine::Heard::rx` is a `Responses`
+  (`recv_timeout` as before, `dropped`).
+- **AES67 in: made-up gaps no longer make sound faster than time goes by.** Each gap in a stream's packets
+  became up to a second of silence, however many there were: a computer passing as the stream's sender could
+  have a hundred seconds of it made each second, a processor core's work, sent on to every receiver. The
+  silence is now at most as much as the time that has gone by, with one second in reserve; past it the
+  stream goes on at the next packet, as after a gap of over a second. New in the `idn audio aes67 recv`
+  line: `gaps passed over`; Rust: `RecvStats::passed_over`.
+- **AES67: a flood of large announcements no longer fills the memory of what lists the streams.** The list
+  was held to 1,024 streams, whatever their size: with descriptions of 64 KB, a computer on the network could
+  make it some 128 MB, and a receiver that follows its stream copied all of it each second. A description of
+  over 8 KB is not taken now, the list takes at most 4 MB, 256 KB of it from one address, and following a
+  stream copies that stream alone.
+- **AES67 in: a stream announced again with an address that can't be opened is received as before.**
+  `idn audio aes67 recv` ended when the new address or port couldn't be opened on this machine, so one such
+  announcement stopped the sound. It now says so, goes on with what it receives and tries the new one
+  again every 10 s.
+- **AES67: an announced clock's name is printed with its control characters escaped.** `idn audio aes67 list`
+  and `recv` printed it as it came, so an announcement could clear or recolour the terminal it was read in.
+- **Network audio device: a flow's set-up is answered only by the device asked.** An answer from any address
+  counted when its number fitted: another computer could have a subscription refused, or set up with a
+  handle that wasn't the sender's. Others' answers are now passed over.
+- **Network audio device: a multicast flow made again and again no longer holds up the others.** Every time
+  it was made its group's check waited in line, 2.4 s and more, and all of them were done when the flow was
+  there in the end: a controller that deleted and made one a hundred times kept the next flow silent for
+  minutes. A flow now waits once, and not at all once deleted.
+- **Finding sources: a flood of mDNS records no longer fills the memory or keeps a processor core busy.** The
+  list was held to 1,024 sources, whatever their size, and was made anew after every packet, also one that
+  said nothing new: a computer on the network could make each program that looks for sources hold some
+  220 MB and work all the time, and keep new real sources out. Of a source's TXT record at most 64 strings
+  and 2 KB are kept now, one sender names at most 256 sources and 256 hosts, and the list is made anew only
+  when something in it changed, ten times a second at most. What is passed over is counted in the log.
+- **Site Manager: a machine speaks for its own cloud copies only, and not of times to come.** A machine
+  that named another machine's copy in its answer was believed: that copy's failure ended, or was never
+  said. And a finished run dated ahead (a clock years off for a while) kept a copy from ever failing or
+  being overdue. Now what a machine says of a folder that isn't its own is left out, and a run dated later
+  than now counts as finished when it was first heard of; more than five minutes ahead, the log says so.
+- **Library: a protected attachment is no longer merged away with its item.** Merging an item whose
+  protected attachment had an identical copy on the kept item put the protected one in the trash, and the
+  copy, which anyone who may delete could then delete, was all that was left. Now a protected attachment
+  goes to the kept item as it is, beside the copy, with who protected it; an unmerge puts it back.
+- **Switcher: a failed cue's web address is said without its secrets, and not once the cue is changed.** After
+  a cue's web request failed, its error kept the address whole: when the cue was then given another
+  address, or lost that action, the old one stood in the state's `show.error` with its password or token,
+  for any reader. Now the error is made without them, also where the far side's answer quotes the address,
+  and a cue's errors go when the cue is changed or removed.
+
 ## [v0.4.56-Beta91] — 2026-12-27 (pre-release)
 
 ### Added

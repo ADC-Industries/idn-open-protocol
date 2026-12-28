@@ -858,7 +858,8 @@ fn queue_sound(st: &mut State, rid: Sid, channel: u32, sound: &Sound) -> u64 {
 }
 
 /// The entry of a talk's recording whose file holds `w`: none for a file with nothing in
-/// it. One cut short ends where its sound does.
+/// it. One cut short ends where its sound does. Its number is its file's (another than the
+/// talk began with, where a file of that one was there).
 pub(super) fn kept(t: Transmission, w: record::Written) -> Option<Transmission> {
     let end_ms = if w.cut_short {
         t.end_ms.min(t.start_ms + i64::from(w.end_ms))
@@ -866,6 +867,7 @@ pub(super) fn kept(t: Transmission, w: record::Written) -> Option<Transmission> 
         t.end_ms
     };
     (w.frames > 0).then_some(Transmission {
+        id: w.id,
         frames: w.frames,
         end_ms,
         cut_short: w.cut_short,
@@ -945,11 +947,13 @@ mod tests {
             ..Transmission::default()
         };
         let file = |frames, cut_short| record::Written {
+            id: 2,
             frames,
             end_ms: 4000,
             cut_short,
         };
         let t = kept(talk(), file(200, true)).unwrap();
+        assert_eq!(t.id, 2, "its file's number");
         assert_eq!((t.frames, t.end_ms, t.cut_short), (200, 14_000, true));
         assert_eq!(serde_json::to_value(&t).unwrap()["cut_short"], true);
         let t = kept(talk(), file(3000, false)).unwrap();

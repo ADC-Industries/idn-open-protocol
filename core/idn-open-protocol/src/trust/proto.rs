@@ -233,28 +233,35 @@ pub fn same_secret(given: &[u8], want: &[u8]) -> bool {
 }
 
 /// The hello's attributes with which a site gateway says where a trust connection it
-/// relays came from (§E.10.10). The gateway removes them from every hello it relays
-/// before adding its own; the authority believes them only when an enrolled machine of
-/// the site signed them.
-pub const RELAYED_ATTRS: [&str; 5] = [
+/// relays came from, and which address of the gateway's it was made to (§E.10.10). The
+/// gateway removes them from every hello it relays before adding its own; the authority
+/// believes them only when an enrolled machine of the site signed them.
+pub const RELAYED_ATTRS: [&str; 6] = [
     "relayed_from",
+    "relayed_to",
     "relayed_at",
     "relayed_n",
     "relayed_cert",
     "relayed_sig",
 ];
 
-/// What a gateway signs for a relayed connection: `"IDN relayed from" ‖ f(from) ‖ f(at)
-/// ‖ f(n)`, where `f(v)` is v's length as 4 bytes big-endian, then v; `from` and `at`
-/// as the attributes carry them (§E.10.10).
-pub fn relayed_message(from: &str, at: &str, n: &[u8]) -> Vec<u8> {
+/// What a gateway signs for a relayed connection: `"IDN relayed from" ‖ f(from) ‖ f(to)
+/// ‖ f(at) ‖ f(n)`, where `f(v)` is v's length as 4 bytes big-endian, then v; `from`, `to`
+/// and `at` as the attributes carry them (§E.10.10).
+pub fn relayed_message(from: &str, to: &str, at: &str, n: &[u8]) -> Vec<u8> {
     let mut m = b"IDN relayed from".to_vec();
-    for v in [from.as_bytes(), at.as_bytes(), n] {
+    for v in [from.as_bytes(), to.as_bytes(), at.as_bytes(), n] {
         m.extend_from_slice(&(v.len() as u32).to_be_bytes());
         m.extend_from_slice(v);
     }
     m
 }
+
+/// On a dedicated stream, a device's first message that asks which address the connection
+/// was made to, and the authority's answer (`at`: `address:port`; an `also` with an `at` for
+/// each other address its administrator named), after which it closes (§E.10.2).
+pub const ADDRESS_ASKED: &str = "idn_address";
+pub const ADDRESS_SAID: &str = "idn_address_result";
 
 /// What a joining device signs with its own key to prove it holds it (§E.10.4,
 /// §E.10.10): `"IDN join key proof" ‖ f(device SPKI) ‖ f(CA SPKI) ‖ f(fresh) ‖ f(Nd)`,
@@ -281,6 +288,12 @@ pub fn join_proved(device_spki: &[u8], message: &[u8], sig: &[u8]) -> bool {
     })
 }
 
+/// `a` with an IPv4-mapped address as IPv4, and nothing of an IPv6 one's but address and
+/// port: the same address compares equal however it was come by.
+pub fn plain_address(a: std::net::SocketAddr) -> std::net::SocketAddr {
+    std::net::SocketAddr::new(a.ip().to_canonical(), a.port())
+}
+
 /// `hello` without any of the [`RELAYED_ATTRS`] its sender put in.
 pub fn unvouched(hello: &crate::xml::Element) -> crate::xml::Element {
     let mut e = hello.clone();
@@ -289,21 +302,24 @@ pub fn unvouched(hello: &crate::xml::Element) -> crate::xml::Element {
     e
 }
 
-/// `hello` as a site gateway relays it for a connection from `from` (§E.10.10): the
-/// sender's [`RELAYED_ATTRS`] removed, then `from` signed with the gateway's site key
-/// (`key`) and sent with its certificate (`cert_der`).
+/// `hello` as a site gateway relays it for a connection from `from`, made to the gateway's
+/// own address `to` (§E.10.10): the sender's [`RELAYED_ATTRS`] removed, then both signed
+/// with the gateway's site key (`key`) and sent with its certificate (`cert_der`).
 pub fn vouched(
     hello: &crate::xml::Element,
     key: &crate::trust::pki::KeyFile,
     cert_der: &[u8],
     from: std::net::IpAddr,
+    to: std::net::SocketAddr,
 ) -> std::io::Result<crate::xml::Element> {
     let from = from.to_canonical().to_string();
+    let to = plain_address(to).to_string();
     let at = idn_common::epoch::secs().to_string();
     let n = crate::random::secure_random::<16>();
-    let sig = key.sign(&relayed_message(&from, &at, &n))?;
+    let sig = key.sign(&relayed_message(&from, &to, &at, &n))?;
     Ok(unvouched(hello)
         .with_attr("relayed_from", &from)
+        .with_attr("relayed_to", &to)
         .with_attr("relayed_at", &at)
         .with_attr("relayed_n", &b64(&n))
         .with_attr("relayed_cert", &b64(cert_der))
@@ -345,12 +361,13 @@ mod tests {
         use super::{b64, relayed_message, unb64, vouched};
         use ring::signature::{ED25519, UnparsedPublicKey};
         let sent = crate::xml::parse(
-            r#"<idn_trust version="2" relayed_from="198.51.100.9" relayed_n="AAAA"/>"#,
+            r#"<idn_trust version="2" relayed_from="198.51.100.9" relayed_to="198.51.100.9:1" relayed_n="AAAA"/>"#,
         )
         .unwrap();
         let key = crate::trust::pki::KeyFile::generate().unwrap();
         let from: std::net::IpAddr = "::ffff:203.0.113.7".parse().unwrap();
-        let v = vouched(&sent, &key, b"cert", from).unwrap();
+        let to: std::net::SocketAddr = "[::ffff:203.0.113.1]:5959".parse().unwrap();
+        let v = vouched(&sent, &key, b"cert", from, to).unwrap();
         assert_eq!(v.attr("version"), Some("2"));
         assert_eq!(
             v.attrs.iter().filter(|(k, _)| k == "relayed_from").count(),
@@ -359,22 +376,33 @@ mod tests {
         assert_eq!(v.attrs.iter().filter(|(k, _)| k == "relayed_n").count(), 1);
         // The address as the gateway sees it, IPv4 mapped addresses as IPv4.
         assert_eq!(v.attr("relayed_from"), Some("203.0.113.7"));
+        assert_eq!(v.attrs.iter().filter(|(k, _)| k == "relayed_to").count(), 1);
+        assert_eq!(v.attr("relayed_to"), Some("203.0.113.1:5959"));
+        // One address, however it was come by (a listener for IPv6 and IPv4 says it mapped).
+        let v6 = |s: &str| super::plain_address(s.parse().unwrap()).to_string();
+        assert_eq!(v6("[::ffff:203.0.113.1]:5959"), "203.0.113.1:5959");
+        assert_eq!(v6("[fe80::1%3]:5959"), "[fe80::1]:5959");
         assert_eq!(v.attr("relayed_cert"), Some(b64(b"cert").as_str()));
         let n = unb64(v.attr("relayed_n").unwrap()).unwrap();
         assert_eq!(n.len(), 16);
         let sig = unb64(v.attr("relayed_sig").unwrap()).unwrap();
-        let m = relayed_message("203.0.113.7", v.attr("relayed_at").unwrap(), &n);
+        let (at, to) = (v.attr("relayed_at").unwrap(), "203.0.113.1:5959");
+        let m = relayed_message("203.0.113.7", to, at, &n);
         assert!(
             UnparsedPublicKey::new(&ED25519, key.public)
                 .verify(&m, &sig)
                 .is_ok()
         );
-        let other = relayed_message("198.51.100.9", v.attr("relayed_at").unwrap(), &n);
-        assert!(
-            UnparsedPublicKey::new(&ED25519, key.public)
-                .verify(&other, &sig)
-                .is_err()
-        );
+        for other in [
+            relayed_message("198.51.100.9", to, at, &n),
+            relayed_message("203.0.113.7", "203.0.113.2:5959", at, &n),
+        ] {
+            assert!(
+                UnparsedPublicKey::new(&ED25519, key.public)
+                    .verify(&other, &sig)
+                    .is_err()
+            );
+        }
     }
 
     #[test]
@@ -511,10 +539,16 @@ mod tests {
         assert_eq!(join_proof(b"dev", b"ca", b"c", b"nd"), want);
         let mut want = b"IDN relayed from".to_vec();
         want.extend_from_slice(b"\x00\x00\x00\x0b203.0.113.7");
+        want.extend_from_slice(b"\x00\x00\x00\x10203.0.113.1:5959");
         want.extend_from_slice(b"\x00\x00\x00\x0a1763450000");
         want.extend_from_slice(b"\x00\x00\x00\x04\x01\x02\x03\x04");
         assert_eq!(
-            relayed_message("203.0.113.7", "1763450000", &[1, 2, 3, 4]),
+            relayed_message(
+                "203.0.113.7",
+                "203.0.113.1:5959",
+                "1763450000",
+                &[1, 2, 3, 4]
+            ),
             want
         );
         // A field moved over its border is another message.

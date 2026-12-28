@@ -46,12 +46,6 @@ pub(super) fn listen(mut args: idn_open_protocol::cli::Args) {
         .map(Arc::new);
     if let Some(n) = &node {
         cfg.secure = Some(n.secure_config());
-        if cfg.discovery_server.is_none() {
-            cfg.discovery_server = n
-                .enrollment()
-                .node_machine()
-                .and_then(|m| m.discovery_server);
-        }
     }
     let names: Vec<String> = cfg.listen.iter().map(|c| c.name.clone()).collect();
     let v = Viewer::start(port, cfg, Arc::new(Ffmpeg::probe()))

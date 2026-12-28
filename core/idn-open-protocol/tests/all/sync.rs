@@ -196,7 +196,8 @@ fn groups_keep_their_own_delays() {
     let screens: Vec<Input> = (0..2)
         .map(|_| synced(r.ports[1], "screens", SyncDelay::Frames(3)))
         .collect();
-    let end = Instant::now() + Duration::from_secs(5);
+    // (The clock offset, then the settling second, the report and the announcement.)
+    let end = Instant::now() + Duration::from_secs(8);
     while Instant::now() < end {
         for i in stage.iter().chain(&screens) {
             while i.try_recv().is_some() {}

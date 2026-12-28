@@ -111,6 +111,7 @@ pub(super) fn ingest(mut args: idn_open_protocol::cli::Args) {
                     "receivers": i.output().receivers(),
                     "port": i.output().port(), "name": i.output().name(),
                     "source_channels": st.source_channels, "sent_channels": st.sent_channels,
+                    "layout": st.layout,
                 })
             );
             continue;

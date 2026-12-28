@@ -87,7 +87,8 @@ impl Enrollment {
             .and_then(unb64)
             .map(|c| crate::link::Identity::remote(key.clone(), c));
         let cfg = EnrollmentConfig {
-            discovery_server: identity.attr("server").unwrap_or("").to_owned(),
+            // (The Node's changes: it is in `list`.)
+            discovery_server: String::new(),
             state_dir: PathBuf::new(),
             name: identity.attr("name").unwrap_or("").to_owned(),
             role: DeviceRole::App,
@@ -96,6 +97,7 @@ impl Enrollment {
         let mut e = Enrollment::empty(cfg, key);
         e.node = Some(conn.clone());
         e.node_interface = identity.attr("interface").and_then(|i| i.parse().ok());
+        e.list = Arc::new(crate::discovery::ListAddress::new(identity.attr("server")));
         let e = Arc::new(e);
         if let Some(o) = open {
             let _ = e.open_identity.set(o);
@@ -124,9 +126,31 @@ impl Enrollment {
         self.node.as_ref()?;
         Some(NodeMachine {
             name: Some(self.cfg.name.clone()).filter(|n| !n.is_empty()),
-            discovery_server: Some(self.cfg.discovery_server.clone()).filter(|s| !s.is_empty()),
+            discovery_server: self.list.get().0,
             interface: self.node_interface,
         })
+    }
+
+    /// The Discovery Server the IDN Node has for the machine now (`None`: none, sources are
+    /// announced and found with mDNS), and how often it changed since this membership was
+    /// made: the Site Manager's machine got another address, or the machine joined, left or
+    /// switched site. Outputs, inputs and browsers made with this membership and no
+    /// Discovery Server of their own follow it by themselves. Always none when the
+    /// membership isn't the Node's.
+    pub fn list_address(&self) -> (Option<String>, u64) {
+        self.list.get()
+    }
+
+    /// Waits up to `timeout` for a change after the first `seen`
+    /// ([`list_address`](Self::list_address)'s number), and gives what it is then.
+    pub fn wait_list_address(&self, seen: u64, timeout: Duration) -> (Option<String>, u64) {
+        self.list.wait(seen, timeout)
+    }
+
+    /// The Node's address of the list, for what follows it; `None` when the membership isn't
+    /// the Node's.
+    pub(crate) fn node_list(&self) -> Option<Arc<crate::discovery::ListAddress>> {
+        self.node.as_ref().map(|_| self.list.clone())
     }
 
     /// Tells the IDN Node about an output or input of this program (§N.4.2), when the
@@ -316,6 +340,15 @@ impl Enrollment {
                 _ => None,
             };
             *self.site.write_ok() = next;
+        }
+        // Where the site's list is. Before the sessions with an old site's machines end
+        // below: the inputs that then look their sources up again ask the new one.
+        let server = id.attr("server");
+        if self.list.set(server) {
+            crate::log::log(&match self.list.get().0 {
+                Some(a) => format!("IDN Node: the site's Discovery Server is {a} now"),
+                None => "IDN Node: no Discovery Server any more: mDNS from now on".to_owned(),
+            });
         }
         // The device certificate, CA and CRL.
         let cert = id.attr("cert").and_then(unb64);

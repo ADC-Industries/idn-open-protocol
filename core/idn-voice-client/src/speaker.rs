@@ -14,6 +14,8 @@ use idn_voice_audio::talker::SPENT_ROOM;
 use idn_voice_audio::{Talker, TalkerPolicy, soft_clip};
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// The mix's step: 10 ms at 48 kHz.
 pub const STEP: usize = 480;
@@ -64,6 +66,69 @@ pub(crate) struct Speaker {
     /// Streams idle too long, for the network's thread to free: room for [`MAX_STREAMS`],
     /// never grown.
     let_go: Vec<Talker>,
+}
+
+/// How long the app's audio thread looks again for a speaker held by another thread, which
+/// holds it for a few µs unless it is set aside: no longer.
+const LOOK: Duration = Duration::from_micros(100);
+/// The fade to silence while the speaker can't be had, and back: 2.5 ms, in samples.
+const HELD_FADE: u32 = 120;
+
+/// The app's audio thread's side of the speaker, which never waits for the lock. While
+/// another thread holds it (one set aside by a busy machine), the last sample fades to
+/// silence; the sound then goes on from where it was, faded in. (Written by the audio
+/// thread alone: atomics, to be shared.)
+#[derive(Default)]
+pub(crate) struct Ear {
+    /// The last sample from the speaker, as bits.
+    last: AtomicU32,
+    /// How far the fade is down: 0 the sound in full, [`HELD_FADE`] silence.
+    down: AtomicU32,
+    /// Pulls that found the speaker held.
+    held: AtomicU64,
+}
+
+impl Ear {
+    /// Fills `out` from `speaker`, at once.
+    pub fn pull(&self, speaker: &Mutex<Speaker>, out: &mut [f32]) {
+        let share = |down: u32| 1.0 - down as f32 / HELD_FADE as f32;
+        let mut down = self.down.load(Ordering::Relaxed);
+        let mut got = speaker.try_lock_ok();
+        if got.is_none() {
+            let from = Instant::now();
+            while got.is_none() && from.elapsed() < LOOK {
+                std::hint::spin_loop();
+                got = speaker.try_lock_ok();
+            }
+        }
+        if let Some(mut sp) = got {
+            sp.pull(out);
+            drop(sp);
+            if let Some(v) = out.last() {
+                self.last.store(v.to_bits(), Ordering::Relaxed);
+            }
+            for v in out.iter_mut() {
+                if down == 0 {
+                    break;
+                }
+                down -= 1;
+                *v *= share(down);
+            }
+        } else {
+            self.held.fetch_add(1, Ordering::Relaxed);
+            let last = f32::from_bits(self.last.load(Ordering::Relaxed));
+            for v in out.iter_mut() {
+                down = (down + 1).min(HELD_FADE);
+                *v = last * share(down);
+            }
+        }
+        self.down.store(down, Ordering::Relaxed);
+    }
+
+    /// Pulls so far that found the speaker held.
+    pub fn held(&self) -> u64 {
+        self.held.load(Ordering::Relaxed)
+    }
 }
 
 /// A packet from the server into `speaker`. A new talker's stream (its decoder) is made,
@@ -373,6 +438,49 @@ mod tests {
             pulls += 1;
         }
         assert!(pulls < 40, "{pulls} pulls to skip silence");
+    }
+
+    /// With the speaker held by another thread, the audio thread gets its block at once: the
+    /// sound fades out, and in again from where it was, with no step; each such block is
+    /// counted. Never held, it is the speaker's sound as it is.
+    #[test]
+    fn a_held_speaker_is_never_waited_for() {
+        let play = |hold: &[usize]| {
+            let sp = speaker((40, 2000), HashMap::new());
+            let ear = Ear::default();
+            let packets = tone(50, 0.3);
+            let mut all = Vec::new();
+            // A second in pulls of 5 ms, each packet as it comes in real time.
+            for k in 0..200 {
+                if k % 4 == 0 {
+                    put(&sp, (1, 5, 1), k as u32 / 4, packets[k / 4].clone());
+                }
+                let mut out = [0.0; 240];
+                // (Held by this very thread: a pull that waited would never come back.)
+                let held = hold.contains(&k).then(|| sp.lock_ok());
+                ear.pull(&sp, &mut out);
+                drop(held);
+                all.extend_from_slice(&out);
+            }
+            (all, ear.held())
+        };
+        let (whole, held) = play(&[]);
+        assert_eq!(held, 0);
+        let (cut, held) = play(&[100, 101, 143]);
+        assert_eq!(held, 3);
+        let at = |k: usize| k * 240;
+        assert_eq!(cut[..at(100)], whole[..at(100)]);
+        // Silent once faded, and the sound goes on after it, none of it lost.
+        let faded = at(100) + HELD_FADE as usize;
+        assert!(cut[faded..at(102)].iter().all(|v| *v == 0.0));
+        let back = at(102) + HELD_FADE as usize;
+        assert_eq!(cut[back..at(143)], whole[back - 480..at(143) - 480]);
+        assert!(rms_of(&cut[at(110)..at(140)]) > 0.1);
+        // The tone's own slope is 0.017 a sample, the fade's at most 0.003.
+        let step = cut[at(60)..at(180)]
+            .windows(2)
+            .fold(0f32, |m, w| m.max((w[1] - w[0]).abs()));
+        assert!(step < 0.04, "a step of {step}");
     }
 
     /// A new talker past the most there may be takes the place of the one quiet longest,

@@ -506,6 +506,10 @@ impl Conn {
         }
     }
 
+    fn is_up(&self) -> bool {
+        self.up.load(Ordering::Relaxed)
+    }
+
     /// The connection ended: every waiting request fails, and the enrollment hears of it.
     fn lost(&self) {
         // Up until now (a session had started): a failed reconnect isn't another loss
@@ -957,6 +961,13 @@ impl Node {
         &self.name
     }
 
+    /// Whether the Node is there: this connection to it is up. While it isn't (the Node
+    /// stopped, restarted or updated; the connection is tried again every 2 s) nothing is
+    /// signed, so no new encrypted connection can be made; those there are go on.
+    pub fn is_up(&self) -> bool {
+        self.conn.is_up()
+    }
+
     /// The Node holds this program back until the operator allows it in its panel
     /// (§N.8.1): it signs nothing for it meanwhile.
     pub fn awaiting_approval(&self) -> bool {
@@ -1238,6 +1249,19 @@ mod tests {
         })
     }
 
+    /// The Node is said to be away from its loss until the next welcome.
+    #[test]
+    fn a_lost_node_is_away() {
+        let (tx, _sent) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let conn = test_conn(tx);
+        assert!(conn.is_up());
+        conn.lost();
+        assert!(!conn.is_up());
+        // (A try to reach it that failed.)
+        conn.lost();
+        assert!(!conn.is_up());
+    }
+
     /// A request too large to send is refused at once, and the connection goes on: the next
     /// one is answered.
     #[test]
@@ -1471,6 +1495,223 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(e.creds().unwrap().anchor.ca_der, b.cert_der());
+    }
+
+    /// Another Discovery Server in the Node's identity: known to the running program at once,
+    /// with who waits for it woken. The same one again, or the Node gone for a moment, is no
+    /// change.
+    #[test]
+    fn a_new_discovery_server_reaches_the_running_program() {
+        let (conn, events) = node_with_nothing();
+        let identity = |server: Option<&str>| {
+            let e = Element::new("identity")
+                .with_attr("device_key", &b64(&[7u8; 32]))
+                .with_attr("state", "none");
+            match server {
+                Some(s) => e.with_attr("server", s),
+                None => e,
+            }
+        };
+        let e = Enrollment::via_node(conn.clone(), &identity(Some("10.0.0.5")), events).unwrap();
+        let secure = crate::secure::SecureConfig::with_site(e.clone());
+        let follows = crate::discovery::ListServer::of(None, Some(&secure)).unwrap();
+        let own = crate::discovery::ListServer::of(Some("127.0.0.1"), Some(&secure)).unwrap();
+        assert_eq!(e.list_address(), (Some("10.0.0.5".into()), 0));
+        let wait = Duration::from_secs(20);
+        conn.event(identity(Some("10.0.0.5")));
+        conn.event(identity(Some("10.0.0.9:5960")));
+        let now = e.wait_list_address(0, wait);
+        assert_eq!(now, (Some("10.0.0.9:5960".into()), 1));
+        let machine = e.node_machine().unwrap();
+        assert_eq!(machine.discovery_server.as_deref(), Some("10.0.0.9:5960"));
+        conn.event(Element::new("node_lost"));
+        conn.event(identity(Some("")));
+        assert_eq!(e.wait_list_address(1, wait), (None, 2));
+        assert!(e.node_machine().unwrap().discovery_server.is_none());
+        assert!(follows.is_none());
+        assert!(matches!(own, crate::discovery::ListServer::Fixed(_)));
+    }
+
+    /// An input that waits for its source looks for it at the list the Node says now, not at
+    /// the one there was when it was opened.
+    #[test]
+    fn a_waiting_input_looks_at_the_new_discovery_server() {
+        use crate::discovery::{ds, ds_server, responder::Published};
+        let (conn, events) = node_with_nothing();
+        let list = || {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap();
+            std::thread::spawn(move || ds_server::serve(l));
+            addr
+        };
+        let (old, new) = (list(), list());
+        let identity = |server: std::net::SocketAddr| {
+            Element::new("identity")
+                .with_attr("device_key", &b64(&[7u8; 32]))
+                .with_attr("state", "none")
+                .with_attr("server", &server.to_string())
+        };
+        let e = Enrollment::via_node(conn.clone(), &identity(old), events).unwrap();
+        let source = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        source.set_nonblocking(true).unwrap();
+        let _registered = ds::SourceRegistration::start(
+            new,
+            &Published {
+                name: "ELSEWHERE (Cam)".into(),
+                port: source.local_addr().unwrap().port(),
+                groups: vec!["public".into()],
+                routing: false,
+                idn_ext: None,
+            },
+        );
+        let _input = crate::input::Input::open(crate::input::InputConfig {
+            secure: Some(crate::secure::SecureConfig::with_site(e.clone())),
+            transports: Vec::new(),
+            ..crate::input::InputConfig::new("ELSEWHERE (Cam)")
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(source.accept().is_err(), "not on the old list");
+        conn.event(identity(new));
+        idn_common::testing::wait_for("the connection", Duration::from_secs(20), || {
+            source.accept().is_ok()
+        });
+    }
+
+    /// A receiver's routes changed while its registration is being answered: it has the
+    /// changed ones, told after those in the answer were read.
+    #[test]
+    fn routes_changed_during_a_registration_are_kept() {
+        let (tx, mut sent) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let conn = test_conn(tx);
+        let (_events_tx, events) = std::sync::mpsc::channel();
+        let identity = Element::new("identity")
+            .with_attr("device_key", &b64(&[7u8; 32]))
+            .with_attr("state", "none");
+        let weak = Arc::downgrade(&conn);
+        std::thread::spawn(move || {
+            while let Some(m) = sent.blocking_recv() {
+                let m = crate::xml::parse(&m).expect("XML");
+                let Some(c) = weak.upgrade() else { return };
+                let Some(id) = m.attr("id") else { continue };
+                if m.name != "register" {
+                    let none = Element::new("error").with_attr("code", "not_found");
+                    c.dispatch(none.with_attr("id", id));
+                    continue;
+                }
+                let routes = |tx_ch: &str, ms: &str| {
+                    Element::new("routes")
+                        .with_attr("receiver", "Desk In")
+                        .with_attr("latency_ms", ms)
+                        .with_child(
+                            Element::new("route")
+                                .with_attr("ch", "0")
+                                .with_attr("tx", "FOH (Desk)")
+                                .with_attr("tx_ch", tx_ch),
+                        )
+                };
+                c.dispatch(routes("1", "10"));
+                c.dispatch(routes("2", "20"));
+                c.dispatch(
+                    Element::new("registered")
+                        .with_attr("id", id)
+                        .with_child(routes("1", "10")),
+                );
+            }
+        });
+        let dir = idn_common::testing::TempDir::new("idn-node-register-routes");
+        let node = Node {
+            enrollment: Enrollment::via_node(conn.clone(), &identity, events).unwrap(),
+            conn,
+            link: LinkConfig::in_dir(dir.path()).unwrap(),
+            name: "PC".into(),
+        };
+        let rx = routing::AudioReceiver::register(&node, "Desk In", 2, &[]).unwrap();
+        assert_eq!(rx.routes()[0].tx_ch, 2);
+        assert_eq!(rx.latency_ms(), Some(20));
+    }
+
+    /// Outputs that run follow the Node's Discovery Server: announced with mDNS while it has
+    /// none, signed up there while it has one. A receiver connected before stays connected.
+    #[test]
+    fn a_running_output_follows_the_discovery_server() {
+        use crate::api::{Output, OutputConfig, Publisher, PublisherConfig};
+        use crate::discovery::{BrowseOptions, ds, ds_server, find};
+        use crate::input::{ConnectionState, Input, InputConfig, InputEvent};
+        if crate::discovery::responder::HostInfo::local(None).is_err() {
+            idn_common::testing::skip("network", "no multicast interface here");
+            return;
+        }
+        let (conn, events) = node_with_nothing();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = l.local_addr().unwrap();
+        std::thread::spawn(move || ds_server::serve(l));
+        let identity = |server: &str| {
+            Element::new("identity")
+                .with_attr("device_key", &b64(&[7u8; 32]))
+                .with_attr("state", "none")
+                .with_attr("server", server)
+        };
+        let e = Enrollment::via_node(conn.clone(), &identity(""), events).unwrap();
+        let publisher = Publisher::new(PublisherConfig {
+            secure: Some(crate::secure::SecureConfig::with_site(e.clone())),
+            link: None,
+            listing: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let name = format!("Follows {}", std::process::id());
+        let out = Output::new(&publisher, OutputConfig::new(&name)).unwrap();
+        // One with a Discovery Server of its own stays there, whatever the Node says.
+        let own = Publisher::new(PublisherConfig {
+            secure: Some(crate::secure::SecureConfig::with_site(e.clone())),
+            discovery_server: Some(server.to_string()),
+            link: None,
+            listing: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let stays = Output::new(&own, OutputConfig::new(&format!("Stays {name}"))).unwrap();
+        let input = Input::open(InputConfig {
+            transports: Vec::new(),
+            local: false,
+            ..InputConfig::new(&format!("127.0.0.1:{}", out.port()))
+        })
+        .unwrap();
+        idn_common::testing::wait_for("the receiver", Duration::from_secs(20), || {
+            out.receivers() == 1
+        });
+        let heard = || {
+            find(
+                out.name(),
+                Duration::from_secs(1),
+                &BrowseOptions::default(),
+            )
+            .unwrap()
+            .is_some()
+        };
+        let at_server = |name: &str| {
+            ds::query_sources(server, Duration::from_secs(2))
+                .unwrap_or_default()
+                .iter()
+                .any(|s| s.name == name)
+        };
+        let listed = || at_server(out.name());
+        let wait = Duration::from_secs(20);
+        idn_common::testing::wait_for("mDNS at first", wait, || heard() && !listed());
+        idn_common::testing::wait_for("its own list", wait, || at_server(stays.name()));
+        conn.event(identity(&server.to_string()));
+        idn_common::testing::wait_for("the list alone", wait, || listed() && !heard());
+        conn.event(identity(""));
+        idn_common::testing::wait_for("mDNS again", wait, || heard() && !listed());
+        assert!(at_server(stays.name()), "its own setting is kept");
+        assert_eq!(out.receivers(), 1);
+        while let Some(ev) = input.recv(Duration::from_millis(10)) {
+            assert!(
+                !matches!(ev, InputEvent::State(ConnectionState::Lost(_))),
+                "{ev:?}"
+            );
+        }
     }
 
     /// The Node's error answers keep their kind, code and text; a request without an answer

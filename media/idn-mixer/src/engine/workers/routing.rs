@@ -3,8 +3,9 @@
 use super::*;
 
 /// The channels on desk inputs `pair` (from 0; their input or their backup) that are
-/// not yet placed: parked, as by the user. Gives which (from 0).
-pub(super) fn park_for(sh: &Shared, pair: [u16; 2]) -> Vec<usize> {
+/// not yet placed: parked for switcher output `tx`, until the user brings one on or another
+/// source is routed there ([`unpark_replaced`]). Gives which (from 0).
+pub(super) fn park_for(sh: &Shared, pair: [u16; 2], tx: &str) -> Vec<usize> {
     let mut parked = Vec::new();
     let _ = change_settings(sh, false, |s| {
         parked = to_park(
@@ -19,6 +20,11 @@ pub(super) fn park_for(sh: &Shared, pair: [u16; 2]) -> Vec<usize> {
         }
         Ok(())
     });
+    let mut switchers = sh.switchers.lock_ok();
+    for &i in &parked {
+        switchers.parked.insert(i, tx.to_owned());
+    }
+    drop(switchers);
     parked
 }
 
@@ -46,6 +52,10 @@ pub(super) fn unpark(sh: &Shared, parked: &[usize]) {
     if parked.is_empty() {
         return;
     }
+    sh.switchers
+        .lock_ok()
+        .parked
+        .retain(|i, _| !parked.contains(i));
     let _ = change_settings(sh, false, |s| {
         for &i in parked {
             if let Some(c) = s.channels.get_mut(i).filter(|c| c.shown == Some(false)) {
@@ -56,9 +66,66 @@ pub(super) fn unpark(sh: &Shared, parked: &[usize]) {
     });
 }
 
+/// The channels parked for a switcher's output whose input another source has now: they wait
+/// unplaced again, and so go on the desk as on any other input. `held`: the inputs (from 0) a
+/// switcher's output is on, or a source not known yet. (They stayed parked: the input had
+/// sound and the new source's name, and nothing of it was in the mix.)
+fn unpark_replaced(
+    sh: &Shared,
+    routes: &[idn_open_protocol::node::routing::Route],
+    held: impl Fn(usize) -> bool,
+) {
+    let parked = sh.switchers.lock_ok().parked.clone();
+    if parked.is_empty() {
+        return;
+    }
+    let s = sh.said.settings();
+    let inputs_of = |i: usize| {
+        let of = s
+            .channels
+            .get(i)
+            .map(|c| [c.source.unwrap_or(i + 1), c.input_b]);
+        of.into_iter().flatten().filter(|&k| k > 0).map(|k| k - 1)
+    };
+    // Brought on by the user since: no longer the desk's to bring on.
+    let placed: Vec<usize> = parked
+        .keys()
+        .copied()
+        .filter(|&i| s.channels.get(i).is_none_or(|c| c.shown == Some(true)))
+        .collect();
+    let replaced: Vec<usize> = parked
+        .iter()
+        .filter(|(i, tx)| {
+            // (A linked pair plays both its inputs once its first is on.)
+            let l = s.lead_of(**i);
+            let linked = s.channels.get(l).is_some_and(|c| c.link);
+            let mut all = inputs_of(l).chain(inputs_of(l + 1).filter(|_| linked));
+            !placed.contains(i)
+                && !all.any(&held)
+                && inputs_of(**i).any(|k| {
+                    routes
+                        .iter()
+                        .any(|r| usize::from(r.ch) == k && !r.tx.eq_ignore_ascii_case(tx))
+                })
+        })
+        .map(|(&i, _)| i)
+        .collect();
+    if placed.is_empty() && replaced.is_empty() {
+        return;
+    }
+    unpark(sh, &replaced);
+    sh.switchers
+        .lock_ok()
+        .parked
+        .retain(|i, _| !placed.contains(i));
+    save_switchers(sh);
+}
+
 /// Tells the desk which of its inputs something is routed to (the routing matrix's
 /// routes to the desk, and a sound card's inputs); channels on the others are parked.
 pub(in crate::engine) fn update_routed(sh: &Shared) {
+    // (Asked before the receiver is: once this is false, the receiver is there.)
+    let routes_to_come = late_node::waits_for_routes(sh);
     let rx = sh.receiver.lock_ok().clone();
     let card = sh.cfg.card_in.as_ref();
     let inputs = sh.said.io().0;
@@ -74,6 +141,17 @@ pub(in crate::engine) fn update_routed(sh: &Shared) {
     #[cfg(not(test))]
     let given: Option<Vec<idn_open_protocol::node::routing::Route>> = None;
     let have_routing = rx.is_some() || given.is_some() || card.is_some() || net.is_some();
+    // The Node hasn't answered yet, and nothing else says which inputs are in use: those of
+    // the channels already on the desk count, and a host's feeds. No other channel is placed
+    // for good (one the Node then has a switcher's output routed to would send it to main).
+    let unplaced = routes_to_come && !have_routing;
+    // (A host's feeds are in use with the routes known too: no route says so. Left out, a fed
+    // channel was parked and silent on every desk with a Node.)
+    let fed: std::collections::BTreeSet<usize> = {
+        let feeds = sh.feeds.lock_ok();
+        let maps = feeds.values().flat_map(|(_, map)| map.iter());
+        maps.map(|&(_, input)| usize::from(input) + 1).collect()
+    };
     let routes = given
         .or_else(|| rx.as_ref().map(|rx| rx.routes()))
         .unwrap_or_default();
@@ -172,6 +250,14 @@ pub(in crate::engine) fn update_routed(sh: &Shared) {
                 talkers_ids: talking.map(|t| t.iter().map(|(_, id)| id.clone()).collect()),
             };
         }
+        for k in fed
+            .iter()
+            .filter_map(|k| k.checked_sub(1))
+            .filter(|&k| k < inputs)
+        {
+            routed[k] = true;
+            live[k] = true;
+        }
         if let Some(c) = card {
             let n = c.channels.map_or(inputs, usize::from);
             for k in (c.first..inputs).take(n) {
@@ -225,6 +311,8 @@ pub(in crate::engine) fn update_routed(sh: &Shared) {
         }
         routed
     });
+    let routed =
+        routed.or_else(|| unplaced.then(|| used_unrouted(&sh.said.settings(), inputs, &fed)));
     *sh.unlisted_heard.lock_ok() = still_held;
     for (s, n) in sources.iter_mut().zip(&names) {
         s.label = n.clone();
@@ -239,6 +327,10 @@ pub(in crate::engine) fn update_routed(sh: &Shared) {
         *old_names = names;
         renamed
     };
+    unpark_replaced(sh, &routes, |k| {
+        let on = |v: &[bool]| v.get(k).copied().unwrap_or(false);
+        on(&from_switcher) || on(&waiting)
+    });
     let n = sh.said.shape().0;
     // (The lists made before the desk is taken: only filled with it held.)
     let [mut before, mut active_now, mut after] = [(); 3].map(|()| Vec::<bool>::with_capacity(n));
@@ -247,7 +339,10 @@ pub(in crate::engine) fn update_routed(sh: &Shared) {
         before.extend((0..n).map(|i| d.active(i)));
         if let Some(routed) = routed {
             d.set_routed(routed);
-            d.set_live(live);
+            // (Which inputs sound is told by the routes: not known without them.)
+            if have_routing {
+                d.set_live(live);
+            }
         }
         active_now.extend((0..n).map(|i| d.active(i)));
         d.settings_arc()
@@ -261,10 +356,10 @@ pub(in crate::engine) fn update_routed(sh: &Shared) {
     //
     // A switcher's output goes on no channel by itself (§M.17), a route kept from
     // before as one the desk makes: the channels on its inputs, not yet placed, are
-    // parked instead, as by the user, who brings one on when wanted. (A desk started
-    // anew with the Node's routes kept: its channels went on at 0 dB to main, and with
+    // parked instead, until the user brings one on or another source is routed there.
+    // (A desk started anew with the Node's routes kept: its channels went on at 0 dB to main, and with
     // the switcher taking the desk's mix the sound went round, to +45 dBFS.) Until the network's sources are listed, they wait.
-    let park: Vec<usize> = if unlisted {
+    let park: Vec<(usize, String)> = if unlisted {
         Vec::new()
     } else {
         let pairs: Vec<(Option<usize>, usize, Option<bool>)> = s
@@ -276,7 +371,12 @@ pub(in crate::engine) fn update_routed(sh: &Shared) {
             .iter()
             .enumerate()
             .filter(|(_, f)| **f)
-            .flat_map(|(k, _)| to_park(&pairs, [k as u16, k as u16]))
+            .flat_map(|(k, _)| {
+                let tx = routes.iter().rfind(|r| usize::from(r.ch) == k);
+                let tx = tx.map_or("", |r| r.tx.as_str());
+                let on_it = to_park(&pairs, [k as u16, k as u16]);
+                on_it.into_iter().map(move |i| (i, tx.to_owned()))
+            })
             .collect()
     };
     let mut shown_now = shown_before.clone();
@@ -284,24 +384,27 @@ pub(in crate::engine) fn update_routed(sh: &Shared) {
         // (Held back from placing: parked below, or waiting for the list or for its
         // transmitter to be listed.)
         let inputs_of = [c.source.unwrap_or(i + 1), c.input_b];
-        let held = inputs_of.iter().any(|&k| {
-            k > 0
-                && (from_switcher.get(k - 1).copied().unwrap_or(false)
-                    || waiting.get(k - 1).copied().unwrap_or(false))
-        });
+        let held = unplaced && !inputs_of.iter().any(|k| fed.contains(k))
+            || inputs_of.iter().any(|&k| {
+                k > 0
+                    && (from_switcher.get(k - 1).copied().unwrap_or(false)
+                        || waiting.get(k - 1).copied().unwrap_or(false))
+            });
         if held && shown_now[i].is_none() {
             shown_now[i] = Some(false);
         }
     }
     if !park.is_empty() {
         let _ = change_settings(sh, false, |s| {
-            for &i in &park {
+            for &(i, _) in &park {
                 if let Some(c) = s.channels.get_mut(i).filter(|c| c.shown.is_none()) {
                     c.shown = Some(false);
                 }
             }
             Ok(())
         });
+        sh.switchers.lock_ok().parked.extend(park);
+        save_switchers(sh);
     }
     let place = to_place(sh.said.settings().auto_park, &shown_now, &active_now);
     if let Some(now) = place {
@@ -323,6 +426,29 @@ pub(in crate::engine) fn update_routed(sh: &Shared) {
     if renamed || before != after || shown_before != shown_after {
         sh.version.bump();
     }
+}
+
+/// The desk inputs (of `inputs`, from 0) that count as routed while the routes aren't known:
+/// those a host feeds (`fed`, from 1), and those of the channels on the desk by their saved
+/// settings (a linked pair's by its first's). (All of them counted: channels that nothing had
+/// ever been routed to were said to be in use until the routes came.)
+fn used_unrouted(
+    s: &Settings,
+    inputs: usize,
+    fed: &std::collections::BTreeSet<usize>,
+) -> Vec<bool> {
+    let mut used: Vec<bool> = (1..=inputs).map(|k| fed.contains(&k)).collect();
+    for (i, c) in s.channels.iter().enumerate() {
+        let lead = s.channels.get(s.lead_of(i));
+        if lead.is_some_and(|l| l.shown == Some(true)) {
+            for k in [c.source.unwrap_or(i + 1), c.input_b] {
+                if let Some(u) = k.checked_sub(1).and_then(|k| used.get_mut(k)) {
+                    *u = true;
+                }
+            }
+        }
+    }
+    used
 }
 
 /// Manual parking: the channels to put on the desk now: not yet placed (`shown` unset)
@@ -348,7 +474,7 @@ pub(in crate::engine) fn send_routes(
     sh: &Shared,
     changes: &[idn_open_protocol::node::routing::RouteChange],
 ) -> Result<(), String> {
-    let node = sh.cfg.node.as_ref().ok_or("no IDN Node")?;
+    let node = late_node::node(sh).ok_or("no IDN Node")?;
     for c in changes {
         let reply = node.request(c.to_element()).map_err(|e| e.to_string())?;
         if reply.name == "error" {

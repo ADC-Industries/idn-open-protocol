@@ -35,6 +35,9 @@ services:
       IDN_SITE_PASSWORD: "${IDN_SITE_PASSWORD:?set IDN_SITE_PASSWORD (the site password) first}"
       # What enrolment tokens tell machines (the tunnel's hostname; QUIC if forwarded):
       # IDN_PUBLIC_URLS: "wss://idn.example.com/idn/link,idn://idn.example.com:29206"
+      # With published ports, when something announces the site at this machine's address:
+      # that address, or machines won't follow the site to it.
+      # IDN_DISCOVERY_PUBLIC: "192.0.2.10:5959"
       # The site's MQTT broker (off until set here or on the API):
       # IDN_MQTT: "0.0.0.0:1883"
       # IDN_API_KEY: set it, or read the generated one from /data/api.key

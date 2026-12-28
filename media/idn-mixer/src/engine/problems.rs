@@ -18,9 +18,14 @@
 //! - The DSP: `overloaded` (blocks skipped, or taking longer than their time; `over`).
 //! - The desk's own files: `state_not_saved` (a problem only): one couldn't be written,
 //!   until it is saved. `state_set_aside` (a problem only): one was damaged as the desk
-//!   started, and kept beside the new one; until its next start.
+//!   started, and kept beside the new one; until its next start. `state_unread` (an event
+//!   only, beside `state_not_saved`): its settings or switcher inputs can't be read, until
+//!   they are (`over`, with what was changed meanwhile and stays: `kept`).
 //! - The clock: `behind` (blocks started past the desk's `behind_ms`; once a second at
 //!   most, no `over`).
+//! - The clock: `clock_held` (its thread woken more than a block late more often than the
+//!   desk's `clock_held_max` a minute; `over` after a minute without). Each such wake is in
+//!   the desk's own log, gathered ([`HELD_LOG_EVERY`]).
 //! - The clock: `clock_device_missing` (the transmitter chosen as the desk's clock isn't
 //!   followed: not received, or stopped, or the desk's clock itself not running; `over`
 //!   once followed, or another clock or transmitter chosen).
@@ -29,7 +34,7 @@
 
 use super::*;
 use idn_web::problems::{disk_level, loss_cause, problem};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 /// A source heard before and silent this long is lost (the router's own "fresh").
 pub const LOST_AFTER: Duration = Duration::from_secs(2);
@@ -55,6 +60,13 @@ pub const NEXT_DISK_LOOK: Duration = Duration::from_secs(10);
 pub use idn_web::problems::CALM_AFTER;
 /// The desk is on time again (`behind` told) after this long within its threshold.
 pub const BEHIND_SETTLE: Duration = Duration::from_secs(1);
+
+/// The clock's late wakes in the desk's log: a line at most this often, for all since the
+/// one before.
+pub const HELD_LOG_EVERY: Duration = Duration::from_secs(10);
+/// The clock's late wakes are counted against `clock_held_max` over this long, and the
+/// problem is over after this long without one.
+pub const HELD_WINDOW: Duration = Duration::from_secs(60);
 
 /// A soundcheck is read in time again after this long without a block that came late.
 pub const SOUNDCHECK_CALM: Duration = Duration::from_secs(30);
@@ -153,6 +165,11 @@ pub struct Look {
     /// The latest block start behind since the round before, ms.
     pub behind_round_worst_ms: f64,
     pub samples_run: u64,
+    /// How often the clock's thread was woken late, the latest since the round before, and
+    /// how many a minute are no problem (the desk's `clock_held_max`).
+    pub held: ClockHeldState,
+    pub(in crate::engine) held_round_worst: HeldAt,
+    pub held_max: u32,
 }
 
 /// The desk's time behind real time that was told, going on.
@@ -215,6 +232,15 @@ pub struct Watcher {
     /// The times behind counted at the last look, and the time behind told as going on.
     behind_seen: Option<u64>,
     behind_episode: Option<BehindEpisode>,
+    /// The clock's late wakes counted at the last look, those of the last minute by round,
+    /// and the problem of too many.
+    held_seen: u64,
+    held_recent: VecDeque<(Instant, u64)>,
+    held_problem: Option<Value>,
+    /// Those not in the log yet, the latest of them, and the last line's time.
+    held_unsaid: u64,
+    held_unsaid_worst: HeldAt,
+    held_said: Option<Instant>,
 }
 
 impl Watcher {
@@ -232,8 +258,83 @@ impl Watcher {
         self.clock(l, now, &mut out);
         // (Before the load: an overload found in the same round is the newer event.)
         self.behind(l, now, &mut out);
+        self.held(l, now, &mut out);
         self.load(l, now, &mut out);
         out
+    }
+
+    /// The clock's thread woken late: more than `held_max` times in [`HELD_WINDOW`] is a
+    /// problem, its numbers brought up to date at every look, until that long without one.
+    fn held(&mut self, l: &Look, now: Instant, out: &mut Vec<Ev>) {
+        const NAME: &str = "clock_held";
+        let new = l.held.count.saturating_sub(self.held_seen);
+        self.held_seen = l.held.count;
+        if new > 0 {
+            self.held_recent.push_back((now, new));
+            self.held_unsaid += new;
+            if l.held_round_worst.ms > self.held_unsaid_worst.ms {
+                self.held_unsaid_worst = l.held_round_worst;
+            }
+        }
+        while self
+            .held_recent
+            .front()
+            .is_some_and(|(t, _)| now.duration_since(*t) >= HELD_WINDOW)
+        {
+            self.held_recent.pop_front();
+        }
+        let times: u64 = self.held_recent.iter().map(|(_, n)| n).sum();
+        let first = self.held_problem.is_none();
+        if times == 0 && !first {
+            self.held_problem = None;
+            let text = "the desk's clock has been run on time for a minute".to_owned();
+            let f = json!({"count": l.held.count, "over": true});
+            out.push((NAME, "ok", text, f));
+            return;
+        }
+        if first && times <= u64::from(l.held_max) {
+            return;
+        }
+        let at = HeldAt {
+            ms: l.held.last_ms,
+            cpu: l.held.last_cpu,
+        };
+        let often = match times {
+            1 => "once".to_owned(),
+            n => format!("{n} times"),
+        };
+        let text = format!(
+            "the desk's clock was not run in time {often} in the last minute, the last {}: \
+             {HELD_BY}",
+            held_words(at)
+        );
+        let f = json!({"times": times, "last_ms": l.held.last_ms, "last_cpu": l.held.last_cpu,
+                       "worst_ms": l.held.worst_ms, "worst_cpu": l.held.worst_cpu,
+                       "count": l.held.count, "max_per_minute": l.held_max});
+        self.held_problem = Some(problem(NAME, "warning", &text, f.clone()));
+        if first {
+            out.push((NAME, "warning", text, f));
+        }
+    }
+
+    /// The clock's late wakes not in the log yet, as a line for it: at most one in
+    /// [`HELD_LOG_EVERY`].
+    pub fn held_line(&mut self, now: Instant) -> Option<String> {
+        let soon = |t: Instant| now.duration_since(t) < HELD_LOG_EVERY;
+        if self.held_unsaid == 0 || self.held_said.is_some_and(soon) {
+            return None;
+        }
+        self.held_said = Some(now);
+        let times = std::mem::take(&mut self.held_unsaid);
+        let at = std::mem::take(&mut self.held_unsaid_worst);
+        let often = match times {
+            1 => String::new(),
+            n => format!(" ({n} times since the last such line, this the latest)"),
+        };
+        Some(format!(
+            "the desk's clock was not run in time: {}{often}: {HELD_BY}",
+            held_words(at)
+        ))
     }
 
     /// The desk's falling behind real time (§M.39), told on a change only: `behind` with
@@ -784,6 +885,7 @@ impl Watcher {
         out.extend(self.x32_problem.iter().cloned());
         out.extend(self.cards.values().filter_map(|c| c.down.clone()));
         out.extend(self.clock_problem.iter().map(|(_, p)| p.clone()));
+        out.extend(self.held_problem.iter().cloned());
         if let Some((since, p)) = &self.overloaded {
             let mut p = p.clone();
             p["for_s"] = json!(since.elapsed().as_secs());
@@ -795,6 +897,17 @@ impl Watcher {
 
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
+}
+
+/// What holds a clock's CPU, for the person who looks for it.
+const HELD_BY: &str = "another program's real-time thread, or the machine itself, had its CPU";
+
+/// A late wake, in words.
+fn held_words(at: HeldAt) -> String {
+    match at.cpu {
+        Some(cpu) => format!("{:.1} ms late, on CPU {cpu}", at.ms),
+        None => format!("{:.1} ms late", at.ms),
+    }
 }
 
 /// So many blocks silent, in words.
@@ -946,6 +1059,7 @@ pub(super) fn look(sh: &Shared) -> Look {
     }
     // The transmitter chosen as the clock, and whether the clock follows it.
     let st = sh.said.settings();
+    l.held_max = st.clock_held_max;
     if st.clock == "device" && !st.clock_device.is_empty() {
         // A clock that isn't running (stuck, or waiting to be started again after a
         // panic) follows nothing, whatever it said last.
@@ -960,6 +1074,8 @@ pub(super) fn look(sh: &Shared) -> Look {
     l.behind = sh.behind.state(sh.rate);
     l.behind_round_worst_ms = sh.behind.take_round_worst_ms();
     l.samples_run = sh.behind.samples_run();
+    l.held = sh.held.state();
+    l.held_round_worst = sh.held.take_round_worst();
     l
 }
 
@@ -967,7 +1083,15 @@ pub(super) fn look(sh: &Shared) -> Look {
 /// channels and the site's log); the outputs' origin brought up to date.
 pub(super) fn watch(sh: &Shared) {
     let l = look(sh);
-    let evs = sh.watcher.lock_ok().round(&l, Instant::now());
+    let now = Instant::now();
+    let (evs, held) = {
+        let mut w = sh.watcher.lock_ok();
+        (w.round(&l, now), w.held_line(now))
+    };
+    // (From here, not from the clock: it only counts.)
+    if let Some(line) = held {
+        idn_open_protocol::log::log(&format!("mixer: {line}"));
+    }
     // (No `desk` field: it would be every event's subject in the log's deduplication;
     // the Node says which program.)
     for (name, level, text, f) in evs {

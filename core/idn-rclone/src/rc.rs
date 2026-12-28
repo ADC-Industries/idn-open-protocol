@@ -103,6 +103,12 @@ fn side_ok(side: &str) -> bool {
         && !unit.eq_ignore_ascii_case("bi")
 }
 
+/// rclone's flag for how long it tries for one connection: no longer than a look at a remote
+/// waits for it (`reach`), nor than it does by itself.
+fn contimeout(reach: Duration) -> String {
+    format!("--contimeout={}s", reach.as_secs().clamp(1, 60))
+}
+
 impl Rclone {
     /// rclone started (the pinned one, [`crate::rclone_path`], checked), its config and
     /// cache in `work` (made if missing), once it answers; no speed limit.
@@ -138,6 +144,7 @@ impl Rclone {
             format!("--cache-dir={}", work.join("cache").display()),
             "--log-level=NOTICE".to_owned(),
             "--use-mmap".to_owned(),
+            contimeout(crate::place::reach_set()),
         ];
         if !limit.is_empty() {
             args.push(format!("--bwlimit={limit}"));
@@ -257,7 +264,7 @@ impl Rclone {
             l.wanted = limit.to_owned();
             l.holds = false;
         }
-        self.keep_limit()
+        self.keep_limit(CALL_WAIT)
     }
 
     /// The speed it is to take ([`Rclone::set_limit`]), as rclone writes it.
@@ -266,7 +273,7 @@ impl Rclone {
     }
 
     /// The speed set last given to this run of rclone, when it hasn't it yet.
-    fn keep_limit(&self) -> io::Result<()> {
+    fn keep_limit(&self, most: Duration) -> io::Result<()> {
         let wanted = {
             let l = self.limit.lock_ok();
             if l.holds {
@@ -274,7 +281,7 @@ impl Rclone {
             }
             l.wanted.clone()
         };
-        self.send("core/bwlimit", &json!({ "rate": rate(&wanted) }))?;
+        self.send("core/bwlimit", &json!({ "rate": rate(&wanted) }), most)?;
         let mut l = self.limit.lock_ok();
         if l.wanted == wanted {
             l.holds = true;
@@ -288,12 +295,20 @@ impl Rclone {
     /// said it listens on its port: whatever listens there may not be rclone).
     pub fn call(&self, method: &str, params: &Value) -> io::Result<Value> {
         // (A speed changed while it couldn't be told, or rclone started afresh since.)
-        let _ = self.keep_limit();
-        self.send(method, params)
+        let _ = self.keep_limit(CALL_WAIT);
+        self.send(method, params, CALL_WAIT)
     }
 
-    /// [`Rclone::call`] without the speed given first.
-    fn send(&self, method: &str, params: &Value) -> io::Result<Value> {
+    /// [`Rclone::call`], its answer waited for `most` at the most.
+    pub fn call_within(&self, method: &str, params: &Value, most: Duration) -> io::Result<Value> {
+        let began = Instant::now();
+        let _ = self.keep_limit(most);
+        let left = most.saturating_sub(began.elapsed());
+        self.send(method, params, left.max(Duration::from_millis(1)))
+    }
+
+    /// [`Rclone::call`] without the speed given first, waited for `most`.
+    fn send(&self, method: &str, params: &Value, most: Duration) -> io::Result<Value> {
         if !(self.serving.load(Ordering::SeqCst) && self.running()) {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -313,7 +328,7 @@ impl Rclone {
             &headers,
             Some(body.as_bytes()),
             false,
-            CALL_WAIT,
+            most,
         )
         .map_err(|e| {
             // (rclone holds its answer while it tries to reach the remote.)
@@ -326,7 +341,7 @@ impl Rclone {
                     format!(
                         "rclone {method}: no answer within {} s (the remote can't be reached: \
                          check its address and the network)",
-                        CALL_WAIT.as_secs()
+                        most.as_secs().max(1)
                     ),
                 )
             } else {
@@ -429,21 +444,48 @@ pub(crate) fn hide_with(known: &Mutex<BTreeSet<String>>, text: &str) -> String {
 /// What stands for a secret taken out of a text.
 pub const HIDDEN: &str = "***";
 
+/// What the name of an option of rclone's that holds something secret has in it, whatever
+/// the kind of remote.
+const SECRET_IN: &[&str] = &[
+    "secret",
+    "token",
+    "password",
+    "credential",
+    "passphrase",
+    "access_grant",
+    // (Addresses with their signature or key in them.)
+    "sas_url",
+    "connection_string",
+    // (Keys whose names don't end so: a key itself, one in base64, several.)
+    "key_pem",
+    "key_base64",
+    "master_key",
+    // (What a request or a session signs in with.)
+    "headers",
+    "cookie",
+    "authorization",
+    "session_id",
+    // (A code of a second factor.)
+    "2fa",
+];
+
+/// What such a name may end with. (Not anywhere in it: `key_file` is a path.)
+const SECRET_END: &[&str] = &["key", "key_id", "pass"];
+
 /// Whether `name` (a connection string's or a JSON map's) names something secret: a key,
-/// a secret, a token or a password.
+/// a secret, a token, a password or what else signs in ([`SECRET_IN`], [`SECRET_END`]).
 fn secret_name(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    ["secret", "token", "password", "credential", "sas_url"]
-        .iter()
-        .any(|w| n.contains(w))
-        || ["key", "key_id", "pass"].iter().any(|w| n.ends_with(w))
+    SECRET_IN.iter().any(|w| n.contains(w)) || SECRET_END.iter().any(|w| n.ends_with(w))
 }
 
 /// `text` (an error of rclone's) with no secret in it: the value after every name that
 /// names one ([`secret_name`]) is [`HIDDEN`], in a connection string (`name=value` up to
 /// the next `,` or `:`, or quoted with `'`) and in JSON (`"name": "value"`). rclone is
 /// given a remote as a connection string, and a sign-in as JSON: an error that repeats
-/// either must not show its keys to whoever reads the error.
+/// either must not show its keys to whoever reads the error. So too in a remote that is
+/// another's option (its quotes doubled), and what signs in within an address
+/// (`scheme://user:password@host`).
 pub fn hidden(text: &str) -> String {
     scan(text).0
 }
@@ -456,6 +498,95 @@ pub fn secrets_in(text: &str) -> Vec<String> {
     scan(text).1
 }
 
+/// What stands in the quotes at `c[at]` (a connection string's: a quote doubled is one of the
+/// value's own), and where they end (the closing one, or the text's end). `None`: `\` stands
+/// in double quotes, as other texts write them.
+fn in_quotes(c: &[char], at: usize) -> Option<(String, usize)> {
+    let q = c[at];
+    let mut inner = String::new();
+    let mut k = at + 1;
+    while let Some(&x) = c.get(k) {
+        if x == '\\' && q == '"' {
+            return None;
+        }
+        if x == q {
+            if c.get(k + 1) != Some(&q) {
+                break;
+            }
+            k += 1;
+        }
+        inner.push(x);
+        k += 1;
+    }
+    Some((inner, k))
+}
+
+/// The value at `c[at]` in quotes doubled `n` times over, of a remote in another's options
+/// whose own quotes aren't in the text: the value, and where it ends. `None`: it isn't one.
+fn in_doubled_quotes(c: &[char], at: usize) -> Option<(String, usize)> {
+    let run = |from: usize| c[from..].iter().take_while(|x| **x == '\'').count();
+    let opening = run(at);
+    // (More than these are quotes at the start of the value itself, each doubled.)
+    let n = 1usize << opening.checked_ilog2().map(|_| opening.trailing_zeros())?;
+    let next = c.get(at + opening);
+    let empty = next.is_none_or(|x| x.is_whitespace() || matches!(x, ',' | ':' | '"' | '}'));
+    if n < 2 || empty {
+        return None;
+    }
+    let mut k = at + opening;
+    let (value, end) = loop {
+        if k >= c.len() {
+            break (&c[at + n..], c.len());
+        }
+        let here = run(k);
+        if here % (2 * n) == n {
+            break (&c[at + n..k + here - n], k + here);
+        }
+        k += here.max(1);
+    };
+    let value: String = value.iter().collect();
+    Some((value.replace(&"'".repeat(2 * n), "'"), end))
+}
+
+/// Where what signs in ends (its `@`) in the address whose `scheme://` ends before `c[at]`,
+/// when there is any: `user:password`, or of a web address (`web`) a name alone, which may be
+/// a token.
+fn signs_in(c: &[char], at: usize, web: bool) -> Option<usize> {
+    let len = c[at..]
+        .iter()
+        .position(|x| x.is_whitespace() || x.is_control() || *x == '"')
+        .unwrap_or(c.len() - at);
+    let all = &c[at..at + len];
+    let host = all
+        .iter()
+        .position(|x| matches!(x, '/' | '?' | '#'))
+        .unwrap_or(len);
+    let last = |s: &[char]| s.iter().rposition(|x| *x == '@');
+    let end = last(&all[..host]).or_else(|| {
+        // (A password with a `/` in it as it is: what follows the `:` is no port.)
+        let colon = all[..host].iter().position(|x| *x == ':')?;
+        let port = &all[colon + 1..host];
+        let is_port = !port.is_empty() && port.iter().all(char::is_ascii_digit);
+        if is_port || all[0] == '[' {
+            return None;
+        }
+        last(all)
+    })?;
+    (end > 0 && (web || all[..end].contains(&':'))).then_some(at + end)
+}
+
+/// The secrets of what signs in within an address (`user:password`, or a token alone): as it
+/// is, and as it is meant when it is written with `%`.
+fn address_secrets(sign_in: &str) -> Vec<String> {
+    let secret = sign_in.split_once(':').map_or(sign_in, |(_, p)| p);
+    let mut all = vec![secret.to_owned()];
+    if secret.contains('%') {
+        all.extend(idn_common::text::percent_decode(secret, false));
+    }
+    all.retain(|s| !s.is_empty());
+    all
+}
+
 /// `text` with each secret's value [`HIDDEN`], and those values.
 fn scan(text: &str) -> (String, Vec<String>) {
     let mut found = Vec::new();
@@ -465,6 +596,18 @@ fn scan(text: &str) -> (String, Vec<String>) {
     let mut i = 0;
     while i < c.len() {
         if !word(c[i]) {
+            if c[i..].starts_with(&[':', '/', '/']) {
+                let scheme = out.to_ascii_lowercase();
+                let web = scheme.ends_with("http") || scheme.ends_with("https");
+                if let Some(end) = signs_in(&c, i + 3, web) {
+                    let sign_in: String = c[i + 3..end].iter().collect();
+                    found.extend(address_secrets(&sign_in));
+                    out.push_str("://");
+                    out.push_str(HIDDEN);
+                    i = end;
+                    continue;
+                }
+            }
             out.push(c[i]);
             i += 1;
             continue;
@@ -475,28 +618,47 @@ fn scan(text: &str) -> (String, Vec<String>) {
         }
         let name: String = c[from..i].iter().collect();
         out.push_str(&name);
-        if !secret_name(&name) {
-            continue;
-        }
         // What follows the name: `=`, or (a JSON name, in quotes) `":`.
         let mut j = i;
-        let in_quotes = from > 0 && c[from - 1] == '"' && c.get(j) == Some(&'"');
-        if in_quotes {
+        let json = from > 0 && c[from - 1] == '"' && c.get(j) == Some(&'"');
+        if json {
             j += 1;
         }
         while c.get(j).is_some_and(|x| *x == ' ') {
             j += 1;
         }
-        match c.get(j) {
-            Some('=') => {}
-            Some(':') if in_quotes => {}
+        let doubles = match c.get(j) {
+            Some('=') => true,
+            Some(':') if json => false,
             _ => continue,
-        }
+        };
         j += 1;
         while c.get(j).is_some_and(|x| *x == ' ') {
             j += 1;
         }
-        // The value: quoted (`'` doubled inside a connection string's, `\` before a
+        if !secret_name(&name) {
+            // (What stands in its quotes may be a remote of its own: looked into as it is
+            // without them, and written with them again.)
+            if doubles
+                && let Some(q @ ('\'' | '"')) = c.get(j).copied()
+                && let Some((inner, end)) = in_quotes(&c, j)
+            {
+                let (shown, secrets) = scan(&inner);
+                out.extend(&c[i..=j]);
+                out.push_str(&shown.replace(q, &format!("{q}{q}")));
+                found.extend(secrets);
+                i = end;
+            }
+            continue;
+        }
+        if doubles && let Some((value, end)) = in_doubled_quotes(&c, j) {
+            out.extend(&c[i..j]);
+            out.push_str(HIDDEN);
+            found.push(value);
+            i = end;
+            continue;
+        }
+        // The value: quoted (the quote doubled inside a connection string's, `\` before a
         // quote in JSON's), or up to what ends a plain one.
         let end = match c.get(j) {
             Some(q @ ('\'' | '"')) => {
@@ -505,7 +667,7 @@ fn scan(text: &str) -> (String, Vec<String>) {
                     match c.get(k) {
                         None => break k,
                         Some('\\') if *q == '"' => k += 2,
-                        Some(x) if x == q && *q == '\'' && c.get(k + 1) == Some(q) => k += 2,
+                        Some(x) if x == q && doubles && c.get(k + 1) == Some(q) => k += 2,
                         Some(x) if x == q => break k + 1,
                         Some(_) => k += 1,
                     }
@@ -530,7 +692,12 @@ fn scan(text: &str) -> (String, Vec<String>) {
                 value[1..value.len() - 1].replace("''", "'")
             }
             Some('"') if value.len() >= 2 && value.ends_with('"') => {
-                value[1..value.len() - 1].replace("\\\"", "\"")
+                let value = value[1..value.len() - 1].replace("\\\"", "\"");
+                if doubles {
+                    value.replace("\"\"", "\"")
+                } else {
+                    value
+                }
             }
             _ => value,
         });
@@ -686,6 +853,140 @@ mod tests {
         assert!(secrets_in("object not found").is_empty());
         // An unfinished quote hides the rest.
         assert_eq!(hidden("secret_access_key='abc"), "secret_access_key=***");
+    }
+
+    /// Every option of rclone's that signs in is hidden, whatever it is called; those that
+    /// don't stay readable.
+    #[test]
+    fn every_option_that_signs_in_is_hidden() {
+        for name in [
+            "key_pem",
+            "key_file_pass",
+            "passphrase",
+            "access_grant",
+            "api_key",
+            "pass",
+            "password2",
+            "bearer_token",
+            "headers",
+            "sas_url",
+            "connection_string",
+            "service_account_credentials",
+            "application_credential_secret",
+            "sse_customer_key_base64",
+            "private_access_key",
+            "authorization",
+            "master_key",
+            "session_id",
+            "cookies",
+            "2fa",
+        ] {
+            let fs = format!(":kind,host=nas,{name}='s,e:cret-1',user=a:path");
+            let shown = format!(":kind,host=nas,{name}=***,user=a:path");
+            assert_eq!(hidden(&fs), shown);
+            assert_eq!(secrets_in(&fs), ["s,e:cret-1"], "{name}");
+            let json = format!(r#"{{"{name}": "s-1", "host": "nas"}}"#);
+            assert_eq!(
+                hidden(&json),
+                format!(r#"{{"{name}": ***, "host": "nas"}}"#)
+            );
+            // (Repeated on its own.)
+            let known = Mutex::new(secrets_in(&fs).into_iter().collect());
+            assert_eq!(hide_with(&known, "bad s,e:cret-1 given"), "bad *** given");
+        }
+        let plain = ":sftp,host=nas,user=a,port=22,key_file=/k/id,pubkey_file=/k/id.pub,\
+                     known_hosts_file=/k/known,sse_customer_algorithm=AES256:path";
+        assert_eq!(hidden(plain), plain);
+        assert!(secrets_in(plain).is_empty());
+    }
+
+    /// A remote in another's options, its quotes doubled at each step, shows no secret either,
+    /// and stays as it was but for them.
+    #[test]
+    fn a_remote_in_another_s_options_shows_no_secret() {
+        let doubled = |s: &str| s.replace('\'', "''");
+        let inner = ":sftp,host=nas,pass='a,b:c''d',user=me:media";
+        let shown = ":sftp,host=nas,pass=***,user=me:media";
+        let one = format!(":crypt,remote='{}',password='x y,z':", doubled(inner));
+        assert_eq!(
+            hidden(&one),
+            format!(":crypt,remote='{shown}',password=***:")
+        );
+        assert_eq!(secrets_in(&one), ["a,b:c'd", "x y,z"]);
+        let two = format!("bad \":chunker,remote='{}':x\": no route", doubled(&one));
+        let inside = doubled(&format!(":crypt,remote='{shown}',password=***:"));
+        assert_eq!(
+            hidden(&two),
+            format!("bad \":chunker,remote='{inside}':x\": no route")
+        );
+        assert_eq!(secrets_in(&two), ["a,b:c'd", "x y,z"]);
+        // In double quotes.
+        let other = r#":crypt,remote=":sftp,pass=""a,b"",host=nas:m":"#;
+        assert_eq!(
+            hidden(other),
+            r#":crypt,remote=":sftp,pass=***,host=nas:m":"#
+        );
+        assert_eq!(secrets_in(other), ["a,b"]);
+        // A part of it alone, without the quotes around.
+        assert_eq!(hidden("at pass=''a,b'',user=me:m"), "at pass=***,user=me:m");
+        assert_eq!(
+            secrets_in("pass=''''a,''''''''b'''',user=me"),
+            ["a,'b"],
+            "twice over"
+        );
+        assert_eq!(hidden("pass='',user=me:m"), "pass=***,user=me:m");
+        // Nothing secret: as it was, an end cut off too.
+        for same in [
+            ":crypt,remote=':sftp,host=''n,s'':m',x=1:",
+            "name='it''s",
+            "name=\"a\\\"b\" c",
+        ] {
+            assert_eq!(hidden(same), same);
+        }
+    }
+
+    /// What signs in within an address is hidden, in an option or anywhere in a text.
+    #[test]
+    fn an_address_shows_no_sign_in() {
+        for (text, shown) in [
+            (
+                ":webdav,url='https://me:p%40ss:w@nas.lan:8443/dav',vendor=other:x",
+                ":webdav,url='https://***@nas.lan:8443/dav',vendor=other:x",
+            ),
+            (
+                "proxyconnect http://me:a@b@10.0.0.9:3128: refused",
+                "proxyconnect http://***@10.0.0.9:3128: refused",
+            ),
+            (
+                "parse \"http://me:a/b@proxy:3128\": invalid port",
+                "parse \"http://***@proxy:3128\": invalid port",
+            ),
+            ("HTTPS://tok123456@host/x", "HTTPS://***@host/x"),
+            ("socks5://me:pw@h:1080,b", "socks5://***@h:1080,b"),
+            (
+                ":x,http_proxy='http://me:it''s@h:1':m",
+                ":x,http_proxy='http://***@h:1':m",
+            ),
+            (
+                r#"{"https_proxy": "http://me:pw@h:1"}"#,
+                r#"{"https_proxy": "http://***@h:1"}"#,
+            ),
+        ] {
+            assert_eq!(hidden(text), shown);
+            assert_eq!(hidden(shown), shown);
+        }
+        for same in [
+            "https://nas.lan:8443/dav/a@b",
+            "http://[fe80::1]:80/a@b",
+            "sftp://git@host/x",
+            "get http://nas.lan: me@x is away",
+            "a://",
+        ] {
+            assert_eq!(hidden(same), same);
+        }
+        let proxy = ":x,http_proxy='http://me:p%40ssword@h:1':m";
+        assert_eq!(secrets_in(proxy), ["p%40ssword", "p@ssword"]);
+        assert!(secrets_in(":x,url='http://me:@h:1':m").is_empty());
     }
 
     /// A line of rclone's own output (what its log gets) shows no access key, whether

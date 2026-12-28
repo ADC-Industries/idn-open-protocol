@@ -408,7 +408,8 @@ pub struct Status {
     pub loss_pct: f32,
     /// The session's round trip (KEEPALIVE to REPLY), ms.
     pub rtt_ms: Option<f32>,
-    /// The desk's part of the latency (its block, conversion, frame, Opus look-ahead).
+    /// The desk's part of the latency (its block, its channels' noise suppression and
+    /// plugins, conversion, frame, Opus look-ahead).
     pub desk_ms: f32,
     /// The sound output's, as the app (or `play`) said it.
     pub output_ms: f32,

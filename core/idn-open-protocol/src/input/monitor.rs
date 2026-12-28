@@ -1,6 +1,7 @@
 //! An input's report to its site's monitoring (§N.11.4).
 
 use super::*;
+use crate::discovery::ListServer;
 
 /// The input on its Discovery Server's monitoring channel (§E.5.1), when it is to be there.
 /// Monitoring only: no `connect` command, so the app keeps control of its input.
@@ -9,23 +10,33 @@ pub(super) fn advertise(
     full_name: &str,
     queue: &Queue,
 ) -> Option<crate::discovery::ds::Advertiser> {
-    match (&cfg.discovery_server, cfg.monitoring) {
-        (Some(sv), true) => match crate::discovery::ds::server_addr(sv) {
-            Ok(a) => Some(crate::discovery::ds::Advertiser::receiver(
-                a,
+    if !cfg.monitoring {
+        return None;
+    }
+    let own = cfg.discovery_server.as_deref();
+    match ListServer::of(own, cfg.secure.as_ref()) {
+        Ok(ListServer::None) => None,
+        Ok(list) => {
+            let a = crate::discovery::ds::Advertiser::receiver(
+                list,
                 full_name,
                 "video",
                 crate::discovery::ds::IDN_RECEIVER_PROPERTIES,
                 false,
-            )),
-            Err(e) => {
-                queue.push(InputEvent::Log(format!(
-                    "monitoring off: discovery server {sv}: {e}"
-                )));
-                None
+            );
+            // (A source given by its address isn't looked up.)
+            if !by_address(&cfg.source) {
+                *queue.list.lock_ok() = Some(a.answers.clone());
             }
-        },
-        _ => None,
+            Some(a)
+        }
+        Err(e) => {
+            let sv = own.unwrap_or_default();
+            queue.push(InputEvent::Log(format!(
+                "monitoring off: discovery server {sv}: {e}"
+            )));
+            None
+        }
     }
 }
 

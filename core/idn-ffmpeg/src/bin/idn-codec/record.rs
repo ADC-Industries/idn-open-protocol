@@ -4,8 +4,10 @@ use super::*;
 
 /// `record SOURCE FILE`: one source to a file (N6, idn-display.md §D.6), its pictures and
 /// sound as they arrive, through the same recorder as an output's (`gateway`): H.264 on
-/// the GPU where there is one, AAC. Until `--seconds`, Ctrl+C, or (`--status`) its
-/// standard input closing; `--status` prints a `status {json}` line on stderr each second.
+/// the GPU where there is one, AAC. A file of that name that is there already is left as it
+/// is: this one goes to the next free name (`NAME (2).mp4`), which is printed. Until
+/// `--seconds`, Ctrl+C, or (`--status`) its standard input closing; `--status` prints a
+/// `status {json}` line on stderr each second.
 pub(super) fn record(mut args: idn_open_protocol::cli::Args) {
     use idn_open_protocol::api::TappedFrame;
     let (mut source, mut file, mut secs, mut status, mut no_node) =
@@ -44,8 +46,17 @@ pub(super) fn record(mut args: idn_open_protocol::cli::Args) {
     })
     .unwrap_or_else(|e| args.fail(&format!("input: {e}")));
     let gw = Arc::new(Gateway::new(ff));
-    gw.add(Destination::File(file.clone().into(), container))
-        .unwrap_or_else(|e| args.fail(&format!("{file}: {e}")));
+    // (Its name taken here, so what is printed is the file written.)
+    let made = idn_ffmpeg::gateway::take_file(std::path::Path::new(&file))
+        .unwrap_or_else(|e| args.fail(&e.to_string()));
+    let file = made.to_string_lossy().into_owned();
+    gw.add(Destination::MadeFile(made.clone(), container))
+        .unwrap_or_else(|e| {
+            if std::fs::metadata(&made).is_ok_and(|m| m.is_file() && m.len() == 0) {
+                let _ = std::fs::remove_file(&made);
+            }
+            args.fail(&format!("{file}: {e}"))
+        });
     // Stopped by the program that started it, however that one ends.
     let parent_gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
     if status {

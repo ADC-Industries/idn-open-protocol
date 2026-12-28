@@ -306,8 +306,6 @@ pub(super) fn read_ahead(
             let gone = std::mem::take(&mut g.queue);
             // The section loop as asked now (one the place is out of was let go).
             (plan, seen) = (g.section, g.plan);
-            // (A place asked for is on the timeline as it is now.)
-            g.moved.clear();
             let to = start_in(plan, to);
             g.read_at = to;
             g.ended = false;
@@ -354,13 +352,6 @@ pub(super) fn read_ahead(
             // (Nothing dropped: on from the last block read ahead, not from where the
             // stretcher got to with a block it was making meanwhile, which is not played.)
             let here = gone.front().map_or(g.read_at, |&(at, _)| at);
-            // (An edit moved what plays there: the place goes with the sound.)
-            let moved = std::mem::take(&mut g.moved);
-            let here = moved_to(&moved, here);
-            for (at, _) in g.queue.iter_mut() {
-                *at = moved_to(&moved, *at);
-            }
-            g.played = moved_to(&moved, g.played);
             plan = g.section;
             let to = start_in(plan, here);
             g.read_at = to;

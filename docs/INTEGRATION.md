@@ -15,7 +15,7 @@ software, verified against NDI 6.3 in a lab. NDI® is a registered trademark of 
 AB; this project is not affiliated with or endorsed by Vizrt.
 
 **Versioning — what to depend on.** Pin a tagged release, not `main`: the current one is
-**`v0.4.56-Beta91`** (a pre-release). 0.4 is the baseline of the one product (one IDN
+**`v0.4.57-Beta92`** (a pre-release). 0.4 is the baseline of the one product (one IDN
 Node, one IDN Site Manager; the Media and Industrial editions are retired). It breaks the
 0.3 API and the link, so start an integration here: [../CHANGELOG.md](../CHANGELOG.md)
 lists what changed from 0.3, and a 0.3 machine shows `too_old` at a 0.4 Site Manager.
@@ -197,7 +197,13 @@ out.send(f)?;                  // returns at once
   both). With `PublisherConfig { discovery_server:
   Some("host:5959".into()), .. }` they register with a Discovery Server instead, and mDNS
   is then off by default: finders configured with a server also browse mDNS and would
-  list everything twice (§8.3.7).
+  list everything twice (§8.3.7). With `secure: Some(node.secure_config())` and no server of
+  your own, the IDN Node's Discovery Server is used and followed while the program runs: when
+  the Site Manager's address changes, or the machine joins, leaves or switches site, running
+  outputs sign up at the new one, or are announced on mDNS while there is none. Inputs and
+  browsers look there too. Nothing that plays is interrupted, and the program needn't start
+  again. A server you set yourself is never replaced, so don't copy the Node's into your
+  settings. `node.enrollment().list_address()` says it, `wait_list_address` waits for a change.
 - **Multicast (off by default).** `cfg.multicast = Some(McConfig::default())` sends one
   multicast stream for all receivers that ask (needs IGMP snooping on the switches; poor
   on Wi-Fi). `McConfig.mode`: `Plain` (default, as NDI), `Encrypted` (IDN displays on a
@@ -256,6 +262,13 @@ loop {
 - **Reconnects** are automatic. Every 2 s the library resolves the name again and
   reconnects, and `State` events let the UI show "reconnecting". This covers camera
   reboots, which were verified against real senders.
+- **A Discovery Server that doesn't answer** (the Site Manager stopped or updated) ends no
+  connection. An input opened or reconnecting by name meanwhile tries the address where this
+  process last reached that source (512 sources remembered, in memory only). The source there
+  must announce the same name within 5 s, or the input leaves it; with encryption it must
+  also prove its site or passphrase, as on every connection; without, the name is all that is
+  checked, as with an address from the server. Once the server answers, each new look goes by
+  what it says; a session already running stays. `input.list_answers()` says whether it does.
 - **Back-pressure.** If you stop reading, pictures and compressed frames beyond
   `cfg.queue` (default 8) and sound beyond `cfg.sound_queue` (by the time it plays,
   default 500 ms) are dropped (oldest first) and counted in `stats().dropped`
@@ -368,7 +381,7 @@ use idn_ffmpeg::gateway::{Container, Destination, Gateway, StreamSettings};
 let gw = Arc::new(Gateway::new(ff.clone()));
 gw.add(Destination::Rtmp("rtmp://a.rtmp.youtube.com/live2/KEY".into()))?;
 gw.add(Destination::Rtmp("rtmps://live-api-s.facebook.com:443/rtmp/KEY".into()))?; // same encode
-gw.add(Destination::File("/srv/recordings/2026-10-25.mp4".into(), Container::Mp4))?;
+gw.add(Destination::File("/srv/recordings/2026-10-25.mp4".into(), Container::Mp4))?; // or "… (2).mp4"
 let tap = gw.attach(&program_output);    // everything the output sends; drop to stop
 for s in gw.status() { /* target (key hidden), Live / Retrying(why) / …, bytes */ }
 ```
@@ -381,12 +394,20 @@ for s in gw.status() { /* target (key hidden), Live / Retrying(why) / …, bytes
   whose rate goes down while the connection can't keep up and back up after a good
   minute, sent from `local_ip` (RTMP). `status()` has `video_kbps`, `sent_kbps`,
   `lag_ms`. A stream more than 3 s behind skips ahead to the next keyframe.
+  `sound_move_us` is what the sound is still to be moved by to meet its time stamps after
+  they stepped, at 1 ms a second.
   `gw.record(id, path, Container::Mp4)` records a stream exactly as its encoder makes it
   (every packet, also what the stream skipped; no second encode).
 - **Reconnects** are automatic per destination (after 1, 2, 3, then every 5 s);
   `gw.remove(id)` finishes a recording
   properly (complete file). MP4 recordings are fragmented: a crash loses only the last
   couple of seconds.
+- **A recording never writes over a file.** With the name taken (the same program started a second
+  time that day) it goes to the next free one, `2026-10-25 (2).mp4`, `(3)`…: the name is taken with
+  the first picture, and `DestinationStatus::target` says the path really written from then on; its
+  later parts are named after it. To know the name before: `gateway::take_file(path)` makes the file
+  and gives its path, for `Destination::MadeFile(path, container)` (and
+  `gw.record_to(id, Destination::MadeFile(…))`), which writes into that very file.
 - **When a file starts.** A recording's `creation_time` and timecode, and
   `DestinationStatus::start`, are its first picture's `TappedFrame::timestamp`. Give the gateways
   whose recordings belong together one `StartClock` (`Gateway::with_start_clock(ff, clock)`):
@@ -397,8 +418,9 @@ for s in gw.status() { /* target (key hidden), Live / Retrying(why) / …, bytes
   `State::Retrying("no encoder")`, live ones too, until pictures come again (the log has
   the reason). A recording waits for a slow disk with up to
   `StreamSettings::file_buffer_mb` in memory (default 256 MB; site option
-  `gateway.file_buffer_mb`). Past it the recording goes on in a new file (`name-2.mp4`),
-  counted in `DestinationStatus::disk_cuts`. A file whose end can't be written is
+  `gateway.file_buffer_mb`). Past it the file ends, counted at once in
+  `DestinationStatus::disk_cuts`, and the recording goes on in a new one (`name-2.mp4`) once
+  the disk caught up. A file whose end can't be written is
   `State::Failed`, not `Done`: it comes back in `status()` after `remove` or `close`, until
   removed again. Finishing may take `StreamSettings::file_finish` (default 60 s; site option
   `gateway.file_finish_s`), and `gw.finishing()` counts the files not finished yet. Keep the
@@ -430,12 +452,15 @@ player.pause(); player.seek(Duration::from_secs(30)); player.resume();
   audio. Everyone else gets the file's sound decoded. A player of your own can do the same
   with `Output::send_audio` and the AAC frame in `AudioOptions::coded`.
 
-Lab tool: `idn-codec send --stream URL --record FILE.mp4`, `idn-codec play FILE [--loop]`.
+Lab tool (a `FILE.mp4` that is there already is left, the recording goes to `FILE (2).mp4`):
+`idn-codec send --stream URL --record FILE.mp4`, `idn-codec play FILE [--loop]`.
 
 ## 4. Source list
 
 ```rust
-let browser = Browser::start(BrowserConfig::default())?;  // or { discovery_server: Some(..) }
+// or { discovery_server: Some(..) }, or { secure: Some(node.secure_config()) }: the IDN Node's
+// Discovery Server, followed as it changes (the list doesn't go empty over a change)
+let browser = Browser::start(BrowserConfig::default())?;
 for s in browser.sources() { /* initial list */ }
 loop {
     match browser.recv(timeout) {
@@ -593,7 +618,8 @@ behind, which is what a bad network does to the IDN link) and `x-idn-frames-drop
 receiver's: its program was too slow). While the server is unreachable the last known
 list stays and `monitor.server_reachable()` is false. On the command line:
 `idn dsctl --server HOST status`. Outputs and inputs re-register by themselves when the
-Discovery Server restarts, and an output starts fine even if the server is down.
+Discovery Server restarts, and at the new one when the IDN Node names another; an output
+starts fine even if the server is down.
 
 **Source list hints.** `Source::is_idn()` and `Source::offers("secure")` come from the
 announcement, before connecting, so the picker can show which sources are IDN and which
@@ -656,6 +682,22 @@ let left = Input::open(InputConfig {
   screens) each have their own delay. Give every display of a group the same setting.
 - `Auto` finds the smallest delay all displays of the group need, through their sender;
   `Frames(n)` and `Millis(ms)` fix it.
+- With `Auto`, a display that joins doesn't raise the group's delay with its first pictures, late
+  by the connection's start: those of its first second don't count in what it needs
+  (`IDN_SYNC_SETTLE_MS` on the display's machine, 0 to 10,000). It plays at the group's delay
+  meanwhile, or three frames before it knows one, and what comes too late for that is dropped.
+- With `Auto`, pictures that come late raise the group's delay once that was seen in two
+  separate seconds of the last ten (`IDN_SYNC_RISE_AFTER` on the display's machine, 1 to 10): one
+  stall costs its own pictures, not everyone's delay. The delay comes down 30 s after a display
+  last needed all of it (`IDN_SYNC_FALL_AFTER_S` on the sending machine, 5 to 600), every 3 s by a
+  quarter of what it is too much, at least a frame: from 2 s back to 50 ms in about 40 s.
+- With `Auto`, only pictures count in the delay. A display that plays the sound on a card, by site
+  time, often needs about 20 ms more for it. Tell the input what the card needs
+  (`Input::set_sync_sound` with `SyncSound { card, hold_pictures, hold_max }`, `card` from
+  `Lane::card_need`, about once a second): `stats().sync.sound_adds_ms` says what it adds, and with
+  `hold_pictures` the whole group's pictures wait that much longer, at most `hold_max`. The lane
+  follows the group's delay with `Lane::follow_delay`, and `Lane::cover_margin` keeps the margin it
+  learnt from being added on top. `None` once no sound plays.
 - With `Auto`, displays of a group fed by several programs or machines agree on one delay,
   the largest any of them needs, through the IDN Node, and between machines through the
   Site Manager (a program connected with `Node::connect` takes part by itself). Without a
@@ -992,9 +1034,10 @@ machine on the same network: the lists keep out mistakes and simple attempts.
 
 | Door | Who may do what | What closes or narrows it |
 |---|---|---|
-| AES67 (RTP) and its announcements (SAP, UDP 9875) | anyone may announce a stream and send to a stream's group. An input that runs takes changes from the address that announced it only, and packets from one sender at a time, the one its `source-filter` names if it has one | take the stream from its SDP file instead of by name (`idn audio aes67 recv FILE`), with a `source-filter` in it |
+| AES67 (RTP) and its announcements (SAP, UDP 9875) | anyone may announce a stream and send to a stream's group. An input that runs takes changes from the address that announced it only, and packets from one sender at a time, the one its `source-filter` names if it has one. The list of announced streams takes at most 1,024 (64 from one address) and 4 MB (256 KB from one), a description at most 8 KB | take the stream from its SDP file instead of by name (`idn audio aes67 recv FILE`), with a `source-filter` in it |
 | Site clock (PTP, UDP 319 and 320) | anyone may be the leader the standard's choice finds best, and shift or stop the network's time (network audio goes silent without it) | the Node's setting `clock.leader` (`idn-node set clock-leader=ID,ID`; empty, the default: any), or for a clock your program runs `ClockConfig::leaders` (`IDN_CLOCK_LEADERS`): the identities that may be followed, as they send on this segment (a boundary clock's own, not the grandmaster's behind it); with none of them heard this clock leads. Always, the event `clock_leader_changed` names the old and the new leader |
 | The network-audio device's control (UDP 4440) | any controller may change its names, subscriptions, latency and multicast flows, as with other such devices | the Node's settings `netaudio.locked`: none may; `netaudio.controllers`: those at the addresses listed only, and this machine's own programs; or, for a device you run yourself, `idn-aoip --locked` (`IDN_AOIP_LOCKED=1`) and `--controllers ADDRESSES` (`IDN_AOIP_CONTROLLERS`; `device::Writers`). It is still read, and sends its sound to receivers that ask. (`netaudio.read_only` is something else: it stops the Site Manager's own changes to such devices, and locks nothing) |
+| The list of network-audio devices (mDNS, UDP 5353) | anyone may announce devices, up to the 1,024 listed. What waits to be read is at most 4 MB, 1 MB from one address, and the addresses are read in turn; what is let go of is in the device's log | the separate network |
 | OSC (the desk) | anyone on this network may move the desk | leave OSC off, or `--osc-allow` with the surfaces' addresses |
 | Sources without encryption | anyone may watch; a receiver may ask for its own size and codec, within the output's limits | encryption required (section 5) |
 | OMT | anyone may watch, set a tally and suggest a quality; 128 connections, 32 from one address | don't bridge to OMT what mustn't be seen; OMT has no encryption |
@@ -1067,7 +1110,10 @@ settings (or that program's own options) say nothing: they are for a program you
   its folder, the unchanged one with its version alone. Cargo warns "patch … was not used
   in the crate graph" when a lock file keeps the registry's: `cargo update -p quinn-proto
   -p cpal -p rubato -p whisper-rs-sys` moves it. A build inside IDN's own workspace, and
-  the release's Node.js package, have the changed copies. The site clock's library
+  the release's Node.js package, have the changed copies. A build script of yours that
+  renames ggml's libraries on Windows (to `libggml.a`, for the `whisper-rs-sys` from
+  crates.io) must go when the changed copy is used: the copy asks for `ggml.a` itself, and
+  the link stops with "could not find native static library `ggml.a`". The site clock's library
   (`third-party/statime`) is a path dependency and needs nothing.
 - Licence: MIT OR Apache-2.0, at your option (the same as the host), copyright ADC Industries.
 

@@ -7,7 +7,9 @@ use super::*;
 impl SiteManager {
     /// Applies the application's list of revoked fingerprints: each not yet revoked is
     /// revoked now (its link closed, refused from now on, known machine or not); none is
-    /// ever un-revoked. The first call since the start lets machine links in.
+    /// ever un-revoked. The first call since the start lets machine links in. The answer's
+    /// `unlisted` (left out when 0): how many of them the site's other machines aren't told
+    /// of, their revocation list being full ([`Authority::unlisted`]).
     pub fn apply_revocations(&self, list: &[String], by: &str) -> io::Result<serde_json::Value> {
         let mut fps = Vec::with_capacity(list.len());
         for f in list {
@@ -42,9 +44,61 @@ impl SiteManager {
                 "event": "revocations_applied", "added": added, "already": already,
             }));
         }
-        Ok(serde_json::json!({
+        let mut answer = serde_json::json!({
             "ok": true, "added": added, "already": already, "links_open": true,
-        }))
+        });
+        // (Refused by this Site Manager all the same; the caller is told, each time.)
+        let unlisted = self.0.authority.unlisted(&fps).len();
+        if unlisted > 0 {
+            answer["unlisted"] = unlisted.into();
+        }
+        Ok(answer)
+    }
+
+    /// The revocations that the list machine `fp` holds (`crl` of its hello `h`) names and
+    /// this Site Manager lacks, restored from a backup made before them: each revoked here
+    /// again, with an audit line of what came and from whom. Only what the site's CA signed
+    /// counts, so a machine can't make any up. True when there was any.
+    pub(in crate::link::server) fn take_back_revocations(
+        &self,
+        fp: &str,
+        h: &serde_json::Value,
+    ) -> bool {
+        let Some(der) = h["crl"].as_str().and_then(unb64) else {
+            return false;
+        };
+        let got = match self.0.authority.take_back(&der) {
+            Ok(got) if got.is_empty() => return false,
+            Ok(got) => got,
+            Err(e) => {
+                self.log(&format!(
+                    "site manager: the revocation list {fp} holds isn't one of this site's: {e}"
+                ));
+                return false;
+            }
+        };
+        self.taken_back(fp, &got);
+        true
+    }
+
+    /// The revocations `got` that the site's CA took back from the list machine `fp` holds
+    /// (its link's, or its trust connection's): those machines revoked here too, and audited.
+    pub(crate) fn taken_back(&self, fp: &str, got: &idn_authority::TakenBack) {
+        let (machines, certificates) = (got.machines.len(), got.certificates);
+        self.log(&format!(
+            "site manager: {fp} holds revocations this site had lost (restored from a backup?): \
+             {machines} machines and {certificates} certificates revoked again"
+        ));
+        if let Err(e) = self.revoke_fingerprints(&got.machines, "site", "machine.list") {
+            self.log(&format!("site manager: revoking them again: {e}"));
+        }
+        self.audit(
+            "site",
+            fp,
+            "revocations.taken_back",
+            serde_json::json!({ "machines": machines, "certificates": certificates }),
+        );
+        self.files_changed();
     }
 
     /// Every fingerprint revoked here, with when and by whom.
@@ -84,7 +138,8 @@ impl SiteManager {
     /// Revokes fingerprints, whether this Site Manager knows them or not: listed for good,
     /// their records marked, the site CA's certificates of them revoked where it has any,
     /// each on the site CA's denied list (so no join by passphrase, code, approval or
-    /// token lets it back in), their links closed. Returns (newly revoked, revoked
+    /// token lets it back in) and named in the revocation list every machine gets (so they
+    /// refuse it too), their links closed. Returns (newly revoked, revoked
     /// already).
     ///
     /// Done in bulk, so a list of 100 000 doesn't hold the links' gate for minutes: one

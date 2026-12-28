@@ -18,6 +18,7 @@ pub mod clock;
 pub mod compose;
 pub mod data;
 pub mod displays;
+pub mod downmix;
 pub mod engine;
 pub mod filter;
 pub mod font;

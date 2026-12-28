@@ -60,6 +60,7 @@ impl Run {
                 mode: y.mode.to_owned(),
                 delay_ms: y.delay_ms,
                 late: y.late as u64,
+                ..Default::default()
             });
             let _ = &r.source;
         }

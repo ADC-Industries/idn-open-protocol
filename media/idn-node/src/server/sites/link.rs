@@ -13,6 +13,16 @@ pub(in crate::server) fn kept_numbers(server: &str) -> Option<std::net::SocketAd
         .ok()
 }
 
+/// Whether the site in a slot answers at an address: [`NodeCore::proves_site`], or a test's.
+pub(in crate::server) type Proves<'a> = &'a dyn Fn(&str, std::net::SocketAddr) -> io::Result<()>;
+
+/// How long the addresses announced for a site are tried at one look at most (a flood of
+/// forged announcements); the last one tried may take longer.
+const PROVE_MOST: Duration = Duration::from_secs(15);
+
+/// The most addresses whose failed proof is remembered as said.
+const UNPROVEN_KEPT: usize = 64;
+
 /// The link's side of the remembered sites. One key for the machine (`device.key` in the
 /// Node's state).
 impl crate::link::sites::SiteStore for NodeCore {
@@ -96,10 +106,11 @@ impl crate::link::sites::SiteStore for NodeCore {
     fn revoked(&self, site: &crate::link::sites::LinkSite) {
         let _one_at_a_time = self.changing.lock_ok();
         let s = self.settings();
-        // Only a membership held over the link alone: one with a server on the LAN hears it
-        // there. And only of the certificate it was refused with: joined again since, the
-        // machine has a new one.
-        if !self.link_only_site(&s)
+        // Only a membership held over the link: one that joined at a server on the LAN hears
+        // it there (one whose server was only found on the network may be away from it).
+        // And only of the certificate it was refused with: joined again since, the machine
+        // has a new one.
+        if !(self.link_only_site(&s) || self.found_site(&s))
             || s.site.as_ref() != Some(&site.slot)
             || !matches!(self.active_checked(), Ok(Some(now)) if now.same_link(site))
         {
@@ -422,12 +433,19 @@ impl NodeCore {
             if was_revoked {
                 self.say_revoked(&r, true);
             }
+            // The site active already, over the link alone: its membership is made again,
+            // on the new certificate. (It has no server to ask again, so nothing looked for
+            // that: joined again after a revocation, the machine stayed without a
+            // certificate and was marked revoked again a minute later.)
+            if s.site.as_deref() == Some(slot.as_str()) && self.link_only_site(&s) {
+                self.rebuild_member();
+            }
             slot
         };
         self.log(&format!("sites: joined a site by token, kept as {slot}"));
-        // (The site active already, revoked and joined again: its membership takes the
-        // new certificate from the slot by itself, within the trust code's 15 s retry of
-        // a refused device; nothing to switch.)
+        // (The site active already, revoked and joined again: nothing to switch. With a
+        // server its membership takes the new certificate from the slot by itself, within
+        // the trust code's 15 s retry of a refused device.)
         self.switch_site(&slot, false).map_err(|e| {
             io::Error::other(e.said(|e| {
                 format!(
@@ -554,31 +572,35 @@ impl NodeCore {
     /// §N.43.1): its Site Manager's address is kept in its slot and the trust connection
     /// opened with the certificate the token join brought (the same site CA): no request
     /// to join, nothing for the Site Manager to approve. The link stays as it is. Exactly
-    /// one site found with the active site's id; true when it was taken.
+    /// one address found with the active site's id where the site answers (`proves`): an
+    /// announcement alone is anyone's, and the machine's programs look their sources up at
+    /// the address kept. True when it was taken.
     pub(in crate::server) fn adopt_lan(
         &self,
         found: &[idn_open_protocol::discovery::site::SiteInfo],
+        proves: Proves<'_>,
     ) -> bool {
+        let wanted = |s: &Settings| -> Option<(String, SiteRecord)> {
+            let slot = s.site.clone().filter(|_| self.link_only_site(s))?;
+            let r = self.record(&slot);
+            let known = !r.revoked && !r.id.is_empty() && self.slot_joined(&slot);
+            known.then_some((slot, r))
+        };
+        let Some((slot, r)) = wanted(&self.settings()) else {
+            return false;
+        };
+        let hits = found.iter().filter(|f| f.ca.starts_with(r.id.as_str()));
+        // (Asked with the settings let go: it may take seconds.)
+        let Some(f) = self.proven(&slot, hits, proves) else {
+            return false;
+        };
         let _one_at_a_time = self.changing.lock_ok();
         let now = self.settings();
-        if !self.link_only_site(&now) {
-            return false;
-        }
-        let Some(slot) = now.site.clone() else {
-            return false;
-        };
-        let mut r = self.record(&slot);
-        if r.revoked || r.id.is_empty() || !self.slot_joined(&slot) {
-            return false;
-        }
-        let hits: Vec<_> = found
-            .iter()
-            .filter(|f| f.ca.starts_with(r.id.as_str()))
-            .collect();
-        let [f] = hits.as_slice() else {
-            return false;
+        let Some((_, mut r)) = wanted(&now).filter(|(s, w)| *s == slot && w.id == r.id) else {
+            return false; // changed meanwhile
         };
         r.server = f.server();
+        r.found = true;
         r.last_address = Some(f.addr.to_string());
         if let Err(e) = self.keep_record(&slot, &r) {
             self.log(&format!("sites: keeping {slot}'s address on the LAN: {e}"));
@@ -603,40 +625,156 @@ impl NodeCore {
         true
     }
 
-    /// The active site's Site Manager, out of reach at the address kept, found on the
-    /// network at another (its machine was given a new address, §N.11.4): that address is
-    /// kept in the site's slot and the trust connection goes there. Who answers there is
-    /// checked by the site's CA as at any address, so an announcement alone opens
-    /// nothing. Only an address kept as numbers is followed, with or without its port
-    /// ([`kept_numbers`]; a name is looked up at each connection anyway). Exactly one found with the active site's id at another address
-    /// than the one kept (one that still announces the kept address too is no reason to
-    /// stay there: it didn't answer); true when it was taken. An announcement that was
-    /// forged is left the same way at the next look, for the true one.
-    pub(in crate::server) fn follow_lan(
+    /// The one of `hits` (announcements with the id of the site in `slot`) at whose address
+    /// that site answers; none when none does, or more than one. An address where it
+    /// doesn't is said once in the log and changes nothing.
+    fn proven<'a>(
         &self,
-        found: &[idn_open_protocol::discovery::site::SiteInfo],
-    ) -> bool {
+        slot: &str,
+        hits: impl Iterator<Item = &'a idn_open_protocol::discovery::site::SiteInfo>,
+        proves: Proves<'_>,
+    ) -> Option<&'a idn_open_protocol::discovery::site::SiteInfo> {
+        let began = Instant::now();
+        let mut there = Vec::new();
+        for f in hits {
+            if began.elapsed() > PROVE_MOST {
+                break;
+            }
+            let at = std::net::SocketAddr::from((f.addr, f.port));
+            let proof = proves(slot, at);
+            let mut said = self.unproven_said.lock_ok();
+            match proof {
+                Ok(()) => {
+                    said.remove(&at);
+                    there.push(f);
+                }
+                Err(e) => {
+                    if said.len() >= UNPROVEN_KEPT {
+                        said.clear();
+                    }
+                    if said.insert(at) {
+                        drop(said);
+                        self.log(&format!(
+                            "sites: {at} is announced on the network as {slot}'s site, but the \
+                             site doesn't answer there: not used ({e})"
+                        ));
+                    }
+                }
+            }
+        }
+        match there.as_slice() {
+            [f] => Some(*f),
+            _ => None,
+        }
+    }
+
+    /// Whether the site in `slot` answers at `at` itself: a trust connection's handshake
+    /// there, its certificate checked against the slot's site CA, and the address the site
+    /// says it was reached at (a stranger's that passes the connection on isn't it).
+    pub(in crate::server) fn proves_site(
+        &self,
+        slot: &str,
+        at: std::net::SocketAddr,
+    ) -> io::Result<()> {
+        let d = self.slot_dir(slot);
+        let creds = crate::link::tls::creds(
+            self.device_key.clone(),
+            std::fs::read(d.join("device.crt"))?,
+            std::fs::read(d.join("ca.crt"))?,
+            None,
+        )?;
+        idn_open_protocol::trust::site_answers_at(at, &creds)
+    }
+
+    /// The active site's server is one found on the network for a site joined over the
+    /// link ([`Self::adopt_lan`]): the link is its membership's road, the server an extra.
+    pub(in crate::server) fn found_site(&self, s: &Settings) -> bool {
+        s.server.is_some()
+            && s.site
+                .as_deref()
+                .is_some_and(|slot| self.record(slot).found)
+    }
+
+    /// The address found on the network for the active site ([`Self::adopt_lan`]) is let
+    /// go of: the site is reached over the link alone again, as before it was found, and
+    /// looked for on the network anew. For a machine that left its site's network: with
+    /// the address kept, its programs asked a Discovery Server that no longer answers
+    /// and announced nothing. True when it was let go of.
+    pub(in crate::server) fn release_lan(&self) -> bool {
         let _one_at_a_time = self.changing.lock_ok();
         let now = self.settings();
         let (Some(slot), Some(kept)) = (now.site.clone(), now.server.clone()) else {
             return false;
         };
+        let mut r = self.record(&slot);
+        if !r.found || r.unread {
+            return false;
+        }
+        r.server = String::new();
+        r.found = false;
+        if let Err(e) = self.keep_record(&slot, &r) {
+            self.log(&format!(
+                "sites: letting go of {slot}'s address on the LAN: {e}"
+            ));
+            return false;
+        }
+        // (The machine's own settings can't be read now: at a later look.)
+        let Ok(s) = self.compose(&now, Some(&slot)) else {
+            return false;
+        };
+        if let Err(e) = self.commit(&now, s, Commit::default()) {
+            self.log(&format!(
+                "sites: reaching {slot}'s site over the link alone again: {e}"
+            ));
+            return false;
+        }
+        self.log(&format!(
+            "sites: the site {} isn't reached at {kept} any more, where it was found on the \
+             network: over the link alone again",
+            if r.name.is_empty() { &r.id } else { &r.name },
+        ));
+        true
+    }
+
+    /// The active site's Site Manager, out of reach at the address kept, found on the
+    /// network at another (its machine was given a new address, §N.11.4): that address is
+    /// kept in the site's slot and the trust connection goes there, once the site was found
+    /// to answer there (`proves`): an announcement alone is anyone's, and the machine's
+    /// programs look their sources up at the address kept. Only an address kept as numbers
+    /// is followed, with or without its port ([`kept_numbers`]; a name is looked up at each
+    /// connection anyway). Exactly one found with the active site's id where the site
+    /// answers, at another address than the one kept (one that still announces the kept
+    /// address too is no reason to stay there: it didn't answer); true when it was taken.
+    pub(in crate::server) fn follow_lan(
+        &self,
+        found: &[idn_open_protocol::discovery::site::SiteInfo],
+        proves: Proves<'_>,
+    ) -> bool {
+        let wanted = |s: &Settings| -> Option<(String, String, SiteRecord)> {
+            let (slot, kept) = (s.site.clone()?, s.server.clone()?);
+            let r = self.record(&slot);
+            let known = !r.revoked && !r.id.is_empty() && self.slot_joined(&slot);
+            known.then_some((slot, kept, r))
+        };
+        let Some((slot, kept, r)) = wanted(&self.settings()) else {
+            return false;
+        };
         let Some(at) = kept_numbers(&kept) else {
             return false;
         };
-        let mut r = self.record(&slot);
-        if r.revoked || r.id.is_empty() || !self.slot_joined(&slot) {
+        let hits = found.iter().filter(|f| {
+            f.ca.starts_with(r.id.as_str()) && std::net::SocketAddr::from((f.addr, f.port)) != at
+        });
+        // (Asked with the settings let go: it may take seconds.)
+        let Some(f) = self.proven(&slot, hits, proves) else {
             return false;
-        }
-        let hits: Vec<_> = found
-            .iter()
-            .filter(|f| {
-                f.ca.starts_with(r.id.as_str())
-                    && std::net::SocketAddr::from((f.addr, f.port)) != at
-            })
-            .collect();
-        let [f] = hits.as_slice() else {
-            return false;
+        };
+        let _one_at_a_time = self.changing.lock_ok();
+        let now = self.settings();
+        let Some((_, _, mut r)) =
+            wanted(&now).filter(|(s, k, w)| *s == slot && *k == kept && w.id == r.id)
+        else {
+            return false; // changed meanwhile
         };
         r.server = f.server();
         r.last_address = Some(f.addr.to_string());

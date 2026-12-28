@@ -197,12 +197,14 @@ fn tx_name(d: &Element, n: u16) -> String {
 }
 
 /// What a pool change works with: the network's device list, this machine's own device in
-/// it (where it is reached, its name) and where the pool's table is kept.
+/// it (where it is reached, its name), the slot of the site the pool is of, and where its
+/// table is kept.
 struct PoolWork<'a> {
     doc: &'a Element,
     own: &'a Element,
     own_t: &'a Target,
     own_name: &'a String,
+    site: Option<&'a str>,
     path: &'a std::path::PathBuf,
 }
 
@@ -239,7 +241,7 @@ impl NodeCore {
             );
         }
         let _turn = TURN.lock_ok();
-        let path = self.site_file(FILE);
+        let path = self.file_of(s.site.as_deref(), FILE);
         let mut pool = Pool::load(&path)?;
         let doc = self.netaudio_devices()?;
         let own = doc
@@ -257,6 +259,7 @@ impl NodeCore {
             own,
             own_t: &own_t,
             own_name: &own_name,
+            site: s.site.as_deref(),
             path: &path,
         };
         let out = match a("op").as_str() {
@@ -462,7 +465,7 @@ impl NodeCore {
             control::write_ok(&reply, id, opcode).map_err(device_said)
         });
         if let Err(e) = sent {
-            if reused.is_none() && self.pool_let_go_out(pool, k) {
+            if reused.is_none() && self.pool_let_go_out(w, pool, k) {
                 pool.save(path)?;
             }
             return Err(e);
@@ -591,6 +594,7 @@ impl NodeCore {
             own_t,
             own_name,
             path,
+            ..
         } = *w;
         // Free: not the pool's, no IDN route into it, no device takes it.
         let used_by_device = |k: u16| {
@@ -616,13 +620,15 @@ impl NodeCore {
                     own_t.tx
                 ))
             })?;
-        self.apply_routes(
+        // (Refused with another site active since: the pool's table is the last one's.)
+        self.put_routes(
+            w.site,
             &[RouteChange {
                 receiver: AOIP_NAME.into(),
                 ch: k - 1,
                 to: Some((tx.to_owned(), tx_ch)),
             }],
-            true,
+            &[],
         )?;
         pool.outs.push(Out {
             k,
@@ -633,7 +639,7 @@ impl NodeCore {
         });
         // Not kept: the route undone (otherwise a route left in no table).
         if let Err(e) = pool.save(path) {
-            self.pool_let_go_out(pool, k);
+            self.pool_let_go_out(w, pool, k);
             return Err(e);
         }
         Ok(k)
@@ -694,7 +700,7 @@ impl NodeCore {
             freed.push(format!("output {}'s gone listener", o.k));
         }
         if !taken {
-            if self.pool_let_go_out(pool, o.k) {
+            if self.pool_let_go_out(w, pool, o.k) {
                 freed.push(format!("output {}", o.k));
             } else {
                 failed.push(format!("output {}: its route not cleared", o.k));
@@ -703,8 +709,12 @@ impl NodeCore {
     }
 
     /// Output `k` out of the pool: its IDN route cleared while it is still the pool's.
-    /// Whether it went (kept when its route couldn't be cleared).
-    fn pool_let_go_out(&self, pool: &mut Pool, k: u16) -> bool {
+    /// Whether it went (kept when its route couldn't be cleared, or another site is active
+    /// since: the route is in the pool's site's).
+    fn pool_let_go_out(&self, w: &PoolWork<'_>, pool: &mut Pool, k: u16) -> bool {
+        if self.settings().site.as_deref() != w.site {
+            return false;
+        }
         if let Some(o) = pool.outs.iter().find(|o| o.k == k).cloned() {
             let ours = self
                 .routes
@@ -714,13 +724,14 @@ impl NodeCore {
                 .any(|r| r.ch + 1 == k && r.tx == o.tx && r.tx_ch == o.tx_ch);
             if ours
                 && self
-                    .apply_routes(
+                    .put_routes(
+                        w.site,
                         &[RouteChange {
                             receiver: AOIP_NAME.into(),
                             ch: k - 1,
                             to: None,
                         }],
-                        true,
+                        &[],
                     )
                     .is_err()
             {

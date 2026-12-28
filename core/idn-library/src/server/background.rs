@@ -147,12 +147,13 @@ impl Background {
                  is for an hour",
             );
             self.last_purge = Some(Instant::now());
+            if ix.clock_jumped(now) {
+                s.saved(&ix);
+            }
             return;
         }
         let dated = ix.date_the_undated(now);
-        let before = ix.trash().len();
-        ix.purge_trash();
-        if dated || ix.trash().len() != before {
+        if ix.purge_trash() || dated {
             s.saved(&ix);
         }
         self.probe_waits.retain(|id| ix.known(id));

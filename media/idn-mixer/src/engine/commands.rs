@@ -108,7 +108,7 @@ impl Console {
             "denoise_learn" => self.denoise_learn(v),
             // Multitrack recording and virtual soundcheck (§M.13).
             "record_start" => self.record_start_command(v).map(|_| ()),
-            "record_stop" => self.record_stop().map(|_| ()),
+            "record_stop" => self.record_stop_command(v).map(|_| ()),
             // Markers (§M.13): placed while recording, or on any recording.
             "record_marker" | "marker_add" | "marker_set" | "marker_delete" => {
                 self.marker_command(cmd, v, None).map(|_| ())
@@ -265,7 +265,16 @@ impl Console {
                 .map(|n| n as usize)
                 .collect()
         });
-        self.record_start(channels, v["name"].as_str().filter(|n| !n.is_empty()))
+        let name = v["name"].as_str().filter(|n| !n.is_empty());
+        self.record_start_as(channels, name, v["wait"].as_bool().unwrap_or(true))
+    }
+
+    /// `record_stop`, `v` its body: how the recording went, or (`wait` false) where it was.
+    pub(super) fn record_stop_command(&self, v: &Value) -> Result<Value, String> {
+        match v["wait"].as_bool().unwrap_or(true) {
+            true => self.record_stop(),
+            false => self.record_stop_later(),
+        }
     }
 
     /// `soundcheck_transport`: the virtual soundcheck's play, pause, locate or loop.

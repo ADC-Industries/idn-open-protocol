@@ -72,7 +72,7 @@ impl Console {
         let st = DeskState {
             version: self.version(),
             name: sh.cfg.name.clone(),
-            routable: self._router.is_some(),
+            routable: self.router.get().is_some(),
             settings,
             buses: json!(s.output_labels()),
             bus_ext: (0..crate::desk::OUTPUTS).collect(),
@@ -127,6 +127,7 @@ impl Console {
             start_late_ms_worst_10s: start_late,
             samples_run: sh.behind.samples_run(),
             behind: sh.behind.state(sh.rate),
+            clock_held: sh.held.state(),
             lanes: json!(lanes),
             starters: super::commands::starters_list(),
             channels_next,
@@ -636,6 +637,8 @@ pub struct DeskState {
     pub samples_run: u64,
     /// How often and how far the desk fell behind real time since it started (§M.39).
     pub behind: BehindState,
+    /// How often its clock's thread was woken late since it started (§M.39).
+    pub clock_held: ClockHeldState,
     /// Its input lanes' figures: each routed transmitter's (`tx`) and each in-process
     /// feed's (`feed`), with `lock` (`{state, detail, why_stopped}`): whether the lane is
     /// locked to its source, in words to show beside it.
@@ -698,6 +701,25 @@ pub struct BehindState {
     pub total_ms: f64,
     /// The desk's `behind_ms` now.
     pub threshold_ms: f64,
+}
+
+/// How often the thread of the desk's clock was not run when it was time (the state's
+/// `clock_held`, §M.39): it woke later than it had asked to by more than a block, and by a
+/// millisecond or more. Something else had its CPU: another program's real-time thread, or
+/// the machine itself (a virtual machine's host).
+#[derive(
+    Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+pub struct ClockHeldState {
+    /// Times since the desk started.
+    pub count: u64,
+    /// The latest of them, ms after its time (0: none), and the CPU it then ran on, from 0
+    /// (null: none yet, or not Linux).
+    pub worst_ms: f64,
+    pub worst_cpu: Option<u32>,
+    /// The newest of them.
+    pub last_ms: f64,
+    pub last_cpu: Option<u32>,
 }
 
 /// The state's values worked out from the rest (`engine/describe.rs`).

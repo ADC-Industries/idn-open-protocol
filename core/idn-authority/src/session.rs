@@ -5,6 +5,9 @@ use super::lan_certs::LAN_EVERY;
 use super::*;
 use idn_common::code::code_of;
 
+/// How often one connection's revocation lists are looked at, at most.
+const CRL_EVERY: Duration = Duration::from_secs(1);
+
 impl Authority {
     /// An enrolled device's TLS trust connection: CRL pushes, the revocation notice and
     /// its own messages (§E.10.2, §E.10.6). `peer`: where it comes from, the address a
@@ -66,6 +69,8 @@ impl Authority {
                 info,
                 address,
                 last_lan: None,
+                last_crl: None,
+                bad_crl: false,
                 gate: super::node_traffic::MessageGate::new(rates),
             },
         );
@@ -166,7 +171,7 @@ impl Authority {
     /// An enrolled device listed online, with the current CRL to send it: its writer and
     /// connection id. `None` when it was revoked meanwhile.
     /// Registered first, then sent the current CRL outside the state lock. A newer
-    /// CRL pushed in between may arrive first; devices ignore the older number.
+    /// CRL pushed in between may arrive first; the older one brings the device nothing new.
     /// Checked again under the lock that lists it online, the one a revocation takes:
     /// one between the check before and here would find no session to close, and this
     /// one would stay open (as `node_stream` does).
@@ -356,6 +361,8 @@ impl Authority {
                     cv.notify_all();
                 }
             }
+            // The revocations it holds that the site's list lacked (§E.10.6).
+            "idn_crl" => self.on_held_crl(e, m),
             // A certificate for the machine's HTTPS ports (§E.10.11): one every
             // 10 s at most a connection (signing isn't free).
             "idn_lan_cert" => self.on_lan_cert(e, m)?,
@@ -426,6 +433,44 @@ impl Authority {
         }
     }
 
+    /// `idn_crl` from a device: the revocations it holds, of which the site takes back what
+    /// it lost ([`Authority::take_back`]) and revokes those machines again.
+    fn on_held_crl(&self, e: &mut Enrolled, m: &Element) {
+        // Signatures are checked: a device sending list after list waits, alone.
+        if let Some(t) = e.last_crl {
+            std::thread::sleep(CRL_EVERY.saturating_sub(t.elapsed()));
+        }
+        e.last_crl = Some(Instant::now());
+        let held = m.attr("crl").and_then(unb64).unwrap_or_default();
+        let taken = match self.take_back(&held) {
+            Ok(taken) if taken.is_empty() => return,
+            Ok(taken) => taken,
+            Err(err) => {
+                if !std::mem::replace(&mut e.bad_crl, true) {
+                    idn_open_protocol::log::log(&format!(
+                        "trust: the revocation list {:?} ({}) holds isn't one of this site's: {err}",
+                        e.info.name, e.info.fingerprint
+                    ));
+                }
+                return;
+            }
+        };
+        // (Told first: the application's audit has where they came from, then each.)
+        self.event(AuthorityEvent::TakenBack {
+            name: e.info.name.clone(),
+            fingerprint: e.info.fingerprint.clone(),
+            taken: taken.clone(),
+        });
+        for fp in &taken.machines {
+            match self.revoke(fp) {
+                Ok(()) => {}
+                // (No active certificate here, or the application was first: denied.)
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => idn_open_protocol::log::log(&format!("trust: revoking {fp}: {err}")),
+            }
+        }
+    }
+
     /// `idn_lan_cert`: a certificate for the machine's HTTPS ports (§E.10.11), one every
     /// 10 s at most a connection.
     fn on_lan_cert(&self, e: &mut Enrolled, m: &Element) -> io::Result<()> {
@@ -489,6 +534,10 @@ struct Enrolled<'a> {
     address: Option<IpAddr>,
     /// When it was last given an HTTPS certificate (one every `LAN_EVERY` at most).
     last_lan: Option<Instant>,
+    /// When a revocation list of its was last looked at (one every [`CRL_EVERY`] at most).
+    last_crl: Option<Instant>,
+    /// It offered one that isn't the site's: said once.
+    bad_crl: bool,
     /// Its `idn_node_message`s: a Node's only, at a limited rate.
     gate: super::node_traffic::MessageGate,
 }

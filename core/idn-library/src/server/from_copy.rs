@@ -124,7 +124,8 @@ impl LibraryServer {
                 out.push(Some(r));
             }
         });
-        if noted.is_ok() && self.saved_whether(&ix) {
+        // (Kept while a move given up may still be made.)
+        if noted.is_ok() && self.saved_whether(&ix) && !ix.has_late() {
             ix.forget_aside_note();
         }
         out

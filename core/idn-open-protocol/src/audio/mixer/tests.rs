@@ -67,11 +67,14 @@ fn rig(latency_ms: u32) -> (Shared, Inner, LaneConfig, Mutex<LaneStats>) {
         too_old: None,
         age_floor: 0.0,
         block_age: None,
+        start_age_ms: None,
+        out_delay_ms: 0.0,
         late_sum: 0.0,
         late_n: 0,
         drift_ppm: 0.0,
         applied_ppm: 0.0,
         prev_late: None,
+        map: None,
         starting: false,
         relevel: None,
         quiet_looked: None,
@@ -103,6 +106,7 @@ fn rig(latency_ms: u32) -> (Shared, Inner, LaneConfig, Mutex<LaneStats>) {
         group_ms: 0.0,
         ramp: Ramp::default(),
         cost_window: CostWindow::default(),
+        card_need: Default::default(),
     };
     (shared, inner, cfg, Mutex::new(LaneStats::default()))
 }
@@ -329,4 +333,24 @@ fn a_lane_that_never_passed_through_says_so() {
         st(true, true, 0.0, "").through_line(),
         "through, fixed 0 ms"
     );
+}
+
+/// A lane says whether it plays: not while it fills, from then on until it runs dry.
+#[test]
+fn a_lane_says_whether_it_plays() {
+    let mixer = Mixer::new(48_000, 2, "test");
+    let lane = mixer.lane(&LaneConfig {
+        latency_ms: 10,
+        ..Default::default()
+    });
+    assert!(!lane.is_playing());
+    let block = vec![vec![0.5f32; 480]; 2];
+    lane.push_all(48_000, &block);
+    assert!(!lane.is_playing(), "still filling");
+    for _ in 0..10 {
+        lane.push_all(48_000, &block);
+    }
+    assert!(lane.is_playing());
+    mixer.fill(&mut vec![0.0; 48_000 * 2]);
+    assert!(!lane.is_playing(), "run dry");
 }

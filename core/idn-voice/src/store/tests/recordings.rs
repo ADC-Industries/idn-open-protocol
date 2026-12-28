@@ -163,7 +163,7 @@ fn the_clean_up_goes_in_small_writes_and_stops_when_asked() {
     s.flush().unwrap();
     // Stopped after the first write.
     let mut told = Vec::new();
-    s.prune_batches(500, |gone| {
+    s.prune_batches(500, Numbers::ALL, |gone| {
         told.push(gone.len());
         false
     })
@@ -176,7 +176,7 @@ fn the_clean_up_goes_in_small_writes_and_stops_when_asked() {
     assert_eq!(s.history("c:1", 1000).unwrap().len() as u64, many + 1);
     // The rest; the last one protected once the clean-up has begun.
     let mut ids = Vec::new();
-    s.prune_batches(500, |gone| {
+    s.prune_batches(500, Numbers::ALL, |gone| {
         if ids.is_empty() {
             s.set_protected(many, Some(("ann", 1))).unwrap();
         }
@@ -209,6 +209,53 @@ fn an_entry_that_cant_be_read_goes_only_when_named() {
     assert_eq!((rows(), s.clip_uploads().unwrap()), (1, vec![4]));
     assert_eq!(s.remove_transmission(4).unwrap(), None);
     assert_eq!((rows(), s.clip_uploads().unwrap()), (0, vec![]));
+}
+
+/// The clean-up leaves every record it can't read where it is, of every kind and whatever the
+/// time asked for, and counts them; those it can read go.
+#[test]
+fn a_record_that_cant_be_read_is_never_old() {
+    let d = dir("unread-kinds");
+    let s = Store::open_with(&d, None, quick()).unwrap();
+    s.add_message("c:1", "ann", "old", 1).unwrap();
+    s.add_listened(1, "Sam", 1, None).unwrap();
+    s.add_note(Note {
+        id: 0,
+        kind: "note".into(),
+        at_ms: 1,
+        end_ms: None,
+        text: "old".into(),
+        channel: None,
+        by: "ann".into(),
+        made_ms: 1,
+    })
+    .unwrap();
+    s.flush().unwrap();
+    let noise = &b"noise"[..];
+    s.kv.write(|w| {
+        w.insert(TRANSMISSIONS, &90, noise)?;
+        w.insert(MESSAGES, messages::message_key("c:1", 90).as_slice(), noise)?;
+        w.insert(SOS_LOG, &90, noise)?;
+        w.insert(NOTES, &90, noise)?;
+        w.insert(LISTENED, &90, noise)
+    })
+    .unwrap();
+    assert_eq!(s.records_unread(), 0, "not looked at yet");
+    for _ in 0..2 {
+        s.prune(i64::MAX).unwrap();
+        s.prune_listened(i64::MAX).unwrap();
+        let rows = s.kv.read(|r| {
+            Ok([
+                r.len(TRANSMISSIONS)?,
+                r.len(MESSAGES)?,
+                r.len(SOS_LOG)?,
+                r.len(NOTES)?,
+                r.len(LISTENED)?,
+            ])
+        });
+        assert_eq!(rows.unwrap(), [1; 5]);
+        assert_eq!(s.records_unread(), 5);
+    }
 }
 
 /// A waveform is kept by itself: read when asked for, not with the entry. One an entry

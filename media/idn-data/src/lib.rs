@@ -257,7 +257,8 @@ impl Feeds {
 
     /// The feeds and how each is doing: `{"feeds": [{name, from, format, every, source,
     /// port, receivers, reading, rows, columns, total, read_at, error, sample}]}`
-    /// (sample: the first rows).
+    /// (sample: the first rows). `from` whole, for who may change the feeds; for anyone else
+    /// [`state_to_read`](Self::state_to_read).
     pub fn state(&self) -> Value {
         let list = self.inner.feeds.lock_ok();
         json!({
@@ -278,6 +279,19 @@ impl Feeds {
                 v
             }).collect::<Vec<_>>(),
         })
+    }
+
+    /// [`state`](Self::state) for a caller that may only read: each `from` that is an address
+    /// by its scheme and host alone, as errors and the audit name one (a sheet's id, a key or
+    /// a token may be in the rest).
+    pub fn state_to_read(&self) -> Value {
+        let mut s = self.state();
+        for f in s["feeds"].as_array_mut().into_iter().flatten() {
+            if let Some(from) = f["from"].as_str().map(idn_common::text::url_host_only) {
+                f["from"] = json!(from);
+            }
+        }
+        s
     }
 
     /// The state's version: it goes up with every change (for long polling).

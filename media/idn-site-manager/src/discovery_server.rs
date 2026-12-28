@@ -390,6 +390,7 @@ fn restore_first(
                 m.created,
                 m.build
             );
+            println!("{}", crate::REVOKED_SINCE);
             restored = true;
         }
         // The panel's staged backup here too (`--setup`, and before a password file is

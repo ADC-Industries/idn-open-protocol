@@ -40,6 +40,8 @@ pub struct S3Place {
     /// The uploads in parts to go on from ([`PutAs::check`]), by their keys.
     begun: Arc<Mutex<BTreeMap<String, idn_s3::Begun>>>,
     at_once: usize,
+    /// How long [`Place::reach`] may take ([`S3Place::reach_within`]).
+    reach_most: Duration,
 }
 
 /// The client's settings for the S3 destination `remote`, and the folder in its bucket.
@@ -106,12 +108,19 @@ impl S3Place {
             refused: Arc::default(),
             begun: Arc::default(),
             at_once: at_once_set(),
+            reach_most: super::reach_set(),
         }
     }
 
     /// It takes `files` at once (1 to [`S3_AT_ONCE_MOST`]).
     pub fn at_once(mut self, files: usize) -> S3Place {
         self.at_once = files.clamp(1, S3_AT_ONCE_MOST);
+        self
+    }
+
+    /// [`Place::reach`] takes `most` at the most, in place of `IDN_CLOUD_REACH_S`.
+    pub fn reach_within(mut self, most: Duration) -> S3Place {
+        self.reach_most = most;
         self
     }
 
@@ -171,13 +180,15 @@ impl S3Place {
 
 impl Place for S3Place {
     fn reach(&self, folder: &str) -> io::Result<()> {
-        match self.client.check() {
+        // (One end for all it asks: the connection and the answer took a minute each.)
+        let client = self.client.until(Instant::now() + self.reach_most);
+        match client.check() {
             Ok(()) => Ok(()),
             // (A key allowed only under a prefix may be refused at the top though it
             // may list and write the plan's folder: that one is asked then, and the
             // top's refusal said only when it is refused too.)
             Err(e) if idn_s3::refusal(&e).is_some() && !self.under(folder).is_empty() => {
-                match self.client.list_page(&self.under(folder), None, 1) {
+                match client.list_page(&self.under(folder), None, 1) {
                     Ok(_) => Ok(()),
                     Err(_) => Err(e),
                 }
@@ -388,6 +399,10 @@ impl Place for S3Place {
         self.client.get_stream(&self.key(path)?, sink)
     }
 
+    fn set_patience(&self, most: Duration) {
+        self.client.set_patience(most);
+    }
+
     fn at_once(&self) -> usize {
         self.at_once
     }
@@ -399,6 +414,10 @@ impl Place for S3Place {
     fn kept_sha256(&self, path: &str) -> io::Result<Option<String>> {
         let head = self.client.head_object(&self.key(path)?)?;
         Ok(head.and_then(|h| h.sha256))
+    }
+
+    fn notes_sums(&self) -> bool {
+        true
     }
 
     fn check_kept(
@@ -734,6 +753,22 @@ mod tests {
         assert_eq!(prefix, "idn/site");
         let (s, _) = settings(&remote("s3.example.com", "x", "")).unwrap();
         assert_eq!(s.endpoint, "https://s3.example.com");
+    }
+
+    /// A store that takes the connection and then says nothing is told to be away within the
+    /// time set, and no secret is in what is said.
+    #[test]
+    fn a_silent_store_is_not_reached_within_the_time_set() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://{}", l.local_addr().unwrap());
+        let p = S3Place::new(&remote(&at, "garage", "idn"))
+            .unwrap()
+            .reach_within(Duration::from_millis(300));
+        let began = Instant::now();
+        let e = p.reach("IDN").unwrap_err();
+        assert_eq!(trouble(&e), Trouble::NotReached, "{e}");
+        assert!(began.elapsed() < Duration::from_secs(20), "not a minute");
+        assert!(!e.to_string().contains("a-secret-key"), "{e}");
     }
 
     #[test]

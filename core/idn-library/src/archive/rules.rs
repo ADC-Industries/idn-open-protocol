@@ -8,12 +8,15 @@
 //!   places are archived, the longest unread first, until it has. It never sends anything to
 //!   make room.
 //!
+//! Beside these, and always: a recording's small files that changed since they were sent are sent
+//! again ([`ArchiveSettings::small_files_after`]).
+//!
 //! None takes a pinned item from the folder, or one in use ([`LibraryServer::keeps_file`]). An
 //! item whose job failed lately, or was given up by someone, is left alone for a while
 //! ([`ArchiveSettings::rule_every`]): a rule that looks each minute would try it each minute.
 
-use super::ArchiveSettings;
 use super::jobs::{Ask, Job, What};
+use super::{ArchiveSettings, Busy};
 use crate::index::{self, Entry};
 use crate::server::LibraryServer;
 use idn_common::code::Refusal;
@@ -67,6 +70,7 @@ impl LibraryServer {
         }
         if minutes {
             self.copy_by_rule(set, &left);
+            self.queue_changed_small(set, &left);
             if set.free_min_gb > 0
                 && let Some(free) = idn_open_protocol::diag::free_room(&self.dir)
             {
@@ -95,9 +99,25 @@ impl LibraryServer {
             return Ok(Vec::new());
         }
         let now = idn_common::epoch::secs();
-        self.queue_by_rule(What::Archive, Ask::Rule(set, now), &|_, e| {
-            !left.contains(&e.id)
-        })
+        // (What needs no disk first: of most nothing is asked there. The rest of a rule's tests:
+        // [`archive_refusal`](Self::archive_refusal).)
+        let due = |ix: &index::Index, e: &Entry| {
+            let days = if e.kind == crate::recording::KIND {
+                set.recordings_after_days
+            } else {
+                set.after_days
+            };
+            let last = e.used.max(e.mtime).max(e.added);
+            days > 0
+                && e.archived.is_none()
+                && !e.pinned
+                && !e.path.starts_with('@')
+                && e.size >= set.min_bytes
+                && now.saturating_sub(last) >= u64::from(days) * 86_400
+                && !left.contains(&e.id)
+                && ix.holders(&e.id).is_empty()
+        };
+        self.queue_by_rule(What::Archive, Ask::Rule(set, now), &due)
     }
 
     /// The items due for a copy ([`ArchiveSettings::copy_after_min`]) queued now.
@@ -120,7 +140,9 @@ impl LibraryServer {
     }
 
     /// The items that `due` and `ask` let through queued for `what`, as many as fit in the
-    /// queue (the others at the rule's next look): their ids.
+    /// queue (the others at the rule's next look): their ids. `due` is asked of all of them at
+    /// once, and asks nothing of the disk; `ask` of those left one at a time, the index let go
+    /// in between. (Asked with it held, a slow disk held up every request.)
     fn queue_by_rule(
         &self,
         what: What,
@@ -135,14 +157,18 @@ impl LibraryServer {
             .map_or(0, |s| s.queue_max);
         let room = max.saturating_sub(self.archive.jobs.lock_ok().queued());
         let busy = self.busy();
-        let ids: Vec<(String, Option<Refusal>)> = {
+        let due: Vec<String> = {
             let ix = self.index.lock_ok();
-            ix.items()
-                .filter(|e| due(&ix, e) && self.archive_refusal(&ix, e, &busy, ask).is_none())
-                .take(room)
-                .map(|e| (e.id.clone(), None))
-                .collect()
+            let due = ix.items().filter(|e| due(&ix, e));
+            due.map(|e| e.id.clone()).collect()
         };
+        let ids: Vec<(String, Option<Refusal>)> = due
+            .into_iter()
+            .take_while(|_| self.go_on().is_ok())
+            .filter(|id| self.let_through(id, &busy, ask))
+            .take(room)
+            .map(|id| (id, None))
+            .collect();
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -154,6 +180,14 @@ impl LibraryServer {
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect())
+    }
+
+    /// Whether item `id` may be taken as `ask` asks now: its files looked at, the index held for
+    /// this one alone.
+    fn let_through(&self, id: &str, busy: &Busy, ask: Ask<'_>) -> bool {
+        let ix = self.index.lock_ok();
+        ix.get(id)
+            .is_some_and(|e| self.archive_refusal(&ix, e, busy, ask).is_none())
     }
 
     /// Items in both places queued to be archived, the longest unread first and ahead of the
@@ -184,7 +218,7 @@ impl LibraryServer {
         if need == 0 {
             return;
         }
-        let mut items: Vec<(u64, &str, u64)> = ix
+        let mut items: Vec<(u64, String, u64)> = ix
             .items()
             .filter(|e| {
                 let here =
@@ -192,28 +226,26 @@ impl LibraryServer {
                 e.copy.as_ref().is_some_and(here) && !left.contains(&e.id)
             })
             .map(|e| (e, ix.droppable(&e.id, checked)))
-            .filter(|(e, bytes)| {
-                *bytes > 0
-                    && self
-                        .archive_refusal(&ix, e, &busy, Ask::Room(set))
-                        .is_none()
-            })
-            .map(|(e, bytes)| (e.used.max(e.added), e.id.as_str(), bytes))
+            .filter(|(e, bytes)| *bytes > 0 && e.size >= set.min_bytes)
+            .map(|(e, bytes)| (e.used.max(e.added), e.id.clone(), bytes))
             .collect();
+        drop(ix);
         items.sort_unstable();
-        let enough = items
-            .iter()
-            .position(|(_, _, bytes)| {
+        // (The disk asked about one after the other, the index let go in between, until there
+        // are enough. Asked about all of them at every look, a slow one held up the library.)
+        items.retain(|(_, id, bytes)| {
+            let goes =
+                need > 0 && self.go_on().is_ok() && self.let_through(id, &busy, Ask::Room(set));
+            if goes {
                 need = need.saturating_sub(*bytes);
-                need == 0
-            })
-            .map_or(items.len(), |i| i + 1);
-        items.truncate(enough);
+            }
+            goes
+        });
         let mut j = self.archive.jobs.lock_ok();
         // (Each is put ahead of the one before: the longest unread last.)
         for (_, id, _) in items.iter().rev() {
             let job = Job {
-                id: (*id).to_owned(),
+                id: id.clone(),
                 what: What::Archive,
             };
             // (Also into a full queue: nothing is sent for them, and the disk needs it.)

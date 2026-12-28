@@ -79,9 +79,9 @@ pub struct Library {
     pub(super) upload_retries: AtomicU32,
 }
 
-/// How long an answer to request `kind` is waited for. Longer for what may copy whole files
-/// to another disk within the request, and for the whole catalog. (Given up on after 10 s, a
-/// big file's move was an error here and done all the same.)
+/// How long an answer to request `kind` is waited for. Longer for what may copy whole files to
+/// another disk within the request, or reads them, and for the whole catalog. (Given up on
+/// after 10 s, a big file's move was an error here and done all the same.)
 fn answer_wait(kind: &str) -> Duration {
     match kind {
         kinds::CATALOG
@@ -89,6 +89,7 @@ fn answer_wait(kind: &str) -> Duration {
         | kinds::DELETE
         | kinds::RESTORE
         | kinds::MERGE
+        | kinds::ARCHIVE_FORGET_COPY
         | kinds::SET_ENTRY_DELETE => Duration::from_secs(300),
         _ => Duration::from_secs(10),
     }
@@ -375,8 +376,8 @@ impl Library {
     ///
     /// As every call here: a refusal is an error with its code
     /// ([`code_of`](idn_common::code::code_of)) and the library's own text. One of the kind
-    /// `TimedOut` says no answer came in 10 s (5 minutes for what copies files or lists
-    /// everything): a change may have been made all the same, so read the item again before
+    /// `TimedOut` says no answer came in 10 s (5 minutes for what copies or reads files, or
+    /// lists everything): a change may have been made all the same, so read the item again before
     /// asking anew.
     pub fn request(&self, kind: &str, ask: &Value) -> io::Result<Value> {
         self.ask_json(kind, ask.to_string().as_bytes())

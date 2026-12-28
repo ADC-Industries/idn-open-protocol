@@ -48,6 +48,14 @@ const JOINED_AGAIN: Duration = Duration::from_secs(60);
 /// How often the active site's address is looked up again.
 const ADDRESS_LOOK_EVERY: Duration = Duration::from_secs(60);
 
+/// How long a server found on the network may be out of reach, the link up, before it is
+/// let go of ([`NodeCore::release_turn`]).
+const FOUND_LOST: Duration = Duration::from_secs(30);
+
+/// How long after that the site is not looked for on the network (an address that was
+/// taken and never answered is not taken again every half minute).
+const FOUND_AGAIN: Duration = Duration::from_secs(60);
+
 impl NodeCore {
     /// Each round of the site loop: the active site's record kept up to date (its id once
     /// it approved, its name, this machine's role, where it was reached, when it was last
@@ -177,10 +185,12 @@ impl NodeCore {
                 .map(|t| t.name)
                 .unwrap_or_else(|| host_of(&r.server));
         }
+        // (Another server than the one kept: set by a person, no longer one found.)
         if let Some(server) = s.server.as_ref()
             && r.server != *server
         {
             r.server = server.clone();
+            r.found = false;
         }
         if r.psk != s.psk {
             r.psk = s.psk;
@@ -369,9 +379,10 @@ impl NodeCore {
     /// While the active site's Site Manager has been out of reach for 10 s at an address
     /// kept as numbers: looked for on the network every 30 s, and followed to the address
     /// it announces now ([`Self::follow_lan`]). `unreachable` as
-    /// [`Self::auto_switch_turn`] keeps it.
+    /// [`Self::auto_switch_turn`] keeps it. On a thread of its own: what is announced is
+    /// asked before it is followed, which may take a while.
     pub(in crate::server) fn follow_turn(
-        &self,
+        self: &Arc<Self>,
         next_look: &mut Instant,
         unreachable: Option<Instant>,
     ) {
@@ -392,9 +403,88 @@ impl NodeCore {
             return;
         }
         *next_look = Instant::now() + Duration::from_secs(30);
-        let found = idn_open_protocol::discovery::site::find_sites(Duration::from_secs(2));
-        self.note_seen(&found);
-        self.follow_lan(&found);
+        self.look_for_site(|core, found| {
+            core.follow_lan(found, &|slot, at| core.proves_site(slot, at));
+        });
+    }
+
+    /// The network looked at for sites on a thread of its own, and `then` what was found.
+    fn look_for_site(
+        self: &Arc<Self>,
+        then: impl FnOnce(&Arc<Self>, &[idn_open_protocol::discovery::site::SiteInfo]) + Send + 'static,
+    ) {
+        let weak = Arc::downgrade(self);
+        let look = move || {
+            let found = idn_open_protocol::discovery::site::find_sites(Duration::from_secs(2));
+            let Some(core) = weak.upgrade() else { return };
+            if core.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            core.note_seen(&found);
+            then(&core, &found);
+        };
+        let spawned = std::thread::Builder::new()
+            .name("idn-node-find-site".into())
+            .spawn(look);
+        if let Err(e) = spawned {
+            self.log(&format!("sites: looking for the site on the network: {e}"));
+        }
+    }
+
+    /// Whether the active site's Site Manager is still to be found on this network: the site
+    /// is reached over the link alone, with a membership from its slot's files (§N.43.1), so
+    /// the search of a Node without one never runs.
+    pub(in crate::server) fn wants_lan(&self, s: &Settings) -> bool {
+        self.link_only_site(s)
+            && self.enrollment().is_some()
+            && self.trial_site().is_none()
+            && s.site.as_ref().is_none_or(|x| !self.record(x).revoked)
+            && !self.runs_own_site_now(s)
+    }
+
+    /// While the active site is reached over the link alone: its Site Manager looked for on
+    /// the network every 30 s (or when asked to look now), and reached there too once found
+    /// ([`Self::adopt_lan`]). On a thread of its own: a machine away from its site's network
+    /// looks for good, and each look would hold the site loop up for its 2 s.
+    pub(in crate::server) fn adopt_turn(self: &Arc<Self>, next_look: &mut Instant) {
+        if !self.wants_lan(&self.settings())
+            || (Instant::now() < *next_look && !self.search_now.swap(false, Ordering::Relaxed))
+        {
+            return;
+        }
+        *next_look = Instant::now() + Duration::from_secs(30);
+        self.look_for_site(|core, found| {
+            core.adopt_lan(found, &|slot, at| core.proves_site(slot, at));
+        });
+    }
+
+    /// While the active site's server is one found on the network ([`Self::found_site`])
+    /// and the link is up: once the server hasn't been reached for [`FOUND_LOST`], it is
+    /// let go of ([`Self::release_lan`]) and not looked for again for [`FOUND_AGAIN`]. The
+    /// link being up says the Site Manager runs: it is this machine that isn't on its
+    /// network any more, or the address that is no longer its own. `lost`: since when,
+    /// kept by the site loop.
+    pub(in crate::server) fn release_turn(
+        &self,
+        lost: &mut Option<Instant>,
+        next_adopt_look: &mut Instant,
+    ) {
+        let s = self.settings();
+        let there = matches!(
+            self.enrollment().map(|e| e.state()),
+            Some(TrustState::Enrolled { connected: true })
+        );
+        if there || !self.found_site(&s) || !self.link_connected(&s) {
+            *lost = None;
+            return;
+        }
+        if lost.get_or_insert_with(Instant::now).elapsed() < FOUND_LOST {
+            return;
+        }
+        *lost = None;
+        if self.release_lan() {
+            *next_adopt_look = Instant::now() + FOUND_AGAIN;
+        }
     }
 
     /// Notes the sites found on the network (for the list's `found`).

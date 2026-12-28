@@ -50,7 +50,12 @@ impl Console {
             k.inputs = None;
             k.confirmed = false;
         }
-        *self.shared.switchers.lock_ok() = saved;
+        {
+            // (The channels parked meanwhile are noted there, not in this copy.)
+            let mut now = self.shared.switchers.lock_ok();
+            saved.parked = std::mem::take(&mut now.parked);
+            *now = saved;
+        }
         save_switchers(&self.shared);
         self.changed();
         Ok(())
@@ -101,6 +106,27 @@ impl Console {
         self.shared.switchers.lock_ok().on = on;
         save_switchers(&self.shared);
         self.changed();
+    }
+
+    /// The user said whether channels `ns` (from 1) are on the desk: one the desk had parked
+    /// for a switcher's output is the user's from now on, and a route no longer brings it on.
+    pub(super) fn placed_by_hand(&self, ns: &[usize]) {
+        let s = self.shared.said.settings();
+        // (A linked pair's second is its first's.)
+        let theirs = |i: usize| {
+            ns.iter()
+                .filter(|&&n| (1..=s.channels.len()).contains(&n))
+                .any(|&n| i == n - 1 || i == s.lead_of(n - 1))
+        };
+        let changed = {
+            let mut switchers = self.shared.switchers.lock_ok();
+            let before = switchers.parked.len();
+            switchers.parked.retain(|&i, _| !theirs(i));
+            switchers.parked.len() != before
+        };
+        if changed {
+            save_switchers(&self.shared);
+        }
     }
 
     /// Feeds audio this process holds straight into the desk's inputs, with no network hop

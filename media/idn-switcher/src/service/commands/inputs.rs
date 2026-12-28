@@ -63,10 +63,13 @@ impl Service {
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| stream_label(url));
-        let (addr, ingest) = self.media.open_stream(url, &label, &v["channels"])?;
+        let (addr, ingest) = self
+            .media
+            .open_stream(url, &label, &v["channels"], &v["downmix"])?;
         let i = sw
             .add_input_as(&label, Source::Network(addr), &c.uid())
             .map_err(|e| e.to_string())?;
+        sw.set_downmix(i, ingest.downmix().clone());
         self.media
             .streams_in
             .lock_ok()

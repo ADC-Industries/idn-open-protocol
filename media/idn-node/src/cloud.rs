@@ -12,7 +12,9 @@
 //! The plan is the site's, and so is its location: it is deleted, and the copy and a restore
 //! stopped, when the machine leaves its site or its site revokes it
 //! ([`CloudCopy::forget_plan`]; a revocation is looked for at each of the runner's looks
-//! too), and when another site becomes the active one ([`CloudCopy::site_changed`]).
+//! too), and when another site becomes the active one ([`CloudCopy::site_changed`]). What a
+//! restore still owes is not: it is kept for that site ([`idn_cloud::restore::owed_file`]), whose
+//! plan may come again.
 //!
 //! The Site Manager may also ask for a restore from the copy: a look at what it would do,
 //! or the restore itself. The plan that comes with one, its location whole in it, is used for
@@ -115,7 +117,8 @@ impl Here {
             }
             drop(active);
             self.storage.set_use(USE, v["plan"]["location"].as_str());
-            let plan = Plan::from_json(&v["plan"], &self.storage)?;
+            let mut plan = Plan::from_json(&v["plan"], &self.storage)?;
+            plan.site = v[OF_SITE].as_str().unwrap_or("").to_owned();
             Ok(Some((plan, Parts::kept(&v))))
         };
         match read() {
@@ -146,15 +149,20 @@ impl Here {
         }
     }
 
-    /// The site's plan deleted for good, and what a restore still owed with it. A failure
-    /// is logged; the next look tries again.
+    /// The active site's id; "" in none, or not told yet (a restore's list of what it owes is
+    /// then the next site's).
+    fn site(&self) -> String {
+        let active = self.active.lock_ok().clone();
+        active.flatten().unwrap_or_default()
+    }
+
+    /// The site's plan deleted for good. A failure is logged; the next look tries again.
     fn forget(&self) {
         match self.delete_plan() {
             Ok(true) => self.log("cloud backup: the site's plan deleted (out of the site)"),
             Ok(false) => {}
             Err(e) => self.log(&format!("cloud backup: {PLAN_FILE}: {e}")),
         }
-        idn_cloud::restore::forget_owed(&self.state);
     }
 
     fn library_dir(&self) -> PathBuf {
@@ -270,7 +278,6 @@ impl CloudCopy {
     /// and a restore stopped, and what the last restore did forgotten: it is no other site's
     /// to see.
     pub fn forget_plan(&self) {
-        // (Ended first: what it owes is forgotten too.)
         self.runner.stop_restore(Timing::default().stop);
         self.runner.forget_restore();
         self.here.forget();
@@ -296,8 +303,16 @@ impl CloudCopy {
 
     /// The folders a program here has ([`idn_open_protocol::node::folders`]), kept and
     /// copied from now on as the plan says. An error says why they aren't taken: a program of
-    /// another account than the Node's (`asker`) has only that account's own.
+    /// another account than the Node's (`asker`) has only that account's own; and one that the
+    /// site's plan copies into itself ([`idn_cloud::nested`]) is refused.
     pub fn told(&self, folders: Vec<OwnFolder>, asker: &Asker) -> Result<(), Refusal> {
+        if let Kept::Plan(plan, parts) = self.here.kept() {
+            let copied = |f: &&OwnFolder| Part::of(&f.name).is_some_and(|p| parts.has(p));
+            for f in folders.iter().filter(copied) {
+                idn_cloud::nested::check(&plan, &f.path)
+                    .map_err(|e| e.said(|why| format!("{}: {why}", f.name)))?;
+            }
+        }
         if self.here.told.take(folders, asker)? {
             self.runner.poke();
         }
@@ -347,12 +362,9 @@ impl CloudCopy {
         if v.get("plan").is_some() {
             if v["plan"].is_null() {
                 self.runner.stop_restore_of_kept_plan(ANSWER_WAIT);
-                // (What a restore under way, or one stopped with no plan kept, still owes
-                // stays known: the copy made once a plan comes mustn't take it for
-                // deleted.)
-                if self.here.delete_plan()? && !self.runner.restoring() {
-                    idn_cloud::restore::forget_owed(&self.here.state);
-                }
+                // (What a restore still owes stays known: the copy made once a plan comes
+                // mustn't take it for deleted.)
+                self.here.delete_plan()?;
             } else {
                 self.keep(&v, site)?;
             }
@@ -526,7 +538,7 @@ impl CloudCopy {
             return Ok(());
         }
         let own_plan = at.is_some() || r["plan"].is_object();
-        let plan = if let Some(at) = at {
+        let mut plan = if let Some(at) = at {
             if asked.from.is_empty() {
                 return Err("from: the machine's folder there whose copy it is".into());
             }
@@ -549,6 +561,9 @@ impl CloudCopy {
                 }
             }
         };
+        if own_plan {
+            plan.site = self.here.site();
+        }
         let job = match self
             .here
             .all()

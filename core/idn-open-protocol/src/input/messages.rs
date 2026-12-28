@@ -141,23 +141,46 @@ impl Worker {
                 .finding
                 .expect_name
                 .take()
-                .filter(|(x, until)| !x.is_empty() && Instant::now() < *until);
-            if let Some((x, _)) = expected
-                && x != n
+                .filter(|x| !x.name.is_empty() && (x.must || Instant::now() < x.until));
+            if let Some(x) = expected
+                && x.name != n
             {
                 self.log(format!(
-                    "the last address is now \"{n}\", not \"{x}\": looking the source up again"
+                    "the last address is now \"{n}\", not \"{}\": looking the source up again",
+                    x.name
                 ));
-                self.finding.last_addr = None;
-                self.finding.fast_until = None;
-                self.finding.peer_name = None;
-                self.end_session();
-                self.pending_lost = Some(format!("another source (\"{n}\") at the last address"));
+                self.leave_last_address(format!("another source (\"{n}\") at the last address"));
                 return false;
             }
             self.finding.peer_name = Some(n.to_owned());
+            // (A routed target's address is not the one the name was found at.)
+            if let Some((list, addr)) = &self.finding.listed
+                && self.finding.last_addr == Some(*addr)
+                && !n.is_empty()
+            {
+                let at = known::Reached {
+                    addr: *addr,
+                    announced: n.to_owned(),
+                    link: self.linking.hint,
+                };
+                known::remember(list, &self.cfg.source, at);
+            }
         }
         true
+    }
+
+    /// Ends the session with whatever is at the source's last address: it isn't the source
+    /// (`why`), which is looked up again and not tried there any more.
+    pub(super) fn leave_last_address(&mut self, why: String) {
+        if let Some((list, _)) = self.finding.listed.take() {
+            known::forget(&list, &self.cfg.source);
+        }
+        self.finding.expect_name = None;
+        self.finding.last_addr = None;
+        self.finding.fast_until = None;
+        self.finding.peer_name = None;
+        self.end_session();
+        self.pending_lost = Some(why);
     }
 
     /// `x_idn_machine_from`: where the source's pictures or sound left the connection for

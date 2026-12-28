@@ -220,6 +220,12 @@ impl Worker {
                 self.cfg.parallel_decode = Some(on);
                 return None;
             }
+            Command::SyncSound(sound) => {
+                if let Some(s) = &mut self.sync {
+                    s.set_sound(sound);
+                }
+                return None;
+            }
             Command::Coefficients(on) => {
                 self.cfg.coefficients = on;
                 return None;

@@ -136,6 +136,40 @@ fn nothing_is_recorded_in_an_empty_mount_point() {
     take(&c, "Found");
 }
 
+/// A desk started while the disk of its recordings folder is away refuses to record in the
+/// empty mount point, and says it as its problem; it records once something is put there.
+#[test]
+fn a_disk_away_since_before_the_start_is_known() {
+    use idn_common::code::FOLDER_AWAY;
+    let (state, disk) = (
+        TempDir::new("mixer-disk-away"),
+        TempDir::new("mixer-disk-away-mount"),
+    );
+    let takes = disk.join("takes");
+    // (As kept while a disk was mounted at `disk`, where none is.)
+    let kept = json!({takes.to_str().unwrap(): disk.path().to_str().unwrap()});
+    let file = state.join(idn_library::recording::DISKS_FILE);
+    std::fs::write(file, kept.to_string()).unwrap();
+    let c = Console::start(ConsoleConfig {
+        name: "Disk away test".into(),
+        channels: 2,
+        inputs: 2,
+        mdns: Some(false),
+        recordings: Some(takes.clone()),
+        state_dir: Some(state.to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    let e = c.record_start(Some(vec![1]), Some("Lost")).unwrap_err();
+    assert!(e.ends_with(FOLDER_AWAY), "{e}");
+    assert!(!takes.exists());
+    let (path, why) = problems::look(&c.shared).record_away.unwrap();
+    assert_eq!((path.as_str(), why), (takes.to_str().unwrap(), e));
+    std::fs::create_dir_all(takes.join("here")).unwrap();
+    assert!(problems::look(&c.shared).record_away.is_none());
+    take(&c, "Found");
+}
+
 /// The desk's settings as it started and as it stopped, kept with the recording, read
 /// back (while locked too) and saved as a snapshot equal to one saved from the desk.
 #[test]
@@ -717,6 +751,31 @@ fn an_offline_desk_follows_a_recording_being_made() {
         .unwrap();
 }
 
+/// A live desk leaves the markers of a recording another desk is making (its growing mark in
+/// the folder both see) to that desk, as an offline one does; once it has ended they are its to
+/// change.
+#[test]
+fn a_live_desk_leaves_another_desks_recordings_markers_alone() {
+    use crate::record::markers::MarkerFields;
+    let folder = TempDir::new("mixer-others-markers");
+    let c = desk("Others markers test", None, folder.path());
+    let t = take(&c, "Shared");
+    let add = || c.marker_add(&t, 0.02, MarkerFields::default(), None);
+    let m = add().unwrap();
+    let dir = folder.join(&t);
+    idn_library::recording::mark_growing(&dir).unwrap();
+    for e in [
+        add().unwrap_err(),
+        c.marker_set(&t, m.id, MarkerFields::default(), None)
+            .unwrap_err(),
+        c.marker_delete(&t, m.id).unwrap_err(),
+    ] {
+        assert!(e.contains("add markers on its desk"), "{e}");
+    }
+    idn_library::recording::clear_growing(&dir).unwrap();
+    add().unwrap();
+}
+
 /// A desk never follows a recording a desk of its own program is making: an offline desk
 /// on it is refused.
 #[test]
@@ -900,4 +959,37 @@ fn a_starting_desk_puts_right_what_its_folder_has_left_unfinished() {
     until("put right at the start", || !marked(&again));
     assert_eq!(data_bytes(&again), 9_600 * 4);
     assert!(marked(&fresh), "it may be being made");
+}
+
+/// `record_start` and `record_stop` with `wait` false answer without waiting for the disk:
+/// the recording is there afterwards, whole, and `record_finished` says how its end went.
+#[test]
+fn a_recording_started_and_stopped_without_waiting() {
+    let dir = TempDir::new("mixer-rec-no-wait");
+    let c = desk("NoWait", None, &dir);
+    let body = json!({"channels": [1, 2], "name": "Quick", "wait": false});
+    c.command("record_start", &body).unwrap();
+    assert_eq!(c.state()["record"]["folder"], "Quick");
+    assert!(c.record_start(None, None).is_err(), "one at a time");
+    std::thread::sleep(Duration::from_millis(300));
+    let st = c.record_stop_later().unwrap();
+    assert_eq!(
+        (&st["folder"], &st["finishing"]),
+        (&json!("Quick"), &json!(true))
+    );
+    assert!(c.record_stop_later().is_err(), "stopped once");
+    let done = wait_event(&c, "record_finished", "Quick", 1);
+    assert_eq!(
+        (&done["error"], &done["ended"]),
+        (&Value::Null, &json!(false)),
+        "{done}"
+    );
+    assert!(done["seconds"].as_f64().unwrap() > 0.1, "{done}");
+    assert!(c.state()["record"].is_null());
+    assert!(dir.join("Quick").join(crate::record::SESSION).exists());
+    assert!(!crate::record::made_here(&dir.join("Quick")));
+    // The next one starts while nothing waits.
+    c.command("record_start", &json!({"wait": false})).unwrap();
+    c.command("record_stop", &json!({"wait": false})).unwrap();
+    assert!(c.command("record_stop", &json!({"wait": "no"})).is_err());
 }

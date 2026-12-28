@@ -6,7 +6,9 @@
 //! in each track WAV's own chunks too (`cue ` points and `LIST`/`adtl` labels, after the
 //! sound data), so other audio editors show them; a track in parts has each marker in the
 //! part its sample falls in, at its place in that part. A finished recording's WAVs get
-//! its changes together, shortly after the last one ([`Wavs`]).
+//! its changes together, shortly after the last one ([`Wavs`]). While a recording is being
+//! made, by whichever desk, its markers are in `markers.json` alone: nobody but its own
+//! recorder writes into its WAVs, or cuts them.
 
 use super::Session;
 use idn_common::backoff::Backoff;
@@ -280,6 +282,14 @@ const TRIES: u32 = 10;
 /// Told why a recording's WAVs couldn't be given its markers.
 type Say = Box<dyn FnOnce(String) + Send>;
 
+/// Whether the WAVs of the recording in `dir` may still be written by a recorder: one of this
+/// program's (also while it finishes its files), or, by the growing mark in the folder, one of
+/// another desk or machine. (The library's time for a mark left by a desk that stopped, not the
+/// shorter one a follower goes by: a disk that stalls isn't an end.)
+fn still_written(dir: &Path) -> bool {
+    super::made_here(dir) || idn_library::recording::growing(dir)
+}
+
 /// WAVs owed their markers.
 struct Owed {
     /// When they are written.
@@ -340,6 +350,9 @@ impl Wavs {
         let dir = self.0?;
         let turn = EDITS.of(&dir);
         let _turn = turn.lock_ok();
+        if still_written(&dir) {
+            return Some(idn_library::recording::GROWING.to_owned());
+        }
         wavs_from_disk(&dir).err().map(|e| e.to_string())
     }
 }
@@ -374,11 +387,20 @@ pub fn settle(dir: &Path) {
 
 /// The WAVs of the recording in `dir` given what they are owed. `again`: where they can't
 /// be, they are still owed it, to be tried later. (They were tried once, and other editors
-/// never saw the markers.)
+/// never saw the markers.) A recording still being made isn't written into: it is looked at
+/// again until it has ended, and that is no try.
 fn write_one(dir: &Path, again: bool) {
     // (The turn first: one being written now is waited for.)
     let turn = EDITS.of(dir);
     let _turn = turn.lock_ok();
+    // (The marker chunks go where the sound ended at the look, and the file is cut after them:
+    // what its recorder wrote meanwhile was lost, and what it wrote next lay past them.)
+    if still_written(dir) {
+        if let Some(owed) = OWED.lock_ok().dirs.get_mut(dir) {
+            owed.due = Instant::now() + QUIET;
+        }
+        return;
+    }
     let Some(mut owed) = OWED.lock_ok().dirs.remove(dir) else {
         return;
     };

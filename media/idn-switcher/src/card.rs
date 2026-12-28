@@ -61,6 +61,7 @@ impl Inlet {
             .name("idn-switcher-card-in".into())
             .spawn(move || {
                 idn_common::rt::audio_this_thread_quick();
+                idn_common::rt::flush_denormals();
                 for (rate, sides) in rx {
                     lane.push(rate, &sides, &[(0, 0), (1, 1)]);
                 }

@@ -289,6 +289,183 @@ fn routes_being_saved_dont_hold_up_their_readers() {
     assert_eq!(RouteTable::load(&dir.join("routes.xml")), held);
 }
 
+/// A change of the routes as another site is made the active one goes to the site active when
+/// it is made, table and file; one asked for in the site before is refused. (It saved the last
+/// site's routes over the new one's, and was answered as made.)
+#[test]
+fn a_route_changed_as_the_site_is_switched_stays_in_its_site() {
+    let dir = idn_common::testing::TempDir::new("idn-node-routes-switch");
+    let core = NodeCore::start(dir.path()).unwrap();
+    let change = |ch: u16| RouteChange {
+        receiver: "Desk In".into(),
+        ch,
+        to: Some(("FOH (Desk)".into(), ch)),
+    };
+    let channels =
+        |t: &RouteTable| -> Vec<u16> { t.routes("Desk In").into_iter().map(|r| r.ch).collect() };
+    let kept = |slot: &str| channels(&RouteTable::load(&core.slot_dir(slot).join("routes.xml")));
+    let a = joined_by_token(&core);
+    core.apply_routes(&[change(1)], false).unwrap();
+    let b = joined_by_token(&core);
+    core.apply_routes(&[change(0)], false).unwrap();
+    core.switch_site(&a, false).unwrap();
+    assert_eq!(channels(&core.routes.lock_ok()), [1]);
+    {
+        let _one_at_a_time = core.changing.lock_ok();
+        let before = core.settings();
+        let s = core.compose(&before, Some(&b)).unwrap();
+        // Right after the settings are in force, the membership still the last site's.
+        let meanwhile = || core.apply_routes(&[change(2)], false).unwrap();
+        let opts = Commit {
+            saved: Some(&meanwhile),
+            ..Default::default()
+        };
+        core.commit(&before, s, opts).unwrap();
+    }
+    assert_eq!(channels(&core.routes.lock_ok()), [0, 2]);
+    assert_eq!((kept(&a), kept(&b)), (vec![1], vec![0, 2]));
+    // Asked for while the first was active, and its turn only now.
+    let late = core.put_routes(Some(&a), &[change(3)], &[("Desk In".into(), Some(20))]);
+    assert_eq!(Refusal::from(late.unwrap_err()).code, Code::Conflict);
+    assert_eq!((kept(&a), kept(&b)), (vec![1], vec![0, 2]));
+    assert_eq!(channels(&core.routes.lock_ok()), [0, 2]);
+}
+
+/// A connected program offering `receivers`: what the Node tells it.
+fn offers(core: &NodeCore, receivers: &[&str]) -> tokio::sync::mpsc::UnboundedReceiver<String> {
+    let reg = |name: &&str| {
+        let reg = Reg {
+            kind: "audio_rx".into(),
+            name: (*name).into(),
+            channels: Some(2),
+            ..Default::default()
+        };
+        ((*name).to_owned(), reg)
+    };
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    core.clients.lock_ok().insert(
+        9_000,
+        Client {
+            app: "Desk".into(),
+            pid: 1,
+            user: String::new(),
+            admin: false,
+            uid: None,
+            owner: None,
+            exe: String::new(),
+            since: SystemTime::now(),
+            regs: receivers.iter().map(reg).collect(),
+            out: Some(Outbox::new(tx)),
+            services: None,
+        },
+    );
+    rx
+}
+
+/// The receivers told their routes since the last look, each with its routes' transmitter
+/// channels.
+fn routes_told(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+) -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    while let Ok(x) = rx.try_recv() {
+        let e = idn_open_protocol::xml::parse(&x).unwrap();
+        if e.name == "routes" {
+            let from = e
+                .children_named("route")
+                .map(|r| r.attr("tx_ch").unwrap_or("").to_owned())
+                .collect();
+            out.push((e.attr("receiver").unwrap_or("").to_owned(), from));
+        }
+    }
+    out
+}
+
+/// A change of the routes still on its way to its receiver as the site is switched never
+/// comes after the new site's routes: what is told last is what is in force.
+#[test]
+fn a_change_told_late_doesnt_undo_the_new_sites_routes() {
+    let dir = idn_common::testing::TempDir::new("idn-node-routes-late");
+    let core = NodeCore::start(dir.path()).unwrap();
+    let route = |tx_ch: u16| RouteChange {
+        receiver: "Desk In".into(),
+        ch: 0,
+        to: Some(("FOH (Desk)".into(), tx_ch)),
+    };
+    let a = joined_by_token(&core);
+    let b = joined_by_token(&core);
+    core.apply_routes(&[route(4)], false).unwrap();
+    core.switch_site(&a, false).unwrap();
+    let mut rx = offers(&core, &["Desk In"]);
+    let in_force = |tx_ch: u16| {
+        idn_common::testing::wait_until(Duration::from_secs(20), || {
+            let routes = core.routes.lock_ok().routes("Desk In");
+            routes.first().is_some_and(|r| r.tx_ch == tx_ch)
+        })
+    };
+    std::thread::scope(|s| {
+        // Both in force, neither told yet.
+        let telling = core.telling_routes.lock_ok();
+        s.spawn(|| core.apply_routes(&[route(1)], false).unwrap());
+        let changed = in_force(1);
+        s.spawn(|| core.switch_site(&b, false).unwrap());
+        let switched = in_force(4);
+        drop(telling);
+        assert!(changed && switched);
+    });
+    let told = routes_told(&mut rx);
+    assert!(!told.is_empty());
+    let newest = ("Desk In".to_owned(), vec!["4".to_owned()]);
+    assert!(told.iter().all(|t| *t == newest), "{told:?}");
+}
+
+/// A switch of the site tells the programs their receivers' routes there: other ones, none
+/// for a receiver without any in that site, nothing for one whose routes are the same. The
+/// floors the last site set are gone.
+#[test]
+fn a_site_switched_to_gives_the_receivers_its_routes() {
+    let dir = idn_common::testing::TempDir::new("idn-node-routes-told");
+    let core = NodeCore::start(dir.path()).unwrap();
+    let route = |receiver: &str, tx_ch: u16| RouteChange {
+        receiver: receiver.into(),
+        ch: 0,
+        to: Some(("FOH (Desk)".into(), tx_ch)),
+    };
+    let a = joined_by_token(&core);
+    let of_a = [route("Desk In", 1), route("Stage In", 2), route("Same", 3)];
+    core.apply_routes(&of_a, false).unwrap();
+    let b = joined_by_token(&core);
+    core.apply_routes(&[route("Desk In", 4), route("Same", 3)], false)
+        .unwrap();
+    core.switch_site(&a, false).unwrap();
+    let mut rx = offers(&core, &["Desk In", "Stage In", "Same"]);
+    let mut told = || routes_told(&mut rx);
+    let is = |name: &str, from: &[&str]| {
+        let from: Vec<String> = from.iter().map(|x| (*x).to_owned()).collect();
+        (name.to_owned(), from)
+    };
+    core.switch_site(&b, false).unwrap();
+    assert_eq!(told(), [is("Desk In", &["4"]), is("Stage In", &[])]);
+    core.switch_site(&a, false).unwrap();
+    assert_eq!(told(), [is("Desk In", &["1"]), is("Stage In", &["2"])]);
+    // The site's floors stay behind, a receiver's with its routes told anew.
+    core.set_receiver_floor("Same", Some(30));
+    core.set_sync_floor("stage", Some(40));
+    assert_eq!(core.routes_for("Same").attr("floor_ms"), Some("30"));
+    assert_eq!(told(), [is("Same", &["3"])]);
+    core.switch_site(&b, false).unwrap();
+    assert_eq!(
+        told(),
+        [
+            is("Desk In", &["4"]),
+            is("Same", &["3"]),
+            is("Stage In", &[])
+        ]
+    );
+    assert_eq!(core.routes_for("Same").attr("floor_ms"), None);
+    assert!(core.sync_group_elements().is_empty());
+}
+
 #[test]
 fn damaged_settings_are_set_aside_not_saved_over() {
     let dir = idn_common::testing::TempDir::new("idn-node-damaged");
@@ -1087,6 +1264,16 @@ fn a_start_without_readable_settings_is_not_a_new_machine() {
         Refusal::from(core.set(change()).unwrap_err()).code,
         Code::Busy
     );
+    // A route neither: it would be gone with the site's routes in force again.
+    let route = RouteChange {
+        receiver: "Desk In".into(),
+        ch: 0,
+        to: Some(("FOH (Desk)".into(), 0)),
+    };
+    assert_eq!(
+        Refusal::from(core.apply_routes(&[route], false).unwrap_err()).code,
+        Code::Busy
+    );
     assert_eq!(core.leave_site().unwrap_err().code, Code::Busy);
     assert_eq!(core.switch_site(&slot, false).unwrap_err().code, Code::Busy);
     assert_eq!(core.forget_site(&slot).unwrap_err().code, Code::Busy);
@@ -1426,6 +1613,7 @@ fn a_token_joined_site_found_on_the_lan_uses_its_certificate() {
     use idn_common::sync::LockOk as _;
     use idn_open_protocol::discovery::site::SiteInfo;
     use idn_open_protocol::trust::pki::{Anchor, Ca, KeyFile};
+    let answers = |_: &str, _: std::net::SocketAddr| -> io::Result<()> { Ok(()) };
     let dir = idn_common::testing::TempDir::new("idn-node-token-lan");
     let core = NodeCore::start(dir.path()).unwrap();
     let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
@@ -1491,7 +1679,9 @@ fn a_token_joined_site_found_on_the_lan_uses_its_certificate() {
         port: 5959,
         ca: "ab".repeat(32),
     };
-    assert!(!core.adopt_lan(std::slice::from_ref(&other)));
+    // The site loop looks for it, though the Node has a membership already.
+    assert!(core.wants_lan(&core.settings()));
+    assert!(!core.adopt_lan(std::slice::from_ref(&other), &answers));
     assert!(core.settings().server.is_none());
     let found = SiteInfo {
         name: "sm".into(),
@@ -1499,8 +1689,25 @@ fn a_token_joined_site_found_on_the_lan_uses_its_certificate() {
         port: 5959,
         ca: ca_fp,
     };
-    assert!(core.adopt_lan(&[other, found]));
+    // Announced only, the site not answering there: nothing changes, said once.
+    let silent = |_: &str, _: std::net::SocketAddr| -> io::Result<()> {
+        Err(io::Error::other("another site's certificate"))
+    };
+    for _ in 0..2 {
+        assert!(!core.adopt_lan(std::slice::from_ref(&found), &silent));
+    }
+    assert!(core.settings().server.is_none() && !core.record(&slot).found);
+    assert_eq!(core.unproven_said.lock_ok().len(), 1);
+    // (Two answers for the site: which is it? Neither.)
+    let twin = SiteInfo {
+        addr: std::net::Ipv4Addr::new(10, 255, 255, 3),
+        ..found.clone()
+    };
+    assert!(!core.adopt_lan(&[found.clone(), twin], &answers));
+    assert!(core.wants_lan(&core.settings()));
+    assert!(core.adopt_lan(&[other, found], &answers));
     let s = core.settings();
+    assert!(!core.wants_lan(&s), "found: no more looks");
     assert_eq!(s.server.as_deref(), Some("10.255.255.1:5959"));
     assert_eq!(s.site.as_deref(), Some(slot.as_str()));
     assert!(core.trial_site().is_none());
@@ -1523,7 +1730,7 @@ fn a_token_joined_site_found_on_the_lan_uses_its_certificate() {
     // Reached either way: the link connected counts as reached for the auto-switch.
     assert!(core.link_connected(&s));
     // Once adopted, not again.
-    assert!(!core.adopt_lan(&[]));
+    assert!(!core.adopt_lan(&[], &answers));
     // Its Site Manager's machine given a new address: followed there, by its own
     // announcement alone (another site's, none, or the address kept: nothing changes).
     let moved = |last: u8, ca: &str| SiteInfo {
@@ -1533,23 +1740,67 @@ fn a_token_joined_site_found_on_the_lan_uses_its_certificate() {
         ca: ca.to_owned(),
     };
     let id = core.record(&slot).id;
-    assert!(!core.follow_lan(&[]));
-    assert!(!core.follow_lan(&[moved(9, &"ab".repeat(32))]));
-    assert!(!core.follow_lan(&[moved(1, &id)]));
+    assert!(!core.follow_lan(&[], &answers));
+    assert!(!core.follow_lan(&[moved(9, &"ab".repeat(32))], &answers));
+    assert!(!core.follow_lan(&[moved(1, &id)], &answers));
     // (Two answers for the site: which is it? Neither.)
-    assert!(!core.follow_lan(&[moved(8, &id), moved(9, &id)]));
+    assert!(!core.follow_lan(&[moved(8, &id), moved(9, &id)], &answers));
     assert_eq!(core.settings().server.as_deref(), Some("10.255.255.1:5959"));
-    assert!(core.follow_lan(&[moved(9, &"ab".repeat(32)), moved(9, &id)]));
+    // Forged, while the real one is out of reach: the address stays; beside a forged one, the
+    // one where the site answers is followed.
+    assert!(!core.follow_lan(&[moved(9, &id)], &silent));
+    assert_eq!(core.settings().server.as_deref(), Some("10.255.255.1:5959"));
+    assert_eq!(core.record(&slot).server, "10.255.255.1:5959");
+    let nine = |x: &str, at: std::net::SocketAddr| {
+        assert_eq!(x, slot);
+        match at.ip().to_string().as_str() {
+            "10.255.255.9" => Ok(()),
+            _ => Err(io::Error::other("nobody")),
+        }
+    };
+    assert!(core.follow_lan(&[moved(8, &id), moved(9, &id)], &nine));
+    assert!(core.follow_lan(&[moved(1, &id)], &answers));
+    assert!(core.follow_lan(&[moved(9, &"ab".repeat(32)), moved(9, &id)], &answers));
     let s = core.settings();
     assert_eq!(s.server.as_deref(), Some("10.255.255.9:5959"));
     assert_eq!(s.site.as_deref(), Some(slot.as_str()));
     assert_eq!(site(&core).server.as_str(), "10.255.255.9:5959");
     assert!(core.enrollment().is_some_and(|e| e.creds().is_some()));
-    assert!(!core.follow_lan(&[moved(9, &id)]));
+    assert!(!core.follow_lan(&[moved(9, &id)], &answers));
     // Out of reach there too while the old address is announced again (the new one was
     // not the site's, say): back to it.
-    assert!(core.follow_lan(&[moved(9, &id), moved(1, &id)]));
+    assert!(core.follow_lan(&[moved(9, &id), moved(1, &id)], &answers));
     assert_eq!(core.settings().server.as_deref(), Some("10.255.255.1:5959"));
+    // The machine leaves that network: nothing answers at the address found while the
+    // link is up. Kept for a while (a passing fault), then let go of: over the link alone
+    // again, as before the site was found, and looked for anew.
+    let s = core.settings();
+    assert!(core.record(&slot).found && core.found_site(&s));
+    let (mut lost, mut next_look) = (None, Instant::now());
+    core.release_turn(&mut lost, &mut next_look);
+    assert!(lost.is_some() && core.settings().server.is_some());
+    // (The link down as well: the Site Manager may be the one that is away.)
+    *state.lock_ok() = false;
+    core.release_turn(&mut lost, &mut next_look);
+    assert!(lost.is_none());
+    *state.lock_ok() = true;
+    let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(31)) else {
+        return;
+    };
+    lost = Some(long_ago);
+    core.release_turn(&mut lost, &mut next_look);
+    let s = core.settings();
+    assert_eq!(
+        (s.server.as_deref(), s.site.as_deref()),
+        (None, Some(slot.as_str()))
+    );
+    assert!(!core.record(&slot).found && !core.found_site(&s));
+    assert!(next_look > Instant::now(), "not looked for again at once");
+    assert_eq!(site(&core).via, SiteVia::Link);
+    assert!(core.enrollment().is_some_and(|e| e.creds().is_some()));
+    assert!(core.wants_lan(&s));
+    // A server set by a person is never let go of.
+    assert!(!core.release_lan());
 }
 
 /// An address typed without its port is numbers too, at the usual port; a name is not.
@@ -1749,6 +2000,49 @@ fn a_site_joined_again_after_a_revocation_says_it_is_over_once() {
     }
     assert!(l[0]["over"].is_null() && l[0]["level"] == "warning");
     assert!(l[1]["over"] == true && l[1]["level"] == "ok");
+}
+
+/// A machine in its site over the link alone, revoked and joined again by token, has the new
+/// certificate at once, without a restart, and isn't marked revoked again once the wait after
+/// a join is over.
+#[test]
+fn a_link_only_machine_joined_again_takes_its_new_certificate() {
+    use crate::link::sites::{Joined, SiteStore as _};
+    use idn_open_protocol::trust::pki::{Ca, KeyFile};
+    let dir = idn_common::testing::TempDir::new("idn-node-link-rejoined");
+    let core = NodeCore::start(dir.path()).unwrap();
+    let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+    let join = || {
+        let (cert, _) = ca.issue(&core.device_key.spki(), "PC", "app").unwrap();
+        let slot = core
+            .join_by_token(&Joined {
+                ca: ca.cert_der(),
+                cert: cert.clone(),
+                crl: Vec::new(),
+                urls: vec!["wss://sm.example/link".into()],
+                name: "PC".into(),
+                name_given: true,
+                site_name: None,
+                tags: Default::default(),
+            })
+            .unwrap();
+        (slot, cert)
+    };
+    let (slot, _) = join();
+    let site = core.active_checked().unwrap().expect("the link's site");
+    core.revoked(&site);
+    let e = core.enrollment().expect("a membership");
+    assert!(e.state() == TrustState::Revoked && e.creds().is_none());
+    let (again, cert) = join();
+    assert_eq!(again, slot);
+    let e = core.enrollment().expect("a membership");
+    assert_eq!(e.state(), TrustState::Enrolled { connected: false });
+    assert_eq!(e.creds().expect("its certificate").cert_der, cert);
+    // As a minute later.
+    *core.joined_again.lock_ok() = None;
+    core.settle_site();
+    assert!(!core.record(&slot).revoked);
+    assert!(core.active_checked().unwrap().is_some(), "the link goes on");
 }
 
 /// A membership joined on the LAN that the site told its link's addresses is shown over

@@ -41,12 +41,6 @@ pub(super) fn view(mut args: idn_open_protocol::cli::Args) {
         .flatten();
     if let Some(n) = &node {
         cfg.secure = Some(n.secure_config());
-        if cfg.discovery_server.is_none() {
-            cfg.discovery_server = n
-                .enrollment()
-                .node_machine()
-                .and_then(|m| m.discovery_server);
-        }
     }
     let ff = Arc::new(Ffmpeg::probe());
     if !EncoderFactory::codecs(&*ff).contains(&Codec::H264) {

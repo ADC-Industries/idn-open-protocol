@@ -6,7 +6,8 @@
 //! - `idn-codec recv ADDR`: an input that prefers (or allows) compressed video, with a
 //!   summary of what came: codec, rate, bit rate, errors, latency.
 //! - `idn-codec send … --stream URL --record FILE`: the same output also streamed
-//!   (RTMP(S), SRT) and recorded (MP4, MKV) through the gateway (R.12);
+//!   (RTMP(S), SRT) and recorded (MP4, MKV) through the gateway (R.12); a file that is there
+//!   already is never written over: the recording goes to `NAME (2)`, here and with `record`;
 //! - `idn-codec play FILE`: a video file as a source (R.12).
 //! - `idn-codec capture --screen N | --webcam NAME`: a screen or webcam as a source
 //!   (R.19; `idn capture`), `idn-codec capture devices` what there is.

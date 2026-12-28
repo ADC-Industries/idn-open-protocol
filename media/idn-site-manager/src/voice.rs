@@ -619,7 +619,10 @@ impl Found {
             crate::link::server::sidecar::VoiceHealth::of(
                 VoiceFeatures::of(&h.settings()),
                 &h.store.write_status(),
-                h.settings_error().is_some(),
+                crate::link::server::sidecar::Unread {
+                    settings: h.settings_error().is_some(),
+                    records: h.store.records_unread(),
+                },
                 h.set_aside(),
                 h.recordings_cut_short(),
                 h.recordings_disk_low(),

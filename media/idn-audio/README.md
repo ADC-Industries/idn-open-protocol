@@ -197,4 +197,6 @@ With the IDN Node's site clock (PTP, the service on the standard ports) the pack
 timed by it and the SDP names its grandmaster, and a received stream on the same
 grandmaster gets timestamps from its media clock, so it lines up with every other IDN
 source. Received streams may be L24 or L16, any packet time; `--jitter-ms` (4) is how
-long a missing packet is waited for. `--ttl 0` keeps a stream on this machine (tests).
+long a missing packet is waited for, then it is silence: at most a second for a gap, and never
+more than the time that has gone by; past that the stream goes on at the next packet (`gaps passed
+over` in the status line). `--ttl 0` keeps a stream on this machine (tests).

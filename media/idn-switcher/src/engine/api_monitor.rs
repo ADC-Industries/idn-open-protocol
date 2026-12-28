@@ -173,7 +173,11 @@ impl Switcher {
         #[cfg(feature = "card")]
         let _change = self.shared.sound.card_change.lock_ok();
         #[cfg(feature = "card")]
-        self.program_card(&source, delay, crate::card::CardIn::start)?;
+        let leaves_card = !matches!(source, AudioSource::Card { .. });
+        #[cfg(feature = "card")]
+        if !leaves_card {
+            self.program_card(&source, delay, crate::card::CardIn::start)?;
+        }
         #[cfg(not(feature = "card"))]
         if let AudioSource::Card { .. } = source {
             return Err("built without sound cards".into());
@@ -183,7 +187,27 @@ impl Switcher {
             s.gain_db = gain_db.clamp(-60.0, 20.0);
             s.delay_ms = delay;
             Ok(())
-        })
+        })?;
+        // A card that goes plays on until the new source is heard, then it is closed.
+        #[cfg(feature = "card")]
+        if leaves_card {
+            self.card_left();
+            self.program_card(&AudioSource::None, delay, crate::card::CardIn::start)?;
+        }
+        Ok(())
+    }
+
+    /// Waits until the program's sound card is no longer heard in the stream (as long as a
+    /// new source is waited for at most, [`CARD_LEAVES`]).
+    #[cfg(feature = "card")]
+    fn card_left(&self) {
+        let end = Instant::now() + CARD_LEAVES;
+        while self.shared.sound.card_on_air.load(Ordering::Relaxed)
+            && !self.shared.stop.load(Ordering::Relaxed)
+            && Instant::now() < end
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// The program's sound card as `source` needs it: opened with `open`, its delay

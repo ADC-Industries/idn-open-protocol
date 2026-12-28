@@ -1530,6 +1530,7 @@ fn a_recording() -> idn_ffmpeg::gateway::DestinationStatus {
         disk_cuts: 0,
         skipped_pictures: 0,
         skipping: false,
+        sound_move_us: 0,
         paused: false,
         adaptive: false,
         target_kbps: 6000,
@@ -1567,6 +1568,73 @@ fn a_recordings_health_says_what_is_wrong() {
     // Nothing written at all is worse.
     let (level, _) = of(|d| (d.disk_cuts, d.sent_kbps) = (2, 0));
     assert_eq!(level, "error");
+}
+
+/// An input's own recording: one whose input is gone says so at every level, one that takes no
+/// pictures for now is well, and one whose input has no picture says that nothing is recorded.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn an_inputs_own_recording_says_when_nothing_feeds_it() {
+    use idn_ffmpeg::gateway::State;
+    let feed = |ended, no_picture, takes_none| IsoFeed {
+        ended,
+        no_picture,
+        takes_none,
+    };
+    let mut d = a_recording();
+    d.sent_kbps = 0;
+    // (At `half`, then at `paused`: with its input, and with it removed.)
+    assert_eq!(iso_health(&d, &feed(false, false, false)).0, "error");
+    assert_eq!(iso_health(&d, &feed(false, false, true)).0, "ok");
+    for takes_none in [false, true] {
+        let (level, why) = iso_health(&d, &feed(true, false, takes_none));
+        assert_eq!(level, "error");
+        assert!(why.contains("nothing to send"), "{why}");
+    }
+    // Paused by hand: well.
+    d.paused = true;
+    assert_eq!(iso_health(&d, &feed(true, false, true)).0, "ok");
+    // Not begun: its first picture hasn't come.
+    let mut d = a_recording();
+    (d.state, d.bytes, d.sent_kbps) = (State::Connecting, 0, 0);
+    assert_eq!(iso_health(&d, &feed(false, false, false)).0, "ok");
+    let (level, why) = iso_health(&d, &feed(false, true, false));
+    assert_eq!(level, "warning");
+    assert!(why.contains("no picture"), "{why}");
+    assert_eq!(iso_health(&d, &feed(true, true, false)).0, "error");
+}
+
+/// The recording of an input that has no picture warns that nothing is recorded, until the
+/// first one comes; its input removed, it is an error.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn an_input_without_a_picture_recorded_on_its_own_warns() {
+    let dir = idn_common::testing::TempDir::new("switcher-iso-no-picture");
+    let svc = small_service(&dir);
+    let input = svc.sw.add_input("Desk", Source::Feed).unwrap();
+    let file = dir.join(FILES_DIR).join("desk.mkv");
+    let body = json!({"input": input, "file": file.to_string_lossy()});
+    let added = match svc.command("iso_add", &body) {
+        Err(e) if e.contains("encoder on this machine") => {
+            idn_common::testing::skip("ffmpeg", e);
+            return;
+        }
+        r => r.unwrap(),
+    };
+    let health = || {
+        let all = streams_shown(&svc);
+        let found = all.into_iter().find(|s| s["id"] == added["id"]);
+        found.expect("the recording is there")["health"].clone()
+    };
+    let within = Duration::from_secs(30);
+    assert_eq!(health(), "ok", "just begun");
+    idn_common::testing::wait_for("the warning", within, || health() == "warning");
+    let white = Arc::new(Frame::solid(320, 180, Ycc::WHITE));
+    svc.sw.feed(input, white).unwrap();
+    idn_common::testing::wait_for("pictures recorded", within, || health() == "ok");
+    svc.sw.remove_input(input).unwrap();
+    idn_common::testing::wait_for("its input gone", within, || health() == "error");
+    svc.close(Duration::from_secs(5));
 }
 
 /// A stream's size is one every encoder takes: even, and not a few pixels.
@@ -1612,6 +1680,47 @@ fn nothing_is_recorded_in_an_empty_mount_point() {
         .unwrap_err();
     assert_eq!(e, idn_common::code::LIBRARY_AWAY);
     assert_eq!(std::fs::read_dir(library.path()).unwrap().count(), 0);
+    svc.close(Duration::from_secs(1));
+}
+
+/// A switcher started while the disk of its own recordings folder is away records nothing in
+/// the empty mount point; it does once something is put there.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn a_recordings_disk_away_at_the_start_is_known() {
+    use idn_library::recording::DISKS_FILE;
+    let (dir, disk) = (
+        idn_common::testing::TempDir::new("switcher-disk-away"),
+        idn_common::testing::TempDir::new("switcher-disk-away-mount"),
+    );
+    let takes = disk.join("takes");
+    // (As kept while a disk was mounted at `disk`, where none is.)
+    let kept = json!({takes.to_str().unwrap(): disk.path().to_str().unwrap()});
+    std::fs::write(dir.join(DISKS_FILE), kept.to_string()).unwrap();
+    let svc = Service::start(ServiceConfig {
+        no_node: true,
+        switcher: SwitcherConfig {
+            name: "Disk away".into(),
+            width: 320,
+            height: 180,
+            fps: (25, 1),
+            mdns: Some(false),
+            gpu: false,
+            ..Default::default()
+        },
+        dir: Some(dir.to_path_buf()),
+        inputs: Vec::new(),
+        node: None,
+        rate: Some(48_000),
+        machine_rate: None,
+        recordings: Some(takes.clone()),
+    })
+    .unwrap();
+    let e = svc.streams.new_recording("lost.mp4").unwrap_err();
+    assert!(e.contains(idn_common::code::FOLDER_AWAY), "{e}");
+    assert!(!takes.exists());
+    std::fs::create_dir_all(takes.join("here")).unwrap();
+    drop(svc.streams.new_recording("found.mp4").unwrap());
     svc.close(Duration::from_secs(1));
 }
 
@@ -2463,6 +2572,54 @@ fn a_copied_cue_has_its_own_key() {
     two["name"] = json!("Three");
     let e = svc.command("cue_add", &json!({ "cue": two })).unwrap_err();
     assert!(e.contains("whole") && !e.contains("HUSH"), "{e}");
+    svc.close(Duration::from_secs(1));
+}
+
+/// A cue's failed web request is said without its address's secrets, and no more once the cue
+/// is changed, by a new address too; a cue beside it keeps its error.
+#[test]
+fn a_changed_cue_loses_its_error() {
+    let dir = idn_common::testing::TempDir::new("switcher-cue-error");
+    let svc = small_service(&dir);
+    // (Refused as this machine's own: nothing is sent.)
+    let act = |k: &str| {
+        let url = format!("http://127.0.0.1:9/x?token={k}");
+        json!([{"do": "http", "method": "GET", "url": url}])
+    };
+    let show = json!({"name": "Sunday", "cues": [
+        {"name": "One", "actions": act("HUSH1")}, {"name": "Two", "actions": act("HUSH2")}]});
+    svc.command("show_set", &json!({ "show": show })).unwrap();
+    let error = || {
+        svc.state()["show"]["error"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned()
+    };
+    for (n, name) in [(1, "1. One:"), (2, "2. Two:")] {
+        svc.command("cue_fire", &json!({ "n": n })).unwrap();
+        wait_for("its error", || error().contains(name));
+    }
+    let kept = format!("{:?}", svc.show_errors.lock_ok().list);
+    assert!(
+        kept.contains("token=***") && !kept.contains("HUSH"),
+        "{kept}"
+    );
+    // An edit that changes nothing of a cue leaves its error.
+    svc.command("cue_update", &json!({"n": 1, "cue": {"name": "One"}}))
+        .unwrap();
+    assert!(error().contains("1. One:"), "{}", error());
+    svc.command(
+        "cue_update",
+        &json!({"n": 1, "cue": {"actions": act("HUSH3")}}),
+    )
+    .unwrap();
+    let left = error();
+    assert!(
+        !left.contains("One") && left.starts_with("2. Two:"),
+        "{left}"
+    );
+    svc.command("cue_delete", &json!({"n": 2})).unwrap();
+    assert_eq!(error(), "");
     svc.close(Duration::from_secs(1));
 }
 

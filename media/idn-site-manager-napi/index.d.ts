@@ -1437,6 +1437,12 @@ export interface VoiceHealth {
    * recording by itself until they can.
    */
   settings_unread: boolean;
+  /**
+   * Messages, recordings' entries, SOS records, notes and listens that can't be read (damaged,
+   * or written by a newer version), at the retention's last look: it leaves them where they
+   * are.
+   */
+  records_unread: number;
   set_aside: VoiceSetAside;
   /**
    * Recordings whose sound ends before their talk did, since the start: the disk didn't take
@@ -1471,7 +1477,8 @@ export interface VoiceSetAside {
 export interface VoiceProblem {
   /**
    * `voice_store_failing`, `voice_entries_lost`, `voice_settings_unread`,
-   * `voice_files_set_aside`, `voice_guests_unrecorded` or `disk_low`.
+   * `voice_records_unread`, `voice_files_set_aside`, `voice_guests_unrecorded` or
+   * `disk_low`.
    */
   problem: string;
   /** `error` or `warning`. */
@@ -1870,7 +1877,11 @@ export declare class Endpoint {
 
 /**
  * Puts a snapshot back into a closed endpoint's state folder (sidecar §SC.4.2): `replace`
- * empties the folder first (the site's backups in `backups/` stay), else it must be empty.
+ * sets what is in the folder aside first, else it must be empty: moved into
+ * `restore-pending.before-DATE-TIME` in it, which nothing deletes (the log says where; it holds
+ * the site's keys: delete it once the site runs as it should). The site's backups in `backups/`
+ * stay, and so do Voice's recordings that the snapshot doesn't hold. A copy that fails puts
+ * everything back. There must be room for the snapshot beside what is there.
  * The database gets a new stream id and every unused enrolment token is voided. The
  * snapshot's named API keys are switched off (make new ones), and its login tokens at the
  * next start (people sign in again): those revoked since it was made would work again.

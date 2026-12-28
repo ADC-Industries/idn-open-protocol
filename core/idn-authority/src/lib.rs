@@ -21,6 +21,7 @@ pub use idn_open_protocol::trust::{KeyGrant, KeyStatus};
 pub use key_requests::KeyRequest;
 mod alerts;
 mod devices;
+pub use devices::TakenBack;
 mod lan_certs;
 mod node_traffic;
 mod nodes;
@@ -32,7 +33,7 @@ mod site_options;
 mod store;
 pub use store::{
     CODES_PART, CRL_NUMBER_PART, DENIED_PART, DEVICES_PART, ListFiles, ListStore, PARTS,
-    PASSPHRASES_SPENT_PART, RELAYS_PART,
+    PASSPHRASES_SPENT_PART, RELAYS_PART, REVOKED_PART,
 };
 mod tokens;
 pub use alerts::{LogSnapshot, MachineAlert};
@@ -162,6 +163,17 @@ pub enum AuthorityEvent {
         name: String,
         /// Its fingerprint.
         fingerprint: String,
+    },
+    /// A machine held revocations the site had lost (restored from a backup made before
+    /// them), offered on its trust connection: in force again ([`Authority::take_back`]).
+    /// [`Revoked`](Self::Revoked) follows for each machine with an active certificate.
+    TakenBack {
+        /// The name of the machine that held them.
+        name: String,
+        /// Its fingerprint.
+        fingerprint: String,
+        /// What was taken.
+        taken: TakenBack,
     },
     /// A request was denied.
     Denied {
@@ -363,7 +375,8 @@ const MAX_RELAYS_SEEN: usize = 4096;
 // options, sessions, keys.
 
 /// The site's devices as the [`ListStore`] keeps them (`devices.tsv`, `denied.txt`,
-/// `relays.txt`, `passphrases-spent.txt`, `crl.number`) and the CRL made from them.
+/// `relays.txt`, `passphrases-spent.txt`, `revoked.tsv`, `crl.number`) and the CRL made
+/// from them.
 struct Lists {
     devices: Vec<Record>,
     denied: BTreeSet<String>,
@@ -372,6 +385,13 @@ struct Lists {
     /// The passphrases a revoked machine may know, by key id
     /// ([`Authority::passphrase_joins`]).
     spent: BTreeSet<String>,
+    /// The machines the CRL names by fingerprint, with when each was revoked (Unix
+    /// seconds; `revoked.tsv`). None is ever taken off: one let in again gets a
+    /// certificate issued later than that.
+    machines: BTreeMap<String, i64>,
+    /// Revoked certificates of no machine in `devices` (`revoked.tsv`): from a list a machine
+    /// held ([`Authority::take_back`]).
+    serials: BTreeSet<Vec<u8>>,
     crl_number: u64,
     crl_der: Vec<u8>,
     /// The last [`Authority::save`] failed: what is in memory is ahead of the files, so
@@ -549,6 +569,9 @@ struct Inner {
     /// The application's side of the Nodes' messages and streams
     /// ([`Authority::set_node_traffic`]).
     traffic: Mutex<Option<Arc<dyn NodeTraffic>>>,
+    /// Where else than at its own address it is reached
+    /// ([`Authority::set_public_addresses`]).
+    public_addresses: Mutex<Vec<std::net::SocketAddr>>,
     /// Where the machines' alerts go ([`Authority::set_alerts`]).
     alerts: alerts::Alerts,
     /// Trust connections not yet known as an enrolled machine's ([`MAX_JOINING`]), and when

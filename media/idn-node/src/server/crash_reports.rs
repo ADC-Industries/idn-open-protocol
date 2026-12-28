@@ -43,23 +43,28 @@ impl Default for Outgoing {
 }
 
 impl Outgoing {
-    /// While `core` has a `way` to the Site Manager (`new`: since this look): the folder
-    /// looked at when the way is new, when a report was kept, and every minute, and what is
-    /// to go given to `send`, oldest first. `send` says whether one is done with; one that
+    /// The way to the Site Manager is a new one: the folder is looked at at the next
+    /// [`send`](Self::send), nothing of the last way's tries left. Said as it comes, also
+    /// while there is no certificate yet to send with. (Told with the sending only, a link up
+    /// before the certificate was new to nobody: the reports waited out the last link's
+    /// tries, and those the last connection may have dropped stayed so.)
+    pub(super) fn new_way(&mut self) {
+        self.again = true;
+        self.looked = None;
+        self.link = OverLink::of("crash reports");
+    }
+
+    /// While `core` has a `way` to the Site Manager: the folder looked at when the way is new,
+    /// when a report was kept, and every minute, and what is to go given to `send`, oldest
+    /// first. `send` says whether one is done with; one that
     /// isn't stays, with those behind it, for a later look: soon, or when the tries over the
     /// link it is given say so.
     pub(super) fn send(
         &mut self,
         core: &NodeCore,
         way: Way,
-        new: bool,
         mut send: impl FnMut(&Element, &mut OverLink) -> bool,
     ) {
-        if new {
-            self.again = true;
-            self.looked = None;
-            self.link = OverLink::of("crash reports");
-        }
         if !self.link.may_try(Instant::now()) {
             return;
         }
@@ -398,7 +403,10 @@ mod tests {
         let mut out = Outgoing::default();
         let look = |out: &mut Outgoing, way, new, status: u8| {
             let mut went = 0;
-            out.send(&core, way, new, |m, tries| {
+            if new {
+                out.new_way();
+            }
+            out.send(&core, way, |m, tries| {
                 assert_eq!(m.attr("name"), Some(name));
                 assert_eq!(m.attr("app"), Some("idn-mixer"));
                 assert_eq!(m.text.len() as u64, SENT_BYTES);
@@ -422,6 +430,40 @@ mod tests {
         assert_eq!(look(&mut out, Way::Trust, true, wire::ST_OK), 1);
         assert_eq!(look(&mut out, Way::Trust, false, wire::ST_OK), 0);
         assert_eq!(look(&mut out, Way::Trust, true, wire::ST_OK), 1);
+    }
+
+    /// A new link that comes up while there is no certificate yet to send with (joined again
+    /// after a revocation): once there is one, a report the last link's Site Manager didn't
+    /// know goes at once, and so does one the last trust connection may have dropped.
+    #[test]
+    fn a_link_up_before_the_certificate_is_a_new_one_once_there_is_one() {
+        use idn_link::wire;
+        let dir = idn_common::testing::TempDir::new("idn-node-crash-link-first");
+        let mut s = Settings::defaults();
+        s.auto_site = false;
+        s.save(&dir.join(SETTINGS_FILE)).unwrap();
+        let core = NodeCore::start(dir.path()).unwrap();
+        core.keep_crash("crash-x-20260102-101010-1.txt", "x", "it crashed")
+            .unwrap();
+        let look = |out: &mut Outgoing, way, status: u8| {
+            let mut went = 0;
+            out.send(&core, way, |_, tries| {
+                went += 1;
+                way == Way::Trust
+                    || tries.answered(Ok((status, Vec::new())), Instant::now(), |_| ())
+            });
+            went
+        };
+        let mut out = Outgoing::default();
+        out.new_way();
+        assert_eq!(look(&mut out, Way::Link, wire::ST_UNKNOWN), 1);
+        assert_eq!(look(&mut out, Way::Link, wire::ST_OK), 0, "left alone");
+        // (Nothing sent at the look that found the link new.)
+        out.new_way();
+        assert_eq!(look(&mut out, Way::Trust, wire::ST_OK), 1);
+        assert_eq!(look(&mut out, Way::Link, wire::ST_OK), 0, "sent");
+        out.new_way();
+        assert_eq!(look(&mut out, Way::Link, wire::ST_OK), 1, "again");
     }
 
     /// A report sent since the start is not sent again at the next look, even with its

@@ -95,6 +95,7 @@ fn dropping_an_hx_frame_never_leaves_a_broken_sequence() {
         media_lost: Arc::default(),
         spare_rgba: Mutex::default(),
         identify: Mutex::default(),
+        list: Mutex::default(),
     };
     // Keyframe 0, then P-frames 1 and 2: the queue is full.
     for (k, n) in [(true, 0), (false, 1), (false, 2)] {
@@ -133,6 +134,7 @@ fn dropping_an_hx_frame_keeps_frames_from_a_queued_keyframe() {
         media_lost: Arc::default(),
         spare_rgba: Mutex::default(),
         identify: Mutex::default(),
+        list: Mutex::default(),
     };
     for (k, n) in [(true, 0), (false, 1), (true, 2), (false, 3)] {
         q.push(hx(k, n));
@@ -226,6 +228,7 @@ fn a_queue_kept_for_a_file_drops_no_sound() {
         media_lost: Arc::default(),
         spare_rgba: Mutex::default(),
         identify: Mutex::default(),
+        list: Mutex::default(),
     };
     let fill = |q: &Queue| {
         for n in 0..10 {
@@ -727,6 +730,7 @@ fn queue() -> Arc<Queue> {
         media_lost: Arc::default(),
         spare_rgba: Mutex::default(),
         identify: Mutex::default(),
+        list: Mutex::default(),
     })
 }
 
@@ -2180,4 +2184,185 @@ fn sound_at_an_impossible_rate_is_refused() {
     }
     let s = w.queue.stats.lock_ok();
     assert_eq!((s.audio, s.audio_errors), (2, 5));
+}
+
+/// An input that looks its source up in a list says whether the list answers; one given an
+/// address has no use for it.
+#[test]
+fn an_input_says_whether_its_list_answers() {
+    for (target, address) in [
+        ("10.0.0.5", true),
+        ("10.0.0.5:5961", true),
+        ("cam-1.local:5961", true),
+        ("::1", true),
+        ("HOST (Cam)", false),
+        ("HOST (Cam 1:2)", false),
+    ] {
+        assert_eq!(by_address(target), address, "{target}");
+    }
+    let server = crate::discovery::DiscoveryServer::start(0).unwrap();
+    let open = |source: &str| {
+        Input::open(InputConfig {
+            discovery_server: Some(format!("127.0.0.1:{}", server.port())),
+            ..InputConfig::new(source)
+        })
+        .unwrap()
+    };
+    let (named, addressed) = (open("NOBODY (Here)"), open("127.0.0.1:9"));
+    let within = Duration::from_secs(15);
+    idn_common::testing::wait_for("the list to answer", within, || {
+        named.list_answers() == Some(true)
+    });
+    drop(server);
+    idn_common::testing::wait_for("the list to be gone", within, || {
+        named.list_answers() == Some(false)
+    });
+    assert_eq!(addressed.list_answers(), None);
+}
+
+/// While the list doesn't answer, a source is looked for where it was last reached; the
+/// list's own answer counts for more: a source that moved is found where it is now, one that
+/// is gone isn't looked for any more.
+#[test]
+fn a_source_is_tried_where_it_last_was_while_the_list_is_away() {
+    use crate::discovery::{DiscoveryServer, ds::SourceRegistration, responder::Published};
+    const NAME: &str = "LASTPLACE (Cam)";
+    let server = DiscoveryServer::start(0).unwrap();
+    let port = server.port();
+    let sv = format!("127.0.0.1:{port}");
+    let at: SocketAddr = sv.parse().unwrap();
+    let sign_up = |port| {
+        let source = Published {
+            name: NAME.into(),
+            port,
+            groups: vec!["public".into()],
+            routing: false,
+            idn_ext: None,
+        };
+        SourceRegistration::start(at, &source)
+    };
+    let look = || resolve_or_last("lastplace (cam)", None, Some(&sv), Duration::from_secs(2));
+    let within = Duration::from_secs(15);
+    let listed_at = |port: u16| {
+        idn_common::testing::wait_for("the source in the list", within, || {
+            look().is_ok_and(|f| {
+                f.addr.port() == port && f.expect.is_none() && f.list.as_ref() == Some(&sv)
+            })
+        });
+    };
+    let first = sign_up(15_981);
+    listed_at(15_981);
+    // Listed, never reached: nothing is known of it once the list is gone.
+    drop(server);
+    assert!(look().is_err());
+    let reached = known::Reached {
+        addr: SocketAddr::from(([127, 0, 0, 1], 15_981)),
+        announced: NAME.into(),
+        link: Some(true),
+    };
+    known::remember(&sv, NAME, reached.clone());
+    let last = look().unwrap();
+    assert_eq!((last.addr, last.link), (reached.addr, reached.link));
+    assert_eq!(last.expect.as_deref(), Some(NAME));
+    // It moves, and the list is back.
+    drop(first);
+    let moved = sign_up(15_982);
+    let server = DiscoveryServer::start(port).unwrap();
+    listed_at(15_982);
+    // Gone from a list that answers.
+    known::remember(&sv, NAME, reached);
+    drop(moved);
+    idn_common::testing::wait_for("the source to be gone", within, || look().is_err());
+    assert_eq!(known::last(&sv, NAME), None);
+    drop(server);
+    assert!(look().is_err(), "the list said it is gone");
+}
+
+/// At its last address, which the list didn't confirm, the source must say the name it had:
+/// another one there, or one that says nothing, ends the session, and isn't tried again.
+#[test]
+fn only_the_same_source_is_taken_at_the_last_address() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    // (A list of this test's own; "HOST (Test)" is the worker's source.)
+    let list = "192.0.2.9:5959";
+    let at_last_address = || {
+        let at = known::Reached {
+            addr,
+            announced: "HOST (Test)".into(),
+            link: None,
+        };
+        known::remember(list, "HOST (Test)", at);
+        let mut w = worker();
+        let found = Found {
+            addr,
+            how: String::new(),
+            link: None,
+            list: Some(list.into()),
+            expect: Some("HOST (Test)".into()),
+        };
+        assert!(w.on_resolved(Ok(found), &mut None));
+        assert_eq!(w.conns.len(), 1);
+        w
+    };
+    let says = |w: &mut Worker, name: &str| {
+        let f = Frame::text(kind::CONTROL, 0, &control::ndi_identify(name));
+        let active = w.active;
+        w.handle(Incoming::Tcp(active, Ok(Some(f))))
+    };
+
+    let mut w = at_last_address();
+    assert_eq!(says(&mut w, "HOST (Test)"), None);
+    w.tick(&mut None);
+    assert!(w.pending_lost.is_none() && w.conns.len() == 1);
+    assert!(w.finding.expect_name.is_none());
+    assert_eq!(known::last(list, "HOST (Test)").map(|k| k.addr), Some(addr));
+
+    let mut w = at_last_address();
+    assert!(
+        says(&mut w, "HOST (Other)").is_some(),
+        "the session is lost"
+    );
+    assert!(w.conns.is_empty());
+    assert_eq!(known::last(list, "HOST (Test)"), None);
+
+    let mut w = at_last_address();
+    w.tick(&mut None);
+    assert!(w.pending_lost.is_none(), "not yet");
+    w.finding.expect_name.as_mut().unwrap().until = Instant::now();
+    w.tick(&mut None);
+    assert!(w.pending_lost.is_some() && w.conns.is_empty());
+    assert_eq!(known::last(list, "HOST (Test)"), None);
+}
+
+/// A source the list named is remembered where it was reached, once it says its name; where
+/// it routed this input to, or an address given directly, isn't.
+#[test]
+fn a_source_reached_by_name_is_remembered() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let list = "192.0.2.10:5959";
+    let says = |w: &mut Worker| {
+        let f = Frame::text(kind::CONTROL, 0, &control::ndi_identify("HOST (Test)"));
+        let active = w.active;
+        assert!(w.handle(Incoming::Tcp(active, Ok(Some(f)))).is_none());
+        known::last(list, "HOST (Test)").map(|k| k.addr)
+    };
+    let found = |list: Option<&str>| Found {
+        addr,
+        how: String::new(),
+        link: None,
+        list: list.map(str::to_owned),
+        expect: None,
+    };
+    let mut w = worker();
+    assert!(w.on_resolved(Ok(found(None)), &mut None));
+    assert_eq!(says(&mut w), None, "not from a list");
+    let mut w = worker();
+    assert!(w.on_resolved(Ok(found(Some(list))), &mut None));
+    assert_eq!(known::last(list, "HOST (Test)"), None, "no name said yet");
+    w.finding.last_addr = Some(SocketAddr::from(([127, 0, 0, 1], 9)));
+    assert_eq!(says(&mut w), None, "a routed target");
+    w.finding.last_addr = Some(addr);
+    assert_eq!(says(&mut w), Some(addr));
 }

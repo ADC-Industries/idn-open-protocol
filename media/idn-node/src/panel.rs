@@ -430,7 +430,7 @@ impl State {
             let mut v = vec![
                 idn_open_protocol::discovery::shared(BrowserConfig {
                     interface,
-                    discovery_server: None,
+                    ..Default::default()
                 })
                 .map_err(|e| format!("mDNS: {e}")),
             ];
@@ -439,6 +439,7 @@ impl State {
                     idn_open_protocol::discovery::shared(BrowserConfig {
                         interface,
                         discovery_server: Some(sv.clone()),
+                        secure: None,
                     })
                     .map_err(|e| format!("Discovery Server {sv}: {e}")),
                 );

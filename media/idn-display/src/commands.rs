@@ -171,6 +171,14 @@ impl Child {
     }
 }
 
+/// Whether the sound makes its group's pictures wait, and how long at most (`audio`).
+fn hold_of(s: &Settings) -> receive::Hold {
+    receive::Hold {
+        on: s.audio.hold_pictures,
+        max: Duration::from_millis(s.audio.hold_max_ms.into()),
+    }
+}
+
 /// Thumbnail `id`'s answer: the picture as a JPEG, or why not.
 fn thumbnail_answer(id: u64, got: Result<(u32, u32, Vec<u8>), String>) -> FromChild {
     match got {
@@ -358,6 +366,7 @@ impl App {
         if let Some(c) = &self.cmd {
             *link.sound.lock_ok() =
                 Some((c.settings.audio.channels.clone(), c.settings.audio.gain()));
+            *link.hold.lock_ok() = hold_of(&c.settings);
         }
         let latest = Arc::new(Latest::default());
         let stop = Arc::new(AtomicBool::new(false));
@@ -447,8 +456,9 @@ impl App {
         }
     }
 
-    /// New settings: the view and the sound's level at once; a new sound card or sync
-    /// group receives the feed again (beside the one shown, no gap).
+    /// New settings: the view, the sound's level and whether the pictures wait for it at
+    /// once; a new sound card or sync group receives the feed again (beside the one shown,
+    /// no gap).
     fn set_settings(&mut self, s: Settings) {
         let new_mode = self
             .cmd
@@ -482,6 +492,7 @@ impl App {
         let Some(ch) = &mut self.cmd else { return };
         for rx in [&ch.shown, &ch.next].into_iter().flatten() {
             *rx.link.sound.lock_ok() = Some((s.audio.channels.clone(), s.audio.gain()));
+            *rx.link.hold.lock_ok() = hold_of(&s);
         }
         let newest = ch
             .next
@@ -552,6 +563,8 @@ impl App {
         if let Some(b) = &mut self.base {
             b.secure = Some(node.secure_config());
         }
+        // (Opened again when wanted, where the site lists its sources.)
+        self.browser = None;
         self.late_node = Some(node);
         let feed = self
             .cmd

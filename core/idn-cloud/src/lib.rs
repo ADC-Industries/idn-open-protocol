@@ -13,6 +13,7 @@
 //!   replaced here kept in dated `removed` folders there for a number of days.
 //! - [`Rules`], [`Parts`]: a plan's settings, with their defaults and ranges.
 //! - [`Asked`]: a restore as it is asked for.
+//! - [`nested`]: a place and a source one inside the other, refused.
 //! - [`sources`]: the copies a place holds, listed for a machine that has nothing yet, and a
 //!   site's newest backup brought out of it.
 //! - [`verify`]: a restore rehearsal: the copies in a location read back without
@@ -23,6 +24,7 @@ pub mod asked;
 pub mod backup;
 pub mod folders;
 pub mod gate;
+pub mod nested;
 mod own;
 pub mod restore;
 pub mod rules;

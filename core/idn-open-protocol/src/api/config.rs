@@ -10,10 +10,12 @@ use super::*;
 pub struct PublisherConfig {
     /// Announce on the local network with mDNS. `None` (the default) means on, unless
     /// a Discovery Server is set: apps configured for a server also browse mDNS and would
-    /// list each source twice.
+    /// list each source twice. With the IDN Node's server it goes on and off with that, for
+    /// outputs that run too.
     pub mdns: Option<bool>,
     /// Discovery Server as `host` or `host:port` (default port 5959), for networks where
-    /// mDNS doesn't reach every room.
+    /// mDNS doesn't reach every room. `None` (the default): the IDN Node's when `secure` has
+    /// its membership, followed as it changes, comes and goes; one set here stays.
     pub discovery_server: Option<String>,
     /// Groups the outputs belong to. Receivers only list sources in their own groups.
     /// Default: `["public"]`.
@@ -95,7 +97,8 @@ impl Default for PublisherConfig {
 
 impl Publisher {
     /// Starts announcing. Fails if the host's network address can't be determined, the
-    /// mDNS socket can't be opened, or the Discovery Server address doesn't resolve.
+    /// mDNS socket can't be opened, or the Discovery Server address set in `cfg` doesn't
+    /// resolve (the IDN Node's is looked up again until it does).
     pub fn new(cfg: PublisherConfig) -> io::Result<Self> {
         // With the IDN Node's encryption, its machine settings too (spec/extensions/
         // idn-node.md §N.1): the name, the interface and, unless set here, the server.
@@ -106,27 +109,23 @@ impl Publisher {
             .and_then(|e| e.node_machine())
             .unwrap_or_default();
         let host = HostInfo::local(cfg.interface.or(machine.interface))?;
-        let server = cfg
-            .discovery_server
-            .clone()
-            .or(machine.discovery_server)
-            .filter(|_| !cfg.unlisted)
-            .as_deref()
-            .map(crate::discovery::ds::server_addr)
-            .transpose()?;
-        let mdns = cfg.mdns.unwrap_or(server.is_none()) && !cfg.unlisted;
-        let responder = if mdns {
-            Some(Responder::start(host.clone(), Vec::new(), cfg.listing)?)
+        let server = if cfg.unlisted {
+            ListServer::None
         } else {
-            None
+            ListServer::of(cfg.discovery_server.as_deref(), cfg.secure.as_ref())?
         };
-        let listing = (cfg.listing && !cfg.unlisted && responder.is_none())
-            .then(|| Listing::start(host.listing_port, Default::default()));
-        Ok(Publisher(Arc::new(PublisherInner {
+        let mdns = cfg.mdns.unwrap_or(server.is_none()) && !cfg.unlisted;
+        let announced = announce::Announced::start(&host, cfg.listing && !cfg.unlisted, mdns)?;
+        // The Node's Discovery Server may come and go: mDNS goes on and off with it, unless
+        // that was chosen here.
+        let follows = match &server {
+            ListServer::Node(list) if cfg.mdns.is_none() => Some(list.clone()),
+            _ => None,
+        };
+        let publisher = Publisher(Arc::new(PublisherInner {
             display_host: cfg.host_name.or(machine.name),
             host,
-            responder,
-            listing,
+            announced,
             server,
             groups: cfg.groups,
             secure: cfg.secure,
@@ -134,7 +133,14 @@ impl Publisher {
             link: cfg.link,
             unlisted: cfg.unlisted,
             local_only: cfg.local_only,
-        })))
+        }));
+        if let Some(list) = follows {
+            let weak = Arc::downgrade(&publisher.0);
+            std::thread::Builder::new()
+                .name("idn-announce".into())
+                .spawn(move || announce::follow_list(weak, list))?;
+        }
+        Ok(publisher)
     }
 
     /// The full name an output called `name` gets on the network: `HOST (name)`, with

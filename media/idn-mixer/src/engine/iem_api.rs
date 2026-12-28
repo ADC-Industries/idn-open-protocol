@@ -81,10 +81,12 @@ impl Console {
         self.channel(n, &send_patch(bus, v)?)
     }
 
-    /// The flow's channels now (§M.26) and their version.
+    /// The flow's channels now (§M.26) and their version (another one too when the desk's
+    /// processing makes them later or less late than before).
     pub fn iem_channels(&self) -> (Vec<iem::FlowChannel>, u16) {
         let chans = iem::flow_channels(&self.settings());
-        let layout = self.shared.iem.layout_of(&chans);
+        let late = self.shared.said.channels_latency();
+        let layout = self.shared.iem.layout_of(&chans, late);
         (chans, layout)
     }
 
@@ -96,6 +98,9 @@ impl Console {
         let rate = self.shared.rate;
         let block = self.shared.said.block();
         let block_ms = block as f64 * 1000.0 / f64::from(rate);
+        // The flow is taken after the channels' noise suppression and plugins, which all of
+        // them wait for.
+        let processing_ms = self.shared.said.channels_latency() as f64 * 1000.0 / f64::from(rate);
         // The resampler to 48 kHz: half its 128-tap filter and a block.
         let resample_ms = if rate == idn_iem::RATE {
             0.0
@@ -128,15 +133,17 @@ impl Console {
                 "join": "GET /api/v1/iem?client=<the phone's random id, 16 hex digits>: its keys",
             },
             "codec": codec,
-            // The desk's part of the latency (§I.6): its block, the conversion to 48 kHz,
-            // a frame's wait and the coder's look-ahead; the phone adds the network, its
-            // buffer and its sound output.
+            // The desk's part of the latency (§I.6): its block, the channels' noise
+            // suppression and plugins, the conversion to 48 kHz, a frame's wait and the
+            // coder's look-ahead; the phone adds the network, its buffer and its sound
+            // output.
             "latency": {
                 "block_ms": r1(block_ms),
+                "processing_ms": r1(processing_ms),
                 "resample_ms": r1(resample_ms),
                 "frame_ms": frame_ms,
                 "look_ahead_ms": look_ahead_ms,
-                "desk_ms": r1(block_ms + resample_ms + frame_ms + look_ahead_ms),
+                "desk_ms": r1(block_ms + processing_ms + resample_ms + frame_ms + look_ahead_ms),
                 "phone_buffer_ms": 15,
             },
         })
@@ -175,7 +182,7 @@ impl Console {
     pub(super) fn iem_state(&self, s: &Settings) -> Value {
         let hub = &self.shared.iem;
         let chans = iem::flow_channels(s);
-        let layout = hub.layout_of(&chans);
+        let layout = hub.layout_of(&chans, self.shared.said.channels_latency());
         let mixes: Vec<Value> = s.iem_mixes.iter().map(|m| self.mix_json(s, m)).collect();
         let mut v = hub.status();
         v["channels"] = json!(chans.iter().map(iem::FlowChannel::json).collect::<Vec<_>>());

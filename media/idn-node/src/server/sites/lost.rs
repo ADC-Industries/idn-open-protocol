@@ -92,10 +92,9 @@ impl NodeCore {
         });
         match own {
             Ok(s) => {
-                *self.settings.lock_ok() = s;
+                self.with_its_routes(|| *self.settings.lock_ok() = s);
                 if let Some(slot) = one {
                     self.forget_site_unknown();
-                    self.load_routes();
                     self.log(&format!(
                         "sites: the settings were damaged: the machine's own are in force again, \
                          in the one site it remembers ({slot})"

@@ -167,6 +167,16 @@ impl Index {
         if self.uploads_held {
             v["uploads_held"] = json!(true);
         }
+        if self.trash_age != TrashAge::default() {
+            v["trash_age"] = self.trash_age.to_json();
+        }
+        if !self.servers.is_empty() {
+            let servers = self.servers.iter();
+            v["servers"] = servers
+                .map(|(id, days)| (id.clone(), json!({ "trash_days": days })))
+                .collect::<serde_json::Map<_, _>>()
+                .into();
+        }
         v
     }
 
@@ -179,6 +189,13 @@ impl Index {
             .unwrap_or_default();
         self.switcher_recordings_out = v["backup_switcher_recordings"] == false;
         self.uploads_held = v["uploads_held"] == true;
+        self.trash_age = TrashAge::from_json(&v["trash_age"]);
+        self.servers = v["servers"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(id, s)| Some((id.clone(), s["trash_days"].as_u64()?.clamp(1, 365))))
+            .collect();
         self.roots = v["roots"]
             .as_object()
             .into_iter()
@@ -381,7 +398,7 @@ impl Index {
         if self.take(&e.id).is_some_and(|was| was.path != e.path) {
             e.sha_here = false;
         }
-        // (A copy of other bytes in the bucket is the item's no more.)
+        // (A copy of other bytes in the bucket is the item's no more, but kept as a version.)
         let stale = Self::without_stale_copy(&mut e);
         let id = e.id.clone();
         if let Some(to) = &e.attached_to {
@@ -402,7 +419,7 @@ impl Index {
         }
         self.items.insert(e.id.clone(), e);
         if let Some(a) = stale {
-            self.let_go_of_copy(&a, &id);
+            self.keep_old_copy(&a, &id);
         }
         self.recount(&id);
     }

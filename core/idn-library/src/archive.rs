@@ -25,6 +25,8 @@
 //!   so it still lists and draws. Never an item of an indexed folder.
 //! - **By itself**: the rules, all off by default (`rules`): copies of what came in, items not
 //!   read for days archived, room made on a full disk of items that have their copy.
+//!   Always: a recording's markers, manifest, edit lists and mix versions sent again after they
+//!   changed, its sound being in the bucket (`moves::small`).
 //! - **The jobs** (`jobs`, `moves`): two queues and two threads, one bringing back, one sending
 //!   and removing. A restore never waits for an upload, which rests meanwhile and goes on from
 //!   what it has. A bucket that doesn't answer is waited for (back-off; no longer than until its
@@ -37,7 +39,15 @@
 //!   with everything held still that could change the answer, so a hold given a moment before
 //!   keeps the file ([`LibraryServer::hold`], `holds`).
 //! - **An old copy never passes for the current one**: a copy counts only while the item has the
-//!   bytes that were sent. Every way an item gets others lets go of the copy in the same step.
+//!   bytes that were sent. Every way an item gets others takes the copy from it in the same step.
+//!   A file that has only another time is read first, and keeps its copy when it has the bytes
+//!   that were sent.
+//! - **The copy of a changed file is kept for the trash's days**: a file may have changed by
+//!   damage or by mistake, and its copy be the only good one. It is a version of the item then
+//!   ([`index::Replaced::in_store`]), listed with the others and given back as they are
+//!   ([`LibraryServer::replaced_restore`]); its object is deleted once the version's days are up.
+//!   The item's new bytes go under a key of their own, never over it. (A file replaced through
+//!   the library, its old bytes kept in the trash here: the copy goes at once.)
 //!   A file gone from its folder while its disk is there leaves the item only in the bucket; the
 //!   item's own file put back at its place puts it in both again.
 //! - **Reading**: a play link or a ranged read of an archived item streams from the bucket
@@ -50,9 +60,10 @@
 //!   folder: [`LibraryServer::local_path`]) is refused with [`ARCHIVED`] until it is
 //!   restored.
 //! - **Deletes**: an archived item deleted goes into the trash as any item (no file to
-//!   move); once its days there are up its object is deleted. An object needed no more is noted
-//!   in the index with the place it is in, in the write that lets go of it, and deleted there:
-//!   also after a restart, and once the archive is kept in another location. A delete the
+//!   move); once its days there are up it leaves the trash and its object is noted, in one
+//!   write, then deleted: a restore comes before that or is refused. An object needed no more
+//!   is noted in the index with the place it is in, in the write that lets go of it, and deleted
+//!   there: also after a restart, and once the archive is kept in another location. A delete the
 //!   bucket refuses (versions kept, a locked object) is tried [`ArchiveSettings::delete_tries`]
 //!   times, counted and said once, then left. The object of an item taken from a copy of a
 //!   library ([`index::Archived::from_copy`]) is never deleted: the library the copy was made of
@@ -95,8 +106,8 @@ use idn_storage::Storage;
 pub use jobs::FAILED_CODES;
 use jobs::{JobError, Jobs, Lane, Way};
 use location::LocationBucket;
-use reader::Staging;
 pub use reader::{ArchivedSource, Reader};
+use reader::{StagedChecked, Staging};
 pub(crate) use recordings::sound_files;
 pub(crate) use requests::request;
 use serde_json::{Value, json};
@@ -323,6 +334,9 @@ pub(crate) struct Archive {
     /// The copies being fetched to be served over the file channel, by their files here
     /// ([`LibraryServer::staged`]).
     staging: Mutex<BTreeMap<PathBuf, Staging>>,
+    /// Those copies found to be their items', as they were left since: not read again at each
+    /// use.
+    staged_checked: Mutex<BTreeMap<PathBuf, StagedChecked>>,
     /// The machine's storage locations, once the archive was set to one of them.
     storage: Mutex<Option<Arc<Storage>>>,
     /// The places it was kept in before where objects still wait to be deleted.
@@ -346,6 +360,7 @@ impl Archive {
             holds: Arc::default(),
             reads: Arc::new(Mutex::new(BTreeMap::new())),
             staging: Mutex::new(BTreeMap::new()),
+            staged_checked: Mutex::new(BTreeMap::new()),
             storage: Mutex::new(None),
             elsewhere: Mutex::new(BTreeMap::new()),
             owing: Mutex::new(BTreeMap::new()),

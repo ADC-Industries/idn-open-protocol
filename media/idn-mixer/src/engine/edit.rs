@@ -213,7 +213,7 @@ pub(super) fn held_look(sh: &Shared) -> Option<(String, String)> {
     let by = idn_library::recording::held_by(o.hold.path.parent()?, &name)?;
     drop(slot.take());
     drop(slot);
-    plays(sh, &[]);
+    plays(sh, None);
     sh.events.put(idn_web::problems::event(
         "edit_opened",
         "warning",
@@ -490,8 +490,9 @@ fn say_changed(sh: &Shared, edit: &str, d: &Done, by: Option<&str>) {
 }
 
 /// The soundcheck plays through the list open now (none: as recorded), from its next
-/// blocks on; `moved`: what the change moved along the timeline.
-fn plays(sh: &Shared, moved: &[(u64, i64)]) {
+/// blocks on; `rippled`: the change was a ripple, which moved every lane so (nothing, when it
+/// moved some lanes alone).
+fn plays(sh: &Shared, rippled: Option<&[(u64, i64)]>) {
     let fade_ms = sh.said.settings().edit_cut_fade_ms;
     let plan = sh.edits.open.lock_ok().as_ref().map(|o| {
         Arc::new(ed::play::Plan::new(
@@ -500,9 +501,11 @@ fn plays(sh: &Shared, moved: &[(u64, i64)]) {
             cut_fade(o.edit.list.rate, fade_ms),
         ))
     });
-    if let Some(sc) = sh.soundcheck.lock_ok().as_ref() {
-        sc.set_plan(plan, moved);
-    }
+    super::moves::timeline_switch(sh, rippled.is_some(), || {
+        if let Some(sc) = sh.soundcheck.lock_ok().as_ref() {
+            sc.set_plan(plan, rippled.unwrap_or_default());
+        }
+    });
     // (The mix moves are read through the list: placed again on its timeline.)
     super::moves::placed_again(sh);
 }
@@ -518,7 +521,7 @@ pub(super) fn finished(sh: &Shared) {
         .as_mut()
         .is_some_and(|o| o.refresh(true));
     if closed {
-        plays(sh, &[]);
+        plays(sh, None);
         sh.version.bump();
     }
 }
@@ -687,7 +690,7 @@ impl Console {
             }
             let was = self.shared.edits.open.lock_ok().take();
             if was.is_some() {
-                self.edit_plays(&[]);
+                self.edit_plays();
                 say_opened(&self.shared, None, false);
                 self.bump();
             }
@@ -749,7 +752,7 @@ impl Console {
             hold,
         });
         drop(slot);
-        self.edit_plays(&[]);
+        self.edit_plays();
         let made = found.is_none();
         say_opened(&self.shared, Some(n), made);
         self.bump();
@@ -808,7 +811,7 @@ impl Console {
         let told = Told::of(o);
         drop(slot);
         if finished {
-            self.edit_plays(&[]);
+            self.edit_plays();
         }
         let done = done.map_err(|r| r.to_string())?;
         self.edit_told(&here, &told, &done, was, by);
@@ -832,10 +835,15 @@ impl Console {
         {
             // (A touch's end waits: it is written where it is once all has moved.)
             let _turn = super::moves::touch_turn(&self.shared);
-            if !done.ripples.is_empty() {
-                self.edit_ripple(here, told, done);
+            // (And one begun now waits until the new timeline plays.)
+            let _rippling = super::moves::rippling(&self.shared);
+            if done.ripples.is_empty() {
+                self.edit_plays();
+            } else {
+                let place = self.edit_ripple(here, told, done);
+                plays(&self.shared, Some(&moved));
+                super::moves::touches_switched(&self.shared, &here.dir, &place);
             }
-            self.edit_plays(&moved);
         }
         say_changed(&self.shared, &told.name, done, by);
         self.bump();
@@ -843,8 +851,9 @@ impl Console {
 
     /// The mix versions on the timeline of the list `told`, and a touch under way, moved
     /// with what `done` moved along it; what its ripples took to a cut kept with their
-    /// steps, so an undo puts it back where it was. The caller holds the touch's turn.
-    fn edit_ripple(&self, here: &Here, told: &Told, done: &Done) {
+    /// steps, so an undo puts it back where it was. The caller holds the touch's turn
+    /// and the ripple's. Where it puts a control's sample.
+    fn edit_ripple(&self, here: &Here, told: &Told, done: &Done) -> super::moves::Place {
         let (tx, rx) = std::sync::mpsc::channel();
         let first = {
             let (sh, dir) = (self.shared.clone(), here.dir.clone());
@@ -860,12 +869,12 @@ impl Console {
                 let _ = tx.send(taken);
             })
         };
-        let place = {
+        let place: super::moves::Place = {
             let rates = (self.shared.rate, told.rate);
             let (ripples, lanes) = (done.ripples.clone(), told.lanes.clone());
-            Box::new(move |k: &[String], at: u64| ripple_place(k, at, rates, &ripples, &lanes))
+            Arc::new(move |k: &[String], at: u64| ripple_place(k, at, rates, &ripples, &lanes))
         };
-        super::moves::touch_moved(&self.shared, &here.dir, first, place);
+        super::moves::touch_moved(&self.shared, &here.dir, first, place.clone());
         // (Each step done keeps what its ripples took now: nothing, when they took none.)
         let mut steps: BTreeMap<usize, Vec<Taken>> = done
             .turns
@@ -879,7 +888,7 @@ impl Console {
             steps.entry(step).or_default().push(t);
         }
         if steps.is_empty() {
-            return;
+            return place;
         }
         let mut slot = self.shared.edits.open.lock_ok();
         if let Some(o) = slot
@@ -889,12 +898,13 @@ impl Console {
             // (Not kept: an undo leaves those lines where the cut put them.)
             let _ = o.edit.keep_taken(done.rev, steps);
         }
+        place
     }
 
     /// The soundcheck plays through the list open now (none: as recorded), from its
-    /// next blocks on; `moved`: what the change moved along the timeline.
-    pub(super) fn edit_plays(&self, moved: &[(u64, i64)]) {
-        plays(&self.shared, moved);
+    /// next blocks on.
+    pub(super) fn edit_plays(&self) {
+        plays(&self.shared, None);
     }
 
     /// The desk's fade for an edit list's cut edges, milliseconds.
@@ -934,7 +944,7 @@ impl Console {
                 let through = Through::of(o.edit.list.clone(), &o.ground, fade_ms);
                 drop(slot);
                 if finished {
-                    self.edit_plays(&[]);
+                    self.edit_plays();
                 }
                 return Ok(Some(through));
             }
@@ -1027,7 +1037,7 @@ impl Console {
                 v["store"] = json!(o.store.name());
                 drop(slot);
                 if finished {
-                    self.edit_plays(&[]);
+                    self.edit_plays();
                 }
                 return Ok(v);
             }
@@ -1257,7 +1267,7 @@ impl Console {
         v["store"] = json!(o.store.name());
         drop(slot);
         if finished {
-            self.edit_plays(&[]);
+            self.edit_plays();
         }
         v
     }
@@ -1285,7 +1295,7 @@ impl Console {
             o.edit.gesture_end();
             drop(slot);
             // (A soundcheck opened afresh plays as recorded until told.)
-            self.edit_plays(&[]);
+            self.edit_plays();
             return;
         }
         *slot = None;

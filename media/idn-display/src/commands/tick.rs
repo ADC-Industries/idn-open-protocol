@@ -308,6 +308,8 @@ fn status_stats(
                 mode: y.mode.to_owned(),
                 delay_ms: y.delay_ms,
                 late: y.late as u64,
+                hold_pictures: ch.settings.audio.hold_pictures,
+                sound_adds_ms: y.sound_adds_ms.map(|ms| (ms * 10.0).round() / 10.0),
             }),
         sound: seen.sound.as_ref().map(|l| crate::proto::SoundStats {
             by_time: l.by_time,

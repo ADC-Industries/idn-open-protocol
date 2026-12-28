@@ -32,6 +32,7 @@ use idn_rclone::path::under;
 use idn_rclone::place::{
     Place, Trouble, no_link_out, stopped as cut, told, trouble, wait_unless_stopped,
 };
+use idn_rclone::walk::modified_of;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io;
@@ -47,8 +48,8 @@ mod work;
 
 pub use known::{Known, Sums};
 pub use library::{LibraryHost, library_skips};
-pub use owed::{forget_owed, owed_file, owed_rules};
-pub(crate) use owed::{owed_before, owed_warning};
+pub(crate) use owed::{owed_before, owed_file_now, owed_warning};
+pub use owed::{owed_file, owed_rules};
 pub use plan::Preview;
 use plan::look_through;
 pub(crate) use plan::{INDEX_MOST, copy_as_of, days, list_files, read_index, sha256_here};
@@ -137,6 +138,12 @@ pub trait Host {
             .iter()
             .map(|(p, coming)| self.aside(p, *coming))
             .collect()
+    }
+
+    /// Why the file `path` of the folder isn't to be put aside now, asked just before it would
+    /// be: something may still write it. It stays where it is, named in [`Done::failed`].
+    fn in_use(&self, _path: &str) -> Option<String> {
+        None
     }
 
     /// The place the copy's file comes in at when `path` is taken by another one here
@@ -233,7 +240,13 @@ pub struct Plain {
     stamp: String,
     /// How much must stay free on its disk ([`Host::room`]); `None`: not looked at.
     keep_free: Option<u64>,
+    /// When the restore was asked for (Unix seconds, [`Plain::asked_at`]).
+    asked: Option<u64>,
 }
+
+/// A file here that changed this many seconds ago or less may still be being written: many a
+/// program says so in no other way.
+const LATELY_S: u64 = 120;
 
 /// The folder in a restored folder that what a restore replaced is moved into
 /// ([`Plain`]); never copied or restored itself.
@@ -247,7 +260,16 @@ impl Plain {
             target: target.to_owned(),
             stamp: format!("{}-{:02}{:02}{:02}", t.date(), t.hour, t.minute, t.second),
             keep_free: None,
+            asked: None,
         }
+    }
+
+    /// Asked for at `asked` (Unix seconds): what changed since then, or within the last
+    /// [`LATELY_S`], is not put aside ([`Host::in_use`]). (The restore may have waited for a
+    /// copy's end, and listed a large copy, since.)
+    pub fn asked_at(mut self, asked: u64) -> Plain {
+        self.asked = Some(asked);
+        self
     }
 
     /// Refused before anything is changed when less than `keep` bytes would be left free.
@@ -270,6 +292,31 @@ impl Host for Plain {
             no_link(Some(dir))?;
         }
         std::fs::rename(from, to)
+    }
+
+    /// A recording being made, by its growing mark (its desk goes on writing into the files
+    /// moved, and makes its next ones at the old place), and what is newer than the restore
+    /// or changed a moment ago ([`Plain::asked_at`]).
+    fn in_use(&self, path: &str) -> Option<String> {
+        use idn_library::recording;
+        let at = under(&self.target, path);
+        let mut folders = path.match_indices('/').map(|(end, _)| &path[..end]);
+        if folders.any(|f| recording::growing(&under(&self.target, f)))
+            || recording::file_growing(&at)
+        {
+            return Some(recording::GROWING.to_owned());
+        }
+        let now = idn_common::epoch::secs();
+        let since = self.asked?.min(now.saturating_sub(LATELY_S));
+        let changed = modified_of(&std::fs::metadata(&at).ok()?);
+        // (A time well ahead of the clock says nothing of when it was written.)
+        (since..=now.saturating_add(LATELY_S))
+            .contains(&changed)
+            .then(|| {
+                "changed since the restore was asked for, or just before: left as it is, run the \
+                 restore again to replace it"
+                    .to_owned()
+            })
     }
 
     fn free(&self, path: &str) -> String {
@@ -347,7 +394,10 @@ pub(crate) fn with_place<T>(
         .mounted()
         .and_then(|()| storage.open_location(location, "", stop.clone()));
     let place = opened.inspect_err(|e| {
-        storage.report_failed(&location.id, e);
+        // (Not what fails once stopped, as below.)
+        if !stop.load(Ordering::Relaxed) {
+            storage.report_failed(&location.id, e);
+        }
     })?;
     let _busy = place.fetching();
     let done = f(&*place, place.limiter_down());
@@ -362,7 +412,9 @@ pub(crate) fn with_place<T>(
                 storage.report_ok(&location.id);
             }
         },
-        Err(e) if place_failed(e) => {
+        // (Nor what fails once stopped: it may come long after, when the place was found well
+        // by another.)
+        Err(e) if place_failed(e) && !stop.load(Ordering::Relaxed) => {
             storage.report_failed(&location.id, e);
         }
         Err(_) => {}

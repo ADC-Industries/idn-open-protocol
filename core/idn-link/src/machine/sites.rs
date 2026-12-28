@@ -411,11 +411,19 @@ pub fn write_slot(dir: &Path, key_file: &Path, j: &Joined) -> io::Result<()> {
     if std::fs::read(&in_slot).ok().as_deref() != Some(key.as_slice()) {
         idn_common::fsutil::write_private(&in_slot, &key)?;
     }
+    // (The same site joined again: what its list named before is named still. Another site's
+    // list isn't of this CA, and goes.)
+    let crl = with_held(&j.ca, dir, &j.crl).or_else(|e| {
+        idn_open_protocol::log::log(&format!(
+            "link: the revocation list the site gave can't be used: {e}"
+        ));
+        with_held(&j.ca, dir, &[])
+    })?;
     idn_open_protocol::trust::install_issued(dir, &j.ca, &j.cert)?;
-    if j.crl.is_empty() {
+    if crl.is_empty() {
         let _ = std::fs::remove_file(dir.join("crl.der"));
     } else {
-        idn_common::fsutil::write_private(&dir.join("crl.der"), &j.crl)?;
+        idn_common::fsutil::write_private(&dir.join("crl.der"), &crl)?;
     }
     let f = LinkFile {
         urls: j.urls.clone(),
@@ -460,12 +468,24 @@ pub fn keep_urls_in(dir: &Path, urls: &[String]) {
     }
 }
 
-/// Keeps a newer revocation list in slot folder `dir`.
+/// The revocation lists `der` (empty: none) of the site CA `ca`, and beside them what the
+/// ones kept in slot folder `dir` name that they don't (§E.10.6: a revocation is never taken
+/// back, by a site restored from a backup either). An error when `der` isn't that CA's, or
+/// the ones kept can't be read now: they are then left as they are.
+fn with_held(ca: &[u8], dir: &Path, der: &[u8]) -> io::Result<Vec<u8>> {
+    let held = read_there(&dir.join("crl.der"))?.unwrap_or_default();
+    idn_open_protocol::trust::pki::merged_crls(ca, &held, der)
+}
+
+/// Keeps a newer revocation list in slot folder `dir`, with what the ones there name beside.
 pub fn write_crl(dir: &Path, der: &[u8]) {
     let path = dir.join("crl.der");
     // Not kept: the newer list holds for this connection only; the next start reads the
     // older one until the Site Manager sends it again.
-    if let Err(e) = idn_common::fsutil::write_private(&path, der) {
+    let kept = std::fs::read(dir.join("ca.crt"))
+        .and_then(|ca| with_held(&ca, dir, der))
+        .and_then(|der| idn_common::fsutil::write_private(&path, &der));
+    if let Err(e) = kept {
         idn_open_protocol::log::log(&format!(
             "link: the revocation list wasn't kept ({}): {e}",
             path.display()
@@ -582,6 +602,12 @@ impl SiteStore for Standalone {
         let sites = self.dir.join("sites");
         let (slot, new, old) = (self.slot_dir(), sites.join(SLOT_NEW), sites.join(SLOT_OLD));
         remove_folder(&new)?;
+        // (The last one's revocation list goes along: `write_slot` keeps what of it is the
+        // same site's.)
+        if let Some(crl) = read_there(&slot.join("crl.der")).unwrap_or_default() {
+            std::fs::create_dir_all(&new)?;
+            idn_common::fsutil::write_private(&new.join("crl.der"), &crl)?;
+        }
         if let Err(e) = write_slot(&new, &self.dir.join("device.key"), j) {
             let _ = remove_folder(&new);
             return Err(e);
@@ -751,6 +777,72 @@ mod tests {
         assert!(Standalone::open(&d).unwrap().active().is_none());
         // The machine keeps its key, and may join again.
         assert!(join().cert != site.cert);
+    }
+
+    /// The list kept in a slot only grows: a newer one of the site that lacks a revocation
+    /// is kept beside the one that has it, however it comes; another site's starts anew.
+    #[test]
+    fn a_kept_revocation_list_loses_nothing() {
+        use idn_open_protocol::trust::pki::{Anchor, Ca, KeyFile};
+        let d = idn_common::testing::TempDir::new("link-crl-grows");
+        let slot = d.join("site-1");
+        let key = d.join("device.key");
+        let dev = KeyFile::load_or_create(&key).unwrap();
+        let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+        let joined = |ca: &Ca, crl: Vec<u8>| Joined {
+            urls: vec!["wss://sm.example/l".into()],
+            ca: ca.cert_der(),
+            cert: ca.issue(&dev.spki(), "Booth", "app").unwrap().0,
+            crl,
+            name: "Booth".into(),
+            name_given: true,
+            site_name: None,
+            tags: Default::default(),
+        };
+        let (one, two) = (vec![0x11; 16], vec![0x22; 16]);
+        let held = || {
+            let anchor = Anchor::new(std::fs::read(slot.join("ca.crt")).unwrap()).unwrap();
+            let der = std::fs::read(slot.join("crl.der")).unwrap();
+            anchor.accept_crl(&der).unwrap().unwrap().serials
+        };
+        let first = ca.crl(5, std::slice::from_ref(&one)).unwrap();
+        write_slot(&slot, &key, &joined(&ca, first)).unwrap();
+        write_crl(&slot, &ca.crl(6, std::slice::from_ref(&two)).unwrap());
+        let both = std::collections::BTreeSet::from([one, two.clone()]);
+        assert_eq!(held(), both);
+        write_slot(&slot, &key, &joined(&ca, ca.crl(7, &[]).unwrap())).unwrap();
+        assert_eq!(held(), both, "joined again");
+        // Not the site's, or cut short: what is kept stays.
+        let other = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+        let newer = ca.crl(8, &[]).unwrap();
+        for bad in [
+            &other.crl(9, &[]).unwrap()[..],
+            &newer[..newer.len() - 1],
+            b"",
+        ] {
+            write_crl(&slot, bad);
+            write_slot(&slot, &key, &joined(&ca, bad.to_vec())).unwrap();
+            assert_eq!(held(), both);
+        }
+        // The same where a join makes the slot anew.
+        let s = Standalone::open(&d.join("alone")).unwrap();
+        let join = |ca: &Ca, crl| {
+            let cert = ca.issue(&s.key().spki(), "Booth", "app").unwrap().0;
+            s.join(&Joined {
+                cert,
+                ..joined(ca, crl)
+            })
+            .unwrap();
+            let anchor = Anchor::new(ca.cert_der()).unwrap();
+            let der = std::fs::read(s.slot_dir().join("crl.der")).unwrap();
+            anchor.accept_crl(&der).unwrap().unwrap().serials
+        };
+        let full: Vec<Vec<u8>> = both.iter().cloned().collect();
+        assert_eq!(join(&ca, ca.crl(7, &full).unwrap()), both);
+        assert_eq!(join(&ca, ca.crl(8, &[]).unwrap()), both);
+        let theirs = other.crl(1, std::slice::from_ref(&two)).unwrap();
+        write_slot(&slot, &key, &joined(&other, theirs)).unwrap();
+        assert_eq!(held(), [two].into(), "another site's");
     }
 
     /// A file of the slot that can't be read now is an error, never "no site" or "no link

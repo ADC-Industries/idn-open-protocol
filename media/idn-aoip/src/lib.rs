@@ -530,11 +530,6 @@ fn make_publisher(node: &Node, args: &args::Args) -> Result<Option<Publisher>, S
         let cfg = PublisherConfig {
             secure: Some(node.secure_config()),
             link: Some(node.link_config()),
-            discovery_server: node
-                .status()
-                .ok()
-                .and_then(|s| s.attr("server").map(str::to_owned))
-                .filter(|s| !s.is_empty()),
             ..Default::default()
         };
         Ok(Some(

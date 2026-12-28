@@ -454,7 +454,10 @@ fn a_restored_snapshot_recovers_machines_enrolled_after_it() {
         .filter(|e| e.file_name().to_string_lossy().starts_with('.'))
         .collect();
     assert!(left.is_empty(), "{left:?}");
-    // After the snapshot: b joins, a is revoked.
+    // After the snapshot: one is revoked that no list of the application's names, b joins
+    // (with the revocation list that names it), a is revoked.
+    let forgotten = "cd".repeat(32);
+    hub.apply(&[&forgotten]);
     let b = node(&d, "batch-b");
     b.enrol(&hub.token()).unwrap();
     wait("b online", 20, || b.status().connected);
@@ -506,6 +509,14 @@ fn a_restored_snapshot_recovers_machines_enrolled_after_it() {
         .expect("b recovered");
     assert_eq!(rb.name, "batch-b");
     assert!(!rb.revoked);
+    // What the snapshot lacked came back from the list b holds.
+    assert!(
+        hub.sm
+            .revocations()
+            .unwrap()
+            .iter()
+            .any(|r| r["fingerprint"] == forgotten.as_str() && r["source"] == "machine.list")
+    );
     // a revoked again by the apply, as the Site Manager's own record says (a offline in
     // its backoff showed nothing either way).
     assert!(

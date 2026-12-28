@@ -80,6 +80,10 @@ pub struct Saved {
     /// The bus each switcher output takes its sound from (§M.18), by its full name:
     /// `main`, `aux:N`, `group:N`, `matrix:N`.
     pub feeds: BTreeMap<String, String>,
+    /// The channels (from 0) the desk parked by itself as a switcher's output came onto
+    /// their input, and that output's full name: one comes on once another source is routed
+    /// there. (One the user parked isn't among them: it stays parked.)
+    pub parked: BTreeMap<usize, String>,
 }
 
 impl Default for Saved {
@@ -88,6 +92,7 @@ impl Default for Saved {
             on: true,
             outputs: BTreeMap::new(),
             feeds: BTreeMap::new(),
+            parked: BTreeMap::new(),
         }
     }
 }

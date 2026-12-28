@@ -15,6 +15,8 @@ pub(super) use send::*;
 pub(super) use sound::*;
 
 pub(super) fn frame_clock(sh: &Arc<Shared>) {
+    // (The program's sound is made here: its lanes' resampling, its noise suppression.)
+    idn_common::rt::flush_denormals();
     let mut clock = Clock::start(sh);
     while !sh.stop.load(Ordering::Relaxed) {
         clock.tick(sh);
@@ -76,9 +78,13 @@ struct Clock {
     sound: ProgramSound,
     /// Samples sent so far, so each frame carries its exact share of the sound.
     samples_sent: u64,
+    /// Sound lost to a stall of more than a second, said in the log now and then.
+    lost_said: idn_open_protocol::log::Throttle,
     /// `IDN_CLOCK_CRASH_TEST` (read once: a lookup in the environment every block or frame
     /// otherwise).
     crash_test: bool,
+    /// `IDN_LAB_STALL_FRAME_CLOCK` (tests): this thread held up on purpose.
+    stall: Option<idn_common::lab_stall::Stall>,
     /// `IDN_SWITCHER_GPU_FAIL_TEST`, read once as `crash_test` is.
     #[cfg(feature = "gpu")]
     gpu_fail_test: bool,
@@ -114,6 +120,10 @@ impl Clock {
         let (w, h) = (sh.cfg.width, sh.cfg.height);
         let k: u64 = 0;
         let crash_test = idn_common::switches::on("IDN_CLOCK_CRASH_TEST");
+        let stall = idn_common::lab_stall::Stall::from_env("IDN_LAB_STALL_FRAME_CLOCK");
+        if let Some(s) = &stall {
+            s.say("the switcher's frame clock");
+        }
         #[cfg(feature = "gpu")]
         let ring_read = idn_common::switches::on("IDN_SWITCHER_RING_READ");
         #[cfg(feature = "gpu")]
@@ -208,6 +218,7 @@ impl Clock {
             h,
             k,
             crash_test,
+            stall,
             #[cfg(feature = "gpu")]
             gpu_fail_test,
             #[cfg(feature = "gpu")]
@@ -217,6 +228,7 @@ impl Clock {
             #[cfg(feature = "gpu")]
             gpu_back: None,
             samples_sent,
+            lost_said: idn_open_protocol::log::Throttle::new(Duration::from_secs(10)),
             sound,
             #[cfg(feature = "gpu")]
             gpu,
@@ -250,6 +262,10 @@ impl Clock {
         let Some(due) = self.wait_for_frame(sh) else {
             return;
         };
+        // Held up once the frame is due: before the wait, the wait would take it up.
+        if let Some(s) = &mut self.stall {
+            s.turn();
+        }
         let (w, h) = (self.w, self.h);
         let t0 = Instant::now();
         let stamps = frame_stamps(sh, due, t0);
@@ -262,6 +278,7 @@ impl Clock {
         let s = advance_state(sh, self.dt);
         let inputs = sh.inputs.lock_ok().clone();
         release_held(&inputs);
+        self.sound.note_pictures(&inputs);
         // (Scenes in use are drawn by their own thread: `scene_worker`; a mix's here.)
         let scene_defs = effective_scenes(sh);
         let rs = resolve_buses(&s, &scene_defs, &inputs);
@@ -296,7 +313,7 @@ impl Clock {
             )),
         };
         let FrameSound {
-            n,
+            span,
             audio,
             stamps,
             offset,
@@ -329,7 +346,7 @@ impl Clock {
         }
         // The preview's picture goes to its own thread: whatever it waits for there (the GPU
         // too), no frame does. This frame's stamps, as the mixes'.
-        self.send_preview(sh, &s, &rs, &inputs, &scene_defs, n, now);
+        self.send_preview(sh, &s, &rs, &inputs, &scene_defs, &span, now);
         // The mixes and the ISO taps are made from this frame's pictures: this frame's
         // stamps, not the held program's (a frame early on the GPU).
         self.mixes.frame(
@@ -340,7 +357,7 @@ impl Clock {
             &mut self.scene_drawer,
             (due, now),
         );
-        iso_frame(&inputs, now, sh.rate());
+        iso_frame(&inputs, now, &span);
         tally(&inputs, &usage);
         let took = note_frame_parts(sh, t0, t_compose, t_mv, t_send);
         self.note_input_rates(&inputs);
@@ -391,7 +408,7 @@ impl Clock {
     /// when the clock is far behind.
     fn wait_for_frame(&mut self, sh: &Shared) -> Option<Instant> {
         use idn_open_protocol::audio::pace::Source;
-        let (num, den, period) = (self.num, self.den, self.period);
+        let period = self.period;
         // The setting, every frame (it may change while running; the switch
         // `IDN_SWITCHER_CLOCK=own` holds it there whatever the setting): taken up by this
         // frame's time. (Looked at once a second, and what was followed said only at the
@@ -423,12 +440,9 @@ impl Clock {
             let skip = ((now - due).as_nanos() / period.as_nanos()) as u64;
             sh.clock.late.fetch_add(skip, Ordering::Relaxed);
             self.k += skip;
-            // The sound isn't skipped: the next frame carries what these frames would
-            // have (up to a second). It was, and every stall left a gap in the program's
-            // sound (85 gaps of 40–146 ms in 30 s were seen).
-            self.samples_sent = self
-                .samples_sent
-                .max((sh.rate() as u64 * self.k * den / num).saturating_sub(sh.rate() as u64));
+            // (The sound isn't skipped: the next frame carries what these frames would
+            // have, up to a second, [`Span::of`]. It was, and every stall left a gap in the
+            // program's sound: 85 gaps of 40–146 ms in 30 s were seen.)
             return None;
         }
         Some(due)

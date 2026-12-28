@@ -205,6 +205,118 @@ fn a_backlog_burst_costs_one_cut() {
         st.fill_ms
     );
 }
+
+/// The consumer held up, not the source: a steady source by the buffer's level, its consumer
+/// (a frame clock) not coming for 300 ms and then for all of it, each block said to be due
+/// when it was. It gets every sample: nothing is cut, the lane doesn't run dry, and the
+/// level after it is the one before.
+#[test]
+fn a_consumer_held_up_gets_what_it_missed() {
+    let _turn = REAL_TIME.lock_ok();
+    let mixer = Mixer::new(48000, 2, "test");
+    let lane = mixer.lane(&LaneConfig {
+        latency_ms: 10,
+        keep_start_level: true,
+        ..Default::default()
+    });
+    // 10 ms source blocks, a consumer of 30 frames a second.
+    let (block, frame) = (480usize, 1600usize);
+    let (block_ns, frame_ns) = (10_000_000i64, 33_333_333i64);
+    // The frame it is held up at (past the first two seconds, when a start settles), and
+    // the end.
+    let (held_at, end) = (90i64, 135i64);
+    let start = crate::ptp::mono_ns();
+    let (mut pushed, mut k, mut t) = (0i64, 0i64, 0usize);
+    let mut out: Vec<f32> = Vec::new();
+    let (mut before, mut most_ms) = (None, 0.0f64);
+    while k < end {
+        while crate::ptp::mono_ns() >= start + pushed * block_ns {
+            let ch: Vec<f32> = (0..block)
+                .map(|i| {
+                    0.25 * ((t + i) as f32 * 2.0 * std::f32::consts::PI * 997.0 / 48000.0).sin()
+                })
+                .collect();
+            t += block;
+            lane.push_all(48000, &[ch.clone(), ch]);
+            pushed += 1;
+        }
+        most_ms = most_ms.max(lane.queued().as_secs_f64() * 1e3);
+        let held = if k == held_at { 300_000_000 } else { 0 };
+        let due = start + k * frame_ns;
+        if crate::ptp::mono_ns() >= due + held {
+            if k == held_at {
+                before = Some((out.len(), lane.stats().underruns));
+            }
+            // (After the stall, the blocks passed over with the one due now.)
+            let blocks = if k == held_at { 10 } else { 1 };
+            for _ in 0..blocks {
+                let mut buf = vec![vec![0f32; frame]; 2];
+                mixer.fill_planar_at(&mut buf, start + k * frame_ns);
+                out.extend(&buf[0]);
+                k += 1;
+            }
+        }
+        std::thread::sleep(Duration::from_micros(500));
+    }
+    let (at, underruns) = before.unwrap();
+    let st = lane.stats();
+    assert!(most_ms > 300.0, "it held the backlog: {most_ms:.0} ms");
+    assert_eq!(st.underruns, underruns, "it ran dry");
+    assert_eq!(st.dropped_ms, 0.0, "dropped");
+    assert_eq!(st.device_block as usize, frame, "the consumer's block");
+    // (From half a second before.)
+    let broken = edges(&out, at - 24_000);
+    assert!(broken.is_empty(), "{:?}", &broken[..5.min(broken.len())]);
+    assert!(
+        out[at - 24_000..]
+            .chunks(480)
+            .all(|c| c.iter().any(|v| v.abs() > 0.2)),
+        "silence in the sound"
+    );
+    let left = lane.queued().as_secs_f64() * 1e3;
+    assert!(left < 100.0, "{left:.0} ms left waiting");
+}
+
+/// A consumer gone for good: the ring holds a second for it and the usual surplus, no more,
+/// and what is cut is counted.
+#[test]
+fn a_consumer_gone_for_good_is_kept_a_second_of_sound() {
+    let (shared, mut inner, cfg, stats) = rig(60);
+    let push = |inner: &mut Inner| {
+        let ch = vec![0.25f32; 1600];
+        push_inner(
+            &shared,
+            inner,
+            &PushCfg::of(&cfg),
+            &stats,
+            48000,
+            &[ch.clone(), ch],
+            None,
+            None,
+        );
+        let r = shared.ring.lock_ok();
+        (r.len() / r.width()) as f64 / 48.0
+    };
+    for _ in 0..4 {
+        push(&mut inner);
+    }
+    shared.fill(&mut [0f32; 480 * 2]);
+    assert!(shared.ready.load(Ordering::Relaxed), "it plays");
+    // Its last block: ten seconds ago.
+    let gone = crate::ptp::mono_ns() - 10_000_000_000;
+    shared.cb_mono.store(gone, Ordering::Relaxed);
+    let mut most = 0.0f64;
+    // Four seconds of sound (pushed at once: the cuts' spacing by the clock left out).
+    for _ in 0..120 {
+        inner.last_trim = None;
+        most = most.max(push(&mut inner));
+    }
+    // The start level (60 ms and a source block), the second, 250 ms and a block.
+    assert!((1000.0..1380.0).contains(&most), "{most:.0} ms held");
+    let dropped = stats.lock_ok().dropped_ms;
+    assert!(dropped > 2500.0, "{dropped:.0} ms counted");
+}
+
 /// Columns added to a ring keep what waits in it, frame for frame: the new columns silent,
 /// and a ring with none yet (a routed lane before its first route) keeps its frames of
 /// silence, so the lane's level doesn't drop when the route comes.

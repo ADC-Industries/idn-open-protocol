@@ -20,6 +20,33 @@ pub fn start_existing(
     start_in(cfg, say, true)
 }
 
+/// What a host is told of a staged restore that was set aside at this start: `unused` is
+/// [`idn_open_protocol::backup::staged_unused`]'s.
+fn staged_not_used(unused: &serde_json::Value) -> String {
+    let kept = unused["kept"].as_str().unwrap_or("its folder");
+    let why = match unused["reason"].as_str() {
+        Some("machines_joined") => "machines joined the site since it was staged",
+        Some("too_old") => "staged over a week ago",
+        // (Its tries wrote its files over the folder's, one after the other.)
+        _ => {
+            let backup = match unused["backup"].as_str() {
+                Some(b) if !b.is_empty() => b,
+                _ => "a backup",
+            };
+            return format!(
+                "the staged restore ({backup}) could NOT be put in place whole, and was given \
+                 up: the site's folder may be part restored, some files from that backup and \
+                 the others as they were, and the site starts on it as it is; make room or \
+                 clear what is in the way, then restore the backup again (part_restored); the \
+                 copy is kept in {kept}"
+            );
+        }
+    };
+    format!(
+        "the staged restore was NOT used ({why}): the site is as it was; the copy is kept in {kept}"
+    )
+}
+
 fn start_in(
     mut cfg: Config,
     say: impl Fn(String) + Send + Sync + 'static,
@@ -78,15 +105,7 @@ fn start_in(
         restored = true;
     } else if staged && let Some(u) = idn_open_protocol::backup::staged_unused(&cfg.dir) {
         // (Said to the host too: to a person it is a restore that worked and is gone.)
-        say(format!(
-            "the staged restore was NOT used ({}): the site is as it was; the copy is kept in {}",
-            match u["reason"].as_str() {
-                Some("machines_joined") => "machines joined the site since it was staged",
-                Some("too_old") => "staged over a week ago",
-                _ => "it couldn't be put in place",
-            },
-            u["kept"].as_str().unwrap_or("its folder")
-        ));
+        say(staged_not_used(&u));
     }
     // Restored, and what follows a restore not yet done (the store renewed, the backup's
     // API keys switched off): the folder's mark says so until it is, over restarts and
@@ -233,6 +252,7 @@ pub(super) fn start_with(
     ),
     users: Arc<crate::users::Users>,
 ) -> io::Result<Handle> {
+    a.set_public_addresses(cfg.discovery_public.clone());
     let server = a.discovery_server(cfg.discovery_port)?;
     let log_name = cfg.log_name();
     let parts = wire_parts(&cfg.dir, &a, &store, &settings, &users, log_name.clone())?;
@@ -668,4 +688,33 @@ pub(crate) fn open_authority(
         });
     }
     Ok(a)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::staged_not_used;
+    use serde_json::json;
+
+    /// Only a restore that changed nothing is said to have left the site as it was.
+    #[test]
+    fn a_part_restored_folder_is_said_to_be_one() {
+        let said = |reason: &str| {
+            staged_not_used(&json!({"reason": reason, "kept": "restore-pending.x-1",
+                "backup": "the backup of 2026-12-20 01:00"}))
+        };
+        for reason in ["machines_joined", "too_old"] {
+            let text = said(reason);
+            assert!(text.contains("the site is as it was"), "{text}");
+            assert!(text.contains("restore-pending.x-1"), "{text}");
+        }
+        let text = said("part_restored");
+        assert!(!text.contains("the site is as it was"), "{text}");
+        for part in [
+            "may be part restored",
+            "the backup of 2026-12-20 01:00",
+            "restore-pending.x-1",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+    }
 }

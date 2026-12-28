@@ -466,6 +466,7 @@ impl Reader {
     /// report, and not started again.
     fn run(self, mut cmd: Command, first: Run, mut work: Work) {
         idn_common::rt::audio_this_thread_quick();
+        idn_common::rt::flush_denormals();
         let mut waits = reopen_waits();
         let retries: crate::said::Often = Arc::new(Mutex::new(
             idn_open_protocol::log::Throttle::new(RETRY_LINES),

@@ -72,6 +72,21 @@ fn a_name_is_made_safe_and_short() {
     assert_eq!(to("abc def", 4).as_deref(), Some("abc"));
 }
 
+/// A file there already, or a folder, keeps its name and its bytes; the new one is numbered.
+#[test]
+fn a_new_file_never_takes_the_place_of_another() {
+    use super::take_new_file;
+    let d = crate::testing::TempDir::new("fsutil-take-new-file");
+    let at = d.join("a.mp4");
+    assert_eq!(take_new_file(&at).unwrap(), at);
+    std::fs::write(&at, b"kept").unwrap();
+    std::fs::create_dir(d.join("a (2).mp4")).unwrap();
+    assert_eq!(take_new_file(&at).unwrap(), d.join("a (3).mp4"));
+    assert_eq!(std::fs::read(&at).unwrap(), b"kept");
+    // Its folder gone: said, not made elsewhere.
+    assert!(take_new_file(&d.join("gone/a.mp4")).is_err());
+}
+
 #[test]
 fn a_free_name_is_numbered_from_two() {
     use super::{free_folder_name, free_name, new_folder, numbered_name};
@@ -410,6 +425,26 @@ fn a_part_is_put_in_place() {
     std::fs::create_dir(dir.join("folder")).unwrap();
     assert!(super::put_in_place(&part, &dir.join("folder")).is_err());
     assert!(part.is_file());
+}
+
+/// A finished part never takes the place of anything when it isn't to: both stay.
+#[test]
+fn a_part_put_in_place_as_new_replaces_nothing() {
+    let dir = crate::testing::TempDir::new("put-in-place-new");
+    let (part, to) = (dir.join("a.part"), dir.join("a"));
+    std::fs::write(&part, "new").unwrap();
+    std::fs::write(&to, "old").unwrap();
+    std::fs::create_dir(dir.join("folder")).unwrap();
+    for taken in [to.clone(), dir.join("folder")] {
+        let e = super::put_in_place_new(&part, &taken).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+    }
+    assert_eq!(std::fs::read(&to).unwrap(), b"old");
+    assert_eq!(std::fs::read(&part).unwrap(), b"new");
+    std::fs::remove_file(&to).unwrap();
+    super::put_in_place_new(&part, &to).unwrap();
+    assert_eq!(std::fs::read(&to).unwrap(), b"new");
+    assert!(!part.exists());
 }
 
 #[test]

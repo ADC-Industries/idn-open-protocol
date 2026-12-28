@@ -18,9 +18,11 @@
 //! already); each holder's mark on it moves to the kept item; its tags are added to the
 //! kept item's, and its programs' data where the kept item has none for that holder; its
 //! attachments go to the kept item (one with the same role and SHA-256 as one of the kept
-//! item's is merged into that one). Its trash entry keeps what it had (`merged`), for an
+//! item's is merged into that one, unless it is protected: that one goes to the kept item as
+//! it is). Its trash entry keeps what it had (`merged`), for an
 //! unmerge. No `removed` is told for it: `merged` says its file went.
 
+use crate::index::late::Late;
 use crate::index::{self, Entry, Index, MAX_MARKS, MAX_SET_ITEMS, MAX_TAGS, Replaced, Trashed};
 use crate::kinds;
 use crate::server::{Caller, LibraryServer, entry_item};
@@ -438,6 +440,7 @@ pub(crate) fn copy_bytes(
         if io::copy(&mut (&mut r).take(PIECE), &mut w)? == 0 {
             break;
         }
+        crate::index::reach::tick();
     }
     // (Not every share takes them.)
     let _ = w.set_permissions(m.permissions());
@@ -485,6 +488,7 @@ pub(crate) fn copy_dir(from: &Path, to: &Path, stop: &AtomicBool) -> io::Result<
             let at = e.metadata().and_then(|m| m.modified()).ok();
             copy_bytes(&src, &dst, at, stop)?;
         }
+        crate::index::reach::tick();
     }
     let _ = idn_common::fsutil::sync_dir(to);
     Ok(())
@@ -537,20 +541,24 @@ impl LibraryServer {
 
     /// The versions overwrites replaced, of item or set `of` only when given (an item
     /// through its aliases), newest first: `{"versions": [{"id", "what", "of", "at", "by",
-    /// "was"}]}`. A set's, or a set's entry's, only when `who` may see the set (a set no
-    /// longer there: only an administrator).
+    /// "was"}]}`, and `"deleted": true` for a set, entries or a folder of one that were
+    /// deleted. A set's, or what was in a set, only when `who` may see the set (a set no longer
+    /// there: only an administrator; a deleted set itself: who could see it).
     pub fn replaced(&self, who: &Caller, of: Option<&str>) -> Value {
         let ix = self.index.lock_ok();
         let versions: Vec<Value> = ix
             .replaced(None)
             .into_iter()
             .filter(|r| of.is_none_or(|o| r.of == o || ix.resolve(&r.of) == ix.resolve(o)))
-            .filter(|r| match r.what.as_str() {
-                "set" => ix.version_seen(who, &r.of),
-                "entry" => ix.version_seen(who, r.was["set"].as_str().unwrap_or("")),
-                _ => true,
+            .filter(|r| ix.version_shown(who, r))
+            .map(|r| {
+                let mut v = r.to_json();
+                if let Some(o) = v.as_object_mut() {
+                    // (The count its days go by says nothing to others.)
+                    o.remove("since");
+                }
+                v
             })
-            .map(Replaced::to_json)
             .collect();
         json!({ "versions": versions })
     }
@@ -564,6 +572,14 @@ impl LibraryServer {
     /// administrator), or it changed since `seen`. What it replaces is kept as a version in
     /// turn; the version given back is no longer kept. The item or set now; on the feed
     /// `changed` (an item), `set_changed {what: "restored"}` (a set).
+    ///
+    /// A deleted set, and entries or a folder deleted from one ([`Replaced::deleted`]), come back
+    /// where they were: `seen` says nothing then.
+    ///
+    /// The bytes an item had that are only in the bucket ([`Replaced::in_store`]) are fetched
+    /// from there after the answer, as [`archive_restore`](Self::archive_restore) does: the item
+    /// is `cloud` until `restored` is told. The file it has now is kept as a version. A
+    /// recording's come back as a recording of its own beside it.
     pub fn replaced_restore(
         &self,
         who: &Caller,
@@ -579,6 +595,9 @@ impl LibraryServer {
         if let Some(of) = of {
             self.items_there(&[&of])?;
         }
+        if who.role != "viewer" {
+            self.stored_there(id)?;
+        }
         let copies = match who.role.as_str() {
             "viewer" => Vec::new(),
             _ => self.copied(|ix| ix.to_put_file_back(id, seen)),
@@ -589,30 +608,47 @@ impl LibraryServer {
         let mut ix = self.index.lock_ok();
         let r = ix.replaced.get(id).cloned().ok_or(NO_SUCH_VERSION)?;
         let by = who.label();
-        let now = if r.what == "set" {
-            if !ix.version_seen(who, &r.of) {
-                return Err(NO_SUCH_VERSION.into());
-            }
+        if !ix.version_shown(who, &r) {
+            return Err(NO_SUCH_VERSION.into());
+        }
+        let now = if r.deleted() {
+            ix.deleted_put_back(who, &r, holder)?
+        } else if r.what == "set" {
             ix.set_put_back(who, &r, seen, holder, &by)?
         } else if r.what == "entry" {
             // (An entry of a set: given back over the entry, as a change of it.)
-            if !ix.version_seen(who, r.was["set"].as_str().unwrap_or("")) {
-                return Err(NO_SUCH_VERSION.into());
-            }
             ix.entry_put_back(who, &r, seen, holder, &by)?
         } else {
             if who.role == "viewer" {
                 return Err(LIBRARY_VIEWER.into());
             }
             let of = ix.resolve(&r.of).to_owned();
-            if !ix.items.contains_key(&of) {
+            // (A recording kept in the bucket comes back beside the one it was: that one needn't
+            // be here.)
+            let beside = r.in_store() && r.was["kind"] == crate::recording::KIND;
+            if !beside && !ix.items.contains_key(&of) {
                 return Err(if ix.trash.contains_key(&of) {
                     "the item is in the trash: put it back first".into()
                 } else {
                     "the item is no longer in the library".into()
                 });
             }
-            check_rev(&ix, &of, seen, &meta, &facts)?;
+            if !beside {
+                check_rev(&ix, &of, seen, &meta, &facts)?;
+            }
+            if r.in_store() {
+                // (What was there before written first: the change alone is in its record.)
+                self.saved(&ix);
+                let back = ix.stored_put_back(&of, &r, &by)?;
+                self.saved_as_one(&ix);
+                let e = ix.items.get(&back).ok_or("no such item")?;
+                let now = entry_item(&ix, e, &meta, &facts).map_or(Value::Null, |i| i.to_json());
+                drop(ix);
+                drop(facts);
+                // (Not queued, a full queue: the item is in the bucket, to be brought back as any.)
+                let _ = self.archive_restore(Some(&back), None, None);
+                return Ok(now);
+            }
             // (An item's bytes as they were: given back as new bytes are, those of now
             // kept as a version in turn.)
             if r.file() {
@@ -691,6 +727,16 @@ impl Index {
         });
         if !changed {
             self.replaced.remove(&k);
+        }
+    }
+
+    /// Whether `who` sees version `r`: a set's, or of what was in one, as they see the set.
+    fn version_shown(&self, who: &Caller, r: &Replaced) -> bool {
+        match r.what.as_str() {
+            "set" if r.deleted() => self.deleted_set_seen(who, r),
+            "set" | "entries" | "folder" => self.version_seen(who, &r.of),
+            "entry" => self.version_seen(who, r.was["set"].as_str().unwrap_or("")),
+            _ => true,
         }
     }
 
@@ -935,9 +981,23 @@ impl Index {
         let into = self.trash_dir_of(&d.path).join(drop);
         self.make_folder(&into).map_err(|x| x.to_string())?;
         if let Err(e) = self.move_to_trash_dir(&from, &into.join(file_name(&d.path))) {
-            let _ = std::fs::remove_dir(&into);
+            let late = Late::Merged {
+                keep: keep.to_owned(),
+                drop: d.clone(),
+                by: by.to_owned(),
+            };
+            self.note_late(&e, &d.path, late);
+            self.remove_empty(&into);
             return Err(e.to_string());
         }
+        self.merged_into(keep, &d, by);
+        Ok(())
+    }
+
+    /// Item `d`, whose file is in the trash's folder of its id, merged into item `keep` by `by`
+    /// ([`merge_into`](Self::merge_into)).
+    pub(crate) fn merged_into(&mut self, keep: &str, d: &Entry, by: &str) {
+        let drop = d.id.as_str();
         // Told first: a program's map never shows it missing in between.
         self.note_with("merged", drop, Some(json!({"into": keep})));
         // Its id answers as the kept item from here on (and the ids merged into it).
@@ -950,10 +1010,10 @@ impl Index {
             holders,
         } = self.move_refs(drop, keep);
         if let Some(k) = self.items.get_mut(keep) {
-            add_info(k, &d);
+            add_info(k, d);
         }
         // Its attachments: to the kept item, or merged into one of the kept item's with
-        // the same role and SHA-256.
+        // the same role and SHA-256 (never a protected one).
         let mut repointed = Vec::new();
         for (aid, role) in self.attachments_of(drop) {
             if let Some(kid) = self.twin_attachment(keep, &aid, &role)
@@ -987,21 +1047,23 @@ impl Index {
         self.trash.insert(
             drop.to_owned(),
             Trashed {
-                entry: d,
+                entry: d.clone(),
                 at: idn_common::epoch::secs(),
                 by: by.to_owned(),
                 merged: Some(had),
             },
         );
-        Ok(())
     }
 
-    /// The attachment of item `keep` with role `role` and the same SHA-256 as item `aid`.
+    /// The attachment of item `keep` with role `role` and the same SHA-256 as item `aid`,
+    /// which `aid` is merged into as its item is into `keep`. `None` for a protected `aid`: it
+    /// isn't merged away, with its item either.
     pub(crate) fn twin_attachment(&self, keep: &str, aid: &str, role: &str) -> Option<String> {
         let sha = |id: &str| {
             let e = self.items.get(id).filter(|e| !e.unsettled)?;
             e.sha256.clone()
         };
+        index::protected_refusal(self.items.get(aid)?).ok()?;
         let want = sha(aid)?;
         self.attachments_of(keep)
             .into_iter()
@@ -1114,16 +1176,22 @@ impl Index {
     /// Trashed item `t`'s file put back where it was ("NAME (2)" beside one of its name, or
     /// beside an archived item that has its place): its library path now. On an indexed share
     /// only while the library may write there (refused while its write switch is off); one no
-    /// longer indexed: into the library's own folder.
-    pub(crate) fn put_back(&self, t: &Trashed) -> Result<String, String> {
+    /// longer indexed: into the library's own folder. `how`: what is asked for
+    /// ([`Late::Back`]).
+    pub(crate) fn put_back(&self, t: &Trashed, how: &'static str) -> Result<String, String> {
         let name = file_name(&t.entry.path);
         let from = self.trashed_at(&t.entry.path, &t.entry.id).join(name);
         let (at, folder) = self.back_to(t)?;
         self.make_folder(&at).map_err(|x| x.to_string())?;
-        let to = self.free_path(&folder, &at, name);
-        self.move_file(&from, &at.join(file_name(&to)))
+        let to = self
+            .free_path(&folder, &at, name)
             .map_err(|x| x.to_string())?;
-        let _ = std::fs::remove_dir(from.parent().unwrap_or(&from));
+        if let Err(x) = self.move_file(&from, &at.join(file_name(&to))) {
+            let (t, back) = (t.clone(), to.clone());
+            self.note_late(&x, &to, Late::Back { t, how, to: back });
+            return Err(x.to_string());
+        }
+        self.remove_empty(from.parent().unwrap_or(&from));
         Ok(to)
     }
 
@@ -1174,7 +1242,12 @@ impl Index {
 
     /// Merged copy `t` back as a new item with a new id (its old id stays an alias).
     fn restore_new(&mut self, t: &Trashed) -> Result<Entry, String> {
-        let path = self.put_back(t)?;
+        let path = self.put_back(t, "new")?;
+        self.back_as_new(t, path)
+    }
+
+    /// [`restore_new`](Self::restore_new), its file at library path `path` already.
+    pub(crate) fn back_as_new(&mut self, t: &Trashed, path: String) -> Result<Entry, String> {
         let mut id = index::new_id();
         while self.known(&id) {
             id = index::new_id();
@@ -1202,8 +1275,19 @@ impl Index {
         if self.items.contains_key(&id) {
             return Err("an item with its id is in the library".into());
         }
+        let path = self.put_back(t, "unmerge")?;
+        self.unmerged(t, had, path)
+    }
+
+    /// [`unmerge`](Self::unmerge), its file at library path `path` already.
+    pub(crate) fn unmerged(
+        &mut self,
+        t: &Trashed,
+        had: &Value,
+        path: String,
+    ) -> Result<Entry, String> {
+        let id = t.entry.id.clone();
         let from = had["into"].as_str().unwrap_or("").to_owned();
-        let path = self.put_back(t)?;
         self.remove_alias(&id);
         // The ids that were merged into it (and still answer as the item it went into).
         for f in strings(&had["aliases"]) {

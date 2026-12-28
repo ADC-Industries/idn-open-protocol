@@ -1,4 +1,5 @@
-//! The engine's 2 ms clock, how late its blocks start, and how often it falls behind.
+//! The engine's 2 ms clock, how late its blocks start, how often it falls behind,
+//! and how often its thread is woken late.
 
 use super::*;
 use crate::said::say;
@@ -145,6 +146,89 @@ impl Behind {
             last_ms: ms(&self.last_us),
             total_ms: self.frames.load(Ordering::Relaxed) as f64 * 1000.0 / f64::from(rate.max(1)),
             threshold_ms: ms(&self.threshold_us),
+        }
+    }
+}
+
+/// How late a wake of the clock's thread counts as held at least, however short the block: a
+/// system's timers may be that coarse.
+const HELD_MIN: Duration = Duration::from_millis(1);
+
+/// The clock's thread woken late ([`crate::engine::ClockHeldState`]), in atomics: the clock
+/// thread writes them, the status and the failure watch, which says it in the log, read
+/// them. A lateness and its CPU are one number, so they are never two wakes' ([`HeldAt`]).
+#[derive(Default)]
+pub(in crate::engine) struct Held {
+    count: AtomicU64,
+    worst: AtomicU64,
+    last: AtomicU64,
+    /// The latest since the failure watch last took it.
+    round_worst: AtomicU64,
+}
+
+/// One late wake: how late, and the CPU the thread then ran on (Linux).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(in crate::engine) struct HeldAt {
+    pub ms: f64,
+    pub cpu: Option<u32>,
+}
+
+impl HeldAt {
+    /// The µs above 16 bits of the CPU's number and one (0: not known): the later of two is
+    /// the larger.
+    fn pack(late_us: u64, cpu: Option<u32>) -> u64 {
+        let cpu = cpu
+            .and_then(|c| u16::try_from(c).ok())
+            .and_then(|c| c.checked_add(1));
+        (late_us.min(u64::MAX >> 16) << 16) | u64::from(cpu.unwrap_or(0))
+    }
+
+    fn unpack(v: u64) -> HeldAt {
+        HeldAt {
+            ms: (v >> 16) as f64 / 1000.0,
+            cpu: ((v & 0xffff) as u32).checked_sub(1),
+        }
+    }
+}
+
+impl Held {
+    /// The thread, to be woken at `planned`, ran at `now` (blocks of `period`), on the CPU
+    /// `cpu` finds: counted when that is later than a block and [`HELD_MIN`].
+    pub(in crate::engine) fn woke(
+        &self,
+        planned: Instant,
+        now: Instant,
+        period: Duration,
+        cpu: impl FnOnce() -> Option<u32>,
+    ) {
+        let late = now.saturating_duration_since(planned);
+        if late <= period.max(HELD_MIN) {
+            return;
+        }
+        let at = HeldAt::pack(late.as_micros() as u64, cpu());
+        self.last.store(at, Ordering::Relaxed);
+        self.worst.fetch_max(at, Ordering::Relaxed);
+        self.round_worst.fetch_max(at, Ordering::Relaxed);
+        // (After its numbers: a reader that sees the new count sees them.)
+        self.count.fetch_add(1, Ordering::Release);
+    }
+
+    /// The latest since this was last called (0 ms: none).
+    pub(in crate::engine) fn take_round_worst(&self) -> HeldAt {
+        HeldAt::unpack(self.round_worst.swap(0, Ordering::Relaxed))
+    }
+
+    /// As the state gives it.
+    pub(in crate::engine) fn state(&self) -> crate::engine::ClockHeldState {
+        let count = self.count.load(Ordering::Acquire);
+        let worst = HeldAt::unpack(self.worst.load(Ordering::Relaxed));
+        let last = HeldAt::unpack(self.last.load(Ordering::Relaxed));
+        crate::engine::ClockHeldState {
+            count,
+            worst_ms: worst.ms,
+            worst_cpu: worst.cpu,
+            last_ms: last.ms,
+            last_cpu: last.cpu,
         }
     }
 }
@@ -323,6 +407,7 @@ impl Outputs {
                     // It feeds the sound card and the network: real-time as the clock is
                     // (it asks for itself; the clock's priority isn't passed on).
                     idn_common::rt::audio_this_thread();
+                    idn_common::rt::flush_denormals();
                     while let Ok((block, stamp)) = from_clock.recv() {
                         if let Some(card) = sh.card_out.lock_ok().as_ref() {
                             card.push_all(hz, &block);
@@ -522,7 +607,10 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>, input: &Mixer) {
             *g = Some(n.snapshot());
             net_due = false;
         }
-        if let Some(d) = due.checked_duration_since(Instant::now()) {
+        // When this thread asks to run again: the block's time, or at once when late.
+        let asked = Instant::now();
+        let planned = due.max(asked);
+        if let Some(d) = due.checked_duration_since(asked) {
             if !idn_open_protocol::audio::pace::sleep_unless_stopped(d, &sh.stop) {
                 break;
             }
@@ -536,6 +624,8 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>, input: &Mixer) {
         // (Looked at after the sleep: one that ran far too long had its block run as if on
         // time, with a due time long gone.)
         let now = Instant::now();
+        // (Its CPU held by something else, however late the desk already was.)
+        sh.held.woke(planned, now, period, idn_common::rt::cpu_now);
         if now
             .checked_duration_since(due)
             .is_some_and(|l| l > Duration::from_millis(50))

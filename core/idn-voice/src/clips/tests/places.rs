@@ -173,7 +173,8 @@ fn a_removal_is_made_where_the_recording_was_put() {
     sites.list("loc-a", Some(&a));
     let hub = sites.start(&d, None);
     wait_until("the owed one removed", || a.keys().len() == 1);
-    hub.prune_before(i64::MAX, &|| true).unwrap();
+    hub.prune_before(i64::MAX, crate::store::Numbers::ALL, &|| true)
+        .unwrap();
     wait_until("the retention's", || a.keys().is_empty());
     wait_until("nothing owed", || {
         hub.store.clip_deletes().unwrap().is_empty() && hub.recordings_status().delete_waiting == 0

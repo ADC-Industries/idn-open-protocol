@@ -251,3 +251,89 @@ fn monitor_subscribers_are_capped() {
     }
     assert_eq!(served, Advertiser::MAX_SUBSCRIBERS);
 }
+
+/// A list server of a test's own, and its address.
+fn list_server() -> SocketAddr {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || super::super::ds_server::serve(l));
+    addr
+}
+
+/// The IDN Node's list moves while the old one still answers: the source leaves that one and
+/// is at the new one, its advertisement too; with none it is at neither.
+#[test]
+fn a_source_moves_with_the_nodes_list() {
+    let (old, new) = (list_server(), list_server());
+    let node = std::sync::Arc::new(super::super::ListAddress::new(Some(&old.to_string())));
+    let list = ListServer::Node(node.clone());
+    let source = |port| Published {
+        name: format!("MOVER (Cam {port})"),
+        port,
+        groups: vec!["public".into()],
+        routing: false,
+        idn_ext: None,
+    };
+    let _follows = SourceRegistration::start(list.clone(), &source(15_971));
+    let _stays = SourceRegistration::start(old, &source(15_972));
+    let advert = Advertiser::receiver(list, "RCV (MOVER)", "video", &[], false);
+    let connected = || advert.connected.load(std::sync::atomic::Ordering::Relaxed);
+    let at = |server| {
+        let mut ports: Vec<u16> = query_sources(server, Duration::from_secs(2))
+            .unwrap_or_default()
+            .iter()
+            .map(|s| s.port)
+            .collect();
+        ports.sort_unstable();
+        ports
+    };
+    let wait = |what: &str, f: &mut dyn FnMut() -> bool| {
+        idn_common::testing::wait_for(what, Duration::from_secs(15), f)
+    };
+    wait("both at the first list", &mut || {
+        at(old) == [15_971, 15_972] && connected()
+    });
+    node.set(Some(&new.to_string()));
+    wait("the one that follows at the new list", &mut || {
+        at(new) == [15_971] && at(old) == [15_972] && connected()
+    });
+    node.set(None);
+    wait("signed off with no list", &mut || {
+        at(new).is_empty() && at(old) == [15_972] && !connected()
+    });
+    node.set(Some(&old.to_string()));
+    wait("signed up again", &mut || {
+        at(old) == [15_971, 15_972] && connected()
+    });
+}
+
+/// Whether the list answers: not known until it has once, then as its connection says; not
+/// known either once there is no list.
+#[test]
+fn a_list_that_went_away_is_known() {
+    let server = super::super::DiscoveryServer::start(0).unwrap();
+    let port = server.port();
+    let node = std::sync::Arc::new(super::super::ListAddress::new(Some(&format!(
+        "127.0.0.1:{port}"
+    ))));
+    let list = ListServer::Node(node.clone());
+    let a = Advertiser::receiver(list, "RCV (LIST)", "video", &[], false);
+    let wait = |what: &str, want: Option<bool>| {
+        idn_common::testing::wait_for(what, Duration::from_secs(15), || a.answers.get() == want)
+    };
+    wait("the list to answer", Some(true));
+    drop(server);
+    wait("the list to be gone", Some(false));
+    let _server = super::super::DiscoveryServer::start(port).unwrap();
+    wait("the list to be back", Some(true));
+    node.set(None);
+    wait("no list", None);
+
+    // One that never took the connection isn't one that went away.
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let nobody = l.local_addr().unwrap();
+    drop(l);
+    let b = Advertiser::receiver(nobody, "RCV (NO LIST)", "video", &[], false);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(b.answers.get(), None);
+}

@@ -99,6 +99,15 @@ pub(super) fn machine_record(
                 sm.machine_revoked(&d.fingerprint);
             }
         }
+        // A machine on the LAN held revocations this site had lost: on the list of revoked
+        // machines and in the audit, as those a machine brings over its link.
+        AuthorityEvent::TakenBack {
+            fingerprint, taken, ..
+        } => {
+            if let Some(sm) = link {
+                sm.taken_back(fingerprint, taken);
+            }
+        }
         AuthorityEvent::Left { fingerprint, .. } => {
             if let Some(sm) = link {
                 sm.machine_left(fingerprint);
@@ -438,6 +447,16 @@ pub(super) fn event_line(e: AuthorityEvent) -> String {
         AuthorityEvent::Approved(d) => format!("approved {:?} {}", d.name, d.fingerprint),
         AuthorityEvent::Denied { name, fingerprint } => format!("denied {name:?} {fingerprint}"),
         AuthorityEvent::Revoked(d) => format!("revoked {:?} {}", d.name, d.fingerprint),
+        AuthorityEvent::TakenBack {
+            name,
+            fingerprint,
+            taken,
+        } => format!(
+            "{name:?} {fingerprint} holds revocations this site had lost (restored from a \
+             backup?): {} machines and {} certificates revoked again",
+            taken.machines.len(),
+            taken.certificates
+        ),
         AuthorityEvent::Withdrawn { name, fingerprint } => format!(
             "{name:?} {fingerprint} withdrew its join (its code wasn't confirmed there): not in the site"
         ),
@@ -690,6 +709,7 @@ impl EventsThread {
                     AuthorityEvent::Approved(_)
                         | AuthorityEvent::Revoked(_)
                         | AuthorityEvent::Left { .. }
+                        | AuthorityEvent::TakenBack { .. }
                 ) {
                     crate::files::changed(dir);
                 }

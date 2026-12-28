@@ -125,6 +125,15 @@ impl Linking {
     }
 }
 
+/// The name the source at the last address must announce (`ndi_identify`).
+pub(super) struct Expected {
+    pub(super) name: String,
+    pub(super) until: Instant,
+    /// The Discovery Server didn't confirm the address: the session ends too when no name is
+    /// announced by then.
+    pub(super) must: bool,
+}
+
 /// Finding the source, and finding it again after a loss.
 pub(super) struct Finding {
     /// A background resolution is in progress.
@@ -139,7 +148,10 @@ pub(super) struct Finding {
     /// block, the last address could be another source of that machine after its program
     /// restarted.
     pub(super) peer_name: Option<String>,
-    pub(super) expect_name: Option<(String, Instant)>,
+    pub(super) expect_name: Option<Expected>,
+    /// Where the source was last found by name, and the Discovery Server that named it: the
+    /// address is remembered ([`known`]) once the source there announces itself.
+    pub(super) listed: Option<(String, SocketAddr)>,
     /// Instance of the sender before the last reconnect, for `x_idn_resume`.
     pub(super) resume_from: Option<String>,
     pub(super) fast_until: Option<Instant>,
@@ -164,6 +176,7 @@ impl Finding {
             last_addr: None,
             peer_name: None,
             expect_name: None,
+            listed: None,
             resume_from: None,
             fast_until: None,
             next_fast: Instant::now(),

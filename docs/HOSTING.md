@@ -48,6 +48,7 @@ rest. A field added in a later version then needs no change in your program.
 | `dir` | `PathBuf` | The Site Manager's folder: the site's keys, users, templates, audit, saved routes. |
 | `passphrase` | `Option<String>` | The site's passphrase: any machine that knows it joins by itself, with no window, code or person asked. `None`: machines need a code, a token or approval. It does not encrypt the site's keys: those are protected by the folder's permissions alone, with or without it. At least 8 characters (a shorter one fails the start), because someone listening on the network can try words against it at their leisure. After a machine is removed from the site it lets nobody in until it is changed (`status.site.passphrase_join`). |
 | `discovery_port` | `u16` | The discovery server's port (`idn_open_protocol::discovery::ds::DEFAULT_PORT`, 5959). `Handle::discovery_port()` says the port bound. |
+| `discovery_public` | `Vec<SocketAddr>` | Where machines reach the discovery server besides this machine's own addresses: a container's published port, an address forwarded here. A machine follows the site to an address announced on its network only when it is the Site Manager's own or one of these. The program reads it from `IDN_DISCOVERY_PUBLIC`; empty: none. |
 | `api_port` | `Option<u16>` | The HTTPS API (`idn_site_manager::PANEL_PORT`, 29202). `None`: no API. `Some(0)`: a free port. No other port is ever tried. |
 | `announce` | `bool` | Announce the site on mDNS. |
 | `open_new_site` | `Option<Duration>` | A site with no machines yet opens its window for machines this long at the start. |
@@ -228,8 +229,11 @@ records not written yet; `failing_since_ms`: since when writing fails, or the re
 doesn't answer, null while both work;
 `lost`: entries and SOS records lost since the start), `settings_unread` (true while the
 site's Voice settings can't be read: Voice runs on the defaults and removes no recording by
-itself), `set_aside` (`files`, `bytes`: recordings' files that can't be listed, kept in
-`voice/rec/unlisted/`; `moved`: those moved there at this start), `recordings_cut_short`
+itself), `records_unread` (messages, recordings' entries, SOS records, notes and listens that
+can't be read, damaged or written by a newer version, at the retention's last look: it leaves
+them where they are, whatever their age), `set_aside` (`files`, `bytes`: recordings' files that
+can't be listed (no entry and no note beside them), in `voice/rec/unlisted/`, each deleted for good once it was there for the site's
+`keep_days`; `moved`: those moved there at this start), `recordings_cut_short`
 (recordings whose sound ends before their talk did, since the start: files the disk didn't
 take whole or in time, those that reached 16 MB, and those a killed program left, listed at
 this start) and `problems`, what is wrong now
@@ -240,7 +244,8 @@ this start) and `problems`, what is wrong now
 | `voice_store_failing` | `error` | writing to Voice's store fails now |
 | `voice_entries_lost` | `error` | `store.lost` isn't 0 |
 | `voice_settings_unread` | `warning` | `settings_unread` |
-| `voice_files_set_aside` | `warning` | `set_aside.files` isn't 0 |
+| `voice_records_unread` | `warning` | `records_unread` isn't 0 |
+| `voice_files_set_aside` | `warning` | `set_aside.files` isn't 0: put back what you want to keep before the site's `keep_days` are over |
 | `voice_guests_unrecorded` | `warning` | guests' talk isn't recorded any more today where a limit on it is reached (`text` names the settings: `guest_record_all_min`, `guest_record_channel_min`, `guest_record_session_min`); gone when the day they are counted over is up |
 | `disk_low` | `warning`, `error` | the disk of `voice/rec/` is almost full: a warning under 5 GB or 5%, an error under 1 GB, until over 10 GB and 10% are free. Looked at from Voice's start, the disk asked about once a minute, while voice is on for the site; also with a storage location, as each recording is written there first. Has `path` (the folder), `free_gb` and `free_bytes` too |
 
@@ -306,6 +311,15 @@ constructor.
 and no cloud restores, so it has no status of them. Those are the whole Site Manager's
 (`Handle::backups_status()`, `Handle::restore_status()`). An endpoint's own are `snapshot()`,
 `restoreSnapshot()` and `markRestored()`, and its storage locations (below).
+A snapshot put back over a state folder that isn't empty (`restoreSnapshot()` with `replace`, or
+`idn-site-manager restore-snapshot DIR --replace`) deletes nothing: what is there is moved into
+`restore-pending.before-DATE-TIME` in that folder (in it, as the folder may be a volume of its own),
+but for `backups/` and Voice's recordings that the snapshot doesn't hold, which stay. A copy that
+fails puts it all back. Delete the folder set aside once the site runs as it should: it holds the
+site's keys, and no backup or snapshot takes it in. There must be room for the snapshot beside it.
+A snapshot holds no machine revoked after it was made: see "Revocations after a restore" below. An
+application that keeps its own list of revoked machines applies the whole of it after every restore
+(`POST /api/revocations/apply`).
 
 **Storage locations of an embedded Site Manager.** One with the LAN API has the `storage.…`
 commands. One that hands its inbox to the event stream (a sidecar, the Node.js binding) has
@@ -638,9 +652,13 @@ pub fn stage_restore(&self, backup: &[u8], passphrase: &str,
   members don't count here either: a service joined with `join_own_site` after the staging
   doesn't stop it. A staged site that wasn't used is said: a line to the host's log at
   that start ("the staged restore was NOT used (…)"), and `unused` in the answer of
-  `restore/sources` (`RestoreSources`): `{at, reason, kept}`, `reason` one of
-  `machines_joined`, `too_old`, `failed`, `kept` the folder it was set aside in; `null`
-  otherwise, and again once another is staged.
+  `restore/sources` (`RestoreSources`): `{at, reason, kept, backup}`, `reason` one of
+  `machines_joined`, `too_old`, `part_restored`, `kept` the folder it was set aside in, `backup`
+  which backup it was (when it was made, by which build); `null` otherwise, and again once
+  another is staged. `part_restored`: it couldn't be put in place at three starts (a full disk,
+  a folder in a file's place), each of which stopped, and the fourth went on without it. The site
+  then isn't as it was: its folder may hold some of the backup's files and the others from
+  before. The line in the log says so; clear what was in the way and restore the backup again.
 - While a Site Manager still runs on the folder, a start with a restore staged is refused
   `in_use` and nothing is changed. A staging that fails part way leaves nothing staged, also
   not one staged before it (a backup refused before that, such as for a wrong passphrase,
@@ -656,6 +674,24 @@ pub fn stage_restore(&self, backup: &[u8], passphrase: &str,
 - This machine gets a certificate from the restored keys (`host-issued-ca.der`,
   `host-issued.der` in the folder) for its Node, from `Config::host` or the
   `IDN_SITE_HOST_*` variables.
+
+**Revocations after a restore.** A backup, a snapshot and a copy of the database hold the machines
+revoked until they were made. One revoked after that counts as let in again in the restored site,
+until a machine that holds a newer revocation list connects, over its link or on the LAN: the
+machines never forget a revocation, and the Site Manager takes back what its own list lacks (the site's CA signed it, so a
+machine can't make one up), revokes those machines again and writes `revocations.taken_back` to the
+audit. Until then, and where no such machine comes back (all are off, or were away since before
+those revocations), nothing brings them back by itself:
+
+- revoke again, right after the restore, the machines you know were revoked since the backup;
+- an application that keeps its own list of revoked machines must apply it again, the whole list
+  (`POST /api/revocations/apply`), before it lets links in. `unlisted` in the answer counts the
+  machines beyond the 6000 the revocation list has room for: the Site Manager refuses them, the
+  site's other machines aren't told of them;
+- a machine revoked, cleared and joined again, all after the backup, may be revoked once more:
+  clear it and let it join again.
+
+The restore says so too: the command prints it, and a start on a restored folder logs it.
 
 `Config::restored = true` is for a folder you replaced yourself just before `start` (as
 the program's `--restore` does). It leads to the same renewal and the same certificate.
@@ -1136,8 +1172,8 @@ The Node's own library takes them from the environment (`IDN_LIBRARY_ARCHIVE_LOC
 id of one of the machine's storage locations, those the site sends it included;
 `IDN_LIBRARY_ARCHIVE_FOLDER` (`/`: the location's top), `_NAME`, `_AFTER_DAYS`,
 `_RECORDINGS_AFTER_DAYS`, `_MIN_MB`, `_COPY_AFTER_MIN`, `_COPY_KINDS`, `_FREE_MIN_GB`,
-`_DROP_IDLE_S`, `_KEEP_COPY_ON_RESTORE`, `_VERIFY_BEFORE_DROP`, `_DROP_NEEDS_CONTENT_CHECK`,
-`_RESTORE_ON_OPEN`, `_RESTORE_ON_OPEN_MAX_MB`,
+`_DROP_IDLE_S`, `_SMALL_FILES_AFTER_S`, `_KEEP_COPY_ON_RESTORE`, `_VERIFY_BEFORE_DROP`,
+`_DROP_NEEDS_CONTENT_CHECK`, `_RESTORE_ON_OPEN`, `_RESTORE_ON_OPEN_MAX_MB`,
 `IDN_LIBRARY_LISTENED`, `IDN_LIBRARY_LISTENED_KEEP_DAYS`); a setting it refuses is said in
 the log and the library runs without an archive. A program that embeds the Node reaches that
 library with `idn_node::media::index_of(folder)` (its `archive_status()`, `set_archive` and
@@ -1295,6 +1331,7 @@ them before you start the part that reads them. The ones a host most likely meet
 | `IDN_STORE_READER_IDLE` | On Postgres: how long, in seconds, a connection beyond those at rest stays open unused (default 300; 0: for good). |
 | `IDN_STORE_STATEMENT_TIMEOUT` | On Postgres: the longest one statement may run, in seconds (default 60; 0: no limit). |
 | `IDN_STORE_KEY`, `IDN_STORE_KEY_OLD` | On Postgres: a key (64 hex digits) the state folder's files are sealed under in the database, and the key before it when changing or removing one. A folder that was sealed refuses a database that no longer says so; for one put back from before the sealing, `PgConfig::files_seal_again` (or remove `store-files-sealed.tmp` from the state folder). |
+| `IDN_CLOUD_REACH_S` | Cloud backup: how long, in seconds, a store or a remote behind rclone has to say it is there before a copy begins, all that is asked of it together (default 60, 5 to 600). Past that it is `away` and the copy is tried again later. |
 | `IDN_CLOUD_S3_UPLOADS` | Cloud backup: how many files are sent to an S3 store at once (default 4, 1 to 16). The speed limit is shared by them. |
 | `IDN_CLOUD_SPEED_SHARE` | Cloud transfers: `off` lets this program keep a location's whole speed limit to itself. By default the programs of one machine share it. |
 | `IDN_DATA_DOWNLOAD_MAX_GB`, `IDN_DATA_DOWNLOAD_KEEP_FREE_GB` | IDN Data: the biggest download, in GB (default 64; 0: no limit), and the room every download leaves on the media disk (default 2). |
@@ -1303,10 +1340,12 @@ them before you start the part that reads them. The ones a host most likely meet
 | `IDN_VOICE`, `IDN_MESSAGING` | The program's `voice` and `messaging` (a host gives them in `Config`). |
 | `IDN_LOGIN_HOURS` | How long a login lasts, in hours, in every program and on Voice's page (default 12; 1 to 720). |
 | `IDN_VOICE_HTTPS` | IDN Voice's HTTPS listener. |
+| `IDN_DISCOVERY_PUBLIC` | The program's `discovery_public` (a host gives it in `Config`): `address[:port]` in numbers, comma separated, at most 8 (no port: 5959). Anything else stops the start. |
 | `IDN_VOICE_ORIGINS` | Other origins whose web pages may use Voice, guests included (`https://HOST[:PORT]`, comma-separated; `VoiceConfig::origins`, `Voice::set_origins` and `Handle::set_voice_origins` while it runs). Unset: Voice's own pages alone. VOICE-CLIENT.md §2. |
 | `IDN_VOICE_REC_STORE`, `IDN_VOICE_REC_LOCATION`, `IDN_VOICE_REC_FOLDER` | Where Voice's recordings are kept (`database`, or `location`: a storage location's id and the folder in it), through `link_from_env` or read at `start` without the link component; `location` with no id fails `start`. |
 | `IDN_STORAGE_FOLDERS`, `IDN_STORAGE_RAW_RCLONE` | What storage locations made over an endpoint's `/api/storage` may be, through `link_from_env`: the folders they may lie in, and raw rclone remotes (section 1). |
 | `IDN_LIBRARY_ARCHIVE_LOCATION`, `IDN_LIBRARY_ARCHIVE_FOLDER` | The storage location (its id) and the folder in it the Node's library archives to; unset: no archive. |
+| `IDN_LIBRARY_SHARE_WAIT_S` | The library: how long, in seconds, one step of a change on an indexed folder's disk may take without going on (default 10, 3 to 120). Past that the folder counts as away and the change is refused with `busy`. |
 | `IDN_API_KEY` | `link::api_key`. |
 | `IDN_TUNNEL`, `IDN_TUNNEL_TOKEN`, `IDN_TUNNEL_HOST`, `IDN_CLOUDFLARED` | The tunnel, through `link_from_env` and the remote access setting. |
 | `IDN_PLUGIN_HOST`, `IDN_DESK_BLOCK` | The desk's plugin host; its default block size. |
@@ -1359,8 +1398,8 @@ async worker:
 | Part | Calls |
 |---|---|
 | Site Manager | `host::start`; `Handle::stop` (up to 15 s for the database); `events_wait`; `join_own_site` (up to 15 s); `backup`, `stage_restore`, `backup_stopped` (files and key derivation); `run`, `run_from`. |
-| Mixing desk | `Console::start`; dropping the `Console`; `wait_change`; `latency_test`; `spectrum`; `routing` and `route`. |
-| Video switcher | `Service::start`; `close`; `stop`; dropping the last `Arc<Service>`; `command*`, `run*` and `handle*` (a file, a card or an address may be opened, a setup loaded; a `file` input that listens for its sender has no end); `events*` (for as long as the client is there); `recordings`; `use_library` and `attach_node` (up to 3 s each for a library that doesn't answer); `prepare_gpu*`. |
+| Mixing desk | `Console::start`; `take_node` (it asks the Node); dropping the `Console`; `wait_change`; `latency_test`; `spectrum`; `routing` and `route`. |
+| Video switcher | `Service::start`; `close`; `stop`; dropping the last `Arc<Service>`; `command*`, `run*` and `handle*` (a file, a card or an address may be opened, a setup loaded; an `add_input` of a `file` that listens for its sender answers within 2 s, before the sender comes); `events*` (for as long as the client is there); `recordings`; `use_library` and `attach_node` (up to 3 s each for a library that doesn't answer); `prepare_gpu*`. |
 | IDN Node | `host::start` (returns once the Node is up); `Handle::stop`; the link's `enrol`, `request`, `send_*`. |
 
 ## 6. Helpers in your own executable
@@ -1574,9 +1613,13 @@ let svc = service::Service::start(ServiceConfig {
   while recordings and streams go on. When they can't take it (in the log),
   `switcher().waits_for_node()` stays true: call `attach_node` again later. Outputs started
   unencrypted stay so.
-- **Its folder.** `dir` has to be on its disk before the start. When another disk is mounted
-  there later, nothing is saved until the switcher starts again (the problem
-  `state_not_saved`): what is on that disk was never read. (Not told on Windows.)
+- **Its folder.** `dir` should be on its disk before the start. When the disk is mounted there
+  only later, the setup on it is read and taken then, without a restart, as is a file that
+  couldn't be read at the start: tried after 2 s, then at growing waits up to 30 s
+  (`SwitcherConfig::state_retry`; the desk's `ConsoleConfig::state_retry`). Nothing is written over
+  it before (the problem `state_not_saved`, the event `state_unread`). When the switcher had
+  read a setup from the folder already, another disk mounted over it is neither read nor
+  written until the switcher starts again.
 - **Serve.** `handle` and `events` are for this machine's own clients and give full control.
   For the network, `handle_as` and `events_as` with the `Who` your front found
   (`token_check`).

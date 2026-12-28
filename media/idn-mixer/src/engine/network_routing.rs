@@ -59,6 +59,8 @@ impl Console {
             idn_open_protocol::discovery::shared(idn_open_protocol::discovery::BrowserConfig {
                 interface: None,
                 discovery_server: self.shared.cfg.discovery_server.clone(),
+                // (With the site's Discovery Server: its sources are listed there only.)
+                secure: late_node::secure(&self.shared),
             })
             .map(|b| {
                 b.sources()
@@ -230,8 +232,8 @@ impl Console {
             .map(|r| r.tx)
             .ok_or_else(|| format!("no transmitter on input {input}"))?;
         let router = self
-            ._router
-            .as_ref()
+            .router
+            .get()
             .ok_or_else(|| format!("no transmitter on input {input}"))?;
         router.identify(&tx, seconds, tone)
     }
@@ -286,10 +288,7 @@ impl Console {
     }
 
     fn node(&self) -> Result<&Arc<Node>, String> {
-        self.shared
-            .cfg
-            .node
-            .as_ref()
+        late_node::node(&self.shared)
             .ok_or_else(|| "no IDN Node on this machine: the desk has no network inputs".into())
     }
 }

@@ -1818,10 +1818,10 @@ fn a_copy_is_kept_and_counted() {
 }
 
 /// An item in both places whose file gets other bytes, by a look at the folder or a new
-/// SHA-256, is only here again in the same step, its object noted to be deleted; one taken from
-/// a copy of a library keeps the object.
+/// SHA-256, is only here again in the same step, its copy a version of it that names the object
+/// and the bytes it has; so is one taken from a copy of a library.
 #[test]
-fn a_changed_file_lets_go_of_its_copy() {
+fn a_changed_file_leaves_its_copy_as_a_version() {
     let (d, mut ix, ids) = with_files("copy-changed", &["a.mp4", "b.mp4", "c.mp4"]);
     ix.archive_place = Some(("nas".into(), "lib".into()));
     for (id, key) in ids.iter().zip(["k/a", "k/b", "k/c"]) {
@@ -1830,18 +1830,24 @@ fn a_changed_file_lets_go_of_its_copy() {
     std::fs::write(d.join("a.mp4"), b"other bytes, more of them").unwrap();
     assert!(ix.rescan());
     assert_eq!(ix.get(&ids[0]).unwrap().cloud_state(), LOCAL);
-    let noted = |ix: &Index| -> Vec<(String, Option<ObjectPlace>)> {
-        let all = ix.unneeded.values();
-        all.map(|u| (u.key.clone(), u.place.clone())).collect()
+    let kept = |ix: &Index, id: &str| -> Vec<(String, Option<ObjectPlace>)> {
+        let all = ix.replaced(Some(id));
+        all.iter()
+            .map(|r| r.stored().unwrap())
+            .map(|(a, place)| (a.key, place))
+            .collect()
     };
     let place = Some(("nas".to_owned(), "lib".to_owned()));
-    assert_eq!(noted(&ix), [("k/a".to_owned(), place.clone())]);
+    assert_eq!(kept(&ix, &ids[0]), [("k/a".to_owned(), place.clone())]);
+    let r = ix.replaced(Some(&ids[0]))[0].to_json();
+    assert_eq!((&r["in_store"], &r["size"]), (&json!(true), &json!(18)));
+    assert!(ix.holds_object("k/a", ""));
 
     let mut e = ix.get(&ids[1]).unwrap().clone();
     e.sha256 = Some("cd".repeat(32));
     ix.put(e);
     assert_eq!(ix.get(&ids[1]).unwrap().cloud_state(), LOCAL);
-    assert_eq!(noted(&ix).len(), 2);
+    assert_eq!(kept(&ix, &ids[1]), [("k/b".to_owned(), place.clone())]);
 
     let mut e = ix.get(&ids[2]).unwrap().clone();
     e.copy.as_mut().unwrap().from_copy = true;
@@ -1849,7 +1855,92 @@ fn a_changed_file_lets_go_of_its_copy() {
     std::fs::write(d.join("c.mp4"), b"changed as well").unwrap();
     assert!(ix.rescan());
     assert_eq!(ix.get(&ids[2]).unwrap().cloud_state(), LOCAL);
-    assert_eq!(noted(&ix).len(), 2, "another library's object is left");
+    assert_eq!(kept(&ix, &ids[2]), [("k/c".to_owned(), place.clone())]);
+    assert!(ix.unneeded.is_empty());
+
+    // Kept over a restart, and gone after the trash's days: the objects are noted then, but for
+    // another library's.
+    ix.purge_trash();
+    ix.save().unwrap();
+    let mut ix = Index::load(&d).unwrap();
+    assert_eq!(kept(&ix, &ids[0]).len(), 1);
+    ix.trash_age.counted += ix.trash_days() * 86_400 - 3600;
+    ix.purge_trash();
+    assert_eq!(ix.replaced(None).len(), 3);
+    ix.trash_age.counted += 3600;
+    assert!(ix.purge_trash());
+    assert!(ix.replaced(None).is_empty());
+    let noted: Vec<_> = ix.unneeded.values().map(|u| u.key.as_str()).collect();
+    assert_eq!(noted, ["k/a", "k/b"], "another library's object is left");
+}
+
+/// The trash's age counts the time that goes by, over a restart too, and none that the clock
+/// jumped by, either way.
+#[test]
+fn a_clock_that_jumps_ages_nothing_in_the_trash() {
+    let day = 86_400;
+    let mut a = TrashAge::default();
+    a.count(1_000_000);
+    assert_eq!(a.counted, 0);
+    a.count(1_000_000 + 3600);
+    let mut a = TrashAge::from_json(&a.to_json());
+    a.count(1_000_000 + 3600 + 2 * day);
+    assert_eq!(a.counted, 3600 + 2 * day);
+    // Ten years on, back again, and before.
+    a.count(1_000_000 + 3650 * day);
+    a.count(1_000_000 + 3 * day);
+    a.count(1);
+    a.count(2);
+    assert_eq!(a.counted, 3600 + 2 * day + 1);
+
+    // Nothing kept by it: nothing counted, nothing to write.
+    let mut ix = Index::open(&dir("age-none"));
+    assert!(!ix.purge_trash() && !ix.clock_jumped(5));
+    assert_eq!(ix.trash_age, TrashAge::default());
+}
+
+/// A file in both places given another time only stays in both places, read again to say so;
+/// with other bytes of the same size it is the same item, only here, its copy a version.
+#[test]
+fn a_file_given_another_time_keeps_its_copy() {
+    let (d, mut ix, ids) = with_files("copy-touched", &["a.mp4", "b.mp4"]);
+    give_copy(&mut ix, &ids[0], "k/a");
+    give_copy(&mut ix, &ids[1], "k/b");
+    std::fs::write(d.join("b.mp4"), b"The bytes of b.mp4").unwrap();
+    for f in ["a.mp4", "b.mp4"] {
+        let h = std::fs::File::options()
+            .write(true)
+            .open(d.join(f))
+            .unwrap();
+        h.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000))
+            .unwrap();
+    }
+    assert!(ix.rescan());
+    for id in &ids {
+        let e = ix.get(id).unwrap();
+        assert_eq!((e.cloud_state(), e.unsettled), (BOTH, true));
+    }
+    assert_eq!(ix.unhashed().len(), 2);
+    // (Written and read back meanwhile: still so.)
+    ix.save().unwrap();
+    let mut ix = Index::load(&d).unwrap();
+    assert!(ix.replaced(None).is_empty());
+    for id in &ids {
+        let e = ix.get(id).unwrap().clone();
+        let sha = sha256_of(&ix.full(&e.path).unwrap(), 0).unwrap();
+        ix.set_sha(id, (e.size, e.mtime), sha);
+    }
+    let a = ix.get(&ids[0]).unwrap();
+    assert_eq!(
+        (a.cloud_state(), a.unsettled, a.sha_here),
+        (BOTH, false, true)
+    );
+    assert_eq!(a.copy.as_ref().unwrap().files[0].mtime, 1_500_000_000);
+    assert!(ix.replaced(Some(&ids[0])).is_empty());
+    assert_eq!(ix.by_path("b.mp4").unwrap().id, ids[1]);
+    assert_eq!(ix.get(&ids[1]).unwrap().cloud_state(), LOCAL);
+    assert_eq!(ix.replaced(Some(&ids[1])).len(), 1);
+    assert!(!ix.rescan());
 }
 
 /// The file of an item in both places gone from its folder: the item is only in the bucket

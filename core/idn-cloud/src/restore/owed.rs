@@ -1,5 +1,10 @@
 //! What a restore still owes: the files of the copy it meant to fetch and hasn't, kept on
 //! the disk until it has, so a copy to the cloud meanwhile leaves them as they are there.
+//!
+//! The list is each site's own ([`crate::Plan::site`]), and outlives the plan: a machine that
+//! leaves its site, or whose copies are turned off, and that comes back to the same copy, still
+//! has it. (Deleted with the plan, the next copy took the files not yet fetched for deleted here,
+//! and they went for good with the copy's `removed`.) Another site's copy knows nothing of it.
 
 use super::plan::LIBRARY_DIR;
 use idn_common::code::Code;
@@ -14,30 +19,64 @@ use std::path::{Path, PathBuf};
 pub(super) const OWED_EACH: usize = 2000;
 
 /// The file in `dir` (a program's own folder) that keeps what a restore of `job` still
-/// owes ([`Ask::owed`](super::Ask::owed)).
-pub fn owed_file(dir: &Path, job: &str) -> PathBuf {
-    let name: String = job
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    dir.join(format!("{OWED_PREFIX}{name}.json"))
+/// owes ([`Ask::owed`](super::Ask::owed)) in the site `site` ("" none).
+pub fn owed_file(dir: &Path, site: &str, job: &str) -> PathBuf {
+    let name = |s: &str| -> String {
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    let of = match site {
+        "" => String::new(),
+        site => format!(".{}", name(site)),
+    };
+    dir.join(format!("cloud-restore-owed.{}{of}.json", name(job)))
 }
 
-const OWED_PREFIX: &str = "cloud-restore-owed.";
-
-/// Every [`owed_file`] of `dir` deleted: its copies are no longer this program's.
-pub fn forget_owed(dir: &Path) {
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        if e.file_name().to_string_lossy().starts_with(OWED_PREFIX) {
-            let _ = std::fs::remove_file(e.path());
+/// [`owed_file`], for a copy or a restore that begins now: what a restore made in no site
+/// still owes (one a new machine began before it was in one) is the site's from then on. An
+/// error when either list can't be read now. Not while a restore runs, which writes its own.
+pub(crate) fn owed_file_now(dir: &Path, site: &str, job: &str) -> io::Result<PathBuf> {
+    let (file, before) = (owed_file(dir, site, job), owed_file(dir, "", job));
+    if site.is_empty() {
+        return Ok(file);
+    }
+    match read_owed(&before)? {
+        Owed::Files(owed) if owed.is_empty() => {}
+        Owed::Files(owed) => {
+            // (Where the site's is damaged, both stay until a restore has made that anew.)
+            if let Owed::Files(more) = read_owed(&file)? {
+                keep_owed(&file, &owed.into_iter().chain(more).collect())?;
+                keep_owed(&before, &BTreeSet::new())?;
+            }
+        }
+        // (Not known what it held: nor then what the site's copy is to leave alone.)
+        // The site's own list, where it has one, is set aside first: a person can still read it,
+        // and the restore that makes the list anew looks at the whole copy.
+        Owed::Damaged(_) => {
+            if file.exists() {
+                let aside = copy_aside(&file)?;
+                idn_open_protocol::log::log(&format!(
+                    "cloud restore: a damaged list of what a restore still owes takes the place \
+                     of this site's, set aside as {}",
+                    aside.display()
+                ));
+            }
+            match std::fs::rename(&before, &file) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    return Err(io::Error::other(format!("{}: {e}", before.display())));
+                }
+                _ => {}
+            }
         }
     }
+    Ok(file)
 }
 
 /// `owed` kept in `file`; none: the file deleted. A damaged list there is set aside first.

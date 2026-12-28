@@ -96,6 +96,8 @@ pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
     let mut settled: Option<Instant> = None;
     let mut next_switch_look = Instant::now();
     let mut next_follow_look = Instant::now();
+    let mut next_adopt_look = Instant::now();
+    let mut found_lost: Option<Instant> = None;
     let mut unreachable: Option<Instant> = None;
     // The membership the report went to: a new one (a site switched to, §N.43) is sent
     // the report at once, as a new connection is (it waited up to 30 s, the site showing
@@ -127,6 +129,8 @@ pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
                 core.settle_site();
                 core.auto_switch_turn(&mut next_switch_look, &mut unreachable);
                 core.follow_turn(&mut next_follow_look, unreachable);
+                core.release_turn(&mut found_lost, &mut next_adopt_look);
+                core.adopt_turn(&mut next_adopt_look);
             }
         }
         // A site found on the network and asked: kept once it approves, else forgotten.
@@ -238,6 +242,7 @@ pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
             let new_way = alerts.goes(way, connected && !was_connected, Instant::now());
             if new_way {
                 alerts_link = OverLink::of("alerts");
+                crashes.new_way();
             }
             match way {
                 Way::None => {}
@@ -264,10 +269,10 @@ pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
             // reached over the link alone kept them all for ever.)
             match way {
                 Way::None => {}
-                Way::Trust => crashes.send(&core, way, new_way, |m, _| e.send_to_authority(m)),
+                Way::Trust => crashes.send(&core, way, |m, _| e.send_to_authority(m)),
                 Way::Link => {
                     if let (Some(_), Some(slot)) = (e.site_options(), &s.site) {
-                        crashes.send(&core, way, new_way, |m, tries| {
+                        crashes.send(&core, way, |m, tries| {
                             let kind = idn_link::crash::KIND;
                             let answer = core.ask_site(slot, kind, m.to_xml().into_bytes());
                             tries.answered(answer, Instant::now(), |t| core.log(t))
@@ -281,7 +286,8 @@ pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
             std::thread::sleep(Duration::from_millis(500));
             let Some(core) = weak.upgrade() else { return };
             // No server: look for a Site Manager (§N.11.4); and for the active site's when
-            // it is reached over the link only (§N.43.1), to reach it on the LAN too.
+            // it is reached over the link only (§N.43.1), to reach it on the LAN too. (Here
+            // only without a membership: with one, `adopt_turn` looks.)
             let s = core.settings();
             if s.server.is_none()
                 && (core.auto_site_on(&s) || core.link_only_site(&s))
@@ -294,7 +300,7 @@ pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
                 // A machine that remembers sites joins a new one only when told (§N.43.2):
                 // the auto-switch picks among the remembered.
                 let remembers = core.remembered_sites().iter().any(|x| x.joined);
-                if core.adopt_lan(&found) {
+                if core.adopt_lan(&found, &|slot, at| core.proves_site(slot, at)) {
                     // The active site, reached over the link, found here: its certificate
                     // opens the trust connection; nothing asked (§N.43.1).
                 } else if remembers || !core.auto_site_on(&s) {
@@ -432,8 +438,12 @@ pub(super) fn watch(weak: std::sync::Weak<NodeCore>) {
             let st = id.attr("state").unwrap_or("").to_owned();
             // A site reached by the link only has no trust connection to wait for: its
             // Site Manager answers while the link is up.
-            let by_link = core.link_only_site(&core.settings())
-                && core.link_now().is_some_and(|l| l.connected);
+            // (Nor has one whose server was only found on the network: the link is its road.)
+            let by_link = {
+                let s = core.settings();
+                (core.link_only_site(&s) || core.found_site(&s))
+                    && core.link_now().is_some_and(|l| l.connected)
+            };
             let enrolled_off = st == "enrolled" && id.attr("connected") != Some("true") && !by_link;
             match (enrolled_off, unreachable_since) {
                 (true, None) => unreachable_since = Some(Instant::now()),

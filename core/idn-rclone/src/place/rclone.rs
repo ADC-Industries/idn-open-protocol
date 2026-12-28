@@ -67,11 +67,22 @@ pub trait Calls: Send + Sync {
     /// `method` with `params`: its answer, or its error (of kind
     /// [`io::ErrorKind::NotFound`] when what was named isn't there).
     fn call(&self, method: &str, params: &Value) -> io::Result<Value>;
+
+    /// [`Calls::call`], waited for `most` at the most where it can be told so (an error of kind
+    /// [`io::ErrorKind::TimedOut`] or [`io::ErrorKind::WouldBlock`] then).
+    fn call_within(&self, method: &str, params: &Value, most: Duration) -> io::Result<Value> {
+        let _ = most;
+        self.call(method, params)
+    }
 }
 
 impl Calls for Rclone {
     fn call(&self, method: &str, params: &Value) -> io::Result<Value> {
         Rclone::call(self, method, params)
+    }
+
+    fn call_within(&self, method: &str, params: &Value, most: Duration) -> io::Result<Value> {
+        Rclone::call_within(self, method, params, most)
     }
 }
 
@@ -121,6 +132,8 @@ pub struct RclonePlace<'a> {
     info: OnceLock<Value>,
     /// That it gave no answer was said in the log.
     info_missed: AtomicBool,
+    /// How long [`Place::reach`] may take ([`RclonePlace::reach_within`]).
+    reach_most: Duration,
 }
 
 impl RclonePlace<'static> {
@@ -157,7 +170,14 @@ impl<'a> RclonePlace<'a> {
             next: AtomicU64::new(0),
             info: OnceLock::new(),
             info_missed: AtomicBool::new(false),
+            reach_most: super::reach_set(),
         }
+    }
+
+    /// [`Place::reach`] takes `most` at the most, in place of `IDN_CLOUD_REACH_S`.
+    pub fn reach_within(mut self, most: Duration) -> RclonePlace<'a> {
+        self.reach_most = most;
+        self
     }
 
     /// What rclone says of the remote (its `operations/fsinfo`), asked of the folder `dir`:
@@ -280,11 +300,13 @@ impl Place for RclonePlace<'_> {
     /// refusal said only when that fails too.
     fn reach(&self, under: &str) -> io::Result<()> {
         self.remote.mounted()?;
-        let Err(e) = self.answers(&self.remote.fs("")) else {
+        // (One end for every look: each had two minutes of its own.)
+        let until = Instant::now() + self.reach_most;
+        let Err(e) = self.answers(&self.remote.fs(""), until) else {
             return Ok(());
         };
         if super::trouble(&e) == Trouble::Refused && !under.trim_matches('/').is_empty() {
-            return match self.answers(&self.remote.fs(folder(under)?)) {
+            return match self.answers(&self.remote.fs(folder(under)?), until) {
                 Ok(()) => Ok(()),
                 Err(f) if super::trouble(&f) == Trouble::Stopped => Err(f),
                 Err(_) => Err(e),
@@ -293,7 +315,7 @@ impl Place for RclonePlace<'_> {
         if e.to_string().contains("is a file not a directory") {
             // (Asked again as a folder, its path ending in `/`: a sign-in the remote
             // refuses is said as that, not taken for a file.)
-            return match self.answers(&format!("{}/", self.remote.fs(""))) {
+            return match self.answers(&format!("{}/", self.remote.fs("")), until) {
                 Err(f) if matches!(super::trouble(&f), Trouble::Refused | Trouble::Stopped) => {
                     Err(f)
                 }

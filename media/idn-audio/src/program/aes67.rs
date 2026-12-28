@@ -3,10 +3,12 @@
 use super::{finish, level};
 use crate::aes67::{
     Aes67Receiver, Aes67Sender, Announced, RecvConfig, SapListener, Sdp, SendConfig, local_address,
+    receiver_socket,
 };
 use idn_open_protocol::api::{AudioOptions, Output, OutputConfig, Publisher, PublisherConfig};
 use idn_open_protocol::input::{Input, InputConfig, InputEvent};
 use idn_open_protocol::secure::SecureConfig;
+use std::io;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,6 +29,15 @@ pub(super) fn aes67(mut args: idn_open_protocol::cli::Args) {
         "recv" => recv(&args, opts, iface, &secure, start, &done),
         "send" => send(&args, opts, &secure, start, &done),
         other => args.fail(&format!("aes67: unknown command {other}")),
+    }
+}
+
+/// A stream's clock, to print: its announcement is anyone's word, so nothing in it reaches
+/// the terminal as a control character.
+fn clock_text(ptp: &Option<(String, u8)>) -> String {
+    match ptp {
+        Some((gm, domain)) => format!("PTP {} domain {domain}", gm.escape_debug()),
+        None => "not PTP".into(),
     }
 }
 
@@ -165,7 +176,9 @@ fn list(iface: Ipv4Addr, seconds: u64, tsv: bool, done: &impl Fn(u64) -> bool) {
     if tsv {
         for a in streams {
             let d = &a.sdp;
-            let clean = |t: &str| t.replace(['\t', '\n', '\r'], " ");
+            // (A name is another machine's text: nothing of it steers the terminal or a
+            // reader of the columns.)
+            let clean = |t: &str| t.replace(char::is_control, " ");
             println!(
                 "{}\t{}:{}\t{}\t{}\t{}\t{}",
                 clean(&d.name),
@@ -194,11 +207,7 @@ fn list(iface: Ipv4Addr, seconds: u64, tsv: bool, done: &impl Fn(u64) -> bool) {
             d.rate,
             d.ptime_us as f64 / 1000.0,
             a.from,
-            d.ptp
-                .as_ref()
-                .map_or("not PTP".to_owned(), |(gm, dom)| format!(
-                    "PTP {gm} domain {dom}"
-                ))
+            clock_text(&d.ptp)
         );
     }
 }
@@ -238,7 +247,7 @@ fn recv(
     let mut sdp = sdp;
     let rx = loop {
         let rx = start_receiver(&sdp, interface, jitter, low_latency, &out);
-        let changed = watch_receiver(&rx, &mut heard, &sdp, &out, start, done, seconds);
+        let changed = watch_receiver(&rx, &mut heard, &sdp, &out, start, iface, &|| done(seconds));
         match changed {
             Some(n) => {
                 println!(
@@ -285,6 +294,18 @@ fn find_stream(what: &str, iface: Ipv4Addr) -> (Sdp, Option<Heard>) {
     }
 }
 
+/// How a block of a stream goes out, its first sample taken at `ts`. On our grandmaster
+/// (`on_site_clock`) its blocks are cut by the site clock (idn-clock.md §C.3); else its
+/// timestamps run on the stream's own clock and say nothing of the site's.
+fn stamped(ts: i64, on_site_clock: bool) -> AudioOptions {
+    AudioOptions {
+        timestamp: Some(ts),
+        paced_by_site: on_site_clock,
+        own_clock: !on_site_clock,
+        ..Default::default()
+    }
+}
+
 /// The receiver for `sdp`, its sound sent as the IDN source `out`, and said.
 fn start_receiver(
     sdp: &Sdp,
@@ -301,16 +322,7 @@ fn start_receiver(
         block_ms: if low_latency { 2 } else { 10 },
     };
     let rx = Aes67Receiver::start(&cfg, move |block, ts, on_site_clock| {
-        let _ = o.send_audio(
-            block,
-            AudioOptions {
-                timestamp: Some(ts),
-                // The stream's media clock on our grandmaster: its blocks
-                // are cut by the site clock (idn-clock.md §C.3).
-                paced_by_site: on_site_clock,
-                ..Default::default()
-            },
-        );
+        let _ = o.send_audio(block, stamped(ts, on_site_clock));
     })
     .unwrap_or_else(|e| fail(format!("receiving {}:{}: {e}", sdp.group, sdp.port)));
     println!(
@@ -327,6 +339,56 @@ fn start_receiver(
     rx
 }
 
+/// What a receiver is set up for: a stream announced with another is received anew.
+type Media = (Ipv4Addr, u16, u8, &'static str, u32, u16, u32);
+
+fn media_of(d: &Sdp) -> Media {
+    (
+        d.group,
+        d.port,
+        d.payload,
+        d.encoding.name(),
+        d.rate,
+        d.channels,
+        d.ptime_us,
+    )
+}
+
+/// Media a stream was announced with that can't be received here, and when that was tried.
+type Refused = Option<(Media, Instant)>;
+
+/// How long before media that couldn't be received are tried again.
+const TRY_AGAIN: Duration = Duration::from_secs(10);
+
+/// Whether the receiver may move to `new`, tried with `open`. An address or port that can't
+/// be opened (anyone can announce one) leaves it on what it receives, and is tried again
+/// later.
+fn may_move(
+    refused: &mut Refused,
+    new: &Sdp,
+    now: Instant,
+    open: impl FnOnce() -> io::Result<()>,
+) -> bool {
+    let media = media_of(new);
+    if let Some((m, at)) = refused
+        && *m == media
+        && now.saturating_duration_since(*at) < TRY_AGAIN
+    {
+        return false;
+    }
+    match open() {
+        Ok(()) => true,
+        Err(e) => {
+            println!(
+                "{:?} is announced again with {}:{}, which can't be received ({e}): receiving it as before",
+                new.name, new.group, new.port
+            );
+            *refused = Some((media, now));
+            false
+        }
+    }
+}
+
 /// The receiver watched until done, its clock followed and a line every 10 s: the
 /// stream's new description when it is announced again with other media (`heard` is then
 /// that announcement).
@@ -336,23 +398,13 @@ fn watch_receiver(
     sdp: &Sdp,
     out: &Output,
     start: Instant,
-    done: &impl Fn(u64) -> bool,
-    seconds: u64,
+    iface: Ipv4Addr,
+    done: &impl Fn() -> bool,
 ) -> Option<Sdp> {
-    let media_of = |d: &Sdp| {
-        (
-            d.group,
-            d.port,
-            d.payload,
-            d.encoding.name(),
-            d.rate,
-            d.channels,
-            d.ptime_us,
-        )
-    };
     let (mut clock, mut clock_at) = (sdp.ptp.clone(), Instant::now());
     let mut next = Instant::now() + Duration::from_secs(10);
     let mut changed = None;
+    let mut refused: Refused = None;
     loop {
         std::thread::sleep(Duration::from_millis(100));
         // The stream's clock as announced now, once a second.
@@ -363,7 +415,16 @@ fn watch_receiver(
             // (This stream's own announcements: another of the same name
             // isn't followed.)
             // (From the address that announced it: another's copy of it isn't either.)
-            let last = heard.as_ref().and_then(|(l, was)| l.newest_of(was));
+            // (Nor one that can't be received: its clock isn't taken either.)
+            let last = heard
+                .as_ref()
+                .and_then(|(l, was)| l.newest_of(was))
+                .filter(|a| {
+                    media_of(&a.sdp) == media_of(sdp)
+                        || may_move(&mut refused, &a.sdp, Instant::now(), || {
+                            receiver_socket(a.sdp.group, a.sdp.port, iface).map(drop)
+                        })
+                });
             if let (Some(a), Some((_, was))) = (&last, heard.as_mut()) {
                 *was = a.clone();
             }
@@ -379,26 +440,23 @@ fn watch_receiver(
                 println!(
                     "{:?} is announced with another clock: {}",
                     sdp.name,
-                    a.sdp
-                        .ptp
-                        .as_ref()
-                        .map_or("not PTP".to_owned(), |(gm, d)| format!(
-                            "PTP {gm} domain {d}"
-                        ))
+                    clock_text(&a.sdp.ptp)
                 );
                 clock = a.sdp.ptp.clone();
                 rx.set_clock(clock.clone());
             }
         }
-        if Instant::now() >= next || done(seconds) {
+        if Instant::now() >= next || done() {
             let st = rx.stats();
             println!(
-                "{:4.0} s: {} packets, {} lost, {} late, {} foreign, {} blocks out, receivers {}, timestamps {}",
+                "{:4.0} s: {} packets, {} lost, {} late, {} foreign, {} jumps, {} gaps passed over, {} blocks out, receivers {}, timestamps {}",
                 start.elapsed().as_secs_f64(),
                 st.packets,
                 st.lost,
                 st.late,
                 st.foreign,
+                st.jumps,
+                st.passed_over,
                 st.blocks,
                 out.receivers(),
                 if st.ptp {
@@ -409,7 +467,7 @@ fn watch_receiver(
             );
             next += Duration::from_secs(10);
         }
-        if done(seconds) {
+        if done() {
             break;
         }
     }
@@ -573,4 +631,54 @@ fn say_send_status(tx: &Aes67Sender, start: Instant) {
         l.underruns,
         l.pauses,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A clock's name is printed with its control characters escaped, a usual one as it is.
+    #[test]
+    fn an_announced_clock_is_printed_escaped() {
+        let clock = |gm: &str| clock_text(&Some((gm.into(), 3)));
+        assert_eq!(clock("00-1d-c1-ff"), "PTP 00-1d-c1-ff domain 3");
+        assert_eq!(clock("\u{1b}[2J\u{7}"), "PTP \\u{1b}[2J\\u{7} domain 3");
+        assert_eq!(clock_text(&None), "not PTP");
+    }
+
+    /// A stream announced with an address that can't be opened is received as before, and
+    /// that address tried again only after a while; one that can be is moved to at once.
+    #[test]
+    fn media_that_cant_be_opened_are_not_moved_to() {
+        let sdp = |port: u16| {
+            Sdp::parse(&format!(
+                "v=0\r\no=- 1 1 IN IP4 192.168.1.20\r\ns=Stage\r\nc=IN IP4 239.69.1.1/32\r\n\
+                 m=audio {port} RTP/AVP 98\r\na=rtpmap:98 L24/48000/2\r\n"
+            ))
+            .unwrap()
+        };
+        let t = Instant::now();
+        let no = || Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        let mut refused = None;
+        assert!(!may_move(&mut refused, &sdp(1), t, no));
+        let soon = t + TRY_AGAIN / 2;
+        assert!(!may_move(&mut refused, &sdp(1), soon, || panic!("tried")));
+        assert!(may_move(&mut refused, &sdp(5004), soon, || Ok(())));
+        assert!(may_move(&mut refused, &sdp(1), t + TRY_AGAIN, || Ok(())));
+    }
+
+    /// A stream's timestamps are given as site time only while its clock is the site's.
+    #[test]
+    fn a_stream_on_its_own_clock_is_not_site_time() {
+        let site = stamped(7, true);
+        assert_eq!(
+            (site.timestamp, site.paced_by_site, site.own_clock),
+            (Some(7), true, false)
+        );
+        let own = stamped(7, false);
+        assert_eq!(
+            (own.timestamp, own.paced_by_site, own.own_clock),
+            (Some(7), false, true)
+        );
+    }
 }

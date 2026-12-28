@@ -25,7 +25,7 @@ impl Flow {
     fn relayout(&mut self, sh: &Shared, ids: &Arc<Vec<usize>>, rate: u32, block: usize) {
         let s = sh.said.settings();
         let chans = crate::iem::describe(&s, ids);
-        let layout = sh.iem.layout_of(&chans);
+        let layout = sh.iem.layout_of(&chans, sh.said.channels_latency());
         self.looked = Instant::now();
         let same_ids = *self.ids == **ids;
         self.ids = ids.clone();
@@ -145,6 +145,7 @@ pub(super) fn flow(sh: &Arc<Shared>, ends: FlowEnds) {
     // The ears' sound: real-time as the clock that hands it the blocks (it waits for each).
     // (Channels coded for the phones can fill its time: a pause now and then all the same.)
     idn_common::rt::audio_this_thread();
+    idn_common::rt::flush_denormals();
     let mut pause = idn_common::pause::Pause::new();
     let rate = sh.rate;
     let block = sh.said.block();

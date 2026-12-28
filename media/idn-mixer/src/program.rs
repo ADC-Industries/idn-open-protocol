@@ -448,7 +448,7 @@ fn connect_node(wait: Duration) -> std::io::Result<idn_open_protocol::node::Node
 }
 
 /// The encryption of a desk whose Node didn't answer: its connections are refused, not
-/// left unencrypted (`engine::waiting_config`), until it does ([`take_encryption_later`]).
+/// left unencrypted (`engine::waiting_config`), until it does ([`take_node_later`]).
 /// `None` (unencrypted) where the Node is turned off for the program.
 fn without_node() -> Option<idn_open_protocol::secure::SecureConfig> {
     if idn_open_protocol::node::endpoints().is_empty() {
@@ -465,43 +465,50 @@ fn without_node() -> Option<idn_open_protocol::secure::SecureConfig> {
 const NODE_RETRY: Duration = Duration::from_secs(5);
 
 /// How often a Node that answered and refused this program is asked again (each try is a
-/// line in its log), and one whose encryption an output couldn't take.
+/// line in its log), and one of which the desk couldn't take all.
 const NODE_REFUSED_RETRY: Duration = Duration::from_secs(60);
 
-/// Looks for the machine's Node on a thread of its own until it answers, and gives the
-/// outputs of a desk that waits for it its encryption ([`Console::take_encryption`]).
-fn take_encryption_later(console: Arc<Console>) {
+/// Looks for the machine's Node on a thread of its own until it answers, and gives it
+/// to the desk that waits for it ([`Console::take_node`]).
+fn take_node_later(console: Arc<Console>) {
     use std::io::ErrorKind::{PermissionDenied, Unsupported};
     let spawned = std::thread::Builder::new()
         .name("idn-mixer-node-wait".into())
         .spawn(move || {
             let (mut wait, mut said) = (NODE_RETRY, None);
+            // Once connected, that one is kept: the desk may need more than one try.
+            let mut node: Option<Arc<idn_open_protocol::node::Node>> = None;
             while console.waits_for_node() {
                 std::thread::sleep(wait);
-                let e = match idn_open_protocol::node::Node::connect("idn-mixer") {
-                    Ok(n) => match console.take_encryption(Arc::new(n)) {
-                        Ok(()) => {
-                            eprintln!(
-                                "idn-mixer: the IDN Node answers now: the outputs take receivers, \
-                                 with its encryption (inputs from the routing matrix and the \
-                                 site's clock and tokens: once the desk starts again)"
-                            );
-                            return;
+                let taken = if let Some(n) = &node {
+                    console.take_node(n.clone())
+                } else {
+                    match idn_open_protocol::node::Node::connect("idn-mixer") {
+                        Ok(n) => console.take_node(node.insert(Arc::new(n)).clone()),
+                        Err(e) if !matches!(e.kind(), Unsupported | PermissionDenied) => {
+                            wait = NODE_RETRY;
+                            continue;
                         }
-                        Err(e) => e,
-                    },
-                    Err(e) if !matches!(e.kind(), Unsupported | PermissionDenied) => {
-                        wait = NODE_RETRY;
-                        continue;
+                        Err(e) => Err(e),
                     }
-                    Err(e) => e,
+                };
+                let Err(e) = taken else {
+                    eprintln!(
+                        "idn-mixer: the IDN Node answers now: the outputs take receivers, with \
+                         its encryption, and inputs come from the routing matrix"
+                    );
+                    return;
                 };
                 wait = NODE_REFUSED_RETRY;
                 let text = e.to_string();
                 if said.as_ref() != Some(&text) {
+                    let what = if node.is_some() {
+                        "the IDN Node answers now, but the desk couldn't take all of it"
+                    } else {
+                        "the IDN Node refuses this program"
+                    };
                     eprintln!(
-                        "idn-mixer: its outputs still take no receiver: {text} (trying again \
-                         every {} s)",
+                        "idn-mixer: {what}: {text} (trying again every {} s)",
                         wait.as_secs()
                     );
                     said = Some(text);
@@ -793,7 +800,7 @@ pub fn main() {
         std::process::exit(1)
     }));
     if console.waits_for_node() {
-        take_encryption_later(console.clone());
+        take_node_later(console.clone());
     }
     if let Some(name) = surface {
         keep_surface(console.clone(), name);

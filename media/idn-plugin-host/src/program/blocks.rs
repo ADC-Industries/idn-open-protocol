@@ -1,6 +1,7 @@
 //! A block of the desk's sound: handed to every chain's audio thread at once, the results
 //! gathered in time; chains that miss it left out, and the desk told.
 
+use super::said::{Word, say};
 use super::{AudioJob, Job, RATE};
 use crate::protocol::{ChainAudio, Msg};
 use serde_json::json;
@@ -64,7 +65,7 @@ pub(super) fn run_block(
     };
     let back = |chain: u32, stuck: &mut BTreeMap<u32, u64>| {
         if stuck.remove(&chain).is_some() && SAID_STUCK.with(|s| s.borrow_mut().remove(&chain)) {
-            eprintln!("idn-plugin-host: chain {chain} answers again");
+            say(Word::Back { chain });
             let _ = events.send(Msg::Json(json!({"event": "running", "chain": chain})));
         }
     };
@@ -112,7 +113,7 @@ pub(super) fn run_block(
         // out of every block with no word, the panel showing it running).
         stuck.insert(chain, seq);
         if SAID_STUCK.with(|s| s.borrow_mut().insert(chain)) {
-            eprintln!("idn-plugin-host: chain {chain}'s audio thread ended: left out");
+            say(Word::Ended { chain });
             let _ = events.send(Msg::Json(json!({
                 "event": "failed",
                 "chain": chain,
@@ -144,9 +145,10 @@ pub(super) fn run_block(
     for (&chain, &since) in stuck.iter() {
         if !SAID_STUCK.with(|s| s.borrow().contains(&chain)) && tell_stuck(chain) {
             SAID_STUCK.with(|s| s.borrow_mut().insert(chain));
-            eprintln!(
-                "idn-plugin-host: chain {chain} missed block {since}: left out until it answers"
-            );
+            say(Word::Missed {
+                chain,
+                block: since,
+            });
             let _ = events.send(Msg::Json(json!({"event": "stuck", "chain": chain})));
         }
     }

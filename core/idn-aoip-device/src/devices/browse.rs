@@ -19,6 +19,54 @@ pub(crate) const ANSWERED_KEEPS: Duration = Duration::from_secs(90);
 /// Channels asked for (only while a device refuses the channel reads).
 pub(crate) const CHANNELS_EVERY: Duration = Duration::from_secs(30);
 
+/// The devices heard by their PTR alone, whose SRV and TXT are asked for together: the
+/// answers are waited for (600 ms), so what else was heard goes first. (Asked for after
+/// each packet that named one, a flood of made-up names held up the real devices.)
+#[derive(Default)]
+struct ToAsk {
+    names: Vec<String>,
+    /// When the first of them was heard.
+    since: Option<Instant>,
+}
+
+impl ToAsk {
+    /// The most asked for at once.
+    const MOST: usize = 32;
+    /// How long they wait while more is heard.
+    const WAIT: Duration = Duration::from_millis(250);
+
+    /// `name` is to be asked for, unless it is already or there is no room.
+    fn add(&mut self, name: String, now: Instant) {
+        if self.names.len() < Self::MOST && !self.names.contains(&name) {
+            self.names.push(name);
+            self.since.get_or_insert(now);
+        }
+    }
+
+    /// `name` isn't to be asked for any more: it said where it is, or that it goes.
+    fn forget(&mut self, name: &str) {
+        self.names.retain(|n| n != name);
+        if self.names.is_empty() {
+            self.since = None;
+        }
+    }
+
+    /// The names, when they are to be asked for now: nothing else was heard (`quiet`), or
+    /// they have waited long enough.
+    fn due(&mut self, quiet: bool, now: Instant) -> Vec<String> {
+        let waited = |t| now.saturating_duration_since(t) >= Self::WAIT;
+        if quiet || self.since.is_some_and(waited) {
+            self.since = None;
+            std::mem::take(&mut self.names)
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// How often it is said that answers were let go of.
+const SAY_DROPPED_EVERY: Duration = Duration::from_secs(60);
+
 /// Asks for `_netaudio-arc._udp` every 10 s and takes every answer heard on the mDNS port
 /// (its own and others' asking): a device keeps its place while it answers; a goodbye
 /// (TTL 0) drops it at once.
@@ -50,6 +98,9 @@ pub(crate) fn browse(
     let mut every = idn_common::backoff::Backoff::new(ASK_FIRST, ASK_MOST);
     let mut chan_next = Instant::now() + CHANNELS_EVERY;
     let mut failed_resolves: std::collections::HashMap<String, Instant> = Default::default();
+    let mut to_ask = ToAsk::default();
+    // Answers let go of, as last said, and when.
+    let mut said: (u64, Option<Instant>) = (0, None);
     let mut buf = vec![0u8; 9000];
     loop {
         let now = Instant::now();
@@ -113,65 +164,84 @@ pub(crate) fn browse(
                 );
             }
         }
-        let (m, from) = match &rx {
-            Some(rx) => match rx.recv_timeout(Duration::from_millis(250)) {
-                Ok(x) => x,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+        if let Some(rx) = &rx
+            && said
+                .1
+                .is_none_or(|t| now.duration_since(t) >= SAY_DROPPED_EVERY)
+        {
+            let dropped = rx.dropped();
+            if dropped > said.0 {
+                idn_common::log::log_or_stderr(&format!(
+                    "idn-aoip: network devices: {} mDNS answers passed over: more came than can be taken",
+                    dropped - said.0
+                ));
+                said = (dropped, Some(now));
+            }
+        }
+        // (With devices to ask for, only what has come already.)
+        let wait = if to_ask.names.is_empty() {
+            Duration::from_millis(250)
+        } else {
+            Duration::ZERO
+        };
+        let heard = match &rx {
+            Some(rx) => match rx.recv_timeout(wait) {
+                Ok(x) => Some(x),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
                 Err(_) => return,
             },
-            None => {
-                let Some((n, from)) = idn_common::net::recv_or_wait(&socket, &mut buf) else {
-                    continue;
-                };
-                let (Some(m), IpAddr::V4(from)) = (dns::parse(&buf[..n]), from.ip()) else {
-                    continue;
-                };
-                (m, from)
-            }
+            None => idn_common::net::recv_or_wait(&socket, &mut buf).and_then(|(n, from)| {
+                match (dns::parse(&buf[..n]), from.ip()) {
+                    (Some(m), IpAddr::V4(from)) => Some((m, from)),
+                    _ => None,
+                }
+            }),
         };
-        if !m.is_response() {
-            continue;
-        }
-        channels_announced(&m, &chan, from, devices);
+        let quiet = heard.is_none();
         let mut found: Vec<(String, Seen)> = Vec::new();
-        let mut ask_for: Vec<(String, String)> = Vec::new();
-        for (name, seen) in announced(&m, &kind, from) {
-            match seen {
-                Some(Announced::Gone) => {
-                    devices.lock_ok().remove(&name);
-                    // A rename's new name looked for at once (its announcements may
-                    // be lost, and the asking backed off).
-                    dropped.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-                Some(Announced::At(s)) => found.push((name, s)),
-                // Its PTR alone: its SRV and TXT asked for, all of the packet's together
-                // after it, at most 32, and not one seen in the last 10 s (
-                // 600 ms each, in turn, stalled the browse for minutes).
-                None => {
-                    // One that failed to resolve in the last 10 s isn't asked again (once,
-                    // each packet naming it held the browse 600 ms).
-                    if failed_resolves
-                        .get(&name)
-                        .is_some_and(|t: &Instant| t.elapsed() < BROWSE_EVERY)
-                    {
-                        continue;
+        if let Some((m, from)) = heard.filter(|(m, _)| m.is_response()) {
+            channels_announced(&m, &chan, from, devices);
+            for (name, seen) in announced(&m, &kind, from) {
+                match seen {
+                    Some(Announced::Gone) => {
+                        to_ask.forget(&name);
+                        devices.lock_ok().remove(&name);
+                        // A rename's new name looked for at once (its announcements may
+                        // be lost, and the asking backed off).
+                        dropped.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
-                    let recent = devices
-                        .lock_ok()
-                        .get(&name)
-                        .and_then(|e| e.last_seen)
-                        .is_some_and(|t| t.elapsed() < BROWSE_EVERY);
-                    if recent {
-                        let mut d = devices.lock_ok();
-                        if let Some(e) = d.get_mut(&name) {
-                            e.last_seen = Some(Instant::now());
+                    Some(Announced::At(s)) => {
+                        to_ask.forget(&name);
+                        found.push((name, s));
+                    }
+                    // Its PTR alone: its SRV and TXT asked for, together with the others'
+                    // and not one seen in the last 10 s (600 ms each, in turn, stalled the
+                    // browse for minutes).
+                    None => {
+                        // One that failed to resolve in the last 10 s isn't asked again
+                        // (once, each packet naming it held the browse 600 ms).
+                        if failed_resolves
+                            .get(&name)
+                            .is_some_and(|t: &Instant| t.elapsed() < BROWSE_EVERY)
+                        {
+                            continue;
                         }
-                    } else if ask_for.len() < 32 {
-                        ask_for.push((name, "_netaudio-arc".into()));
+                        let mut d = devices.lock_ok();
+                        match d.get_mut(&name) {
+                            Some(e) if e.last_seen.is_some_and(|t| t.elapsed() < BROWSE_EVERY) => {
+                                e.last_seen = Some(Instant::now());
+                            }
+                            _ => to_ask.add(name, Instant::now()),
+                        }
                     }
                 }
             }
         }
+        let ask_for: Vec<(String, String)> = to_ask
+            .due(quiet, Instant::now())
+            .into_iter()
+            .map(|n| (n, "_netaudio-arc".into()))
+            .collect();
         if !ask_for.is_empty() {
             let answers = mdns::resolve_many(ip, &ask_for, Duration::from_millis(600));
             failed_resolves.retain(|_, t| t.elapsed() < BROWSE_EVERY);
@@ -185,6 +255,9 @@ pub(crate) fn browse(
                     }
                 }
             }
+        }
+        if found.is_empty() {
+            continue;
         }
         let mut d = devices.lock_ok();
         for (name, seen) in found {
@@ -319,4 +392,36 @@ pub(crate) fn announced(
         out.push((name, at));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Devices named by their PTR alone are asked for together, once nothing else is heard
+    /// or after a short wait; one that says where it is meanwhile isn't.
+    #[test]
+    fn lookups_wait_for_what_was_heard() {
+        let t = Instant::now();
+        let mut a = ToAsk::default();
+        assert!(a.due(true, t).is_empty());
+        for n in ["A", "B", "A", "C"] {
+            a.add(n.into(), t);
+        }
+        a.forget("B");
+        assert!(a.due(false, t + ToAsk::WAIT / 2).is_empty());
+        assert_eq!(a.due(false, t + ToAsk::WAIT), ["A", "C"]);
+        // A flood of names: so many at once, the wait counted from the first.
+        for n in 0..1000 {
+            a.add(format!("made up {n}"), t + Duration::from_millis(n));
+        }
+        assert_eq!(a.due(false, t + ToAsk::WAIT).len(), ToAsk::MOST);
+        a.add("D".into(), t);
+        assert_eq!(a.due(true, t), ["D"]);
+        // All let go: the next one's wait starts anew.
+        a.add("E".into(), t);
+        a.forget("E");
+        a.add("F".into(), t + ToAsk::WAIT);
+        assert!(a.due(false, t + ToAsk::WAIT).is_empty());
+    }
 }

@@ -10,7 +10,7 @@
 use super::*;
 use crate::engine::offline::DESK_MAX;
 use crate::record::{self, peaks};
-use idn_library::recording::{FolderSeen, NamedFiles, RecordingFolder, library_there};
+use idn_library::recording::{DISKS_FILE, FolderSeen, NamedFiles, RecordingFolder, library_there};
 use idn_open_protocol::node::folders::OwnFolder;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -70,7 +70,7 @@ pub(in crate::engine) struct Places {
     peaks_job: Arc<Mutex<Option<PathBuf>>>,
     /// The folders of recordings being moved (both ends), renamed or deleted.
     moving: Arc<Mutex<BTreeSet<PathBuf>>>,
-    /// The folders outside the library as they were when last looked at.
+    /// Where the disks of the folders outside the library were when last looked at.
     seen: Arc<FolderSeen>,
     /// The place a recording was refused in, its disk not there, and why.
     refused: Mutex<Option<(PathBuf, String)>>,
@@ -85,7 +85,7 @@ pub(in crate::engine) struct Disks {
 
 impl Disks {
     /// Refused while the disk of `dir` isn't there: as the library refuses, for a folder in
-    /// it; as the folder was at the last look, for another.
+    /// it; by where its disk was mounted at the last look, for another.
     pub(in crate::engine) fn there(&self, dir: &Path) -> Result<(), String> {
         match self.library.as_deref().filter(|l| dir.starts_with(l)) {
             Some(library) => library_there(library),
@@ -96,12 +96,15 @@ impl Disks {
 }
 
 impl Places {
-    pub(in crate::engine) fn new(library: Option<PathBuf>) -> Places {
+    /// With the library's root `library`; the disks of the folders outside it are kept in
+    /// the desk's `state` folder, for one that is away as the desk starts.
+    pub(in crate::engine) fn new(library: Option<PathBuf>, state: Option<&Path>) -> Places {
+        let seen = state.map(|d| FolderSeen::kept_in(d.join(DISKS_FILE)));
         Places {
             library: Mutex::new(library),
             peaks_job: Arc::default(),
             moving: Arc::default(),
-            seen: Arc::default(),
+            seen: Arc::new(seen.unwrap_or_default()),
             refused: Mutex::default(),
         }
     }
@@ -296,7 +299,7 @@ impl Console {
     /// Tells the machine's Node, with one, the folders the desk has for the cloud backup.
     pub(in crate::engine) fn tell_folders(&self) {
         let c = &self.shared.cfg;
-        if let Some(node) = &c.node {
+        if let Some(node) = late_node::node(&self.shared) {
             node.keep_telling_folders(own_folders(c));
         }
     }

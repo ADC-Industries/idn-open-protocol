@@ -443,11 +443,6 @@ impl Engine {
         if let Some(n) = node_for_send(node(), off)? {
             cfg.secure = Some(n.secure_config());
             cfg.link = Some(n.link_config());
-            cfg.discovery_server = n
-                .status()
-                .ok()
-                .and_then(|s| s.attr("server").map(str::to_owned))
-                .filter(|s| !s.is_empty());
         }
         let p = Publisher::new(cfg).map_err(|e| format!("publisher: {e}"))?;
         let out = Output::new(

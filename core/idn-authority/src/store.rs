@@ -17,18 +17,22 @@ pub const CODES_PART: &str = idn_open_protocol::trust::join_code::CODES_FILE;
 /// The passphrases a revoked machine may still know ([`Authority::passphrase_joins`]), by
 /// their key ids (which are no secrets).
 pub const PASSPHRASES_SPENT_PART: &str = "passphrases-spent.txt";
+/// What the revocation list names beside the revoked certificates of [`DEVICES_PART`]: the
+/// machines by fingerprint, and certificates the device list doesn't have.
+pub const REVOKED_PART: &str = "revoked.tsv";
 /// Every part, as an application's store moves them in.
-pub const PARTS: [&str; 6] = [
+pub const PARTS: [&str; 7] = [
     DEVICES_PART,
     DENIED_PART,
     RELAYS_PART,
     CRL_NUMBER_PART,
     CODES_PART,
     PASSPHRASES_SPENT_PART,
+    REVOKED_PART,
 ];
 
 /// Where the authority keeps its lists: the devices, the denied, the relays, the CRL's
-/// number, the join codes and the spent passphrases, each a named part of bytes. Files in its folder by default
+/// number, the join codes, the spent passphrases and what else is revoked, each a named part of bytes. Files in its folder by default
 /// ([`ListFiles`], what [`Authority::open`] uses), or an application's store
 /// ([`Authority::open_with_stores`]: the IDN Site Manager's one site store, where the
 /// parts of one change are written in one transaction).
@@ -167,6 +171,16 @@ impl Authority {
         let relays_text = read_text(&*lists_store, RELAYS_PART)?;
         // (Read as none, a revoked machine would join by the passphrase it knows.)
         let spent_text = read_text(&*lists_store, PASSPHRASES_SPENT_PART)?;
+        // (Read as none, a machine the list named was in no revocation list any more.)
+        let (machines, serials) = match read_text(&*lists_store, REVOKED_PART)? {
+            None => Default::default(),
+            Some(t) => parse_revoked(&t).map_err(|line| {
+                idn_common::err::invalid_data(format!(
+                    "{}: line {line} can't be read: mend or remove it, then start again",
+                    lists_store.place(REVOKED_PART)
+                ))
+            })?,
+        };
         let words = |t: Option<String>| -> BTreeSet<String> {
             t.iter()
                 .flat_map(|t| t.lines())
@@ -213,13 +227,15 @@ impl Authority {
                 .find(|r: &&Record| r.info.fingerprint == fp)
                 .map(|r| display_name(&r.info.name))
         });
-        let lists = Lists {
+        let mut lists = Lists {
             devices,
             denied: denied_text
                 .map(|t| t.lines().map(str::to_owned).collect())
                 .unwrap_or_default(),
             relays: words(relays_text),
             spent: words(spent_text),
+            machines,
+            serials,
             // (One that can't be read is said; the next CRL's number is at least the
             // time in ms anyway, so it still grows.)
             crl_number: match read_text(&*lists_store, CRL_NUMBER_PART) {
@@ -240,6 +256,12 @@ impl Authority {
             unsaved: false,
             saving_again: false,
         };
+        // (One denied that the revocation list doesn't name: written by a stop between the
+        // two, or by hand.)
+        let own = server.key.fingerprint();
+        for fp in lists.denied.clone() {
+            lists.list_machine(&fp, &own, false);
+        }
         let joins = Joins {
             pairing_until: None,
             pending: BTreeMap::new(),
@@ -297,6 +319,7 @@ impl Authority {
             keys: Mutex::new(keys),
             events: Default::default(),
             traffic: Mutex::new(None),
+            public_addresses: Mutex::default(),
             alerts,
             joining: idn_open_protocol::access::limits::ConnSlots::new(MAX_JOINING, MAX_JOINING),
             joining_said: Mutex::new(None),
@@ -321,19 +344,21 @@ impl Authority {
         Ok(a)
     }
 
-    /// Writes the device, deny and relay lists and the spent passphrases, together where
+    /// Writes the device, deny and relay lists, the spent passphrases and what else is
+    /// revoked, together where
     /// the store can. Their texts are made under the lists' lock and written after it is released (six syncs on a slow disk stalled every trust
     /// session, join and the UI); one save at a time (`saving`), so the texts made last
     /// are the ones written last.
     pub(super) fn save(&self) -> io::Result<()> {
         let _saving = self.0.saving.lock_ok();
         let texts = list_texts(&self.0.lists.lock_ok());
-        let [t, d, r, p] = &texts;
+        let [t, d, r, p, v] = &texts;
         let saved = self.0.lists_store.write(&[
             (DEVICES_PART, t.as_bytes()),
             (DENIED_PART, d.as_bytes()),
             (RELAYS_PART, r.as_bytes()),
             (PASSPHRASES_SPENT_PART, p.as_bytes()),
+            (REVOKED_PART, v.as_bytes()),
         ]);
         self.0.lists.lock_ok().unsaved = saved.is_err();
         if let Err(e) = &saved {
@@ -389,7 +414,7 @@ impl Authority {
         }
     }
 
-    /// Issues the next CRL with every revoked serial, installs it and pushes it.
+    /// Issues the next CRL with every revoked serial and machine, installs it and pushes it.
     pub(super) fn reissue_crl(&self) -> io::Result<()> {
         self.next_crl()?
     }
@@ -400,9 +425,10 @@ impl Authority {
         // Two revocations at once (the UI and a remote admin) used to finish in either
         // order, leaving the older CRL as the one sent to reconnecting devices.
         let made = self.0.crl.lock_ok();
-        let (number, serials) = {
+        let (number, serials, machines) = {
             let mut st = self.0.lists.lock_ok();
-            // Devices ignore a CRL whose number isn't higher than the last they saw. The
+            // Devices keep the CRL with the highest number first, and one that brings
+            // nothing new isn't taken. The
             // stored counter can go back (a restored backup, a damaged crl.number), the
             // clock doesn't: numbers are also at least the time in milliseconds.
             let now_ms = idn_common::epoch::millis();
@@ -412,11 +438,16 @@ impl Authority {
                 st.devices
                     .iter()
                     .filter(|r| r.revoked)
-                    .map(|r| r.info.serial.clone())
+                    .map(|r| &r.info.serial)
+                    .chain(&st.serials)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .cloned()
                     .collect::<Vec<_>>(),
+                st.machines.clone(),
             )
         };
-        let der = self.0.ca.crl(number, &serials)?;
+        let der = self.0.ca.crl_with(number, &serials, &machines)?;
         self.0.anchor.accept_crl(&der)?;
         // The number is written, but the site's devices get the CRL whether or not it
         // could be (a full disk): returned before the push, a failed write left every
@@ -464,8 +495,9 @@ pub(super) fn first_request_id() -> io::Result<u64> {
 }
 
 /// The texts of the device list (`devices.tsv`), the deny list (`denied.txt`), the relays
-/// (`relays.txt`) and the spent passphrases (`passphrases-spent.txt`), as `st` has them.
-fn list_texts(st: &Lists) -> [String; 4] {
+/// (`relays.txt`), the spent passphrases (`passphrases-spent.txt`) and what else is revoked
+/// (`revoked.tsv`), as `st` has them.
+fn list_texts(st: &Lists) -> [String; 5] {
     let mut t = String::new();
     for r in &st.devices {
         let i = &r.info;
@@ -483,8 +515,52 @@ fn list_texts(st: &Lists) -> [String; 4] {
     }
     let lines =
         |set: &BTreeSet<String>| -> String { set.iter().map(|f| format!("{f}\n")).collect() };
-    [t, lines(&st.denied), lines(&st.relays), lines(&st.spent)]
+    let mut revoked = String::new();
+    for (fp, at) in &st.machines {
+        revoked += &format!("machine\t{fp}\t{at}\n");
+    }
+    for serial in &st.serials {
+        revoked += &format!("certificate\t{}\n", idn_common::hex::hex(serial));
+    }
+    [
+        t,
+        lines(&st.denied),
+        lines(&st.relays),
+        lines(&st.spent),
+        revoked,
+    ]
 }
+
+/// The machines (with when) and the certificates of `revoked.tsv`, read back; the number
+/// (from 1) of the first line that can't be read. Blank lines are passed over.
+#[allow(clippy::type_complexity)]
+fn parse_revoked(t: &str) -> Result<(BTreeMap<String, i64>, BTreeSet<Vec<u8>>), usize> {
+    let (mut machines, mut serials) = (BTreeMap::new(), BTreeSet::new());
+    for (i, l) in t.lines().enumerate() {
+        let f: Vec<&str> = l.trim().split('\t').collect();
+        let read = match f.as_slice() {
+            [""] => Some(()),
+            ["machine", fp, at] if devices::is_fingerprint(fp) => at
+                .parse::<i64>()
+                .ok()
+                .filter(|at| (0..=LAST_SECOND).contains(at))
+                .map(|at| {
+                    machines.insert((*fp).to_owned(), at);
+                }),
+            ["certificate", serial] => idn_common::hex::unhex(serial)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    serials.insert(s);
+                }),
+            _ => None,
+        };
+        read.ok_or(i + 1)?;
+    }
+    Ok((machines, serials))
+}
+
+/// The last second a certificate's or a revocation's date can say (the end of 9999).
+const LAST_SECOND: i64 = 253_402_300_799;
 
 /// The device list (`devices.tsv`) read back: a record for each line, or the numbers
 /// (from 1) of the lines that can't be read. Blank lines are passed over.
@@ -530,6 +606,8 @@ fn parse_device(l: &str) -> Option<Record> {
             fingerprint: (*fp).into(),
             name: display_name(name),
             kind: (*kind).into(),
+            // (Not kept: only a certificate looked at is measured by it.)
+            issued: 0,
         },
         revoked,
         withdrawn,

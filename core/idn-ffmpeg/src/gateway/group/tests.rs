@@ -392,6 +392,70 @@ fn a_step_forward_in_the_stamps_is_taken_out() {
     );
 }
 
+/// The pictures stand still while the sound goes on: a frame clock's stall, whose sound comes
+/// in one block stamped from its start, before the next picture. Whatever its length no step
+/// of the pictures' alone is taken out; of a stall longer than the sound kept, what neither has
+/// is, from both alike.
+#[test]
+fn a_stall_of_the_pictures_keeps_them_with_the_sound() {
+    let ms = 10_000i64;
+    let s = 1000 * ms;
+    // The sound is stamped this much before its picture, as a switcher's is.
+    let early = 35 * ms;
+    let sound = |ts: i64, length: i64| {
+        let mut f = frame();
+        (f.planes, f.timestamp, f.sample_rate) = (Arc::default(), ts, 48_000);
+        let n = (length * 48_000 / s) as usize;
+        f.audio = idn_open_protocol::api::Samples::share(vec![vec![0.0; n]; 2]);
+        f
+    };
+    let picture = |ts: i64| {
+        let mut f = frame();
+        (f.audio, f.timestamp) = (Vec::new(), ts);
+        f
+    };
+    let now = Instant::now();
+    for (stall, cut) in [
+        (100, 0),
+        (300, 0),
+        (510, 0),
+        (700, 0),
+        (1000, 0),
+        (1400, 0),
+        (3000, 1960),
+    ] {
+        let mut st = EncodeState::new(1);
+        let mut t0 = 0;
+        for k in 0..10 {
+            let ts = 5 * s + k * 40 * ms;
+            st.origin(&sound(ts - early, 40 * ms), true, now);
+            t0 = st.origin(&picture(ts), true, now);
+        }
+        assert_eq!(t0, 5 * s - early);
+        let last = 5 * s + 360 * ms;
+        // The next picture comes `stall` later than it should, with what was heard meanwhile (a
+        // second of it at most) and its own sound.
+        let ts = last + (40 + stall) * ms;
+        let kept = stall.min(1000) * ms;
+        let later = now + Duration::from_millis(400 + stall as u64);
+        let of_sound = st.origin(&sound(ts - early - kept, kept + 40 * ms), true, later);
+        let of_picture = st.origin(&picture(ts), true, later);
+        assert_eq!(of_sound, of_picture, "{stall} ms: apart");
+        assert!(
+            (of_picture - t0 - cut * ms).abs() <= early,
+            "{stall} ms: {} ms taken out",
+            (of_picture - t0) / ms
+        );
+        // And nothing more after it.
+        let ts = ts + 40 * ms;
+        assert_eq!(
+            st.origin(&sound(ts - early, 40 * ms), true, later),
+            of_picture
+        );
+        assert_eq!(st.origin(&picture(ts), true, later), of_picture);
+    }
+}
+
 /// Odd sizes go to an encoder rounded down to even (4:2:0 takes no odd size).
 #[test]
 fn odd_sizes_round_down_to_even() {

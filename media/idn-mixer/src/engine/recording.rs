@@ -62,6 +62,21 @@ impl Console {
         channels: Option<Vec<usize>>,
         name: Option<&str>,
     ) -> Result<String, String> {
+        self.record_start_as(channels, name, true)
+    }
+
+    /// [`record_start`](Self::record_start); with `wait` false it answers once the folder is
+    /// there, and the recording's files are made behind it: a busy disk holds the answer up
+    /// no longer. What the desk plays from the answer on is recorded (up to 4 s of it wait
+    /// for the files; more is silence, counted as blocks dropped). Files that can't be made
+    /// then end the recording as an error while it runs does (the state's `record`, the
+    /// problem `recorder_failed`), and `record_stop` takes the empty folder away.
+    pub fn record_start_as(
+        &self,
+        channels: Option<Vec<usize>>,
+        name: Option<&str>,
+        wait: bool,
+    ) -> Result<String, String> {
         let sh = &self.shared;
         // The files are made with the recorder's lock not held: the clock thread takes it
         // every block, and creating 64 WAV files on a slow disk was a dropout at the start of
@@ -123,6 +138,7 @@ impl Console {
             settings: Some(desk_file(sh, None)?),
             gap_max_s: Some(s.record_gap_max_s),
             others: self.other_places(&root),
+            later: !wait,
         };
         // Busy from its files' making to the recorder held (a rate restart waits: a bug
         // run).
@@ -139,6 +155,58 @@ impl Console {
         self.moves_recording(true);
         self.bump();
         Ok(folder)
+    }
+
+    /// [`record_stop`](Self::record_stop) that doesn't wait for the disk: the recording takes
+    /// no more sound from the answer on, which is where it was then with `finishing` true;
+    /// its files are finished behind it, and how that went is the event `record_finished`
+    /// (what `record_stop` answers).
+    pub fn record_stop_later(&self) -> Result<Value, String> {
+        let sh = &self.shared;
+        // (As `record_stop`: no recording starts until this one's moves take no more.)
+        let one = sh.starting.lock_ok();
+        if sh.recorder.lock_ok().is_none() {
+            return Err("not recording".into());
+        }
+        let end = desk_file(sh, None).ok();
+        let busy = BusyFor::new(sh.clone());
+        let Some(r) = sh.recorder.lock_ok().take() else {
+            return Err("not recording".into());
+        };
+        let moves = super::moves::MovesEnd::take(sh);
+        drop(one);
+        let mut st = r.status();
+        st["finishing"] = json!(true);
+        self.bump();
+        let (sh, dir) = (sh.clone(), self.recordings_dir());
+        let end_it = move || {
+            if let Some(moves) = moves {
+                moves.wait(&sh);
+            }
+            let st = r.stop_with(end.as_deref());
+            drop(busy);
+            let _ = sh.places.disks().there(&dir);
+            let text = match st["error"].as_str() {
+                Some(e) => format!("the recording's files are finished: {e}"),
+                None => "the recording's files are finished".to_owned(),
+            };
+            let level = if st["error"].is_null() {
+                "ok"
+            } else {
+                "warning"
+            };
+            let mut st = st;
+            st["recording"] = st["folder"].clone();
+            sh.events.emit("record_finished", level, &text, st);
+            sh.version.bump();
+        };
+        // (Not started: what it holds is let go of, and the recorder finishes its files as it
+        // is dropped.)
+        let thread = std::thread::Builder::new().name("idn-mixer-record-stop".into());
+        if let Err(e) = thread.spawn(end_it) {
+            idn_open_protocol::log::log(&format!("mixer: recording: no thread to end it: {e}"));
+        }
+        Ok(st)
     }
 
     /// Stops the recording, its files finished: how it went.
@@ -191,6 +259,9 @@ impl Console {
                 )
             }
         };
+        // (Before the one it was made on goes: where the hand let go is a place there. Ended
+        // after, a control set and held was released at its last move.)
+        self.moves_source_leaves();
         // The one before let go outside the lock: its drop joins its reader thread, and
         // the clock takes this lock every block.
         let played = sc.as_ref().map(|s| s.inputs.clone()).unwrap_or_default();
@@ -333,6 +404,25 @@ fn section_end(
                 .ok_or_else(|| format!("{key}: no marker {id} in this recording"))
         }
         _ => Err(what()),
+    }
+}
+
+/// [`Busy`] for a thread that ends a recording behind its stop's answer.
+struct BusyFor(Arc<Shared>);
+
+impl BusyFor {
+    fn new(sh: Arc<Shared>) -> BusyFor {
+        sh.recording_busy
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        BusyFor(sh)
+    }
+}
+
+impl Drop for BusyFor {
+    fn drop(&mut self) {
+        self.0
+            .recording_busy
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 

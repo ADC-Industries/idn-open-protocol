@@ -19,6 +19,7 @@ mod answer;
 mod lookup;
 mod net;
 mod schedule;
+mod tap;
 #[cfg(test)]
 mod tests;
 
@@ -26,8 +27,9 @@ pub use answer::*;
 pub use lookup::*;
 pub use net::{Interfaces, asking_socket, socket};
 pub use schedule::{BURST_EVERY, Schedule};
+pub use tap::Responses;
 
-use crate::discovery::dns::{self, Message, Name, Record};
+use crate::discovery::dns::{self, Name, Record};
 use crate::discovery::ifaces::Watch;
 use idn_common::sync::LockOk as _;
 use net::Net;
@@ -35,7 +37,6 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -79,8 +80,9 @@ pub struct Config {
 /// second socket on 5353 in one process took a share of the unicast datagrams, so some
 /// never reached the responder), and its socket to ask from.
 pub struct Heard {
-    /// The responses, with who sent them.
-    pub rx: Receiver<(Message, Ipv4Addr)>,
+    /// The responses, with who sent them: what waits is bounded, and its senders are taken
+    /// from in turn.
+    pub rx: Responses,
     /// The responder's socket.
     pub socket: Arc<UdpSocket>,
 }
@@ -144,7 +146,7 @@ struct Inner {
     content: Mutex<Content>,
     schedule: Mutex<Schedule>,
     /// Who else in the program takes the responses heard ([`Engine::tap`]).
-    taps: Mutex<Vec<SyncSender<(Message, Ipv4Addr)>>>,
+    taps: Mutex<Vec<tap::Tap>>,
     stop: AtomicBool,
 }
 
@@ -291,10 +293,8 @@ impl Engine {
 
     /// The responses heard on its socket, from now on, and the socket.
     pub fn tap(&self) -> Heard {
-        // Room for every device's channel answers at once while a browser resolves (a bug
-        // run: goodbyes were dropped from a 256-deep tap).
-        let (tx, rx) = std::sync::mpsc::sync_channel(4096);
-        self.inner.taps.lock_ok().push(tx);
+        let (tap, rx) = tap::tap();
+        self.inner.taps.lock_ok().push(tap);
         Heard {
             rx,
             socket: self.inner.net.sock.clone(),
@@ -499,15 +499,7 @@ impl Inner {
         };
         // A response: for whoever in the program asked to hear them.
         if m.is_response() {
-            let mut t = self.taps.lock_ok();
-            if !t.is_empty() {
-                t.retain(|tx| {
-                    !matches!(
-                        tx.try_send((m.clone(), from_ip)),
-                        Err(TrySendError::Disconnected(_))
-                    )
-                });
-            }
+            self.taps.lock_ok().retain(|t| t.put(from_ip, &st.buf[..n]));
             return;
         }
         {

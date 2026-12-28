@@ -318,8 +318,12 @@ pub struct NodeCore {
     /// Held through each change of the routes, their save too, `routes` itself only to copy
     /// the table and to put the changed one in force. Taken before `routes`.
     saving_routes: Mutex<()>,
+    /// Held while a receiver's routes are read and queued to its program: what is queued last
+    /// is what was in force last. Taken before `routes`, `floors` and `clients`.
+    telling_routes: Mutex<()>,
     /// Receivers' sync-group floors the Site Manager set (§A.14), ms: kept while the Node
-    /// runs (not saved: the site sends them again), told with the routes.
+    /// runs and its site is the active one (not saved: the site sends them again), told with
+    /// the routes.
     floors: Mutex<BTreeMap<String, u32>>,
     /// Displays' sync groups: the programs' needs and the site's floors.
     sync_groups: Mutex<sync_groups::SyncGroups>,
@@ -422,6 +426,9 @@ pub struct NodeCore {
     /// The slots whose site was said to have revoked this machine, until it lets it in
     /// again (their records may not be saved).
     revoked_said: Mutex<std::collections::BTreeSet<String>>,
+    /// The addresses announced on the network as the active site's where the site didn't
+    /// answer ([`NodeCore::adopt_lan`]): each said once in the log.
+    unproven_said: Mutex<std::collections::BTreeSet<std::net::SocketAddr>>,
     /// The slots whose record was said to be damaged.
     damaged_said: Mutex<std::collections::BTreeSet<String>>,
     /// The slot joined by a token last, and when: the certificate its site took back before

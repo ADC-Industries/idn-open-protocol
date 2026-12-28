@@ -187,6 +187,62 @@ fn moves_are_coalesced() {
     assert!(c.flush().is_empty());
 }
 
+/// Where the place goes back, a leaf's next move is written at its own place, and the window
+/// starts anew there; what was held back before is written at the later place.
+#[test]
+fn a_move_after_a_locate_back_is_at_its_own_place() {
+    let rate = 48_000;
+    let window = u64::from(rate) * COALESCE_MS / 1000;
+    let mut c = Coalescer::new(rate);
+    let mut push = |at: u64, db: f64| -> Vec<(u64, f64)> {
+        c.push(at, &fader(at, 0, db).set)
+            .iter()
+            .map(|m| (m.at, m.set["channels"]["0"]["fader"].as_f64().unwrap()))
+            .collect()
+    };
+    assert_eq!(push(96_000, -1.0), [(96_000, -1.0)]);
+    assert!(push(96_100, -2.0).is_empty());
+    // (Back to 1 s, one held back.)
+    let back = push(48_000, -3.0);
+    assert_eq!(back, [(96_000 + window, -2.0), (48_000, -3.0)]);
+    assert!(push(48_100, -4.0).is_empty(), "coalesced there too");
+    assert_eq!(push(48_000 + window, -5.0), [(48_000 + window, -5.0)]);
+    // (Back again with none held.)
+    assert_eq!(push(1_000, -6.0), [(1_000, -6.0)]);
+    assert!(c.flush().is_empty());
+    // One written a window after the last, its change having come before that: the next, come
+    // after it, hasn't gone back.
+    assert!(c.push(1_100, &fader(1_100, 0, -7.0).set).is_empty());
+    assert_eq!(c.flush()[0].at, 1_000 + window);
+    assert!(c.push(1_200, &fader(1_200, 0, -8.0).set).is_empty());
+    assert_eq!(c.flush()[0].at, 1_000 + 2 * window);
+    // Moved on some lanes only, by a gap opened there: the next comes before them.
+    c.moved(|_, at| at + 48_000);
+    assert_eq!(c.push(2_500, &fader(2_500, 0, -9.0).set)[0].at, 2_500);
+}
+
+/// A touch located back, or forward: the moves between its two stretches stay, those played
+/// over go.
+#[test]
+fn moves_between_two_stretches_stay() {
+    let stretch = |id, ats: [u64; 2]| Stretch {
+        id,
+        until: 0,
+        moves: ats.iter().map(|at| fader(*at, 0, -30.0)).collect(),
+    };
+    let (late, early) = (stretch(1, [100_000, 102_000]), stretch(2, [20_000, 22_000]));
+    for hand in [[late.clone(), early.clone()], [early, late]] {
+        let mut log = Log::new(1000);
+        log.add([10_000, 21_000, 60_000, 101_000, 110_000].map(|at| fader(at, 0, -1.0)));
+        log.merge(&hand);
+        let ats: Vec<u64> = log.moves.iter().map(|m| m.at).collect();
+        assert_eq!(
+            ats,
+            [10_000, 20_000, 22_000, 60_000, 100_000, 102_000, 110_000]
+        );
+    }
+}
+
 /// The settings at a sample: the base and every move up to it, from a checkpoint or
 /// not; the moves between two samples.
 #[test]
@@ -395,7 +451,10 @@ fn a_touch_replaces_only_its_leaves_in_its_span() {
         fader(4000, 0, -31.0),
         fader(6000, 0, -32.0),
     ];
-    log.merge(&overlay);
+    log.merge(&[Stretch {
+        moves: overlay.to_vec(),
+        ..Default::default()
+    }]);
     let faders: Vec<(u64, f64)> = log
         .moves
         .iter()

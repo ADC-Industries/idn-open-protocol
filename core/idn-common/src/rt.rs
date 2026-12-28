@@ -45,6 +45,18 @@ pub fn lower_this_thread() {
     }
 }
 
+/// The CPU the calling thread runs on now, from 0 (Linux; elsewhere `None`). Neither waits
+/// nor allocates: a real-time thread may ask.
+pub fn cpu_now() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: a plain call about this thread, with no arguments.
+        u32::try_from(unsafe { libc::sched_getcpu() }).ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
 /// The calling thread below normal priority, on any CPU (a background job that may use
 /// several cores at once: work made ahead of need, such as sound coded for a player). On
 /// Linux `nice` 10 for this thread only, allowed without privileges; on Windows below
@@ -87,7 +99,8 @@ pub fn background_this_process() {
 
 /// Very small floats as zero on the calling thread (flush-to-zero and denormals-are-zero):
 /// filters and envelopes decaying after silence otherwise run through denormals, many
-/// times slower, and plugins expect the host to have set it.
+/// times slower, and plugins expect the host to have set it. For the threads that work on
+/// sound, each at its start; never one an application's own work runs on.
 pub fn flush_denormals() {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: MXCSR's FTZ (bit 15) and DAZ (bit 6) bits; SSE is part of x86-64.

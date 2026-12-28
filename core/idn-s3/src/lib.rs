@@ -41,8 +41,8 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use xml::tag;
 
 /// Where a store is and how it is signed in to.
@@ -246,6 +246,14 @@ pub struct Client {
     kept: Kept,
     /// Set by whoever stops its listings ([`Client::stopped_by`]).
     stop: Arc<AtomicBool>,
+    /// Its requests end with `stop` too, while their answers are waited for: a listing's do
+    /// ([`Client::ended_by_stop`]).
+    cut: bool,
+    /// How long a silent store is waited for, in ms, when less than the settings' `timeout`
+    /// ([`Client::set_patience`]); 0: that.
+    patience: Arc<AtomicU64>,
+    /// When every request of this one must be over ([`Client::until`]).
+    until: Option<Instant>,
     /// The store doesn't take an object's SHA-256 for it to check ([`CHECKSUM`]).
     no_sums: Arc<AtomicBool>,
 }
@@ -371,17 +379,51 @@ impl Client {
             tls,
             kept: Kept::default(),
             stop: Arc::default(),
+            cut: false,
+            patience: Arc::default(),
+            until: None,
             no_sums: Arc::default(),
             set,
         })
     }
 
-    /// Its listings of more than one page end once `stop` is set, asked before each page: an
-    /// error of kind `Interrupted`. (A caller is asked for each entry only: a store that gave
-    /// empty pages couldn't be stopped.)
+    /// Its listings end once `stop` is set: an error of kind `Interrupted`. It is asked before
+    /// each page of one that may have more, and while a page is waited for, whose request ends
+    /// within a tenth of a second and its connection with it (a store that said nothing held a
+    /// stop up for its whole timeout). What writes, or reads an object, goes on: its caller is
+    /// asked.
     pub fn stopped_by(mut self, stop: Arc<AtomicBool>) -> Client {
         self.stop = stop;
         self
+    }
+
+    /// From its next request on, this client and its clones wait `most` for a store that says
+    /// nothing (at least 0.1 s; never longer than [`Settings::timeout`]): that long for a
+    /// connection, over all the store's addresses together, and that long for each answer or
+    /// the next piece of one.
+    pub fn set_patience(&self, most: Duration) {
+        let ms = u64::try_from(most.as_millis()).unwrap_or(u64::MAX);
+        self.patience.store(ms.max(100), Ordering::Relaxed);
+    }
+
+    /// A clone of this client whose requests are all over by `end`, connecting and every wait
+    /// counted: one not answered whole by then is an error of kind `TimedOut`. (A wait each is
+    /// bounded by [`Settings::timeout`]: a store that takes the connection and then says
+    /// nothing took that twice.)
+    pub fn until(&self, end: Instant) -> Client {
+        Client {
+            until: Some(end),
+            ..self.clone()
+        }
+    }
+
+    /// A clone of this client whose requests end once its stop is set: for those that only ask
+    /// (one that writes, cut short, may have been done or not).
+    fn ended_by_stop(&self) -> Client {
+        Client {
+            cut: true,
+            ..self.clone()
+        }
     }
 
     /// The settings it was made with.
@@ -486,13 +528,20 @@ impl Client {
         let payload_hash = sign::sha256_hex(body.unwrap_or_default());
         let (target, headers) = self.signed(method, key, query, extra, &payload_hash)?;
         let url = format!("{}{target}", self.base);
+        let patience = match self.patience.load(Ordering::Relaxed) {
+            0 => None,
+            ms => Some(Duration::from_millis(ms).min(self.set.timeout)),
+        };
         let ask = Ask {
             method,
             url: &url,
             headers: &headers,
             body,
             tls: self.tls.as_ref(),
-            timeout: self.set.timeout,
+            timeout: patience.unwrap_or(self.set.timeout),
+            connect_all: patience,
+            until: self.until,
+            stop: self.cut.then_some(&self.stop),
             kept: Some(&self.kept),
         };
         let mut ended = None;

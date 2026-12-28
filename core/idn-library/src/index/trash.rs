@@ -78,9 +78,19 @@ impl Index {
             None => Ok(()),
             Some(r) => {
                 let why = self.out(n).or_else(|| {
-                    // (One with nothing in it is the share itself while it has no items.)
-                    let bare = || empty_dir(&r.path) && self.has_items_in(n);
-                    (!r.mounted() || bare()).then(|| reach::NOT_MOUNTED.to_owned())
+                    let root = r.clone();
+                    let look = move || {
+                        let mounted = root.mounted();
+                        Ok((mounted, mounted && empty_dir(&root.path)))
+                    };
+                    let why = match self.reached(&[&r.path], look) {
+                        Err(_) => reach::NO_ANSWER,
+                        Ok((false, _)) => reach::NOT_MOUNTED,
+                        // (One with nothing in it is the share itself while it has no items.)
+                        Ok((_, true)) if self.has_items_in(n) => reach::NOT_MOUNTED,
+                        Ok(_) => return None,
+                    };
+                    Some(why.to_owned())
                 });
                 match why {
                     Some(w) => Err(r.away(n, &w)),
@@ -149,8 +159,11 @@ impl Index {
         let base = std::iter::once(&self.dir)
             .chain(self.roots.values().map(|r| &r.path))
             .find(|b| at.starts_with(b));
-        if base.is_some_and(|b| idn_common::fsutil::stays_inside(b, at)) {
-            return Ok(());
+        if let Some(b) = base {
+            let (b, p) = (b.clone(), at.to_owned());
+            if self.reached(&[at], move || Ok(idn_common::fsutil::stays_inside(&b, &p)))? {
+                return Ok(());
+            }
         }
         Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -161,13 +174,16 @@ impl Index {
     /// The folder `at` ([`stays_in`](Self::stays_in)) made if missing.
     pub(crate) fn make_folder(&self, at: &Path) -> std::io::Result<()> {
         self.stays_in(at)?;
-        let new: Vec<&Path> = at.ancestors().take_while(|d| !d.exists()).collect();
-        std::fs::create_dir_all(at)?;
-        // (On the disk too, as what is moved into it: not every share can.)
-        for d in new.iter().filter_map(|d| d.parent()) {
-            let _ = idn_common::fsutil::sync_dir(d);
-        }
-        Ok(())
+        let p = at.to_owned();
+        self.reached(&[at], move || {
+            let new: Vec<&Path> = p.ancestors().take_while(|d| !d.exists()).collect();
+            std::fs::create_dir_all(&p)?;
+            // (On the disk too, as what is moved into it: not every share can.)
+            for d in new.iter().filter_map(|d| d.parent()) {
+                let _ = idn_common::fsutil::sync_dir(d);
+            }
+            Ok(())
+        })
     }
 
     /// Sets indexed folder `name`'s switches (those given): `write` (the library may
@@ -199,12 +215,23 @@ impl Index {
     /// get ids and SHA-256s like any item, listed as `@NAME/…`, never moved, uploaded into
     /// or deleted by the library (read-only). Looked at at the next rescan.
     pub fn add_root(&mut self, name: &str, path: &Path) -> Result<(), String> {
+        self.add_root_seen(name, path, reach::folder_at(path))
+    }
+
+    /// [`add_root`](Self::add_root), the folder looked at already ([`reach::folder_at`]): the
+    /// disk isn't asked here.
+    pub(crate) fn add_root_seen(
+        &mut self,
+        name: &str,
+        path: &Path,
+        found: Option<Option<PathBuf>>,
+    ) -> Result<(), String> {
         if !root_name_ok(name) {
             return Err("name: 1–32 letters, digits, - or _".into());
         }
-        if !path.is_absolute() || !path.is_dir() {
+        let Some(mount) = found else {
             return Err(format!("{}: not a folder (a full path)", path.display()));
-        }
+        };
         if path.starts_with(&self.dir) || self.dir.starts_with(path) {
             return Err("an indexed folder can't hold the library or be inside it".into());
         }
@@ -215,7 +242,7 @@ impl Index {
             name.to_owned(),
             Root {
                 path: path.to_owned(),
-                mount: reach::mount_of(path),
+                mount,
                 ..Default::default()
             },
         );
@@ -365,6 +392,12 @@ impl Index {
         // (its small files), if it is still there, goes into the trash as any recording's.
         let folder_here =
             e.kind == crate::recording::KIND && self.full(&e.path).is_some_and(|d| d.is_dir());
+        let trashed = Trashed {
+            entry: e.clone(),
+            at: idn_common::epoch::secs(),
+            by: by.to_owned(),
+            merged: None,
+        };
         if e.archived.is_none() || folder_here {
             self.share_here(&e.path)?;
             let into = self.trash_dir_of(&e.path).join(id);
@@ -372,20 +405,13 @@ impl Index {
             let name = e.path.rsplit('/').next().unwrap_or(&e.path).to_owned();
             let from = self.full(&e.path).ok_or("no such folder")?;
             if let Err(x) = self.move_to_trash_dir(&from, &into.join(name)) {
-                let _ = std::fs::remove_dir(&into);
+                self.note_late(&x, &e.path, late::Late::Trashed(trashed));
+                self.remove_empty(&into);
                 return Err(x.to_string());
             }
         }
         self.take(id);
-        self.trash.insert(
-            id.to_owned(),
-            Trashed {
-                entry: e,
-                at: idn_common::epoch::secs(),
-                by: by.to_owned(),
-                merged: None,
-            },
-        );
+        self.trash.insert(id.to_owned(), trashed);
         self.note(kind, id);
         Ok(())
     }
@@ -399,7 +425,8 @@ impl Index {
         mut was: Value,
         by: &str,
     ) -> String {
-        // (Its copy in the bucket goes with the change: a version put back is only here.)
+        // (Its copy in the bucket isn't this version's: one of bytes the item has no more is a
+        // version of its own, [`keep_old_copy`](Self::keep_old_copy).)
         if let Some(o) = was.as_object_mut() {
             o.remove("copy");
         }
@@ -413,6 +440,7 @@ impl Index {
                 was,
                 at: idn_common::epoch::secs(),
                 by: by.to_owned(),
+                since: None,
             },
         );
         id
@@ -455,27 +483,53 @@ impl Index {
                     .full(folder)
                     .ok_or("its indexed folder is no longer indexed")?;
                 self.free_path(folder, &into, name)
+                    .map_err(|x| x.to_string())?
             }
-            _ => self.put_back(&t)?,
+            _ => self.put_back(&t, "")?,
         };
-        let mut e = t.entry;
-        e.path = path;
-        self.trash.remove(id);
-        self.put(e.clone());
-        self.note("added", id);
-        crate::filekinds::after_restore(self, id, t.at, &t.by);
-        Ok(e)
+        Ok(self.back_from_trash(&t, path))
     }
 
-    /// Trash older than [`trash_days`](Self::trash_days) removed for good.
-    pub fn purge_trash(&mut self) {
-        let old = idn_common::epoch::secs().saturating_sub(self.trash_days() * 86_400);
-        // (An archived item's object is deleted from the bucket first, then it leaves
-        // the trash: [`crate::archive`].)
+    /// Trashed item `t`, not a merged one, whose file is at library path `path` again (or that
+    /// has none), an item again.
+    pub(super) fn back_from_trash(&mut self, t: &Trashed, path: String) -> Entry {
+        let mut e = t.entry.clone();
+        e.path = path;
+        self.trash.remove(&e.id);
+        self.put(e.clone());
+        self.note("added", &e.id);
+        crate::filekinds::after_restore(self, &e.id, t.at, &t.by);
+        e
+    }
+
+    /// Whether what went into the trash `at` (Unix seconds) is past its days: this library's
+    /// ([`trash_days`](Self::trash_days)), or for what `share`'s index keeps, the longest of
+    /// the servers that may write there. (The shortest was gone by: a server set to one day
+    /// emptied the trash of one set to a month.)
+    fn past_its_days(&self, share: Option<&str>, at: u64) -> bool {
+        let past = |days: u64| at < idn_common::epoch::secs().saturating_sub(days * 86_400);
+        past(self.trash_days()) && share.is_none_or(|n| self.share_trash_days(n).is_some_and(past))
+    }
+
+    /// Trash older than its days removed for good. That of an indexed folder whose index is
+    /// kept on it is emptied only by servers that may write there, once it is past the days of
+    /// each of them.
+    ///
+    /// What is kept by count ([`Replaced::by_count`]) goes once that many days were counted
+    /// since a purge first found it. The objects of an item's old bytes are noted to be deleted
+    /// then. Whether the index is to be written: something went, or time was counted.
+    pub fn purge_trash(&mut self) -> bool {
+        let before = (self.trash.len(), self.replaced.len());
+        let counted = self.count_trash_age(idn_common::epoch::secs());
+        // (An archived item leaves the trash in the write that notes its object to be
+        // deleted: [`crate::archive`].)
         let ids: Vec<(String, PathBuf)> = self
             .trash
             .iter()
-            .filter(|(_, t)| t.at < old && t.entry.archived.is_none())
+            .filter(|(_, t)| {
+                let share = self.share_of_path(&t.entry.path);
+                t.entry.archived.is_none() && self.past_its_days(share.as_deref(), t.at)
+            })
             .map(|(id, t)| (id.clone(), self.trashed_at(&t.entry.path, id)))
             .collect();
         let mut kept = 0;
@@ -502,26 +556,84 @@ impl Index {
             }
         }
         // (An item's bytes kept as a version go with it.)
-        let files: Vec<String> = self
+        let old: Vec<String> = self
             .replaced
             .values()
-            .filter(|r| r.at < old && r.file())
+            .filter(|r| {
+                if r.by_count() {
+                    let kept = |since: u64| self.trash_age.counted.saturating_sub(since);
+                    return r
+                        .since
+                        .is_some_and(|s| kept(s) >= self.trash_days() * 86_400);
+                }
+                let share = (r.what == "item")
+                    .then(|| {
+                        let path = r.was["path"].as_str().unwrap_or("");
+                        self.share_of_item(&r.of)
+                            .or_else(|| self.share_of_path(path))
+                    })
+                    .flatten();
+                self.past_its_days(share.as_deref(), r.at)
+            })
             .map(|r| r.id.clone())
             .collect();
-        let mut held = BTreeSet::new();
-        for id in files {
-            if !self.drop_version_file(&id) {
-                held.insert(id);
+        for id in old {
+            if self.drop_version_file(&id) {
+                if let Some(r) = self.replaced.remove(&id) {
+                    self.let_go_of_stored(&r);
+                }
+            } else {
+                kept += 1;
             }
         }
-        self.replaced
-            .retain(|id, r| r.at >= old || held.contains(id));
-        if kept + held.len() > 0 {
+        if kept > 0 {
             idn_open_protocol::log::log(&format!(
-                "library: {} files past the trash's days can't be removed now: tried again in an \
-                 hour",
-                kept + held.len()
+                "library: {kept} files past the trash's days can't be removed now: tried again in \
+                 an hour"
             ));
+        }
+        counted || before != (self.trash.len(), self.replaced.len())
+    }
+
+    /// The time since the last count added to the trash's age, the clock at `now`, and the days
+    /// of what has come since begun. Whether the index is to be written; nothing is counted
+    /// while nothing is kept by it.
+    pub(crate) fn count_trash_age(&mut self, now: u64) -> bool {
+        let was = self.trash_age;
+        if !self.replaced.values().any(Replaced::by_count) {
+            self.trash_age = TrashAge::default();
+            return self.trash_age != was;
+        }
+        self.trash_age.count(now);
+        let counted = self.trash_age.counted;
+        for r in self.replaced.values_mut().filter(|r| r.by_count()) {
+            r.since.get_or_insert(counted);
+        }
+        true
+    }
+
+    /// The system clock jumped, and is at `now`: what it jumped by is no time in the trash.
+    /// Whether the index is to be written.
+    pub(crate) fn clock_jumped(&mut self, now: u64) -> bool {
+        let counts = self.trash_age.seen != 0;
+        if counts {
+            self.trash_age.seen = now;
+        }
+        counts
+    }
+
+    /// The objects of version `r` ([`Replaced::in_store`]), which is no longer kept, noted to be
+    /// deleted where they are: those that are this library's to delete.
+    fn let_go_of_stored(&mut self, r: &Replaced) {
+        let Some((a, place)) = r.stored() else {
+            return;
+        };
+        if !self.may_delete_object(&a, "") {
+            return;
+        }
+        let place = place.or_else(|| self.archive_place.clone());
+        for key in objects_of(&a) {
+            self.note_unneeded(key, place.clone());
         }
     }
 
@@ -576,16 +688,19 @@ impl Index {
     /// The archived items in the trash longer than its days: (id, where its bytes are),
     /// for their objects to be deleted ([`crate::archive`]).
     pub(crate) fn archived_trash_due(&self) -> Vec<(String, Archived)> {
-        let old = idn_common::epoch::secs().saturating_sub(self.trash_days() * 86_400);
         self.trash
             .iter()
-            .filter(|(_, t)| t.at < old)
+            .filter(|(_, t)| {
+                let share = self.share_of_path(&t.entry.path);
+                self.past_its_days(share.as_deref(), t.at)
+            })
             .filter_map(|(id, t)| Some((id.clone(), t.entry.archived.clone()?)))
             .collect()
     }
 
     /// Whether an item but `id`, here, in the trash or kept aside, is archived or has its copy
-    /// under `key`, or `key` is one of the objects of a recording that is or has.
+    /// under `key`, or `key` is one of the objects of a recording that is or has; or a version
+    /// kept in the bucket is under it ([`Replaced::in_store`]), whatever item's.
     /// (Kept aside: an archived recording of a copy, until its small files are here. Its
     /// sound could be deleted with the trash's entry of it during a long restore.)
     pub(crate) fn holds_object(&self, key: &str, id: &str) -> bool {
@@ -600,6 +715,12 @@ impl Index {
                         .flatten()
                         .any(|a| is_object_of(key, &a.key))
             })
+            || self.replaced.values().any(|r| {
+                r.in_store()
+                    && r.was["store"]["key"]
+                        .as_str()
+                        .is_some_and(|of| is_object_of(key, of))
+            })
     }
 
     /// Whether the object (a recording's: each of its objects) that `a` names, item `id`'s,
@@ -612,11 +733,18 @@ impl Index {
 
     /// The object `key`, in `place`, is needed no more: noted to be deleted.
     pub(crate) fn note_unneeded(&mut self, key: String, place: Option<ObjectPlace>) {
-        let u = Unneeded {
-            key,
-            place,
-            item: None,
-        };
+        self.note_unneeded_of(key, place, None);
+    }
+
+    /// [`note_unneeded`](Self::note_unneeded), deleted only while item `item` has its bytes
+    /// elsewhere ([`has_its_bytes`](Self::has_its_bytes)).
+    pub(super) fn note_unneeded_of(
+        &mut self,
+        key: String,
+        place: Option<ObjectPlace>,
+        item: Option<String>,
+    ) {
+        let u = Unneeded { key, place, item };
         self.unneeded.insert(u.name(), u);
     }
 
@@ -643,9 +771,10 @@ impl Index {
     }
 
     /// Whether item `id` has its bytes elsewhere than in an object that was being sent for it
-    /// when the program ended: its file here or in the trash, or an object it is archived
-    /// under. `Some(false)`: the item isn't known here (that object may be the only copy of
-    /// another library's). `None`: not to be said now (its file isn't to be seen).
+    /// when the program ended, or that was its copy until it was let go of: its file here or
+    /// in the trash, or an object it is archived under. `Some(false)`: the item isn't known
+    /// here (that object may be the only copy of another library's). `None`: not to be said
+    /// now (its file isn't to be seen).
     pub(crate) fn has_its_bytes(&self, id: &str) -> Option<bool> {
         let there = |e: &Entry, at: Option<PathBuf>| {
             if e.archived.is_some() || e.copy.is_some() {
@@ -665,7 +794,10 @@ impl Index {
         if let Some(e) = self.get(id) {
             there(e, self.full(&e.path))
         } else if let Some(t) = self.trash.get(id) {
-            there(&t.entry, Some(self.trashed_at(&t.entry.path, id)))
+            // (In a folder of its own there, under its name.)
+            let name = t.entry.path.rsplit('/').next().unwrap_or(&t.entry.path);
+            let at = self.trashed_at(&t.entry.path, id).join(name);
+            there(&t.entry, Some(at))
         } else if self.gone.iter().any(|(e, ..)| e.id == id) {
             None
         } else {
@@ -673,16 +805,25 @@ impl Index {
         }
     }
 
-    /// The objects noted while the library had no archive set are in `place`. Whether there
-    /// were any.
+    /// The objects noted, or kept as versions, while the library had no archive set are in
+    /// `place`. Whether there were any.
     pub(crate) fn place_unneeded(&mut self, place: &ObjectPlace) -> bool {
+        let mut kept = false;
+        for r in self.replaced.values_mut().filter(|r| r.in_store()) {
+            let store = &mut r.was["store"];
+            if store["location"].is_null() {
+                store["location"] = json!(place.0);
+                store["folder"] = json!(place.1);
+                kept = true;
+            }
+        }
         let (none, placed): (Vec<_>, Vec<_>) = std::mem::take(&mut self.unneeded)
             .into_values()
             .partition(|u| u.place.is_none());
         self.unneeded = placed.into_iter().map(|u| (u.name(), u)).collect();
-        let any = !none.is_empty();
+        let any = kept || !none.is_empty();
         for u in none {
-            self.note_unneeded(u.key, Some(place.clone()));
+            self.note_unneeded_of(u.key, Some(place.clone()), u.item);
         }
         any
     }
@@ -708,9 +849,14 @@ impl Index {
         };
         let new = self.unused_id();
         let from = self.trashed_at(&t.entry.path, id);
-        if from.exists()
-            && let Err(e) = std::fs::rename(&from, from.with_file_name(&new))
-        {
+        let (old, to) = (from.clone(), from.with_file_name(&new));
+        let moved = self.reached(&[&from], move || {
+            if old.exists() {
+                std::fs::rename(&old, &to)?;
+            }
+            Ok(())
+        });
+        if let Err(e) = moved {
             idn_open_protocol::log::log(&format!(
                 "library: {}: not given another id in the trash: {e}",
                 from.display()

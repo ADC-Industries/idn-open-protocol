@@ -209,6 +209,7 @@ fn two_programs_share_one_enrolment_and_revocation_reaches_both() {
         idn_open_protocol::discovery::Browser::start(idn_open_protocol::discovery::BrowserConfig {
             interface: None,
             discovery_server: Some(server.clone()),
+            secure: None,
         })
         .unwrap();
     wait_until(Duration::from_secs(5), || {

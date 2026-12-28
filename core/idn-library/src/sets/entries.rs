@@ -175,7 +175,8 @@ impl Index {
     }
 
     /// `set_entry_delete {set, holder?, ids}` → `{"deleted": [ids]}`. Their items stay in
-    /// the library. Refused, nothing deleted, when one isn't an entry of the set.
+    /// the library. Refused, nothing deleted, when one isn't an entry of the set. They are kept
+    /// as one version ([`keep_deleted_entries`](Self::keep_deleted_entries)).
     pub(crate) fn set_entry_delete(&mut self, who: &Caller, v: &Value) -> Result<Value, String> {
         let sid = v["set"].as_str().unwrap_or("").to_owned();
         // (Settled, so the entries leave their lists without settling the whole set again.)
@@ -200,6 +201,7 @@ impl Index {
         if ids.is_empty() {
             return Ok(json!({ "deleted": ids }));
         }
+        self.keep_deleted_entries(who, &sid, &ids);
         let (x, touch) = self.sets.edit(&sid).ok_or(NO_SUCH_SET)?;
         for i in &ids {
             x.entries.remove(i);
@@ -317,7 +319,8 @@ impl Index {
     /// `set_folder_delete {set, holder?, id, with_contents?}` → `{"deleted": [ids],
     /// "removed": [ids]}`. By default what is in it moves up a level, in its place;
     /// `with_contents` deletes the folders and entries in it (`deleted`, with it) and
-    /// takes its media items out of the set (`removed`; they stay in the library).
+    /// takes its media items out of the set (`removed`; they stay in the library). Kept as a
+    /// version ([`keep_deleted_folder`](Self::keep_deleted_folder)).
     pub(super) fn set_folder_delete(&mut self, who: &Caller, v: &Value) -> Result<Value, String> {
         let sid = v["set"].as_str().unwrap_or("").to_owned();
         let s = self.set_to_edit(who, v, &sid)?;
@@ -366,6 +369,7 @@ impl Index {
         let mut told = LayoutTold::from(x.stamp_since(&s.layout, t));
         told.folders_removed.clone_from(&deleted);
         let removed: Vec<String> = self.set_items_kept(&gone_items);
+        self.keep_deleted_folder(who, &sid, &id, with_contents);
         // (Compared whole at the next write: only the parts that differ are written.)
         self.sets.insert(sid.clone(), x);
         self.sets.mark_settled(&sid);

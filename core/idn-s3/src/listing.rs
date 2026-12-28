@@ -100,7 +100,12 @@ impl Client {
         if folders {
             q.push(("delimiter", "/"));
         }
-        let a = Self::ok(self.send("GET", "", &q, &[], None, 8 << 20)?)?;
+        let asked = self.ended_by_stop().send("GET", "", &q, &[], None, 8 << 20);
+        let a = Self::ok(asked.map_err(|e| {
+            // (Ended by the stop: told as that, not as a store that is away.)
+            let stopped = self.stop.load(Ordering::Relaxed);
+            go_on(!stopped, "listing").err().unwrap_or(e)
+        })?)?;
         let text = String::from_utf8_lossy(&a.body);
         answers(
             &text,

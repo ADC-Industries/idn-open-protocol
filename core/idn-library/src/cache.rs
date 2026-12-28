@@ -2,7 +2,8 @@
 //! moves the data around and provides the cache helper). Live output plays only from
 //! local disk, so each program on the box says what it must keep (`pins`: item ids by
 //! holder, as in-use marks are; `pin_kinds`: every item of a kind, fonts say; scheduled
-//! media, what is live or about to be) and asks for others when needed (`want`). An item
+//! media, what is live or about to be) and asks for others when needed (`want`), or gives a
+//! list to fetch before the others, in its order (`fetch_first`). An item
 //! is pinned while any holder pins it. The cache fetches them from the library (resumed,
 //! checked), says each item's state under the library's names (local, fetching with
 //! progress, not local, failed; and its own waiting and missing), fetches a copy again
@@ -44,6 +45,13 @@ pub const MAX_PINS: usize = 10_000;
 pub const MAX_HOLDERS: usize = 64;
 /// At most this many kinds pinned by one holder ([`Cache::pin_kinds`]).
 pub const MAX_KINDS: usize = 16;
+/// At most this many items in the list to fetch first ([`Cache::fetch_first`]).
+pub const MAX_FIRST: usize = 1_000;
+/// Why a wanted item isn't fetched when the pinned ones leave no room for it.
+const NO_ROOM: &str = "no room in the cache beside the pinned items";
+/// Why one isn't when the list to fetch first leaves none either.
+const NO_ROOM_FIRST: &str =
+    "no room in the cache beside the pinned items and those to fetch before it";
 /// A holder's name: at most this many bytes.
 const MAX_HOLDER_NAME: usize = 128;
 /// A kind's name: at most this many bytes.
@@ -169,6 +177,16 @@ struct State {
     /// Ids merged into another item → the kept item's id (from the catalog).
     alias: BTreeMap<String, String>,
     wanted: VecDeque<String>,
+    /// The item last asked for ([`Cache::want`]): it comes before the list below, and is the
+    /// last to go for room, while there is such a list ([`State::now`]).
+    now: Option<String>,
+    /// What to fetch before the other wanted items, in this order: the ids as given, and by
+    /// the ids the library keeps them under, each once ([`State::repin`]).
+    first: Vec<String>,
+    first_kept: Vec<String>,
+    /// Of those, the ones there is no room for beside what comes before them
+    /// ([`State::plan_first`]).
+    first_out: BTreeSet<String>,
     fetching: Option<(String, u64, u64)>,
     failed: BTreeMap<String, (String, Instant)>,
     catalog: Option<Catalog>,
@@ -226,7 +244,7 @@ impl State {
             };
             st.pins_again(dir);
             let pinned = !(st.pins.is_empty() && st.kinds.is_empty());
-            if pinned || !st.copies.is_empty() {
+            if pinned || !st.first.is_empty() || !st.copies.is_empty() {
                 idn_open_protocol::log::log(&format!(
                     "library cache: {}: no list of its copies: the {} there taken up again ({})",
                     dir.display(),
@@ -256,13 +274,14 @@ impl State {
         Ok(st)
     }
 
-    /// What is pinned as [`PINS_FILE`] in `dir` has it, with the list lost (one that can't be
+    /// What is pinned, and the list to fetch first, as [`PINS_FILE`] in `dir` has it, with the list lost (one that can't be
     /// read either: nothing, and said).
     fn pins_again(&mut self, dir: &Path) {
         match idn_common::fsutil::load_json::<Value>(&dir.join(PINS_FILE)) {
             Ok(Some(v)) => {
                 self.pins = by_holder(&v["pins"], MAX_PINS);
                 self.kinds = by_holder(&v["kinds"], MAX_KINDS);
+                self.first = in_order(&v["first"]);
                 self.repin();
             }
             Ok(None) => {}
@@ -270,7 +289,7 @@ impl State {
         }
     }
 
-    /// Before a change of the pins: the list read again if it couldn't be, refused while it
+    /// Before a change of the pins or of what to fetch first: the list read again if it couldn't be, refused while it
     /// can't be.
     fn list_known(&mut self, dir: &Path) -> Result<(), Refusal> {
         let kept = self.unread.again(|| read_list(dir))?;
@@ -291,6 +310,7 @@ impl State {
         let kept = State::from_json(&list, dir);
         self.pins = kept.pins;
         self.kinds = kept.kinds;
+        self.first = kept.first;
         for (id, copy) in kept.copies {
             let here = self
                 .copies
@@ -312,7 +332,7 @@ impl State {
         if self.unread.is() {
             return;
         }
-        let pins = json!({"pins": self.pins, "kinds": self.kinds});
+        let pins = json!({"pins": self.pins, "kinds": self.kinds, "first": self.first});
         for (file, v) in [(CACHE_FILE, self.to_json()), (PINS_FILE, pins)] {
             if let Err(e) =
                 idn_common::fsutil::write_private(&dir.join(file), v.to_string().as_bytes())
@@ -327,6 +347,7 @@ impl State {
         json!({
             "pins": self.pins,
             "kinds": self.kinds,
+            "first": self.first,
             "copies": self.copies.iter().map(|(id, c)| json!({"id": id, "file": c.file,
                 "size": c.size, "sha256": c.sha256, "used": c.used,
                 "unchecked": c.unchecked})).collect::<Vec<_>>(),
@@ -363,6 +384,7 @@ impl State {
             }
         }
         st.kinds = by_holder(&v["kinds"], MAX_KINDS);
+        st.first = in_order(&v["first"]);
         st.repin();
         st
     }
@@ -521,9 +543,230 @@ impl State {
         out
     }
 
-    /// The pinned items worked out again (pins, kinds or the catalog changed).
+    /// The pinned items, and those to fetch first, worked out again (the pins, the kinds,
+    /// the list or the catalog changed).
     fn repin(&mut self) {
         self.pinned = self.pinned_by(None);
+        let mut seen = BTreeSet::new();
+        self.first_kept = self
+            .first
+            .iter()
+            .map(|id| self.kept(id))
+            .filter(|id| seen.insert(id.clone()))
+            .collect();
+        self.first_out.clear();
+    }
+
+    /// The items to fetch before the other wanted ones, in this order (replacing the last
+    /// list): those of them the catalog doesn't have, and whether the list changed.
+    fn set_first(&mut self, ids: &[String]) -> Result<(Vec<String>, bool), String> {
+        let mut seen = BTreeSet::new();
+        let now: Vec<String> = ids
+            .iter()
+            .filter(|id| !id.is_empty() && seen.insert(id.as_str()))
+            .cloned()
+            .collect();
+        if now.len() > MAX_FIRST {
+            return Err(format!("at most {MAX_FIRST} items to fetch first"));
+        }
+        let unknown: Vec<String> = match &self.catalog {
+            Some(cat) => now
+                .iter()
+                .filter(|id| cat.item(&self.kept(id)).is_none())
+                .cloned()
+                .collect(),
+            None => Vec::new(),
+        };
+        let changed = self.first != now;
+        if changed {
+            self.first = now;
+            self.repin();
+            self.room_again();
+        }
+        Ok((unknown, changed))
+    }
+
+    /// Item `id` (the id it is kept under) asked for now: wanted if it isn't here, and before
+    /// the list to fetch first.
+    fn want(&mut self, id: String) {
+        if self.now.as_ref() != Some(&id) {
+            self.now = Some(id.clone());
+            self.room_again();
+        }
+        if !self.copies.contains_key(&id) && !self.wanted.contains(&id) {
+            self.asked([&id]);
+            self.wanted.push_back(id);
+        }
+    }
+
+    /// The item last asked for, while there is a list to fetch first (without one the wanted
+    /// items are fetched in the order they were asked for, and copies go by their last use).
+    fn now(&self) -> Option<&String> {
+        self.now.as_ref().filter(|_| !self.first_kept.is_empty())
+    }
+
+    /// Items not fetched for want of room beside the list to fetch first may be tried at once:
+    /// the list, or the item asked for now, changed.
+    fn room_again(&mut self) {
+        self.failed.retain(|_, (why, _)| why != NO_ROOM_FIRST);
+    }
+
+    /// Which items of the list to fetch first there is no room for in `cap` bytes: each, in
+    /// the list's order, has the room left by the pinned copies, the item asked for now and
+    /// those before it in the list, so the list's end gives way first.
+    fn plan_first(&mut self, cap: u64) {
+        let listed: BTreeSet<&String> = self.first_kept.iter().collect();
+        let now = self.now();
+        // (Copies that aren't removed for the list's sake.)
+        let mut taken: u64 = self
+            .copies
+            .iter()
+            .filter(|(id, _)| {
+                self.pinned.contains(*id)
+                    || now == Some(*id)
+                    || (self.wanted.contains(*id) && !listed.contains(*id))
+            })
+            .map(|(_, cp)| cp.size)
+            .sum();
+        let mut out = BTreeSet::new();
+        for id in &self.first_kept {
+            if self.pinned.contains(id) || now == Some(id) {
+                continue;
+            }
+            let copy = self.copies.get(id).map(|cp| cp.size);
+            let item = self
+                .catalog
+                .as_ref()
+                .and_then(|cat| cat.item(id))
+                .filter(|it| it.kind != crate::recording::KIND)
+                .map(|it| it.size);
+            // (An outdated copy counts as the bigger of the two until the new one is here.)
+            let Some(size) = copy.max(item) else { continue };
+            if taken.saturating_add(size) > cap {
+                out.insert(id.clone());
+            } else {
+                taken += size;
+            }
+        }
+        self.first_out = out;
+    }
+
+    /// The items whose copies may go for room, the first to go first: unpinned, unwanted ones,
+    /// least recently used first; then those of the list to fetch first, from its end (before
+    /// the others, the ones [`plan_first`](Self::plan_first) has no room for); the item asked
+    /// for now, while there is such a list, last.
+    fn going(&self) -> Vec<String> {
+        let now = self.now();
+        let listed: BTreeSet<&String> = self.first_kept.iter().collect();
+        let mut free: Vec<(u64, &String)> = self
+            .copies
+            .iter()
+            .filter(|(id, _)| {
+                !self.pinned.contains(*id)
+                    && !self.wanted.contains(*id)
+                    && !listed.contains(*id)
+                    && now != Some(*id)
+            })
+            .map(|(id, cp)| (cp.used, id))
+            .collect();
+        free.sort();
+        let mut out: Vec<String> = free.into_iter().map(|(_, id)| id.clone()).collect();
+        for no_room in [true, false] {
+            let of_list = self.first_kept.iter().rev().filter(|id| {
+                self.first_out.contains(*id) == no_room
+                    && !self.pinned.contains(*id)
+                    && now != Some(*id)
+            });
+            out.extend(of_list.cloned());
+        }
+        let last = now.filter(|id| !self.pinned.contains(*id) && !self.wanted.contains(*id));
+        out.extend(last.cloned());
+        out
+    }
+
+    /// Whether item `id` may be tried: it didn't fail a moment ago.
+    fn retry_ok(&self, id: &str) -> bool {
+        self.failed
+            .get(id)
+            .is_none_or(|(_, at)| at.elapsed() >= RETRY_AFTER)
+    }
+
+    /// Whether item `id` has a copy here that is current (one outdated is fetched again).
+    fn current(&self, id: &str) -> bool {
+        self.copies.get(id).is_some_and(|cp| {
+            self.check_against(id, cp).is_none()
+                && self
+                    .catalog
+                    .as_ref()
+                    .is_none_or(|cat| !outdated(cat, id, cp))
+        })
+    }
+
+    /// The next item to fetch, missing here and in the library: the one asked for now, then
+    /// the list to fetch first, then the other wanted ones, then the pinned. `cap`: the
+    /// cache's size cap.
+    fn next_fetch(&mut self, cap: u64) -> Option<String> {
+        while self.wanted.front().is_some_and(|w| self.current(w)) {
+            self.wanted.pop_front();
+        }
+        self.plan_first(cap);
+        // A wanted item bigger than the room the pinned copies leave would be removed as soon
+        // as fetched (and fetched again at the next want): failed instead, tried again like
+        // any failure. So is one, but the item asked for now, that the copies of the list to
+        // fetch first leave no room for.
+        let size_of = |keep: &dyn Fn(&String) -> bool| -> u64 {
+            let here = self.copies.iter().filter(|(id, _)| keep(id));
+            here.map(|(_, cp)| cp.size).sum()
+        };
+        let now = self.now();
+        let listed: BTreeSet<&String> = self.first_kept.iter().collect();
+        let pinned = size_of(&|id| self.pinned.contains(id));
+        let before =
+            size_of(&|id| self.pinned.contains(id) || now == Some(id) || listed.contains(id));
+        let no_room: Vec<(String, &'static str)> = self
+            .wanted
+            .iter()
+            .filter(|id| {
+                !self.pinned.contains(*id) && !self.copies.contains_key(*id) && self.retry_ok(id)
+            })
+            .filter_map(|id| {
+                let size = self.catalog.as_ref()?.item(id)?.size;
+                if pinned.saturating_add(size) > cap {
+                    Some((id.clone(), NO_ROOM))
+                } else if !listed.is_empty()
+                    && now != Some(id)
+                    && before.saturating_add(size) > cap
+                    && (!listed.contains(id) || self.first_out.contains(id))
+                {
+                    Some((id.clone(), NO_ROOM_FIRST))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (id, why) in no_room {
+            self.failed.insert(id, (why.to_owned(), Instant::now()));
+        }
+        self.now()
+            .filter(|id| self.wanted.contains(*id))
+            .into_iter()
+            .chain(
+                self.first_kept
+                    .iter()
+                    .filter(|id| !self.first_out.contains(*id)),
+            )
+            .chain(self.wanted.iter())
+            .chain(self.pinned.iter())
+            .find(|id| {
+                !self.current(id)
+                    && self.retry_ok(id)
+                    // (A recording is a folder: read in place, never one file here.)
+                    && self.catalog.as_ref().is_none_or(|cat| {
+                        cat.item(id)
+                            .is_some_and(|it| it.kind != crate::recording::KIND)
+                    })
+            })
+            .cloned()
     }
 
     /// The catalog changed: its aliases learnt, wanted items and copies under an id merged
@@ -549,6 +792,7 @@ impl State {
             }
         }
         self.wanted = wanted;
+        self.now = self.now.take().map(|id| self.kept(&id));
         self.rekey(dir);
         self.repin();
     }
@@ -593,19 +837,16 @@ impl State {
         self.catalog.as_ref()?.item(id)?.sha256.as_deref()
     }
 
-    /// The next copy to read against its item: wanted ones first, then pinned, then the
-    /// rest; one that couldn't be read waits as a failed fetch does. Its id, file and the
+    /// The next copy to read against its item: wanted ones first, then those to fetch first,
+    /// then pinned, then the rest; one that couldn't be read waits as a failed fetch does. Its id, file and the
     /// SHA-256 it should have.
     fn next_check(&self) -> Option<(String, String, String)> {
         self.wanted
             .iter()
+            .chain(self.first_kept.iter())
             .chain(self.pinned.iter())
             .chain(self.copies.keys())
-            .filter(|id| {
-                self.failed
-                    .get(*id)
-                    .is_none_or(|(_, at)| at.elapsed() >= RETRY_AFTER)
-            })
+            .filter(|id| self.retry_ok(id))
             .find_map(|id| {
                 let cp = self.copies.get(id)?;
                 let sha = self.check_against(id, cp)?;
@@ -741,6 +982,20 @@ fn strings(v: &Value, max: usize) -> BTreeSet<String> {
         .collect()
 }
 
+/// The ids in JSON list `v` in their order, each once (empty ones left out), at most
+/// [`MAX_FIRST`].
+fn in_order(v: &Value) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|s| !s.is_empty() && seen.insert(*s))
+        .take(MAX_FIRST)
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Lists by holder in JSON object `v` (empty ones left out), at most `max` in each.
 fn by_holder(v: &Value, max: usize) -> BTreeMap<String, BTreeSet<String>> {
     v.as_object()
@@ -844,17 +1099,50 @@ impl Cache {
         Ok(())
     }
 
-    /// Item `id` wanted now (not pinned): fetched before the pinned ones still missing,
-    /// then kept while there is room. One the cache hasn't seen in the library yet (just
+    /// The items to fetch before the other wanted ones and the pinned, in this order (those of
+    /// the next service, say), replacing the whole list set before; an empty one clears it.
+    /// Only the item asked for last ([`want`](Self::want)) comes before them. One already here,
+    /// or not in the library, is passed over; the answer is those the library doesn't have, as
+    /// far as the cache knows (none before it has read the library's catalog): they stay in the
+    /// list, are looked for at once, and are fetched if they appear. Still one fetch at a time,
+    /// and one under way isn't cut short.
+    ///
+    /// They aren't pinned: when space is short other unpinned copies go first, then the list's
+    /// from its end, and what there is no room for beside the items before it isn't fetched
+    /// ([`Failed`](ItemState::Failed), saying so). The list is kept with the pins, over a
+    /// restart too. Refused beyond [`MAX_FIRST`] items, and as [`pins`](Self::pins).
+    pub fn fetch_first(&self, ids: &[String]) -> Result<Vec<String>, Refusal> {
+        let mut st = self.state.lock_ok();
+        st.list_known(&self.dir)?;
+        let (unknown, changed) = st.set_first(ids)?;
+        if changed {
+            let missing: Vec<String> = unknown.iter().map(|id| st.kept(id)).collect();
+            st.asked(&missing);
+            self.save(&st);
+            self.wake.notify_all();
+        }
+        Ok(unknown)
+    }
+
+    /// The list of [`fetch_first`](Self::fetch_first), in its order, and where each item
+    /// stands.
+    pub fn fetch_first_states(&self) -> Vec<(String, ItemState)> {
+        let st = self.state.lock_ok();
+        st.first
+            .iter()
+            .map(|id| (id.clone(), state_of(&self.dir, &st, &st.kept(id))))
+            .collect()
+    }
+
+    /// Item `id` wanted now (not pinned): fetched before the pinned ones still missing, after
+    /// those wanted before it (with a list of [`fetch_first`](Self::fetch_first): the item
+    /// wanted last before that list, the others after it), then kept while there is room. One the cache hasn't seen in the library yet (just
     /// added) is looked for at once, `Waiting` meanwhile. Never waits for the copy: see
     /// [`state`](Self::state) and [`path`](Self::path).
     pub fn want(&self, id: &str) {
         let mut st = self.state.lock_ok();
         let id = st.kept(id);
-        if !st.copies.contains_key(&id) && !st.wanted.contains(&id) {
-            st.wanted.push_back(id.clone());
-            st.asked([&id]);
-        }
+        st.want(id);
         self.wake.notify_all();
     }
 
@@ -903,6 +1191,7 @@ impl Cache {
             return Some(p);
         }
         if st.gone(&self.dir, &id) {
+            st.want(id);
             self.save(&st);
             self.wake.notify_all();
         }
@@ -915,14 +1204,15 @@ impl Cache {
         state_of(&self.dir, &st, &st.kept(id))
     }
 
-    /// Every pinned, wanted or kept item and where it stands (each id a holder pinned
-    /// listed as given, an alias too).
+    /// Every pinned, wanted or kept item, and those to fetch first, and where each stands
+    /// (each id a holder pinned or the list has as given, an alias too).
     pub fn states(&self) -> BTreeMap<String, ItemState> {
         let st = self.state.lock_ok();
         let ids: BTreeSet<&String> = st
             .pinned
             .iter()
             .chain(st.pins.values().flatten())
+            .chain(st.first.iter())
             .chain(st.wanted.iter())
             .chain(st.copies.keys())
             .collect();
@@ -949,13 +1239,17 @@ fn state_of(dir: &Path, st: &State, id: &str) -> ItemState {
     if let Some((e, _)) = st.failed.get(id) {
         return ItemState::Failed(e.clone());
     }
-    let asked = st.pinned.contains(id) || st.wanted.iter().any(|w| w == id);
+    let wanted = st.pinned.contains(id) || st.wanted.iter().any(|w| w == id);
+    let asked = wanted || st.first_kept.iter().any(|f| f == id);
     // (A copy still to be checked waits its turn, asked for or not.)
     if copy.is_some() {
         return ItemState::Waiting;
     }
     if !asked {
         return ItemState::NotLocal;
+    }
+    if !wanted && st.first_out.contains(id) {
+        return ItemState::Failed(NO_ROOM_FIRST.to_owned());
     }
     match &st.catalog {
         Some(c) if c.item(id).is_none() && !st.unseen.contains_key(id) => ItemState::Missing,
@@ -964,24 +1258,25 @@ fn state_of(dir: &Path, st: &State, id: &str) -> ItemState {
 }
 
 /// The cache's work: the catalog read now and then, stale copies dropped, the next item
-/// fetched (wanted first, then pinned), room made.
+/// fetched ([`State::next_fetch`]), room made.
 fn work(cache: std::sync::Weak<Cache>, stop: Arc<AtomicBool>) {
     let mut pins_looked = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         let Some(c) = cache.upgrade() else { return };
         c.state.lock_ok().look_again(&c.dir);
-        // (A pinned copy whose file someone removed was said to be here until it was to be
+        // (A copy to be kept whose file someone removed was said to be here until it was to be
         // played.)
         if pins_looked.elapsed() >= PINS_LOOK_EVERY {
             pins_looked = Instant::now();
             let mut st = c.state.lock_ok();
-            let pinned: Vec<String> = st
-                .copies
-                .keys()
-                .filter(|id| st.pinned.contains(*id))
+            let keep: Vec<String> = st
+                .pinned
+                .iter()
+                .chain(st.first_kept.iter())
+                .filter(|id| st.copies.contains_key(*id))
                 .cloned()
                 .collect();
-            let gone = pinned.iter().filter(|id| st.gone(&c.dir, id)).count();
+            let gone = keep.iter().filter(|id| st.gone(&c.dir, id)).count();
             if gone > 0 {
                 c.save(&st);
             }
@@ -1005,71 +1300,10 @@ fn work(cache: std::sync::Weak<Cache>, stop: Arc<AtomicBool>) {
             c.save(&st);
             continue;
         }
-        // The next to fetch: wanted, then pinned, missing here and in the library.
+        // The next to fetch.
         let next = {
             let mut st = c.state.lock_ok();
-            let retry_ok = |st: &State, id: &str| {
-                st.failed
-                    .get(id)
-                    .is_none_or(|(_, at)| at.elapsed() >= RETRY_AFTER)
-            };
-            // (A copy here that is current; one outdated is fetched again.)
-            let current = |st: &State, id: &str| {
-                st.copies.get(id).is_some_and(|cp| {
-                    st.check_against(id, cp).is_none()
-                        && st.catalog.as_ref().is_none_or(|cat| !outdated(cat, id, cp))
-                })
-            };
-            while let Some(w) = st.wanted.front() {
-                if current(&st, w) {
-                    st.wanted.pop_front();
-                } else {
-                    break;
-                }
-            }
-            // A wanted item bigger than the room the pinned copies leave would be removed
-            // as soon as fetched (and fetched again at the next want): failed instead,
-            // tried again like any failure.
-            let cap = c.cap.load(Ordering::Relaxed);
-            let pinned: u64 = st
-                .copies
-                .iter()
-                .filter(|(id, _)| st.pinned.contains(*id))
-                .map(|(_, cp)| cp.size)
-                .sum();
-            let no_room: Vec<String> = st
-                .wanted
-                .iter()
-                .filter(|id| {
-                    !st.pinned.contains(*id)
-                        && !st.copies.contains_key(*id)
-                        && retry_ok(&st, id)
-                        && st
-                            .catalog
-                            .as_ref()
-                            .and_then(|cat| cat.item(id))
-                            .is_some_and(|it| pinned.saturating_add(it.size) > cap)
-                })
-                .cloned()
-                .collect();
-            for id in no_room {
-                let why = "no room in the cache beside the pinned items".to_owned();
-                st.failed.insert(id, (why, Instant::now()));
-            }
-            let pick = st
-                .wanted
-                .iter()
-                .chain(st.pinned.iter())
-                .find(|id| {
-                    !current(&st, id)
-                        && retry_ok(&st, id)
-                        // (A recording is a folder: read in place, never one file here.)
-                        && st.catalog.as_ref().is_none_or(|cat| {
-                            cat.item(id)
-                                .is_some_and(|it| it.kind != crate::recording::KIND)
-                        })
-                })
-                .cloned();
+            let pick = st.next_fetch(c.cap.load(Ordering::Relaxed));
             pick.and_then(|id| {
                 let it = st.catalog.as_ref().and_then(|cat| cat.item(&id).cloned())?;
                 st.fetching = Some((id.clone(), 0, it.size));
@@ -1243,7 +1477,7 @@ fn refresh(c: &Cache) {
     let Some(cat) = st.catalog.as_ref() else {
         return;
     };
-    // (A pinned or wanted copy is kept, and used, until its new bytes are here.)
+    // (A copy pinned, wanted or to fetch first is kept, and used, until its new bytes are here.)
     let stale: Vec<String> = st
         .copies
         .iter()
@@ -1252,6 +1486,7 @@ fn refresh(c: &Cache) {
                 && !st.unread.is()
                 && !st.pinned.contains(*id)
                 && !st.wanted.contains(*id)
+                && !st.first_kept.contains(*id)
         })
         .map(|(id, _)| id.clone())
         .collect();
@@ -1303,21 +1538,15 @@ fn apply_changes(cat: &mut Catalog, items: Changed) {
     }
 }
 
-/// Over the cap `cap`: unpinned, unwanted copies removed, least recently used first.
+/// Over the cap `cap`: copies removed in the order of [`State::going`] until it holds.
 /// A pinned copy is never removed (nor any while what is pinned isn't known).
 fn make_room(dir: &Path, cap: u64, st: &mut State) {
     let mut total: u64 = st.copies.values().map(|cp| cp.size).sum();
     if total <= cap || st.unread.is() {
         return;
     }
-    let mut free: Vec<(u64, String)> = st
-        .copies
-        .iter()
-        .filter(|(id, _)| !st.pinned.contains(*id) && !st.wanted.iter().any(|w| w == *id))
-        .map(|(id, cp)| (cp.used, id.clone()))
-        .collect();
-    free.sort();
-    for (_, id) in free {
+    st.plan_first(cap);
+    for id in st.going() {
         if total <= cap {
             break;
         }

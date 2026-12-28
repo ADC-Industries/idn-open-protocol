@@ -24,6 +24,7 @@ pub(crate) struct PushCfg {
     pub(crate) rise_after: u32,
     pub(crate) fall_after_s: u32,
     pub(crate) slew_ppm: f64,
+    pub(crate) cover_start: bool,
 }
 
 impl PushCfg {
@@ -39,6 +40,7 @@ impl PushCfg {
             rise_after: c.rise_after,
             fall_after_s: c.fall_after_s,
             slew_ppm: c.slew_ppm,
+            cover_start: c.cover_start,
         }
     }
 
@@ -224,6 +226,8 @@ pub(crate) fn push_inner<C: AsRef<[f32]>>(
         // (Adapting: underruns are taken in the target.)
         adapt_target(shared, inner, cfg, stats, arrival);
     } else {
+        cover_start(shared, inner, cfg, arrival);
+        card_need::learn(shared, inner, cfg, arrival);
         step_margin(inner, cfg, arrival);
     }
     let mut ring = shared.ring.lock_ok();
@@ -231,12 +235,18 @@ pub(crate) fn push_inner<C: AsRef<[f32]>>(
     inner.scratch.cols = cols;
     let lv = set_levels(shared, inner, cfg, &ring, rw, arrival);
     let late_ns = lateness(shared, inner, &ring, lv, frames, sample_rate, at);
-    follow_clock(inner, late_ns.is_some());
+    let map = at.map(|(_, map)| map).filter(|_| late_ns.is_some());
+    follow_clock(inner, map, mono);
     let was_ready = shared.ready.load(Ordering::Relaxed);
     count_underruns(shared, inner, now, paused, underruns);
     let recovering = inner.hold_until.is_some_and(|h| now < h);
+    let owed = if late_ns.is_some() {
+        0.0
+    } else {
+        owed_ms(shared, lv.per_ms)
+    };
     let (mut dropped, recovering) =
-        trim_surplus(inner, &mut ring, lv, late_ns.is_some(), recovering);
+        trim_surplus(inner, &mut ring, lv, late_ns.is_some(), owed, recovering);
     let young = hear_source(inner, &mut ring, lv, late_ns.is_some());
     // What the stats are told of this block, written once the ring is let go.
     let mut too_old_ms = None;
@@ -563,6 +573,7 @@ pub(super) fn adapt_target(
         relevel,
         underruns_seen,
         block_age,
+        out_delay_ms,
         age_floor,
         starting,
         jitter,
@@ -632,7 +643,23 @@ pub(super) fn adapt_target(
         // on 10.7 ms blocks about 1 ms, and a block 2 ms later than usual ran it dry
         // every few minutes. By the level a lane has half its block for that.
         let room = ((in_ms / 6.0).min(4.0) - 0.5).max(0.0);
-        shared.block.load(Ordering::Relaxed) as f64 / dev + held + age + room
+        // And what the device takes is heard its output delay later: the lateness counts
+        // that ([`lateness`]), so that much less of the target is buffer. Held as the age
+        // is: a sound card's callback times wander a little. (Left out, a lane at a card
+        // with 5 ms of buffer settled 5 ms short of what it needed and ran dry until the
+        // underruns had raised it there.)
+        let out = shared.out_delay_ns.load(Ordering::Relaxed) as f64 / 1e6;
+        let out = out.clamp(0.0, 500.0);
+        if *out_delay_ms == 0.0 || (out - *out_delay_ms).abs() >= 1.0 {
+            *out_delay_ms = out;
+        }
+        let dev_ms =
+            shared.block.load(Ordering::Relaxed) as f64 / dev + held + age + room + *out_delay_ms;
+        // (The start guess too, where there is such a delay: at least all of it.)
+        if *out_delay_ms > 0.0 && !*measured && underrun_at.is_none() {
+            *auto_ms = auto_ms.max(dev_ms + 0.5).min(500.0);
+        }
+        dev_ms
     } else {
         0.0
     };
@@ -680,8 +707,13 @@ pub(super) fn adapt_target(
         // (From where it was: what is still left of a step down moving in was held. And
         // the group's target, not this lane's own need where that is less: raised from its
         // own, a lane of a group that ran dry at 20 ms went from 17 to 19 and changed
-        // nothing, and the 17 was what was remembered.)
-        let held = group_ms.max(*auto_ms) + ramp.left();
+        // nothing, and the 17 was what was remembered. Nor less than the block the device
+        // takes at once, which is held whatever the target: raised from 10 ms under a
+        // device that takes 33 at a time, the first eleven underruns changed nothing.)
+        let block_ms = shared.block.load(Ordering::Relaxed) as f64 * 1000.0
+            / f64::from(shared.dev_rate)
+            - f64::from(cfg.extra_ms);
+        let held = (group_ms.max(*auto_ms) + ramp.left()).max(block_ms);
         // Again after a time of calm, up to as long after the hold as the hold was (it had
         // come down once more): twice the raise and twice the hold of the last. Not within
         // the calm time: that is the same trouble, answered a step at a time.
@@ -708,7 +740,8 @@ pub(super) fn adapt_target(
         // Nor is a level it played at for another reason than its own need (its group's
         // target, a step down still moving in) one its path ran dry at: kept as too low,
         // it held the whole group up long after the lane that needed it had gone.
-        let own = held - *auto_ms <= ADAPT_SHORT_MAX_MS;
+        // (The device's block is no such reason: a lane alone is held by it too.)
+        let own = held - auto_ms.max(block_ms) <= ADAPT_SHORT_MAX_MS;
         let grown = if stall {
             // Its step alone.
             (held + one).min(500.0)
@@ -886,6 +919,34 @@ pub(super) fn adapt_target(
     st.card_late_ms = card;
 }
 
+/// Room over what a start is known to need, ms: as an adapting lane has.
+const START_ROOM_MS: f64 = 0.5;
+
+/// [`LaneConfig::cover_start`]: until the lane first plays, the margin is what is known to
+/// be needed over what is held. That is the consumer's figures ([`card_need::figures_ms`])
+/// and the source's age: a block stamped with its first sample's time is a block old when it
+/// comes. The least age seen counts, up to the block's length, so a backlog doesn't; a
+/// source older than that raises the margin as ever ([`raise_for_age`]), and is then left
+/// alone here. (At 60 frames a second and 10 ms set, a lane held one frame's 16.7 ms and
+/// needed 20: it ran dry twice, a frame of silence each time, up to a second after its
+/// start.)
+#[inline]
+pub(super) fn cover_start(shared: &Shared, inner: &mut Inner, cfg: &PushCfg, a: Arrival) {
+    if !cfg.cover_start || inner.ever_ready || inner.margin_at.is_some() {
+        return;
+    }
+    let (Some(age), Some(figures)) = (a.age_ms, card_need::figures_ms(shared, inner)) else {
+        return;
+    };
+    let least = inner.start_age_ms.map_or(age, |l| l.min(age));
+    inner.start_age_ms = Some(least);
+    let block_ms =
+        f64::from(shared.block.load(Ordering::Relaxed)) * 1000.0 / f64::from(shared.dev_rate);
+    let need = figures + least.clamp(0.0, a.in_block_ms) + START_ROOM_MS;
+    inner.margin_ms = (need - f64::from(cfg.latency_ms).max(block_ms)).max(0.0);
+    inner.margin_floor = inner.margin_ms;
+}
+
 /// Not adapting: the margin on the latency set. Each underrun while playing steadily
 /// (not in the 2 s after a start or a refill, when one or two are expected) adds 2 ms to
 /// the target, up to the target again (at least 20 ms), so a path with more jitter than
@@ -947,10 +1008,16 @@ fn set_levels(
     a: Arrival,
 ) -> Levels {
     let per_ms = shared.dev_rate as f64 / 1000.0; // frames per ms
+    let block_ms = shared.block.load(Ordering::Relaxed) as f64 / per_ms;
     let target = if cfg.adaptive {
         inner.group_ms.max(inner.auto_ms) + f64::from(cfg.extra_ms)
     } else {
-        cfg.latency_ms as f64 + inner.margin_ms
+        // The margin on what is held, which is a device block at least. (On the latency
+        // set alone, a device that takes more at once than that got nothing from the
+        // margin until it had grown past the difference, and it stops at 20 ms: by time,
+        // a video frame of sound taken at once at 30 a second or fewer, 10 ms set, ran
+        // dry at the end of every frame.)
+        (cfg.latency_ms as f64).max(block_ms) + inner.margin_ms
     };
     // A small step down moves in gradually; a larger one too when it is the lanes' common
     // target that comes down (not this lane's first settling just now, nor a latency set:
@@ -959,7 +1026,6 @@ fn set_levels(
     inner.ramp.others = cfg.adaptive && inner.settled_from.is_none_or(|(_, at)| at != a.now);
     let playing = shared.ready.load(Ordering::Relaxed);
     let target = inner.ramp.step(target, cfg.slew_ppm, playing, a.now);
-    let block_ms = shared.block.load(Ordering::Relaxed) as f64 / per_ms;
     let in_block_ms = a.in_block_ms;
     let target = target.max(block_ms);
     let prime = target + in_block_ms;
@@ -1045,17 +1111,30 @@ pub(super) fn frames_until_taken(shared: &Shared, cb: i64) -> f64 {
     }
 }
 
-/// Switches between playing by time and by the buffer level as the site time comes
-/// and goes.
+/// A step of the site time between two blocks that counts as a move, ms (a mapping's own
+/// refinements are some microseconds).
+const STEP_MS: f64 = 0.5;
+
+/// Switches between playing by time (`map`, the site time the block was timed by) and by
+/// the buffer level as the site time comes and goes. When it comes, or steps by
+/// [`STEP_MS`], the lateness is measured afresh from this block on. (In a second the step
+/// fell in, the mean showed a part of it: one of 12 ms was cut in two, and the part shown of
+/// one of 2 ms was learned as drift, 800 ppm of it.)
 #[inline]
-fn follow_clock(inner: &mut Inner, by_time: bool) {
-    if !by_time && inner.timed {
-        // Back to the buffer level: no shared clock any more (or not one to trust).
-        inner.timed = false;
-        inner.servo.reset();
-    }
-    if by_time && !inner.timed {
-        inner.timed = true;
+pub(super) fn follow_clock(inner: &mut Inner, map: Option<Mapping>, mono: i64) {
+    let was = std::mem::replace(&mut inner.map, map);
+    let Some(map) = map else {
+        if inner.timed {
+            // Back to the buffer level: no shared clock any more (or not one to trust).
+            inner.timed = false;
+            inner.servo.reset();
+        }
+        return;
+    };
+    let back = !std::mem::replace(&mut inner.timed, true);
+    let stepped =
+        was.is_some_and(|m| ((map.site(mono) - m.site(mono)) as f64 / 1e6).abs() >= STEP_MS);
+    if back || stepped {
         inner.late_sum = 0.0;
         inner.late_n = 0;
         inner.prev_late = None;
@@ -1080,12 +1159,42 @@ fn count_underruns(shared: &Shared, inner: &mut Inner, now: Instant, paused: boo
     }
 }
 
+/// A consumer later than this for its next block, ms, is held up; under it, its callbacks'
+/// jitter.
+const HELD_UP_MS: f64 = 50.0;
+
+/// The most kept for a consumer that is held up, ms. (One that is gone for good leaves no
+/// more than this and the usual surplus in the ring.)
+const OWED_MOST_MS: f64 = 1000.0;
+
+/// The sound a playing lane's consumer has not come for though it was due, ms, up to
+/// [`OWED_MOST_MS`]: the time since its last block was due, less that block. Taken all at
+/// once, each block said to be due when it was ([`block_due`]), it goes down as the ring
+/// does; a consumer that goes on from now (a sound card) is owed nothing any more.
+#[inline]
+fn owed_ms(shared: &Shared, per_ms: f64) -> f64 {
+    let last = shared.cb_mono.load(Ordering::Relaxed);
+    if last == 0 || !shared.ready.load(Ordering::Relaxed) {
+        return 0.0;
+    }
+    let block_ms = f64::from(shared.block.load(Ordering::Relaxed)) / per_ms;
+    let missed = crate::ptp::mono_ns().saturating_sub(last) as f64 / 1e6 - block_ms;
+    if missed < HELD_UP_MS {
+        0.0
+    } else {
+        missed.min(OWED_MOST_MS)
+    }
+}
+
 /// Too much sound. Far past the prime level at any time (a clock step): cut to
 /// prime. While recovering from a gap, the backlog arrives in a rush, and its tail
 /// would leave a surplus the servo takes a minute per 30 ms to bleed off; cutting
 /// while it still arrives would cost a cut per block, so the fill is
 /// watched and cut once, when it has stopped growing (under 5 ms in 100 ms). Every
 /// cut is crossfaded over 5 ms. The recovery lasts while the ring is over.
+///
+/// What the consumer is `owed` ([`owed_ms`]) is no surplus: it comes for it. (Cut, a
+/// consumer held up for 300 ms found 250 of them gone, and the lane ran dry.)
 ///
 /// Gives the ms cut, and whether the lane is recovering.
 #[inline]
@@ -1094,6 +1203,7 @@ fn trim_surplus(
     ring: &mut Ring,
     lv: Levels,
     by_time: bool,
+    owed: f64,
     mut recovering: bool,
 ) -> (f64, bool) {
     let Levels {
@@ -1118,8 +1228,17 @@ fn trim_surplus(
         ..
     } = inner;
     let mut dropped = 0.0;
+    // Far over by what is owed alone: nothing is cut, but the servo is held off as after a
+    // cut (the levels read while the consumer catches up say nothing of the clocks).
+    if owed > 0.0 && in_ring_ms > prime + 250.0 {
+        *hold_until = Some(now + Duration::from_secs(2));
+        servo.resync();
+    }
+    let in_ring_ms = in_ring_ms - owed;
     // (A source block over prime is how readiness leaves it: not a burst.)
-    let over = in_ring_ms > prime + in_block_ms + 10.0;
+    // (Nor judged while the consumer is held up: just before it takes a large block the
+    // level is that much over, and it stays there for as long as the stall.)
+    let over = owed == 0.0 && in_ring_ms > prime + in_block_ms + 10.0;
     // (Not for the small surplus a fresh start leaves: the level is measured once the
     // start has settled, and a fill hovering about `over` held that off for ever.)
     let small_start = *starting && !*cut_asked && in_ring_ms < prime + 100.0;
@@ -1143,7 +1262,7 @@ fn trim_surplus(
     // to 5 s for a quiet moment instead (`relevel`): cut at the front, it was the
     // start of a sound (its first 44 ms lost).
     if !by_time && (in_ring_ms > prime + 250.0 || (recovering && over && settled)) && spaced {
-        let keep = (prime * per_ms) as usize * rw;
+        let keep = ((prime + owed) * per_ms) as usize * rw;
         let n = (ring.len() - keep) / rw;
         let quiet = cut_quiet(ring, n, rw, margin, None);
         if quiet || *cut_asked || n as f64 / per_ms > 100.0 {
@@ -1265,7 +1384,7 @@ fn start_by_time(
     } else if late >= 0.0 {
         ring.moved += 1;
         ring.clear(); // all of it too old
-        raise_for_age(inner, cfg, now, late)
+        raise_for_age(inner, cfg, now, late, lv.target)
     } else {
         // Younger than its time: it waits, and will start.
         inner.too_old = None;
@@ -1278,10 +1397,19 @@ fn start_by_time(
 /// here (a network-audio device's, stamped with its time on its network: 5 ms before; the
 /// lane aimed at 2 ms, never started, and said nothing: R33-A). The target then has to
 /// cover that age: raised by the least of what was seen and a little, as after an
-/// underrun (adapting: its own target; else the margin on the latency set). Gives the
-/// age, ms, when it raised the target.
+/// underrun (adapting: from `target`, the level it was too old for, ms; else the margin
+/// on the latency set). Gives the age, ms, when it raised the target. (Raised from the
+/// lane's own need, a lane that plays at its group's 40 ms and needs 10 itself, 0.1 ms
+/// too late for the 40, went to 11, and stayed silent round after round until its own
+/// had passed the 40.)
 #[inline]
-fn raise_for_age(inner: &mut Inner, cfg: &PushCfg, now: Instant, late: f64) -> Option<f64> {
+pub(super) fn raise_for_age(
+    inner: &mut Inner,
+    cfg: &PushCfg,
+    now: Instant,
+    late: f64,
+    target: f64,
+) -> Option<f64> {
     let Inner {
         margin_ms,
         margin_at,
@@ -1306,7 +1434,8 @@ fn raise_for_age(inner: &mut Inner, cfg: &PushCfg, now: Instant, late: f64) -> O
     if now.duration_since(*since) >= Duration::from_millis(200) {
         let more = *least + 1.0;
         if cfg.adaptive {
-            *auto_ms = (*auto_ms + more).min(500.0);
+            let played = (target - f64::from(cfg.extra_ms)).max(*auto_ms);
+            *auto_ms = (played + more).min(500.0);
             *age_floor = *auto_ms;
             *auto_at = Some(now);
             *measured = true;

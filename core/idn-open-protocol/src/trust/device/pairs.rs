@@ -114,7 +114,7 @@ impl Enrollment {
             };
             // Forget sessions that have ended.
             s.retain(|(_, t)| session_alive(t));
-            s.push((info.serial, sock));
+            s.push((info, sock));
             Ok::<_, io::Error>(())
         })();
         if tracked.is_err() {

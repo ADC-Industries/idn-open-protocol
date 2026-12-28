@@ -305,20 +305,24 @@ impl Group {
             // it held came out ahead of the sound's new start).
             st.to_48k.reset();
             st.realign = true;
+            self.sound_move_us.store(0, Ordering::Relaxed);
             vec![&silence, &silence]
         } else {
             st.last_audio = Some(Instant::now());
             self.heard_sound.store(true, Ordering::Relaxed);
             let (realigned, skip) = st.line_up_sound(pts, rate);
-            // Easing: each block a thousandth longer or shorter (1.7 cents; at 1%,
+            // Easing: the sound a thousandth longer or shorter (1.7 cents; at 1%,
             // 17 cents was heard on held notes): 1 ms a second.
-            if st.easing != 0
-                && !realigned
+            if !realigned
                 && let Some(n) = sound.audio.first().map(|c| c.len()).filter(|&n| n >= 100)
             {
-                let m = (n as i64 + st.easing * (n as i64 / 1000).max(1)) as usize;
-                eased = sound.audio.iter().map(|ch| stretch(ch, m)).collect();
+                let m = st.easing.take(n);
+                if m != n {
+                    eased = sound.audio.iter().map(|ch| stretch(ch, m)).collect();
+                }
             }
+            self.sound_move_us
+                .store(st.easing.owed_us(rate), Ordering::Relaxed);
             // Each later track: aligned or kept in step exactly as the first.
             for e in &mut st.extra {
                 if realigned {
@@ -842,18 +846,14 @@ struct EncodeState {
     pending_pts: VecDeque<(i64, i64)>,
     /// The parameters' version, handed to the muxers with them.
     version: u64,
-    /// A small lasting step being eased out (see `line_up_sound`): +1 lengthening the
-    /// blocks, −1 shortening them, 0 not.
-    easing: i64,
+    /// A small lasting step being eased out (see `line_up_sound`).
+    easing: Easing,
     /// The rate the sound last came at.
     sound_rate: Option<u32>,
     /// Streams go out at 48 kHz whatever the program's rate (§N.40): sound at another
     /// rate converted for them (a sinc filter: not the nearest-sample conversion a
     /// preview uses). A gateway only recording keeps its rate.
     to_48k: crate::opus_feed::To48k,
-    /// The sound against its timestamps over the last second: since when, the sum of
-    /// the offsets (samples) and their count.
-    adrift: (Instant, i64, i64),
     /// Sound to be lined up exactly with its timestamp: the first, and after silence.
     realign: bool,
     last_audio: Option<Instant>,
@@ -864,8 +864,9 @@ struct EncodeState {
     /// The latest stamp of any frame (100 ns) and when it came, to catch the stamps
     /// stepping forward.
     latest: Option<(i64, Instant)>,
-    /// The latest stamp of a frame with sound.
+    /// The latest stamp of a frame with sound, and the latest time its sound went on to.
     sound_ts: Option<i64>,
+    sound_to: Option<i64>,
     /// (And for an HDR output's 16-bit pictures.)
     scaled16: Option<Frame>,
     scaler16: Option<Scaler>,
@@ -1148,10 +1149,9 @@ impl EncodeState {
             idle_since: None,
             pending_pts: VecDeque::new(),
             version: 0,
-            easing: 0,
+            easing: Easing::new(Instant::now()),
             sound_rate: None,
             to_48k: crate::opus_feed::To48k::default(),
-            adrift: (Instant::now(), 0, 0),
             realign: true,
             last_audio: None,
             last_vpts: -1,
@@ -1159,6 +1159,7 @@ impl EncodeState {
             last_picture_ts: None,
             latest: None,
             sound_ts: None,
+            sound_to: None,
             scaled16: None,
             scaler16: None,
             scaled: None,
@@ -1192,6 +1193,10 @@ impl EncodeState {
     ///   the last. Not where no sound was coming: an output may send a still picture only
     ///   when it changes, and its pauses are the programme.
     ///
+    /// A step that the sound goes across is neither: the pictures stood still, and what was
+    /// heard meanwhile came in one long block, stamped from its start. (Taken out of the
+    /// pictures' time, all later sound was late by its length.)
+    ///
     /// Each cut is logged with its length, and the sound lined up afresh.
     fn origin(&mut self, f: &TappedFrame, cut_stops: bool, now: Instant) -> i64 {
         let mut t0 = *self.t0.get_or_insert(f.timestamp);
@@ -1201,8 +1206,13 @@ impl EncodeState {
         } else {
             10_000_000 * f.frame_rate.1.max(1) as i64 / f.frame_rate.0 as i64
         };
+        // (The end of a frame's sound lies about a picture on from its stamp, less what the
+        // sound is stamped early by.)
+        let across = self
+            .sound_to
+            .is_some_and(|to| ts <= to.saturating_add(STEP_FORWARD / 2));
         match self.latest {
-            Some((last, at)) if ts > last + STEP_FORWARD => {
+            Some((last, at)) if ts > last + STEP_FORWARD && !across => {
                 let step = ts - last;
                 let real = i64::try_from(now.saturating_duration_since(at).as_nanos() / 100)
                     .unwrap_or(i64::MAX);
@@ -1235,6 +1245,9 @@ impl EncodeState {
         }
         if !f.audio.is_empty() {
             self.sound_ts = Some(self.sound_ts.map_or(ts, |s| s.max(ts)));
+            let n = f.audio.first().map_or(0, |c| c.len()) as i64;
+            let to = ts + n * 10_000_000 / i64::from(f.sample_rate.max(1));
+            self.sound_to = Some(self.sound_to.map_or(to, |s| s.max(to)));
         }
         if f.planes.is_empty() {
             return t0;
@@ -1246,6 +1259,7 @@ impl EncodeState {
                 // The new clock's stamps from here.
                 self.latest = Some((ts, now));
                 self.sound_ts = None;
+                self.sound_to = None;
                 ts
             }
             Some(last) => last.max(ts),
@@ -1259,35 +1273,23 @@ impl EncodeState {
     /// sample count is the clock, the timestamps only catching a restart or a gap (over
     /// 100 ms adrift), never jitter, and a step that lasts (over 2 ms on average for a
     /// second: a source that started over, its sound moved against its pictures; at 5 ms
-    /// a restart's step of 3-4 ms stayed in the recording). Returns whether the sound was
-    /// lined up afresh, and the samples to skip at the block's start.
+    /// a restart's step of 3-4 ms stayed in the recording): up to 50 ms (the program's sound
+    /// buffer settling, a few ms to a block: lined up at once it was a dip of that length in
+    /// the recording) it is eased out ([`Easing`]), more is lined up. Returns whether the
+    /// sound was lined up afresh, and the samples to skip at the block's start.
     fn line_up_sound(&mut self, pts: i64, rate: u32) -> (bool, usize) {
         let a = self.aenc.as_mut().unwrap();
-        self.adrift.1 += a.drift(pts);
-        self.adrift.2 += 1;
-        if self.adrift.0.elapsed() >= Duration::from_secs(1) {
-            // A step up to 50 ms (the program's sound buffer settling, a few
-            // ms to a block: lined up at once it was a dip of that length in
-            // the recording) is eased out instead; more, lined up.
-            // By the second's mean, not each block's (which jitters: eased
-            // by it, the pitch swung either way); eased until the
-            // mean is within 0.5 ms.
-            let mean = self.adrift.1 / self.adrift.2;
-            if mean.abs() > rate as i64 / 500 {
-                if mean.abs() <= rate as i64 / 20 {
-                    self.easing = -mean.signum();
-                } else {
-                    self.realign = true;
-                }
-            } else if mean.abs() <= rate as i64 / 2000 {
-                self.easing = 0;
-            }
-            self.adrift = (Instant::now(), 0, 0);
+        let now = Instant::now();
+        let ahead = a.drift(pts);
+        if !a.synced() || ahead.abs() > rate as i64 / 10 {
+            // (Its clock is set by this block, below.)
+            self.easing.clear(now);
+        } else if self.easing.look(ahead, rate, now) {
+            self.realign = true;
         }
         let realigned = std::mem::take(&mut self.realign);
         let skip = if realigned {
-            self.adrift = (Instant::now(), 0, 0);
-            self.easing = 0;
+            self.easing.clear(now);
             a.align(pts)
         } else {
             a.sync_to(pts, rate as i64 / 10);

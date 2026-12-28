@@ -13,7 +13,8 @@
 //! is mixed down to two channels. Asked for more than two, up to [`MAX_CHANNELS`], it is the
 //! stream's own channels, in its order (5.1: left, right, centre, bass, the two at the
 //! back), nothing mixed: as many as it has, or the first ones where it has more. A receiver
-//! that plays only channels 1 and 2 of that loses the centre. Only the stream's first
+//! that plays only channels 1 and 2 of that loses the centre; [`IngestStatus::layout`] says
+//! what each channel is, for one that mixes them down itself. Only the stream's first
 //! sound track is taken.
 //!
 //! ```no_run
@@ -97,6 +98,25 @@ pub struct IngestStatus {
     pub source_channels: Option<u32>,
     /// The channels its sound is sent as ([`IngestConfig::channels`]).
     pub sent_channels: Option<u32>,
+    /// What each channel sent is, when there are three or more ([`SPEAKERS`]' names, `?` for
+    /// any other). `None`: fewer, or the stream doesn't tell.
+    pub layout: Option<Vec<&'static str>>,
+}
+
+/// The speakers a channel may be for, by FFmpeg's names, in the order of its channel mask:
+/// front left and right, centre, bass, back left and right, front left and right of the centre,
+/// back centre, side left and right.
+pub const SPEAKERS: [&str; 11] = [
+    "FL", "FR", "FC", "LFE", "BL", "BR", "FLC", "FRC", "BC", "SL", "SR",
+];
+
+/// The names of the first `n` channels of sound with the channel mask `mask`.
+fn speakers(mask: u64, n: u32) -> Vec<&'static str> {
+    (0..64usize)
+        .filter(|bit| (mask >> *bit) & 1 == 1)
+        .map(|bit| SPEAKERS.get(bit).copied().unwrap_or("?"))
+        .take(n as usize)
+        .collect()
 }
 
 /// How many channels sound of `source` channels is sent as when `asked` are asked for
@@ -467,7 +487,7 @@ fn run(
     {
         let mut st = status.lock_ok();
         st.paced_by = None;
-        (st.source_channels, st.sent_channels) = (None, None);
+        (st.source_channels, st.sent_channels, st.layout) = (None, None, None);
     }
     while !stop.load(Ordering::Relaxed) {
         let Some(p) = source.next(stop)? else {
@@ -567,10 +587,12 @@ fn run(
                 if planes.first().is_none_or(Vec::is_empty) {
                     continue;
                 }
-                if channels != Some((has, sent)) {
-                    channels = Some((has, sent));
+                let mask = f.channel_mask().filter(|_| sent > 2);
+                if channels != Some((has, sent, mask)) {
+                    channels = Some((has, sent, mask));
                     let mut st = status.lock_ok();
                     (st.source_channels, st.sent_channels) = (Some(has), Some(sent));
+                    st.layout = mask.map(|m| speakers(m, sent));
                 }
                 let block = AudioBlock::new(48_000, planes);
                 // Its AAC goes with it only with as many channels as the block has: a

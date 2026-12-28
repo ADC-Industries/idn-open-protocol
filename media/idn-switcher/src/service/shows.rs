@@ -198,7 +198,8 @@ impl Service {
 
     /// An edit of the show's cues, whole under one lock (`if_version` checked): `edit`
     /// changes the cues, each with where it was (`None`: a new one), and answers what the
-    /// command answers. Kept, the places followed; the answer gets the show's new version.
+    /// command answers. Kept, the places followed; a cue changed or removed loses its errors;
+    /// the answer gets the show's new version.
     pub(super) fn edit_cues(
         &self,
         v: &Value,
@@ -224,11 +225,14 @@ impl Service {
             ..r.show.clone()
         };
         self.store.write(SHOW_FILE, &show.to_json())?;
+        // The cues' errors follow their cues (a removed cue's go, and a changed one's: they
+        // are of what it was).
+        let same = |k: usize| {
+            let j = old_of_new.iter().position(|o| *o == Some(k))?;
+            (show.cues.get(j) == r.show.cues.get(k)).then_some(j)
+        };
+        self.show_errors.lock_ok().follow(same);
         r.rearrange(show, &old_of_new);
-        // The cues' errors follow their cues (a removed cue's go).
-        self.show_errors
-            .lock_ok()
-            .follow(|k| old_of_new.iter().position(|o| *o == Some(k)));
         out["version"] = json!(r.version());
         Ok(out)
     }

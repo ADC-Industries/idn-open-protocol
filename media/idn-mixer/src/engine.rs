@@ -43,7 +43,7 @@ mod problems;
 pub mod scoped;
 mod state;
 pub use controls::controls;
-pub use state::{BehindState, DeskState, InputOrigin, InputSource};
+pub use state::{BehindState, ClockHeldState, DeskState, InputOrigin, InputSource};
 
 /// The site's transmitters' origins: `HOST (name)` → (machine, origin) (§M.28.3).
 type SiteOrigins =
@@ -58,6 +58,7 @@ mod front;
 mod iem_api;
 mod iem_link;
 mod late_node;
+mod late_settings;
 mod learn;
 mod markers;
 mod merge_patch;
@@ -98,6 +99,8 @@ pub struct ConsoleConfig {
     pub secure: Option<idn_open_protocol::secure::SecureConfig>,
     /// Announce on mDNS (default on; off in tests).
     pub mdns: Option<bool>,
+    /// Find sources (and announce) through this Discovery Server. `None`: the IDN Node's when
+    /// `secure` has its membership (followed as it changes), else mDNS.
     pub discovery_server: Option<String>,
     /// Each input lane's buffer, ms (10: the low-latency mode, §A.10). With `adaptive`,
     /// only where this machine's programs' lanes are held at most.
@@ -124,6 +127,10 @@ pub struct ConsoleConfig {
     /// A plugin that couldn't be loaded is tried again after the first of these, then twice
     /// as long each time up to the second. Default 5 s and 60 s.
     pub plugin_retry: (Duration, Duration),
+    /// The saved settings (or switcher inputs) that couldn't be read at the start are tried
+    /// again after the first of these, then twice as long each time up to the second, and
+    /// taken once they can be read. Default 2 s and 30 s.
+    pub state_retry: (Duration, Duration),
     /// A sound card's inputs on the desk's channels, and the desk's outputs on a card,
     /// directly (§M.6).
     pub card_in: Option<CardIn>,
@@ -191,6 +198,7 @@ impl Default for ConsoleConfig {
                 crate::plugins::faults::RETRY_FIRST,
                 crate::plugins::faults::RETRY_MOST,
             ),
+            state_retry: (Duration::from_secs(2), Duration::from_secs(30)),
             card_in: None,
             card_out: None,
             network_audio: None,
@@ -270,6 +278,8 @@ struct Shared {
     /// The desk's clock as frames run since it started, and how often and how far it fell
     /// behind real time (the state's `samples_run` and `behind`), in atomics.
     behind: Behind,
+    /// How often its clock's thread was woken late (the state's `clock_held`), in atomics.
+    held: Held,
     /// The clock's thread runs real-time (the system allowing it, and the desk keeping up).
     realtime: AtomicBool,
     /// The clock's blocks (marked each one) and its restarts after a panic: the status's
@@ -311,6 +321,8 @@ struct Shared {
     unsaved: Mutex<BTreeMap<&'static str, String>>,
     /// The files that couldn't be read ([`file_known`]). Taken before what they hold.
     unread: Mutex<UnreadFiles>,
+    /// Its settings and switcher inputs it started without, taken once they can be read.
+    late_settings: late_settings::Late,
     /// The desk's own files as it last read or wrote them.
     files: state_files::StateFiles,
     /// Its files' writers take turns here.
@@ -462,12 +474,13 @@ impl Drop for StopOnDrop {
 pub struct Console {
     shared: Arc<Shared>,
     _publisher: Publisher,
-    _router: Option<Router>,
+    /// Its inputs' router, with a Node: from the start, or once the Node answers.
+    router: std::sync::OnceLock<Router>,
     clock: Option<std::thread::JoinHandle<()>>,
     watch: Option<std::thread::JoinHandle<()>>,
     /// Audio follows video's switcher watcher (§M.12).
     follow: Option<std::thread::JoinHandle<()>>,
-    /// Brings switchers' outputs in (§M.17), with a Node.
+    /// Brings switchers' outputs in (§M.17), with a Node (or once it answers).
     switcher_outputs: Option<std::thread::JoinHandle<()>>,
     /// Connects the X32 the settings name and turns its changes into new versions
     /// (§M.23.1).
@@ -483,7 +496,7 @@ pub struct Console {
     /// Every change, who made it and from where (`audit.jsonl` in its folder; §M.25).
     audit: Arc<idn_web::audit::Audit>,
     /// Site-signed tokens for the desk on this machine, checked with its Node's site
-    /// membership (idn-site-manager.md §SM.3.5); none without a Node.
+    /// membership (idn-site-manager.md §SM.3.5); none without a Node, or one to come.
     tokens: Option<Arc<idn_web::TokenCheck>>,
     /// The IEM flow's threads (§M.26).
     iem_threads: Vec<std::thread::JoinHandle<()>>,
@@ -516,7 +529,7 @@ fn input_labels(s: &Settings, inputs: usize) -> Vec<String> {
 
 /// The encryption of a desk whose encryption is the IDN Node's while no Node has answered:
 /// every connection is refused, none is left unencrypted (for [`ConsoleConfig::secure`];
-/// the state says it as `waiting_for_node`), until [`Console::take_encryption`].
+/// the state says it as `waiting_for_node`), until [`Console::take_node`].
 pub fn waiting_config() -> idn_open_protocol::secure::SecureConfig {
     idn_open_protocol::secure::SecureConfig::refusing()
 }
@@ -547,7 +560,8 @@ impl Console {
         let snapshots = startup::snapshots(&cfg, n, outputs, &mut unread);
         let input = Mixer::new(desk.rate_hz(), inputs as u16, &cfg.name);
         let audit = idn_web::audit::Audit::for_engine(cfg.state_dir.as_deref());
-        let tokens = startup::token_check(&cfg);
+        let late_node = late_node::LateNode::new(&cfg);
+        let tokens = startup::token_check(&cfg, &late_node);
         let (iem, iem_ends) = iem_link::Hub::new(
             cfg.iem.clone(),
             startup::iem_interface(&cfg),
@@ -575,6 +589,7 @@ impl Console {
             iem,
             &audit,
             events,
+            late_node,
             endpoint_publisher.as_ref().unwrap_or(&publisher),
         );
         let cards = startup::cards(&shared, &input);
@@ -617,7 +632,7 @@ impl Console {
             tokens,
             shared,
             _publisher: publisher,
-            _router: router,
+            router: router.map(Into::into).unwrap_or_default(),
             clock: Some(threads.clock),
             watch: Some(threads.watch),
             follow: threads.follow,
@@ -640,7 +655,10 @@ impl Console {
     }
 
     /// What checks site-signed tokens for this desk (with a Node), for a network front
-    /// ([`idn_web::PasswordGate::with_tokens`]).
+    /// ([`idn_web::PasswordGate::with_tokens`]). While the desk waits for its Node
+    /// ([`waits_for_node`](Self::waits_for_node)) it refuses every token
+    /// ([`idn_web::TokenCheck::available`] is false); the same one takes the site's once the
+    /// Node is there.
     pub fn token_check(&self) -> Option<Arc<idn_web::TokenCheck>> {
         self.tokens.clone()
     }

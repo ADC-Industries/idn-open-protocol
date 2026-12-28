@@ -299,6 +299,65 @@ enum Seen {
     Taken,
 }
 
+/// What this device holds and its site doesn't goes up the trust connection: once a
+/// connection, again when it grows, and not at all while the site has as much.
+#[test]
+fn the_revocations_held_are_offered_to_a_site_that_lacks_them() {
+    use crate::trust::pki::Ca;
+    let dir = idn_common::testing::TempDir::new("idn-trust-offer");
+    let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+    let key = KeyFile::load_or_create(&dir.join("device.key")).unwrap();
+    let (cert, _) = ca.issue(&key.spki(), "Booth", "app").unwrap();
+    install_issued(&dir, &ca.cert_der(), &cert).unwrap();
+    let old = ca.crl(5, &[vec![0x11; 16]]).unwrap();
+    std::fs::write(dir.join("crl.der"), &old).unwrap();
+    let e = Enrollment::start(EnrollmentConfig {
+        discovery_server: String::new(),
+        state_dir: dir.to_path_buf(),
+        name: "Booth".into(),
+        role: DeviceRole::App,
+        passphrase: None,
+    })
+    .unwrap();
+    let creds = e.creds().unwrap();
+    // The trust connection's other end.
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    *e.trust_writer.lock_ok() = Some(TcpStream::connect(l.local_addr().unwrap()).unwrap());
+    let (mut site, _) = l.accept().unwrap();
+    site.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut heard = || {
+        let m = proto::recv(&mut site).unwrap().unwrap();
+        (m.name.clone(), m.attr("crl").and_then(unb64))
+    };
+    let comes = |der: &[u8]| {
+        assert!(e.apply_crl(&creds, der).unwrap());
+        e.site_has_crl(&creds, der);
+    };
+    // (After each, something else said: what is heard first tells whether a list went.)
+    let restored = ca.crl(9, &[]).unwrap();
+    comes(&restored);
+    comes(&restored);
+    e.trust_send("<idn_directory/>");
+    let held = [restored, old.clone()].concat();
+    assert_eq!(heard(), ("idn_crl".to_owned(), Some(held)));
+    assert_eq!(heard().0, "idn_directory", "once");
+    // Grown by a list from elsewhere (the link, into the folder).
+    let more = ca.crl(8, &[vec![0x22; 16]]).unwrap();
+    std::fs::write(dir.join("crl.der"), &more).unwrap();
+    e.reload_crl();
+    let (name, got) = heard();
+    assert_eq!(name, "idn_crl");
+    assert_eq!(
+        creds.anchor.read_crl(&got.unwrap()).unwrap().serials.len(),
+        2
+    );
+    // The site's list has it all: nothing to offer.
+    comes(&ca.crl(10, &[vec![0x11; 16], vec![0x22; 16]]).unwrap());
+    e.trust_send("<idn_directory/>");
+    assert_eq!(heard().0, "idn_directory");
+}
+
 /// A stand-in at a Discovery Server's address: shows `ca` (public: anyone has it) and
 /// serves TLS with `creds`. What becomes of each connection goes to the receiver.
 fn stand_in(ca: Vec<u8>, creds: Arc<DeviceCreds>) -> (SocketAddr, std::sync::mpsc::Receiver<Seen>) {

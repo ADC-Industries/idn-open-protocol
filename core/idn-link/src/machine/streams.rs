@@ -31,8 +31,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct Incoming {
     /// The service asked for.
     pub service: String,
-    /// The item's JSON payload: `{}`, or for a stream relayed from another machine
-    /// `{"from": {"fp", "name"}}` (idn-link.md §L.9.3).
+    /// The item's JSON payload: for a stream opened at the Site Manager `{"user": {"name",
+    /// "role"}}`, for one relayed from another machine `{"from": {"fp", "name"}}` (idn-link.md
+    /// §L.9.3).
     pub payload: serde_json::Value,
     /// The bytes both ways.
     pub stream: LinkStream,
@@ -45,6 +46,23 @@ impl Incoming {
         let s = |k: &str| f.get(k).and_then(|v| v.as_str()).unwrap_or("").to_owned();
         Some((s("fp"), s("name")))
     }
+
+    /// Who opened the stream at the Site Manager itself: (name, role), as signed in there
+    /// (the name "": the program the Site Manager runs in). `None`: it is relayed from a
+    /// machine ([`from_machine`](Self::from_machine)), or the Site Manager doesn't say.
+    pub fn from_user(&self) -> Option<(String, String)> {
+        user_in(&self.payload)
+    }
+}
+
+/// The user a stream's `payload` names ([`Incoming::from_user`]).
+fn user_in(payload: &serde_json::Value) -> Option<(String, String)> {
+    if payload.get("from").is_some() {
+        return None;
+    }
+    let u = payload.get("user")?;
+    let s = |k: &str| u.get(k).and_then(|v| v.as_str()).map(str::to_owned);
+    Some((s("name")?, s("role")?))
 }
 
 impl std::fmt::Debug for Incoming {
@@ -389,6 +407,25 @@ async fn forward(node: LinkClient, listen: SocketAddr, service: String, stop: Ar
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The user a stream was opened by, whole or not at all; one relayed from a machine has
+    /// none.
+    #[test]
+    fn a_stream_says_which_user_opened_it() {
+        let user = serde_json::json!({"name": "ann", "role": "operator"});
+        assert_eq!(
+            user_in(&serde_json::json!({"user": user, "class": "bulk"})),
+            Some(("ann".to_owned(), "operator".to_owned()))
+        );
+        for none in [
+            serde_json::json!({}),
+            serde_json::json!({"user": "ann"}),
+            serde_json::json!({"user": {"name": "ann"}}),
+            serde_json::json!({"from": {"fp": "ab", "name": "DESK"}, "user": user}),
+        ] {
+            assert_eq!(user_in(&none), None, "{none}");
+        }
+    }
 
     #[test]
     fn forwards_and_services_listen_and_go_to_loopback_only() {

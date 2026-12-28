@@ -156,6 +156,22 @@ fn recordings_turned_on_are_copied_from_where_they_are() {
     );
 }
 
+/// A program's folder with the site's storage location in it is refused, and nothing is
+/// written there; beside it, it is taken.
+#[test]
+fn a_folder_with_the_location_in_it_is_refused() {
+    let m = Machine::new("idn-node-cloud-nested");
+    m.send(json!({"plan": m.plan("")})).unwrap();
+    let around = OwnFolder::recordings("desk", m.d.join("dest"));
+    let refused = m.cloud.told(vec![around], &Asker::Own).unwrap_err();
+    assert_eq!(refused.code, Code::Conflict);
+    assert!(refused.text.starts_with("recordings-desk: "), "{refused}");
+    assert!(m.cloud.here.told.folders().is_empty());
+    let rec = m.d.join("rec");
+    std::fs::create_dir_all(&rec).unwrap();
+    m.tell_desk(&rec);
+}
+
 /// Recordings turned on with nobody having said where any are: said in the status.
 #[test]
 fn recordings_nobody_told_of_are_said() {
@@ -381,7 +397,7 @@ fn no_plan_to_keep_doesnt_end_a_restore_that_came_with_its_own() {
         "as_of": null, "plan": m.plan("100B")});
     let none = json!({"plan": null, "library": true, "recordings": true});
     m.send(json!({ "restore": r })).unwrap();
-    let owed = idn_cloud::restore::owed_file(&m.state(), "recordings-desk");
+    let owed = idn_cloud::restore::owed_file(&m.state(), "site", "recordings-desk");
     wait_for("what it owes", WAIT, || owed.exists());
     let a = m.send(none.clone()).unwrap();
     assert_eq!(a["restore"]["running"]["do"], "start");
@@ -398,6 +414,57 @@ fn no_plan_to_keep_doesnt_end_a_restore_that_came_with_its_own() {
     m.send(none).unwrap();
     wait_for("the restore's end", WAIT, || !m.cloud.runner.restoring());
     assert_eq!(m.restored()["stopped"], true);
+}
+
+/// What a stopped restore still owes outlives the plan: the machine out of its site and back in
+/// it, or the backup turned off and on, the next copies leave those files as they are in the
+/// copy, and say so.
+#[test]
+fn what_a_restore_owes_is_known_when_the_plan_comes_again() {
+    let m = Machine::new("idn-node-cloud-owed-again");
+    let (rec, copy) = (m.d.join("rec"), m.copy("recordings-desk"));
+    // A file that takes the better part of an hour at the restore's speed.
+    put(&copy, "big.bin", &vec![7u8; 256 << 10]);
+    m.tell_desk(&rec);
+    m.send(
+        json!({"restore": {"do": "start", "job": "recordings-desk", "mode": "merge",
+        "as_of": null, "plan": m.plan("100B")}}),
+    )
+    .unwrap();
+    let owed = idn_cloud::restore::owed_file(&m.state(), "site", "recordings-desk");
+    wait_for("what it owes", WAIT, || owed.exists());
+    m.cloud.runner.stop_restore(WAIT);
+    // A copy that takes `new` with it, to its end.
+    let copied = |new: &str| {
+        put(&rec, new, b"new");
+        m.send(json!({"plan": m.plan(""), "library": false, "recordings": true}))
+            .unwrap();
+        m.cloud.runner.run_now();
+        let job = || {
+            let a = m.send(json!({"status": true})).unwrap();
+            let jobs = a["backup"]["jobs"].as_array().cloned().unwrap_or_default();
+            let ours = jobs.into_iter().find(|j| j["name"] == "recordings-desk");
+            ours.unwrap_or_default()
+        };
+        wait_for("the copy", WAIT, || {
+            let j = job();
+            read(&copy, new).is_some() && j["running"] == false && j["last_ok"] != 0
+        });
+        assert!(copy.join("big.bin").is_file(), "after {new}");
+        let j = job();
+        assert!(j["warning"].as_str().unwrap().contains("big.bin"), "{j}");
+    };
+    copied("1.txt");
+    m.cloud.site_changed(Some("another"));
+    assert!(!m.state().join(PLAN_FILE).exists());
+    m.cloud.site_changed(Some("site"));
+    copied("2.txt");
+    m.cloud.site_changed(None);
+    m.cloud.site_changed(Some("site"));
+    copied("3.txt");
+    m.send(json!({"plan": null})).unwrap();
+    assert!(!m.state().join(PLAN_FILE).exists());
+    copied("4.txt");
 }
 
 #[test]

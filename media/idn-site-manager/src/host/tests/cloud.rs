@@ -31,6 +31,19 @@ fn the_folders_of_this_machines_programs_are_copied_here() {
                 "remote": {"kind": "folder", "path": copies}}),
         )
         .unwrap();
+    // A location in one of the folders it would copy: refused, and nothing set.
+    state
+        .storage_command(
+            "storage.location_add",
+            &serde_json::json!({"id": "loc-inside", "name": "Inside",
+                "remote": {"kind": "folder", "path": own.path.join("copies")}}),
+        )
+        .unwrap();
+    let inside = serde_json::json!({"on": true, "location": "loc-inside", "settings": true});
+    let e = state.cloud_backup(&inside).unwrap_err();
+    assert_eq!(e.code, idn_common::code::Code::Conflict, "{e}");
+    assert!(e.text.contains("outside that folder"), "{e}");
+    assert_eq!(state.cloud_state()["on"], false);
     // (The hours far from now: nothing is copied by itself.)
     let hour = u64::from(idn_open_protocol::localtime::now().hour);
     state

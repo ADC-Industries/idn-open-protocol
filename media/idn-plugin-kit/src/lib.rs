@@ -133,6 +133,8 @@ pub fn node() -> Option<Arc<idn_open_protocol::node::Node>> {
 pub struct NetConfig {
     pub secure: Option<idn_open_protocol::secure::SecureConfig>,
     pub link: Option<idn_open_protocol::link::LinkConfig>,
+    /// The Discovery Server set for it; `None`: the Node's, followed with its encryption, else
+    /// mDNS.
     pub server: Option<String>,
 }
 
@@ -200,7 +202,8 @@ fn net_config_with(
         return Ok(NetConfig {
             secure: Some(h.secure_config()),
             link: Some(h.link_config()),
-            server: discovery_server(net, node),
+            // (Its own only: the Node's goes with the encryption, and is followed.)
+            server: net.server.clone(),
         });
     }
     let secure = secure_config(

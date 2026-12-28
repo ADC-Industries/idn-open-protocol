@@ -13,7 +13,7 @@ impl Console {
     /// settings the pair plays with (and the second is given). Only an odd-numbered
     /// channel starts a pair (`link`).
     pub fn channel(&self, n: usize, patch: &Value) -> Result<(), String> {
-        self.edit(false, |s| patch_channel(s, n, patch))
+        self.channels(&[n], patch)
     }
 
     /// The same merge patch on channels `ns` (1-based), as [`Self::channel`], all or
@@ -21,7 +21,11 @@ impl Console {
     pub fn channels(&self, ns: &[usize], patch: &Value) -> Result<(), String> {
         self.edit(false, |s| {
             ns.iter().try_for_each(|&n| patch_channel(s, n, patch))
-        })
+        })?;
+        if patch.get("shown").is_some() {
+            self.placed_by_hand(ns);
+        }
+        Ok(())
     }
 
     /// Changes a bus (`main`, `1`–`8` for the aux buses, `headphones`) by a merge patch.

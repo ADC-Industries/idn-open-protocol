@@ -597,10 +597,10 @@ class Endpoint {
     return this.request('GET', `/api/inbox${query({ after, limit })}`);
   }
   inboxDone(seq) {
-    return this.request('POST', `/api/inbox/${seq}/done`);
+    return this.request('POST', `/api/inbox/${enc(seq)}/done`);
   }
   inboxReject(seq, code, reason) {
-    return this.request('POST', `/api/inbox/${seq}/reject`, { code, reason: reason ?? '' });
+    return this.request('POST', `/api/inbox/${enc(seq)}/reject`, { code, reason: reason ?? '' });
   }
   async deadLetters(opts = {}) {
     known('DeadLettersOptions', opts, 'deadLetters: ');
@@ -608,7 +608,7 @@ class Endpoint {
     return this.request('GET', `/api/dead-letters${query({ all })}`);
   }
   deadLetter(n) {
-    return this.request('GET', `/api/dead-letters/${n}`);
+    return this.request('GET', `/api/dead-letters/${enc(n)}`);
   }
   /** An item refused by its id (rather than its seq). */
   refuse(id, code, reason) {
@@ -616,10 +616,10 @@ class Endpoint {
   }
   /** Back into the inbox, as it was, with `retry` how many times it was sent again. */
   retryDeadLetter(n) {
-    return this.request('POST', `/api/dead-letters/${n}/retry`);
+    return this.request('POST', `/api/dead-letters/${enc(n)}/retry`);
   }
   resolveDeadLetter(n, note) {
-    return this.request('POST', `/api/dead-letters/${n}/resolve`, { note: note ?? '' });
+    return this.request('POST', `/api/dead-letters/${enc(n)}/resolve`, { note: note ?? '' });
   }
 
   // ---- module settings (idn-node.md §N.44): scope `machine:<fp>` or `tag:<key>=<value>`

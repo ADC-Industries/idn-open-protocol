@@ -4,6 +4,7 @@
 use super::*;
 use idn_open_protocol::access::limits::address_key;
 use idn_open_protocol::trust::codes::{ADDRESS_WINDOW, AddressFails};
+use std::net::SocketAddr;
 
 /// Wrong passphrase proofs from all addresses together in [`ADDRESS_WINDOW`], at most: a
 /// guess spread over many addresses. Far above what one address may have, as reaching it
@@ -42,6 +43,19 @@ impl ProofFails {
         self.each.note(addr, now);
         self.all.note(Some(EVERYWHERE), now);
     }
+}
+
+/// What a site gateway vouches for of a connection it relays (§E.10.10).
+struct Vouch {
+    /// Where the connection came from.
+    from: IpAddr,
+    /// The gateway's own address it was made to.
+    to: SocketAddr,
+    /// When (Unix seconds), by the gateway's clock.
+    at: u64,
+    /// The gateway's fingerprint, and its signature.
+    by: String,
+    sig: Vec<u8>,
 }
 
 /// How an approved join came to be ([`Authority::finish_join`]).
@@ -106,12 +120,12 @@ impl Authority {
         // A device that stops reading must not block the authority's writes (and the
         // TLS pump of an enrolled session, which writes to a clone of this socket).
         let _ = s.set_write_timeout(Some(idn_open_protocol::transport::WRITE_TIMEOUT));
-        let hello = Element::new("idn_trust_ok")
+        let ok = Element::new("idn_trust_ok")
             .with_attr("version", "2")
             .with_attr("ca", &b64(&self.0.ca.cert_der()))
             .with_attr("join", self.join_mode().as_str())
             .to_xml();
-        if proto::send(&mut s, &hello).is_err() {
+        if proto::send(&mut s, &ok).is_err() {
             return;
         }
         let by = std::time::Instant::now() + Duration::from_secs(30);
@@ -128,7 +142,12 @@ impl Authority {
             // A Node's dedicated stream (idn-site-manager.md §SM.10.7): a trust
             // connection of its own for one stream.
             "idn_starttls" if m.attr("stream") == Some("true") => {
-                if let Err(e) = self.node_stream(s, place) {
+                // The address the device reached: the gateway's, or this end's own.
+                let reached = hello
+                    .as_ref()
+                    .and_then(|h| self.relay_address(h))
+                    .or_else(|| s.local_addr().ok());
+                if let Err(e) = self.node_stream(s, place, reached) {
                     idn_open_protocol::log::log(&format!(
                         "trust: a stream from {peer:?} ended: {e}"
                     ));
@@ -169,39 +188,69 @@ impl Authority {
         place
     }
 
+    /// What the gateway's signature in `hello` vouches for (§E.10.10), when a certificate of
+    /// this site's CA that the CRL doesn't revoke made it. Whose word counts for what is the
+    /// caller's to check.
+    fn vouch(&self, hello: &Element) -> Option<Vouch> {
+        use ring::signature::{ED25519, UnparsedPublicKey};
+        let (from, to) = (hello.attr("relayed_from")?, hello.attr("relayed_to")?);
+        let at = hello.attr("relayed_at")?;
+        let n = hello
+            .attr("relayed_n")
+            .and_then(unb64)
+            .filter(|n| n.len() == 16)?;
+        let cert = hello.attr("relayed_cert").and_then(unb64)?;
+        let sig = hello.attr("relayed_sig").and_then(unb64)?;
+        let info = self.0.anchor.verify(&cert).ok()?;
+        let public = idn_open_protocol::secure::ed25519_public_key(&cert)?;
+        UnparsedPublicKey::new(&ED25519, public)
+            .verify(&proto::relayed_message(from, to, at, &n), &sig)
+            .ok()?;
+        Some(Vouch {
+            from: from.parse().ok()?,
+            to: to.parse().ok()?,
+            at: at.parse().ok()?,
+            by: info.fingerprint,
+            sig,
+        })
+    }
+
+    /// The gateway's own address the connection with `hello` was made to, as a machine of the
+    /// site signed it (§E.10.2). Any machine's word counts for this, named a remote site's
+    /// end or not, whatever its clock says: only one not of the site must not pass for the
+    /// site's address, and it can sign nothing. (By the rules of
+    /// [`relayed_from`](Self::relayed_from) a campus set on its own machine alone, or whose
+    /// clock was off, was no longer found at a new address.)
+    pub(super) fn relay_address(&self, hello: &Element) -> Option<SocketAddr> {
+        let v = self.vouch(hello)?;
+        let st = self.0.lists.lock_ok();
+        let out = st.denied.contains(&v.by)
+            || st
+                .devices
+                .iter()
+                .any(|r| r.info.fingerprint == v.by && r.revoked);
+        (!out).then_some(v.to)
+    }
+
     /// The address a site gateway says the trust connection with `hello` came from
     /// (§E.10.10), believed only when it is signed by an enrolled machine of the site, not
     /// revoked, fresh and not taken before. Anything else is ignored with a log line: the
     /// connection's own address (`via`) stands.
     pub(super) fn relayed_from(&self, hello: &Element, via: Option<IpAddr>) -> Option<IpAddr> {
-        use ring::signature::{ED25519, UnparsedPublicKey};
         use sha2::{Digest, Sha256};
         let from = hello.attr("relayed_from")?;
         let now = idn_common::epoch::secs();
         let checked = (|| {
-            let addr: IpAddr = from.parse().ok()?;
-            let at = hello.attr("relayed_at")?;
-            at.parse::<u64>()
-                .ok()
-                .filter(|t| t.abs_diff(now) <= PROOF_WINDOW)?;
-            let n = hello
-                .attr("relayed_n")
-                .and_then(unb64)
-                .filter(|n| n.len() == 16)?;
-            let cert = hello.attr("relayed_cert").and_then(unb64)?;
-            let sig = hello.attr("relayed_sig").and_then(unb64)?;
-            let info = self.0.anchor.verify(&cert).ok()?;
-            let public = idn_open_protocol::secure::ed25519_public_key(&cert)?;
-            UnparsedPublicKey::new(&ED25519, public)
-                .verify(&proto::relayed_message(from, at, &n), &sig)
-                .ok()?;
+            let v = self
+                .vouch(hello)
+                .filter(|v| v.at.abs_diff(now) <= PROOF_WINDOW)?;
             let (enrolled, relay) = {
                 let st = self.0.lists.lock_ok();
                 (
                     st.devices
                         .iter()
-                        .any(|r| r.info.fingerprint == info.fingerprint && !r.revoked),
-                    st.relays.contains(&info.fingerprint),
+                        .any(|r| r.info.fingerprint == v.by && !r.revoked),
+                    st.relays.contains(&v.by),
                 )
             };
             // Only a remote site's link end the site's options name, or a machine marked
@@ -215,7 +264,7 @@ impl Authority {
                     .lock_ok()
                     .options
                     .remote_ends()
-                    .contains(&info.fingerprint.as_str());
+                    .contains(&v.by.as_str());
             if !enrolled || !may_vouch {
                 return None;
             }
@@ -237,11 +286,11 @@ impl Authority {
                 };
                 st.relays_seen.remove(&oldest);
             }
-            let key: [u8; 32] = Sha256::digest(&sig).into();
+            let key: [u8; 32] = Sha256::digest(&v.sig).into();
             st.relays_seen
                 .insert(key, now)
                 .is_none()
-                .then_some(addr.to_canonical())
+                .then_some(v.from.to_canonical())
         })();
         if checked.is_none() {
             idn_open_protocol::log::log(&format!(
@@ -644,16 +693,18 @@ impl Authority {
                 // from a member of the site (that is what revoking is for). Its key is
                 // not put on the deny list, which would end its sessions and make it
                 // forget the site.
-                let enrolled = {
+                let (enrolled, listed) = {
                     let mut st = self.0.lists.lock_ok();
                     let enrolled = st
                         .devices
                         .iter()
                         .any(|r| r.info.fingerprint == w.fp && !r.revoked && !r.withdrawn);
+                    let mut listed = false;
                     if !enrolled {
                         st.denied.insert(w.fp.to_owned());
+                        listed = st.list_machine(w.fp, &self.0.server.key.fingerprint(), true);
                     }
-                    enrolled
+                    (enrolled, listed)
                 };
                 if enrolled {
                     idn_open_protocol::log::log(&format!(
@@ -668,7 +719,13 @@ impl Authority {
                     name: w.name.to_owned(),
                     fingerprint: w.fp.to_owned(),
                 });
-                self.save()?;
+                let saved = self.save();
+                // (The site's machines refuse it from now on, whatever certificate it holds.)
+                let crl = match listed {
+                    true => self.reissue_crl(),
+                    false => Ok(()),
+                };
+                saved.and(crl)?;
                 told?;
                 Ok(None)
             }
@@ -835,7 +892,11 @@ impl Authority {
         name: &str,
         kind: &str,
     ) -> io::Result<(Vec<u8>, Record)> {
-        let (cert, info) = self.0.ca.issue(spki, name, kind)?;
+        // (One the revocation list names, let in again: its certificate is issued later than
+        // that entry, or every machine refused it.)
+        let fp = idn_open_protocol::trust::pki::key_fingerprint(spki);
+        let listed = self.0.lists.lock_ok().machines.get(&fp).copied();
+        let (cert, info) = self.0.ca.issue_after(spki, name, kind, listed)?;
         let rec = Record {
             info,
             revoked: false,
@@ -848,7 +909,7 @@ impl Authority {
             // checked only at its start, and the new certificate was in no revocation
             // list).
             let mut st = self.0.lists.lock_ok();
-            if st.denied.contains(&rec.info.fingerprint) {
+            if st.denied.contains(&fp) || st.machines.get(&fp).copied() != listed {
                 return Err(super::devices::denied());
             }
             st.devices.push(rec.clone());

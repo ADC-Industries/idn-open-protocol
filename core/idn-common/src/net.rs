@@ -434,6 +434,34 @@ pub fn recv_or_wait(
     }
 }
 
+/// The flags for one send on datagram socket `s` that never waits for room in its send
+/// buffer, the socket itself staying a blocking one (its reader's timed waits go on).
+/// A full buffer is then the send's `WouldBlock`; on Windows, which has no such flag, it is
+/// this call's. For a sound thread: its packet is lost, not every one after it late.
+pub fn dont_wait(s: &std::net::UdpSocket) -> std::io::Result<i32> {
+    #[cfg(unix)]
+    {
+        let _ = s;
+        Ok(libc::MSG_DONTWAIT)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{POLLWRNORM, SOCKET, WSAPOLLFD, WSAPoll};
+        let mut p = WSAPOLLFD {
+            fd: s.as_raw_socket() as SOCKET,
+            events: POLLWRNORM,
+            revents: 0,
+        };
+        // SAFETY: one entry of our own, live for the call; no time to wait.
+        match unsafe { WSAPoll(&mut p, 1, 0) } {
+            0 => Err(std::io::ErrorKind::WouldBlock.into()),
+            // (Room, or an error: the send says which.)
+            _ => Ok(0),
+        }
+    }
+}
+
 /// Whether an accept error passes on its own: [`crate::backoff::retry_at_once`]'s, and a
 /// queued connection that died before it was taken (ECONNABORTED, WSAECONNABORTED): one
 /// connection's, so a flood of them doesn't cost a wait each.

@@ -23,6 +23,6 @@ mod device;
 pub mod pair;
 pub use device::{
     DeviceRole, DirEntry, Enrollment, EnrollmentConfig, NodeMachine, PairLease, TrustState,
-    install_issued,
+    install_issued, site_answers_at,
 };
 pub use options::{OptionScope, OptionsFile, OptionsStore, Resolved, SiteOptions};

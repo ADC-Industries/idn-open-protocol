@@ -365,6 +365,8 @@ fn an_empty_recording_ends_rather_than_spinning() {
             read_at: 0,
             locate: None,
             played: 0,
+            stretch: 0,
+            stretches: VecDeque::new(),
             underruns: 0,
             fresh: true,
             ended: false,
@@ -378,7 +380,6 @@ fn an_empty_recording_ends_rather_than_spinning() {
             missing: Vec::new(),
             edit: None,
             edits: 0,
-            moved: Vec::new(),
         }),
         Condvar::new(),
     ));
@@ -789,4 +790,62 @@ fn a_track_outside_the_recordings_folder_is_not_touched() {
         let _ = markers::write_wavs(&folder, &marks);
         assert!(std::fs::read(&outside).unwrap() == was, "{name}");
     }
+}
+
+/// A recording whose files are made behind its start's answer has what was played from the
+/// answer on; where they can't be made it ends as an error does, and its stop leaves no
+/// folder.
+#[test]
+fn files_made_behind_the_start_hold_what_came_meanwhile() {
+    let root = dir("later");
+    let track = || {
+        vec![Track {
+            input: 0,
+            channel: 1,
+            name: "Lead".into(),
+        }]
+    };
+    let setup = Setup {
+        later: true,
+        ..Default::default()
+    };
+    let rec = Recorder::start_with(&root, Some("Soon"), track(), 48_000, 96, &setup).unwrap();
+    assert!(made_here(&rec.dir));
+    let block = [vec![0.25f32; 96]];
+    for _ in 0..10 {
+        rec.push(&block);
+    }
+    let st = rec.stop();
+    assert_eq!(
+        (st["seconds"].as_f64(), &st["error"]),
+        (Some(0.02), &Value::Null),
+        "{st}"
+    );
+    let folder = root.join("Soon");
+    assert!(folder.join(SESSION).exists() && !made_here(&folder));
+    assert_eq!(
+        WavIn::open(&folder.join("01 Lead.wav")).unwrap().frames,
+        960
+    );
+
+    // Its files can't be made: a folder has the place of its `session.json`.
+    let folder = root.join("Never");
+    std::fs::create_dir_all(folder.join(SESSION)).unwrap();
+    let rec = Recorder::start_in(folder.clone(), track(), 48_000, 96, &setup).unwrap();
+    idn_common::testing::wait_for("the writer's end", Duration::from_secs(20), || {
+        rec.ended.load(std::sync::atomic::Ordering::Acquire)
+    });
+    rec.push(&block);
+    let now = rec.status();
+    assert_eq!(now["ended"], true, "{now}");
+    assert!(
+        now["error"].as_str().unwrap().contains("couldn't be made"),
+        "{now}"
+    );
+    let st = rec.stop();
+    assert_eq!(
+        (st["ended"].as_bool(), st["seconds"].as_f64()),
+        (Some(true), Some(0.0))
+    );
+    assert!(!folder.exists() && !made_here(&folder));
 }

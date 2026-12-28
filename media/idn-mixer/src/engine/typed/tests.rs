@@ -187,8 +187,9 @@ fn samples() -> Vec<Command> {
         Command::RecordStart {
             channels: None,
             name: None,
+            wait: None,
         },
-        Command::RecordStop {},
+        Command::RecordStop { wait: Some(false) },
         Command::RecordMarker {
             name: Some("Sermon".into()),
             color: None,
@@ -407,6 +408,7 @@ fn samples() -> Vec<Command> {
             edit_cut_fade_ms: Some(10),
             osc_client_keep_s: Some(600),
             behind_ms: Some(2.5),
+            clock_held_max: Some(10),
             record_gap_max_s: Some(120),
             plugins_run_without_failed: Some(true),
             plugins_sleep: Some(false),
@@ -647,6 +649,7 @@ fn typed_round_trips() {
             Command::RecordStart {
                 channels: Some(vec![1, 2]),
                 name: Some("Sunday".into()),
+                wait: None,
             },
             json!({"channels": [1, 2], "name": "Sunday"}),
         ),

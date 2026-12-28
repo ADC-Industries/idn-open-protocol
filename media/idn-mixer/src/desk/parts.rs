@@ -212,6 +212,8 @@ pub(super) struct LineUp {
     pub(super) delay: Vec<Delay>,
     /// The dry signal delayed by its chain's latency, so that a late block stays in line.
     pub(super) dry: Vec<Delay>,
+    /// Each channel's way to that dry signal and back when a block is late.
+    pub(super) wet: Vec<Wet>,
     /// The bus stages: groups; main and aux; matrix mixes and headphones.
     pub(super) group_stage: Stage,
     pub(super) bus_stage: Stage,
@@ -227,6 +229,10 @@ pub(super) struct LineUp {
     /// The stream bus alike: while the groups' stage runs, and while the last stage runs.
     pub(super) lag_stream_sums: Lag,
     pub(super) lag_rest_stream: Lag,
+    /// The soloed channels' sum alike, for the headphones: while the groups' stage runs, and
+    /// while the main/aux stage runs (it is in the headphones' mix by the last stage).
+    pub(super) lag_solo_sums: Lag,
+    pub(super) lag_solo: Lag,
 }
 
 /// Rest: the whole desk's, and each bank's of four channels.

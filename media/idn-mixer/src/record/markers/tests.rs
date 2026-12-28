@@ -115,6 +115,40 @@ fn the_wavs_get_a_row_of_changes_together() {
     assert!(told.try_recv().is_err());
 }
 
+/// A recording still being made by another desk (its growing mark there) keeps its WAVs byte
+/// for byte whatever is changed of its markers; once it has ended they get them.
+#[test]
+fn a_growing_recordings_wavs_are_left_alone() {
+    let root = dir("growing");
+    let rec = Recorder::start(&root, Some("Other"), tracks(), 48_000, 96).unwrap();
+    feed(&rec, 100);
+    let folder = rec.dir.clone();
+    rec.stop();
+    let wav = folder.join("01 Vox.wav");
+    // As its desk has it between two updates of its header: sound past what that says.
+    let mut f = OpenOptions::new().append(true).open(&wav).unwrap();
+    f.write_all(&[7u8; 402]).unwrap();
+    drop(f);
+    idn_library::recording::mark_growing(&folder).unwrap();
+    let before = std::fs::read(&wav).unwrap();
+    let ((), wavs) =
+        super::change(&folder, None, |l, _| l.add(100, named("M"), None).map(drop)).unwrap();
+    wavs.later(|_| {});
+    std::thread::sleep(QUIET * 2 + Duration::from_millis(500));
+    assert_eq!(listing(&folder).len(), 1);
+    assert_eq!(std::fs::read(&wav).unwrap(), before);
+    settle(&folder);
+    assert_eq!(std::fs::read(&wav).unwrap(), before);
+    let (_, why) = change(&folder, None, |l, _| l.add(200, named("N"), None)).unwrap();
+    assert_eq!(why.as_deref(), Some(idn_library::recording::GROWING));
+    idn_library::recording::clear_growing(&folder).unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    while wav_cues(&wav).map_or(0, |c| c.len()) < 2 {
+        assert!(Instant::now() < end, "not written");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Markers are on disk as they are placed: a recording cut off (its recorder dropped,
 /// never stopped) keeps them, and its WAVs get them at the next change.
 #[test]

@@ -40,6 +40,10 @@ pub(crate) struct VoiceHealth {
     /// The site's Voice settings can't be read: Voice runs on the defaults and removes no
     /// recording by itself until they can.
     pub settings_unread: bool,
+    /// Messages, recordings' entries, SOS records, notes and listens that can't be read
+    /// (damaged, or written by a newer version), at the retention's last look: it leaves them
+    /// where they are.
+    pub records_unread: u64,
     pub set_aside: VoiceSetAside,
     /// Recordings whose sound ends before their talk did, since the start: the disk didn't take
     /// the file whole, or the program was killed during the talk and the recording was listed
@@ -61,6 +65,15 @@ pub(crate) struct VoiceStoreHealth {
     pub lost: u64,
 }
 
+/// What Voice can't read of what it keeps.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Unread {
+    /// The site's settings.
+    pub settings: bool,
+    /// Records, as [`VoiceHealth::records_unread`] counts them.
+    pub records: u64,
+}
+
 /// Recordings' files that no entry names, kept aside ([`VoiceHealth::set_aside`]; the napi
 /// binding's `VoiceSetAside`).
 #[derive(serde::Serialize, schemars::JsonSchema)]
@@ -77,7 +90,8 @@ pub(crate) struct VoiceSetAside {
 #[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct VoiceProblem {
     /// `voice_store_failing`, `voice_entries_lost`, `voice_settings_unread`,
-    /// `voice_files_set_aside`, `voice_guests_unrecorded` or `disk_low`.
+    /// `voice_records_unread`, `voice_files_set_aside`, `voice_guests_unrecorded` or
+    /// `disk_low`.
     pub problem: &'static str,
     /// `error` or `warning`.
     pub level: &'static str,
@@ -97,7 +111,7 @@ impl VoiceHealth {
     pub(crate) fn of(
         features: crate::VoiceFeatures,
         writes: &idn_voice::store::WriteStatus,
-        settings_unread: bool,
+        unread: Unread,
         aside: idn_voice::hub::SetAside,
         recordings_cut_short: u64,
         disk: Option<idn_voice::record::DiskLow>,
@@ -136,7 +150,7 @@ impl VoiceHealth {
                 ),
             );
         }
-        if settings_unread {
+        if unread.settings {
             wrong(
                 "voice_settings_unread",
                 "warning",
@@ -145,12 +159,24 @@ impl VoiceHealth {
                     .into(),
             );
         }
+        if unread.records > 0 {
+            wrong(
+                "voice_records_unread",
+                "warning",
+                format!(
+                    "{} of Voice's records can't be read (damaged, or written by a newer \
+                     version): they are left where they are, whatever their age",
+                    unread.records
+                ),
+            );
+        }
         if aside.files > 0 {
             wrong(
                 "voice_files_set_aside",
                 "warning",
                 format!(
-                    "{} recordings without an entry are kept in voice/rec/unlisted",
+                    "{} recordings without an entry were moved to voice/rec/unlisted: each is \
+                     deleted for good once it was there for the site's `keep_days` (0: never)",
                     aside.files
                 ),
             );
@@ -189,7 +215,8 @@ impl VoiceHealth {
                 failing_since_ms: writes.failing_since_ms,
                 lost: writes.lost,
             },
-            settings_unread,
+            settings_unread: unread.settings,
+            records_unread: unread.records,
             set_aside: VoiceSetAside {
                 files: aside.files,
                 bytes: aside.bytes,
@@ -210,17 +237,19 @@ mod tests {
     #[test]
     fn voices_health_names_what_is_wrong_without_the_stores_error() {
         use idn_voice::{hub::SetAside, store::WriteStatus};
-        let of = |w: &WriteStatus, unread, aside, cut, disk, guests: &[serde_json::Value]| {
-            let on = crate::VoiceFeatures {
-                voice: true,
-                messaging: false,
-                data: true,
+        let of =
+            |w: &WriteStatus, unread: Unread, aside, cut, disk, guests: &[serde_json::Value]| {
+                let on = crate::VoiceFeatures {
+                    voice: true,
+                    messaging: false,
+                    data: true,
+                };
+                serde_json::to_value(VoiceHealth::of(on, w, unread, aside, cut, disk, guests))
+                    .unwrap()
             };
-            serde_json::to_value(VoiceHealth::of(on, w, unread, aside, cut, disk, guests)).unwrap()
-        };
         let well = of(
             &WriteStatus::default(),
-            false,
+            Unread::default(),
             SetAside::default(),
             3,
             None,
@@ -232,6 +261,7 @@ mod tests {
         );
         assert_eq!(well["problems"], serde_json::json!([]));
         assert_eq!(well["recordings_cut_short"], 3);
+        assert_eq!(well["records_unread"], 0);
         assert!(well["store"]["failing_since_ms"].is_null());
         let writes = WriteStatus {
             waiting: 7,
@@ -253,7 +283,11 @@ mod tests {
             serde_json::json!({"limit": "guest_record_all_min", "since_ms": 5}),
             serde_json::json!({"limit": "guest_record_channel_min", "since_ms": 4}),
         ];
-        let v = of(&writes, true, aside, 0, Some(disk), &guests);
+        let unread = Unread {
+            settings: true,
+            records: 5,
+        };
+        let v = of(&writes, unread, aside, 0, Some(disk), &guests);
         let problems: Vec<(&str, &str)> = v["problems"]
             .as_array()
             .unwrap()
@@ -266,6 +300,7 @@ mod tests {
                 ("voice_store_failing", "error"),
                 ("voice_entries_lost", "error"),
                 ("voice_settings_unread", "warning"),
+                ("voice_records_unread", "warning"),
                 ("voice_files_set_aside", "warning"),
                 ("voice_guests_unrecorded", "warning"),
                 ("disk_low", "warning"),
@@ -280,14 +315,20 @@ mod tests {
             serde_json::json!({"files": 4, "bytes": 900, "moved": 1})
         );
         assert_eq!(v["settings_unread"], true);
+        assert_eq!(v["records_unread"], 5);
+        let aside = v["problems"][4]["text"].as_str().unwrap();
+        assert!(
+            aside.contains("deleted") && aside.contains("keep_days"),
+            "{aside}"
+        );
         assert_eq!(
-            v["problems"][5],
+            v["problems"][6],
             serde_json::json!({"problem": "disk_low", "level": "warning",
                 "text": "the recordings' disk is almost full (4.0 GB left)",
                 "path": "/data/voice/rec", "free_gb": 4.0, "free_bytes": 4_040_000_000u64})
         );
         assert!(v["problems"][0].get("path").is_none());
-        let guests = v["problems"][4]["text"].as_str().unwrap();
+        let guests = v["problems"][5]["text"].as_str().unwrap();
         assert!(
             guests.contains("guest_record_all_min, guest_record_channel_min"),
             "{guests}"

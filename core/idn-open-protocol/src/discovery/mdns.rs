@@ -26,6 +26,8 @@ pub(super) struct Instance {
     name: Name,
     srv: Option<(Name, u16)>,
     txt: Option<Vec<Vec<u8>>>,
+    /// Who named it first: it counts as that sender's.
+    from: Option<IpAddr>,
     /// Last time any record of this instance was received.
     seen: Instant,
 }
@@ -37,9 +39,18 @@ impl Default for Instance {
             name: Name::new(),
             srv: None,
             txt: None,
+            from: None,
             seen: Instant::now(),
         }
     }
+}
+
+/// A host's addresses, each with when it was last heard.
+#[derive(Debug)]
+pub(super) struct HostAddrs {
+    addrs: Vec<(Ipv4Addr, Instant)>,
+    /// Who named it first.
+    from: IpAddr,
 }
 
 /// The interface whose subnet a search prefers addresses on: the one searched on, or
@@ -59,7 +70,7 @@ pub struct Cache {
     /// Each host's addresses, and when each was last heard. A host on several networks
     /// announces each with its own address (and on this machine every one of them
     /// arrives, looped back).
-    pub(super) hosts: BTreeMap<String, Vec<(Ipv4Addr, Instant)>>,
+    pub(super) hosts: BTreeMap<String, HostAddrs>,
     /// Addresses on this interface's subnet are preferred: the network searched on (or
     /// the main one).
     prefer: Option<ifaces::Interface>,
@@ -67,16 +78,47 @@ pub struct Cache {
     /// (RFC 6762 §10.1): responses read from the browser's other socket may predate the
     /// goodbye and would otherwise bring the source back until it expires.
     gone: BTreeMap<String, Instant>,
+    /// What a list shows has changed ([`Cache::take_changed`]).
+    changed: bool,
+    /// Records passed over or cut ([`Cache::limited`]).
+    limited: u64,
 }
 
-/// How long records for an instance are ignored after its goodbye.
 /// Most instances and host addresses the mDNS cache keeps.
 pub(super) const MAX_INSTANCES: usize = 1024;
 pub(super) const MAX_HOSTS: usize = 1024;
 /// Addresses kept per host.
 const MAX_HOST_ADDRS: usize = 8;
+/// Of those, the most one sender names (a machine has far fewer): the rest of the network's
+/// sources are listed whatever it sends.
+pub(super) const MAX_PER_SENDER: usize = 256;
+/// The most strings of a source's TXT record kept, and the most bytes: the keys read
+/// (§5.1.3) are a handful.
+const MAX_TXT_STRINGS: usize = 64;
+const MAX_TXT_BYTES: usize = 2048;
 
+/// How long records for an instance are ignored after its goodbye.
 pub(super) const GOODBYE_GRACE: Duration = Duration::from_secs(1);
+
+/// What is kept of a TXT record: its strings that say something, up to the limits; and
+/// whether any was left out for those.
+fn kept_txt(strings: &[Vec<u8>]) -> (Vec<Vec<u8>>, bool) {
+    let (mut kept, mut bytes) = (Vec::new(), 0);
+    for s in strings.iter().filter(|s| !s.is_empty()) {
+        bytes += s.len();
+        if kept.len() == MAX_TXT_STRINGS || bytes > MAX_TXT_BYTES {
+            return (kept, true);
+        }
+        kept.push(s.clone());
+    }
+    (kept, false)
+}
+
+/// Whether `m` has `k`, or room for it: under `most` in all and [`MAX_PER_SENDER`] of its
+/// sender's (`own` says which are).
+fn has_room<T>(m: &BTreeMap<String, T>, k: &str, most: usize, own: impl Fn(&T) -> bool) -> bool {
+    m.contains_key(k) || (m.len() < most && m.values().filter(|x| own(x)).count() < MAX_PER_SENDER)
+}
 
 fn key(n: &[String]) -> String {
     n.join(".").to_ascii_lowercase()
@@ -101,9 +143,10 @@ impl Cache {
         changed
     }
 
-    /// The address to use for `host`: one on the preferred subnet, else the newest.
-    fn addr_of(&self, host: &[String]) -> Option<Ipv4Addr> {
-        let addrs = self.hosts.get(&key(host))?;
+    /// The address to use for the host kept as `k`: one on the preferred subnet, else the
+    /// newest.
+    fn addr_at(&self, k: &str) -> Option<Ipv4Addr> {
+        let addrs = &self.hosts.get(k)?.addrs;
         let newest = |v: &mut dyn Iterator<Item = &(Ipv4Addr, Instant)>| {
             v.max_by_key(|(_, t)| *t).map(|(a, _)| *a)
         };
@@ -113,8 +156,32 @@ impl Cache {
             .or_else(|| newest(&mut addrs.iter()))
     }
 
-    /// Applies the records of one mDNS response. TTL 0 ("goodbye") removes entries.
-    pub fn apply(&mut self, msg: &dns::Message) {
+    /// Whether the instance kept as `k` is a source with an address: one a list shows.
+    fn shown(&self, k: &str) -> bool {
+        let srv = self.instances.get(k).and_then(|i| i.srv.as_ref());
+        srv.is_some_and(|(target, _)| self.hosts.contains_key(&key(target)))
+    }
+
+    /// Whether what a list shows has changed since this was last asked. (Most of what is
+    /// heard says again what is known.)
+    pub(super) fn take_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
+    }
+
+    /// The TXT strings kept of the instance `k`.
+    #[cfg(test)]
+    pub(super) fn txt_of(&self, k: &str) -> &[Vec<u8>] {
+        self.instances[k].txt.as_deref().unwrap_or_default()
+    }
+
+    /// How many records were passed over, or a TXT record's strings cut, for a limit.
+    pub(super) fn limited(&self) -> u64 {
+        self.limited
+    }
+
+    /// Applies the records of one mDNS response, sent by `from`. TTL 0 ("goodbye") removes
+    /// entries.
+    pub fn apply(&mut self, msg: &dns::Message, from: IpAddr) {
         let service = name(SERVICE);
         let is_instance = |n: &[String]| n.len() == service.len() + 1 && name_eq(&n[1..], &service);
         self.gone.retain(|_, t| t.elapsed() < GOODBYE_GRACE);
@@ -124,54 +191,72 @@ impl Cache {
                 && r.ttl == 0
                 && name_eq(&r.name, &service)
                 && is_instance(target)
+                && self.gone.len() < MAX_INSTANCES
             {
                 self.gone.insert(key(target), Instant::now());
             }
         }
-        let gone = |n: &[String]| self.gone.contains_key(&key(n));
         // Bounded: any host on the network can send records. Entries already known keep
-        // being updated; new ones beyond the cap are ignored until others expire.
-        let full = |m: &BTreeMap<String, Instance>, k: &str| {
-            m.len() >= MAX_INSTANCES && !m.contains_key(k)
-        };
+        // being updated; new ones beyond a cap are ignored until others expire.
         for r in &msg.records {
             match &r.data {
                 RData::Ptr(target) if name_eq(&r.name, &service) && is_instance(target) => {
-                    if r.ttl == 0 || gone(target) {
-                        self.instances.remove(&key(target));
-                    } else if !full(&self.instances, &key(target)) {
-                        let e = self.instances.entry(key(target)).or_default();
-                        e.label = target[0].clone();
-                        e.name = target.clone();
+                    let k = key(target);
+                    if r.ttl == 0 || self.gone.contains_key(&k) {
+                        self.changed |= self.shown(&k);
+                        self.instances.remove(&k);
+                    } else if let Some((e, new_label)) = self.instance(&k, target, from) {
                         e.seen = Instant::now();
+                        self.changed |= new_label && self.shown(&k);
                     }
                 }
-                RData::Srv { .. } | RData::Txt(_) if is_instance(&r.name) && gone(&r.name) => {}
-                RData::Srv { .. } | RData::Txt(_) if full(&self.instances, &key(&r.name)) => {}
                 RData::Srv { port, target, .. } if is_instance(&r.name) => {
-                    let e = self.instances.entry(key(&r.name)).or_default();
-                    e.label = r.name[0].clone();
-                    e.name = r.name.clone();
-                    e.seen = Instant::now();
-                    e.srv = (r.ttl != 0).then(|| (target.clone(), *port));
+                    let k = key(&r.name);
+                    if self.gone.contains_key(&k) {
+                        continue;
+                    }
+                    let was = self.shown(&k);
+                    if let Some((e, new_label)) = self.instance(&k, &r.name, from) {
+                        e.seen = Instant::now();
+                        let srv = (r.ttl != 0).then(|| (target.clone(), *port));
+                        let other = new_label || e.srv != srv;
+                        e.srv = srv;
+                        self.changed |= other && (was || self.shown(&k));
+                    }
                 }
                 RData::Txt(strings) if is_instance(&r.name) => {
-                    let e = self.instances.entry(key(&r.name)).or_default();
-                    e.label = r.name[0].clone();
-                    e.name = r.name.clone();
-                    e.txt = (r.ttl != 0).then(|| strings.clone());
+                    let k = key(&r.name);
+                    if self.gone.contains_key(&k) {
+                        continue;
+                    }
+                    let (txt, cut) = kept_txt(strings);
+                    if let Some((e, new_label)) = self.instance(&k, &r.name, from) {
+                        let txt = (r.ttl != 0).then_some(txt);
+                        let other = new_label || e.txt != txt;
+                        e.txt = txt;
+                        self.limited += u64::from(cut);
+                        self.changed |= other && self.shown(&k);
+                    }
                 }
                 RData::A(ip) => {
                     let k = key(&r.name);
+                    let was = self.addr_at(&k);
                     if r.ttl == 0 {
-                        if let Some(v) = self.hosts.get_mut(&k) {
-                            v.retain(|(a, _)| a != ip);
-                            if v.is_empty() {
+                        if let Some(h) = self.hosts.get_mut(&k) {
+                            h.addrs.retain(|(a, _)| a != ip);
+                            if h.addrs.is_empty() {
                                 self.hosts.remove(&k);
                             }
                         }
-                    } else if self.hosts.len() < MAX_HOSTS || self.hosts.contains_key(&k) {
-                        let v = self.hosts.entry(k).or_default();
+                    } else if has_room(&self.hosts, &k, MAX_HOSTS, |h| h.from == from) {
+                        let v = &mut self
+                            .hosts
+                            .entry(k.clone())
+                            .or_insert_with(|| HostAddrs {
+                                addrs: Vec::new(),
+                                from,
+                            })
+                            .addrs;
                         v.retain(|(a, _)| a != ip);
                         if v.len() >= MAX_HOST_ADDRS {
                             // The longest unheard goes.
@@ -179,11 +264,36 @@ impl Cache {
                             v.remove(oldest);
                         }
                         v.push((*ip, Instant::now()));
+                    } else {
+                        self.limited += 1;
                     }
+                    self.changed |= was != self.addr_at(&k);
                 }
                 _ => {}
             }
         }
+    }
+
+    /// The instance `n`, kept as `k`, made when it is new and `from` has room for one more;
+    /// and whether its label is written another way than before.
+    fn instance(&mut self, k: &str, n: &Name, from: IpAddr) -> Option<(&mut Instance, bool)> {
+        if !has_room(&self.instances, k, MAX_INSTANCES, |i| i.from == Some(from)) {
+            self.limited += 1;
+            return None;
+        }
+        let e = self
+            .instances
+            .entry(k.to_owned())
+            .or_insert_with(|| Instance {
+                from: Some(from),
+                ..Instance::default()
+            });
+        let new_label = e.label != n[0];
+        if e.name != *n {
+            e.label = n[0].clone();
+            e.name = n.clone();
+        }
+        Some((e, new_label))
     }
 
     /// Forgets instances and host addresses not heard from within `max_age` (no goodbye
@@ -193,15 +303,15 @@ impl Cache {
         let count = |c: &Cache| {
             (
                 c.instances.len(),
-                c.hosts.values().map(Vec::len).sum::<usize>(),
+                c.hosts.values().map(|h| h.addrs.len()).sum::<usize>(),
             )
         };
         let before = count(self);
         self.instances.retain(|_, i| i.seen.elapsed() < max_age);
-        for v in self.hosts.values_mut() {
-            v.retain(|(_, t)| t.elapsed() < max_age);
+        for h in self.hosts.values_mut() {
+            h.addrs.retain(|(_, t)| t.elapsed() < max_age);
         }
-        self.hosts.retain(|_, v| !v.is_empty());
+        self.hosts.retain(|_, h| !h.addrs.is_empty());
         before != count(self)
     }
 
@@ -239,7 +349,7 @@ impl Cache {
                 let idn_ext = parse_txt_idn(i.txt.as_deref().unwrap_or(&[]));
                 Some(Source {
                     name: i.label.clone(),
-                    addr: self.addr_of(target).map(IpAddr::V4),
+                    addr: self.addr_at(&key(target)).map(IpAddr::V4),
                     port: *port,
                     host: target.join("."),
                     groups,
@@ -447,8 +557,8 @@ impl MdnsQuerier {
         }
     }
 
-    /// Passes every queued response to `f`; returns whether anything arrived.
-    pub(super) fn each_response(&self, mut f: impl FnMut(&dns::Message)) -> bool {
+    /// Passes every queued response to `f`, with who sent it; returns whether anything arrived.
+    pub(super) fn each_response(&self, mut f: impl FnMut(&dns::Message, IpAddr)) -> bool {
         let mut buf = [0u8; 9000];
         let mut got = false;
         for s in self
@@ -459,12 +569,12 @@ impl MdnsQuerier {
             // At most 256 per socket per call: a flood (a switching loop replicating
             // multicast) must not starve queries, expiry and the stop check.
             for _ in 0..256 {
-                let Ok((n, _)) = s.recv_from(&mut buf) else {
+                let Ok((n, from)) = s.recv_from(&mut buf) else {
                     break;
                 };
                 got = true;
                 if let Some(m) = dns::parse(&buf[..n]).filter(|m| m.is_response()) {
-                    f(&m);
+                    f(&m, from.ip());
                 }
             }
         }
@@ -473,7 +583,7 @@ impl MdnsQuerier {
 
     /// Applies every queued response to `cache`; returns whether anything arrived.
     pub(super) fn drain(&self, cache: &mut Cache) -> bool {
-        self.each_response(|m| cache.apply(m))
+        self.each_response(|m, from| cache.apply(m, from))
     }
 }
 

@@ -112,6 +112,7 @@ pub fn spawn(
         .name("idn-aoip-in".into())
         .spawn(move || {
             idn_common::rt::audio_this_thread_from_callback();
+            idn_common::rt::flush_denormals();
             let mut pos: Option<u64> = None;
             let mut stamp_latency = latency;
             let mut looked: Option<std::time::Instant> = None;

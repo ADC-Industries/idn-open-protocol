@@ -244,9 +244,11 @@ impl Client {
             });
         match sent {
             Ok(()) => Ok(()),
-            // (Gone in the store meanwhile, or ended by a try whose answer was lost.)
+            // (Gone in the store meanwhile, or ended by a try whose answer was lost. The one
+            // begun instead is the caller's too: stopped, it was left in the store with nobody
+            // to go on with it or withdraw it.)
             Err(e) if same && refusal(&e).is_some_and(|r| r.status == 404) => {
-                self.send_checked(key, path, content_type, sums, &mut None, progress)
+                self.send_checked(key, path, content_type, sums, begun, progress)
             }
             Err(e) => {
                 let mut left = Some(b);

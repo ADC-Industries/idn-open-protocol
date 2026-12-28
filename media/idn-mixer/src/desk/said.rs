@@ -25,6 +25,8 @@ pub struct Said {
     inputs: usize,
     outputs: usize,
     plugin_latency: AtomicU32,
+    /// The channels' own stage of plugins alone.
+    channel_plugins: AtomicU32,
     /// How late the channels are for their noise suppression, as of the last block.
     denoise_latency: AtomicU32,
     /// The last block's. The clock only ever tries this one: while a reader copies them,
@@ -43,6 +45,7 @@ impl Said {
             inputs: io.0,
             outputs: io.1,
             plugin_latency: AtomicU32::new(0),
+            channel_plugins: AtomicU32::new(0),
             denoise_latency: AtomicU32::new(0),
             meters: Mutex::default(),
         }
@@ -55,8 +58,13 @@ impl Said {
         std::mem::replace(&mut *self.settings.lock_ok(), s)
     }
 
-    pub(super) fn put_plugin_latency(&self, samples: u32) {
-        self.plugin_latency.store(samples, Ordering::Release);
+    /// All the stages' plugins, and the channels' stage of them.
+    pub(super) fn put_plugin_latency(&self, all: u32, channels: usize) {
+        self.plugin_latency.store(all, Ordering::Release);
+        self.channel_plugins.store(
+            u32::try_from(channels).unwrap_or(u32::MAX),
+            Ordering::Release,
+        );
     }
 
     pub(super) fn put_denoise_latency(&self, samples: usize) {
@@ -105,6 +113,12 @@ impl Said {
         self.denoise_latency.load(Ordering::Acquire) as usize
     }
 
+    /// How late a channel's sound is at the end of its processing, in samples, as of the
+    /// last block: the first of [`Desk::export_latency`].
+    pub fn channels_latency(&self) -> usize {
+        self.denoise_latency() + self.channel_plugins.load(Ordering::Acquire) as usize
+    }
+
     /// The meters as of the last block (the one before it, if another reader had them as
     /// it ended), copied.
     pub fn meters(&self) -> Meters {
@@ -131,6 +145,7 @@ mod tests {
         assert_eq!(said.io(), d.io(), "{what}");
         assert_eq!(said.shape(), d.shape(), "{what}");
         assert_eq!(said.plugin_latency(), d.plugin_latency(), "{what}");
+        assert_eq!(said.channels_latency(), d.export_latency().0, "{what}");
     }
 
     fn block_of(d: &mut Desk, level: f32) {
@@ -159,12 +174,6 @@ mod tests {
         drop(d.set_normalised_with(s.clone(), false, Prepared::default()));
         agree(&d, "set, prepared");
         assert_eq!(said.settings().channels[1].fader, -9.0);
-        // Fewer channels in the settings: the shape with them.
-        s.channels.truncate(3);
-        drop(d.set_normalised(s, false));
-        assert_eq!(said.shape().0, 3);
-        agree(&d, "another shape");
-
         let chains = |l: u32| BTreeMap::from([(MAIN_CHAIN, l)]);
         let _ = d.set_plugins(Some(Arc::new(NoHost)), chains(100));
         assert_eq!(said.plugin_latency() as usize, d.block() + 100);
@@ -172,9 +181,33 @@ mod tests {
         d.set_chains_in(chains(300), &mut Rings::default());
         assert_eq!(said.plugin_latency() as usize, d.block() + 300);
         agree(&d, "a longer chain");
+        // On a channel: its stage's too.
+        d.set_chains_in(
+            BTreeMap::from([(channel_chain(0), 20), (MAIN_CHAIN, 100)]),
+            &mut Rings::default(),
+        );
+        assert_eq!(said.channels_latency(), d.block() + 20);
+        agree(&d, "a channel's chain");
+        // With noise suppression on a channel, that once, not twice.
+        let mut s = d.settings().clone();
+        s.channels[0].denoise = true;
+        d.set(s, false);
+        block_of(&mut d, 0.25);
+        assert_eq!(
+            said.channels_latency(),
+            idn_dsp::denoise::LATENCY + d.block() + 20
+        );
+        agree(&d, "noise suppression");
         let _ = d.set_plugins(None, BTreeMap::new());
         assert_eq!(said.plugin_latency(), 0);
         agree(&d, "no plugins");
+        // Fewer channels in the settings: the shape with them. (Last: a desk processes
+        // only settings of its own shape.)
+        let mut s = d.settings().clone();
+        s.channels.truncate(3);
+        drop(d.set_normalised(s, false));
+        assert_eq!(said.shape().0, 3);
+        agree(&d, "another shape");
     }
 
     /// The settings a change replaced are given back whole: what is said keeps none of

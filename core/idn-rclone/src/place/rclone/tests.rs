@@ -509,6 +509,27 @@ fn a_file_is_checked_by_the_hash_the_remote_keeps() {
     assert_eq!(as_a_rule("a [1]*.mp4"), "a \\[1\\]\\*.mp4");
 }
 
+/// A remote that never answers is told to be away within the time set for all the looks at it
+/// together, and rclone told to stop looking.
+#[test]
+fn a_silent_remote_is_not_reached_within_the_time_set() {
+    let d = TempDir::new("place-rclone-silent");
+    let r = Stand {
+        hang: true,
+        ..Default::default()
+    };
+    let stop = AtomicBool::new(false);
+    let p = RclonePlace::new(&r, &remote(&d.join("remote")), &d.join("tmp"), &stop)
+        .reach_within(Duration::from_millis(300));
+    let began = Instant::now();
+    let e = p.reach("IDN").unwrap_err();
+    assert_eq!(super::super::trouble(&e), Trouble::NotReached, "{e}");
+    assert!(began.elapsed() < Duration::from_secs(20), "not a minute");
+    let made = r.methods();
+    assert_eq!(made.iter().filter(|m| *m == "operations/list").count(), 1);
+    assert!(made.iter().any(|m| m == "job/stop"));
+}
+
 #[test]
 fn errors_show_no_secret() {
     let d = TempDir::new("place-rclone-secret");

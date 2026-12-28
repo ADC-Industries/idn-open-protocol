@@ -338,6 +338,7 @@ pub fn spawn(
         .name("idn-aoip-out".into())
         .spawn(move || {
             idn_common::rt::audio_this_thread();
+            idn_common::rt::flush_denormals();
             // The routes' sound per transmit channel (summed straight into them, not
             // interleaved to be split again).
             let mut planes = vec![vec![0.0f32; block()]; tx];

@@ -141,10 +141,18 @@ pub(in crate::engine) fn touch_turn(sh: &Shared) -> std::sync::MutexGuard<'_, ()
     sh.moves.touch_turn.lock_ok()
 }
 
+/// Held while an edit list's ripple is under way ([`Moves::rippling`]): no touch begins. The
+/// caller holds [`touch_turn`].
+pub(in crate::engine) fn rippling(sh: &Shared) -> std::sync::MutexGuard<'_, ()> {
+    sh.moves.rippling.lock_ok()
+}
+
 /// `first` (the mix versions on an edit list's timeline moved by its ripple, §M.37), and
 /// a touch under way on the recording in `dir` moved with them by `place`: run by the
 /// touch's writer between two changes (no save of the touch comes between the two), and
-/// waited for. With none under way, `first` alone. The caller holds [`touch_turn`].
+/// waited for. With none under way, `first` alone. The caller holds [`touch_turn`]
+/// and [`rippling`], and has where the hands let go moved after the switch
+/// ([`touches_switched`]).
 pub(in crate::engine) fn touch_moved(
     sh: &Shared,
     dir: &Path,
@@ -152,6 +160,7 @@ pub(in crate::engine) fn touch_moved(
     place: Place,
 ) {
     let m = &sh.moves;
+    let on = *m.timeline.lock_ok();
     let (tx, mut ended) = {
         let w = m.writer.lock_ok();
         let tx = w
@@ -163,28 +172,39 @@ pub(in crate::engine) fn touch_moved(
     // (A touch ended and not written yet lies on the timeline too.)
     for t in ended.iter_mut().filter(|t| t.dir == dir) {
         t.settle();
-        t.moves = mv::moved(std::mem::take(&mut t.moves), &place);
-        t.until = place(&[], t.until);
+        stretches_moved(&mut t.moves, &*place);
     }
-    let before = ended.len();
     put_back(sh, ended);
     let Some(tx) = tx else {
         return first();
     };
     let (done, told) = sync_channel(1);
-    match tx.send(Msg::Moved { first, place, done }) {
+    let rippled = Rippled { on, place };
+    match tx.send(Msg::Moved {
+        first,
+        rippled,
+        done,
+    }) {
         Ok(()) => {
-            // (Ended meanwhile: its writer moved its moves, not where the hand let go.)
-            if let Ok(place) = told.recv() {
-                let mut all = m.unwritten.lock_ok();
-                for t in all.iter_mut().skip(before).filter(|t| t.dir == dir) {
-                    t.until = place(&[], t.until);
-                }
-            }
+            let _ = told.recv();
         }
         // (Its writer gone meanwhile: no touch to move.)
         Err(SendError(Msg::Moved { first, .. })) => first(),
         Err(_) => {}
+    }
+}
+
+/// The soundcheck plays on the timeline after a ripple: where the hand let go of the touches on
+/// the recording in `dir` that ended before that, and aren't written yet, put on it by `place`.
+/// The caller holds [`touch_turn`] since before [`touch_moved`].
+pub(in crate::engine) fn touches_switched(sh: &Shared, dir: &Path, place: &Place) {
+    let now = *sh.moves.timeline.lock_ok();
+    let mut all = sh.moves.unwritten.lock_ok();
+    for t in all.iter_mut().filter(|t| t.dir == dir && t.on < now) {
+        for (_, end) in &mut t.ends {
+            *end = place(&[], *end);
+        }
+        t.on = now;
     }
 }
 
@@ -244,10 +264,12 @@ pub(super) struct Touch {
     /// The mix version they were made in (`None`: the recorded moves).
     pub(super) version: Option<String>,
     /// Its writer, until it has given what it kept ([`Touch::settle`]).
-    pub(super) writer: Option<JoinHandle<Vec<Move>>>,
-    pub(super) moves: Vec<Move>,
-    /// Where the hand let go.
-    pub(super) until: u64,
+    pub(super) writer: Option<JoinHandle<Vec<Stretch>>>,
+    pub(super) moves: Vec<Stretch>,
+    /// How far each stretch was played (the last: where the hand let go), and the timeline
+    /// those places are on ([`Moves::timeline`]).
+    pub(super) ends: Vec<(u64, u64)>,
+    pub(super) on: u64,
     /// Why they couldn't be written, once they were tried.
     pub(super) why: Option<String>,
 }
@@ -260,10 +282,11 @@ impl Touch {
         }
     }
 
-    fn write(&self, sh: &Shared) -> Result<(), String> {
+    fn write(&mut self, sh: &Shared) -> Result<(), String> {
+        note_ends(&mut self.moves, &self.ends);
         match &self.version {
             Some(n) => change_version(sh, &self.dir, n, |v| {
-                v.merge(&self.moves, self.until);
+                v.merge(&self.moves);
                 Ok(())
             }),
             None if crate::record::being_made(&self.dir) => {

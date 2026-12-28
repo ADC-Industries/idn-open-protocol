@@ -340,6 +340,44 @@ fn marked_channels_go_out_before_their_faders() {
     });
 }
 
+/// The desk's part of the latency counts its channels' noise suppression (20 ms, once),
+/// whichever channel has it, and a change of it is a new layout: the flow's packets carry
+/// that, so a phone asks for the description again.
+#[test]
+fn the_desks_latency_counts_noise_suppression() {
+    let c = console("IEM latency test", |_| {});
+    let _f = feed(&c, 1, 2, 0.25);
+    c.channel(1, &json!({"iem": true})).unwrap();
+    let before = c.iem_description();
+    // A block of 128, a frame, the coder's look-ahead.
+    assert_eq!(before["latency"]["desk_ms"], 10.2);
+    assert_eq!(before["latency"]["processing_ms"], 0.0);
+    let phone = Phone::new(&c, 13);
+    assert_eq!(phone.subscribe(wire::WANT_UNICAST, "").status, Status::Ok);
+    let carried = |layout: &Value| {
+        wait_for("the layout in the flow's packets", || {
+            let got = phone.audio(Duration::from_millis(100));
+            got.last().map(|p| json!(p.layout)).as_ref() == Some(layout)
+        });
+    };
+    carried(&before["layout"]);
+    // On a channel that isn't in the flow: the others wait for it all the same.
+    c.channel(2, &json!({"denoise": true})).unwrap();
+    wait_for("the suppression counted", || {
+        c.iem_description()["latency"]["processing_ms"] == 20.0
+    });
+    let on = c.iem_description();
+    assert_eq!(on["latency"]["desk_ms"], 30.2);
+    assert_eq!(on["channels"], before["channels"]);
+    assert_ne!(on["layout"], before["layout"]);
+    carried(&on["layout"]);
+    // Off again (it fades out first): as before.
+    c.channel(2, &json!({"denoise": false})).unwrap();
+    wait_for("the suppression gone", || {
+        c.iem_description()["latency"]["desk_ms"] == 10.2
+    });
+}
+
 /// A site's token check for a desk on machine `m1`, and a maker of its tokens
 /// (`tok(user, engine, scope)`).
 fn site_tokens() -> (

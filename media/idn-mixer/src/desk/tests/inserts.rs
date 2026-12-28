@@ -45,6 +45,58 @@ fn inserts_line_up_and_pass_dry_when_late() {
     assert_eq!(d.meters().channel_late[1], 0, "no plugins, never late");
 }
 
+/// A chain's block that comes late makes no step, neither on the way to the dry sound nor on
+/// the way back, on a channel and on a bus, for one block or many; between the fades the
+/// sound is the dry or the plugin's alone, each in its place in time.
+#[test]
+fn a_late_block_fades_to_the_dry_sound_and_back() {
+    use std::f32::consts::PI;
+    // The plugin doubles the level after 10 samples; the input is 100 Hz at 0.5.
+    let slope = 2.0 * PI * 100.0 / DEFAULT_RATE;
+    let input = |n: usize| 0.5 * (slope * n as f32).sin();
+    // Late: one block, three, forty (asked for a block before), at places where the plugin's
+    // sound is far from the dry.
+    let late = |b: usize| b == 100 || (151..154).contains(&b) || (207..247).contains(&b);
+    for chain in [channel_chain(0), MAIN_CHAIN] {
+        let mut d = Desk::new(1);
+        let s = plain(&d);
+        d.set(s, false);
+        let fake = Arc::new(Fake {
+            latency: 10,
+            ..Default::default()
+        });
+        let _ = d.set_plugins(Some(fake.clone()), BTreeMap::from([(chain, 10)]));
+        let mut out = vec![vec![0.0; BLOCK]; OUTPUTS];
+        let mut heard = Vec::new();
+        for b in 0..320 {
+            fake.drop
+                .store(late(b), std::sync::atomic::Ordering::Relaxed);
+            let x: Vec<f32> = (b * BLOCK..(b + 1) * BLOCK).map(input).collect();
+            d.process(&[x], &mut out);
+            heard.extend_from_slice(&out[0]);
+        }
+        let m = d.meters();
+        assert_eq!(m.channel_late[0] + m.bus_late[0], 44, "{chain}");
+        // The plugin's own slope, and what two fades of at most 0.5 add.
+        let most = slope + 2.0 * 0.5 / Wet::fade_len(DEFAULT_RATE as u32) as f32 + 1e-3;
+        for (n, w) in heard.windows(2).enumerate().skip(50 * BLOCK) {
+            let step = (w[1] - w[0]).abs();
+            assert!(step <= most, "{chain}: {step} at sample {n}");
+        }
+        for (b, gain) in [(90, 2.0), (140, 2.0), (180, 2.0), (230, 1.0), (300, 2.0)] {
+            for (n, &got) in heard
+                .iter()
+                .enumerate()
+                .take((b + 1) * BLOCK)
+                .skip(b * BLOCK)
+            {
+                let want = gain * input(n - BLOCK - 10);
+                assert!((got - want).abs() < 2e-3, "{chain}, {n}: {got}, {want}");
+            }
+        }
+    }
+}
+
 /// Noise suppression on one channel delays the others by its frame, so a source on
 /// another channel arrives exactly that much later and stays in line with it.
 #[test]
@@ -150,6 +202,41 @@ fn plugins_on_a_group_line_up_with_the_direct_sound() {
     let out = run(&mut d, 5, impulse_at(3, 5));
     assert!((out[0][12] - 1.5).abs() < 1e-6, "{:?}", &out[0][..16]);
     assert_eq!(out[0].iter().filter(|v| v.abs() > 1e-9).count(), 1);
+}
+
+/// A soloed channel and the same channel in a bus listened to arrive together on the
+/// headphones, with plugins on a group and on the main bus (the solo came earlier by both
+/// stages: a comb).
+#[test]
+fn a_solo_lines_up_with_a_bus_listened_to() {
+    let heard = |chains: &[u32]| {
+        let mut d = Desk::new(2);
+        let mut s = plain(&d);
+        s.channels[0].solo = true;
+        s.channels[1].main = false;
+        s.main.listen = true;
+        d.set(s, false);
+        let fake = Arc::new(Fake {
+            latency: 7,
+            ..Default::default()
+        });
+        let _ = d.set_plugins(Some(fake), chains.iter().map(|&c| (c, 7)).collect());
+        // The impulse at sample 5 of block 3, out a block and 7 samples later a stage.
+        let stages = chains.len();
+        let out = run(&mut d, 4 + stages, impulse_at(3, 5));
+        let mon = &out[MONITOR];
+        assert_eq!(
+            mon.iter().filter(|v| v.abs() > 1e-6).count(),
+            1,
+            "{chains:?}"
+        );
+        mon[5 + 7 * stages]
+    };
+    // The solo's 0.5 and the main mix's: 0.5, doubled by a plugin on it.
+    assert!((heard(&[]) - 1.0).abs() < 1e-6);
+    assert!((heard(&[GROUP_CHAIN]) - 1.0).abs() < 1e-6);
+    assert!((heard(&[MAIN_CHAIN]) - 1.5).abs() < 1e-6);
+    assert!((heard(&[GROUP_CHAIN, MAIN_CHAIN]) - 1.5).abs() < 1e-6);
 }
 
 /// Inserts first (§M.28): a plugin doubling the level, then a limiter at −12 dBFS, comes

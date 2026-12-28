@@ -36,6 +36,26 @@ pub struct AudioOptions {
     /// through at once, still proving it (§C.4). Only while the block's timestamp is site
     /// time (the mark is sent at all); `false`: the usual mark.
     pub paced_by_site: bool,
+    /// The timestamps run on a clock of the source's own (a network stream's media clock
+    /// that this machine doesn't follow), not on this machine's: the block goes out with no
+    /// clock mark, also while the site clock is usable, and receivers play it by the
+    /// buffer's level. (Marked as site time, a stream 50 ppm off the site was moved away
+    /// from its time by 3 ms a minute, and a lane that plays by it with it.)
+    pub own_clock: bool,
+}
+
+/// The clock mark of a block sent with these options (idn-clock.md §C.3): none on a clock
+/// of the source's own or without a usable site clock; paced by the site clock, said so.
+pub(super) fn sound_mark(own_clock: bool, paced_by_site: bool) -> Option<String> {
+    if own_clock {
+        return None;
+    }
+    let tag = clock_tag()?;
+    Some(if paced_by_site {
+        crate::ext::with_paced(tag)
+    } else {
+        tag
+    })
 }
 
 impl Output {
@@ -59,6 +79,7 @@ impl Output {
             timestamp,
             coded,
             paced_by_site,
+            own_clock,
         } = opts;
         if self.shared.stop.load(Ordering::Relaxed) {
             return Err(SendError::Closed);
@@ -97,11 +118,7 @@ impl Output {
             timestamp: timestamp.unwrap_or_else(now_100ns),
             // A shared clock: receivers on the same grandmaster may play by time (§C.4);
             // paced by it, said so (§C.3).
-            metadata: if paced_by_site {
-                clock_tag().map(crate::ext::with_paced)
-            } else {
-                clock_tag()
-            },
+            metadata: sound_mark(own_clock, paced_by_site),
             // Ids of their own (the top two bits set), for the AAC that may go with it.
             content_id: coded
                 .is_some()

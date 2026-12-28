@@ -52,7 +52,7 @@ mod voice;
 pub use netaudio::{DANGEROUS_OPS, SETTINGS_OPS};
 /// The marks a restore into a stopped Site Manager's folder writes first and takes away last,
 /// so one cut off is known at the next start.
-pub use restores::{restore_begins, restore_ends, restore_in_place};
+pub use restores::{REVOKED_SINCE, restore_begins, restore_ends, restore_in_place};
 /// The audiences of the Site Manager's own `/api/…` API for named keys and access tokens
 /// (§SM.3.5, §SM.11), and of Voice's sign-in with a site token (§SM.12); a site token
 /// checked, with its holder's role (`host::Handle::verify_token`); the live login tokens

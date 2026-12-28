@@ -681,6 +681,230 @@ fn a_touch_waits_for_a_recordings_start_and_is_refused_by_it() {
     c.moves_record(false).unwrap();
 }
 
+/// A touch begun while an edit's ripple is being written waits until it is done: its moves are
+/// all on the new timeline.
+#[test]
+fn a_touch_waits_for_a_ripple_under_way() {
+    let root = TempDir::new("mixer-moves-touch-ripple");
+    let dir = recording(root.path(), "Service", 48_000);
+    let c = testkit::offline(root.path(), &dir, None);
+    c.mix_open(Some("podcast"), None).unwrap();
+    c.edit_open_in(Some("cut"), Some(Store::Local)).unwrap();
+    let capturing = || c.shared.moves.capturing.load(Ordering::Acquire);
+    let turns = EDITS.of(&dir);
+    std::thread::scope(|s| {
+        // (A disk that is slow: the ripple waits here for the mix versions.)
+        let slow = turns.lock_ok();
+        let cut = json!([
+            {"op": "delete", "from": 24_000, "to": 48_000, "lanes": "all", "ripple": true},
+        ]);
+        let edit = s.spawn({
+            let c = &c;
+            move || c.edit_ops(&cut, None, None, None)
+        });
+        wait_for("the ripple under way", LONG, || {
+            c.shared.moves.rippling.try_lock().is_err()
+        });
+        let touch = s.spawn(|| c.moves_record(true));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!capturing(), "begun on the old timeline");
+        drop(slow);
+        edit.join().unwrap().unwrap();
+        touch.join().unwrap().unwrap();
+    });
+    assert!(capturing());
+    c.moves_record(false).unwrap();
+}
+
+/// A touch over a cut of 0.5 s before it, the gap closed: a fader moved before the ripple,
+/// while the mix versions are being written, and (unless the hand let go meanwhile) once the
+/// new timeline plays. Each move is in the version once, where it was heard on the new
+/// timeline; the release after the last is where the hand let go; what the version had later
+/// is there.
+fn touched_over_a_ripple(name: &str, let_go: bool) {
+    let root = TempDir::new(name);
+    let rate = 48_000u32;
+    let n = 10 * rate as usize;
+    let (one, two) = (sine(440.0, 0.25, n, rate), sine(880.0, 0.1, n, rate));
+    let dir = testkit::recording(root.path(), "Service", rate, [&one, &two]);
+    let c = testkit::offline(root.path(), &dir, None);
+    c.edit_open_in(Some("cut"), Some(Store::Local)).unwrap();
+    c.mix_open(Some("podcast"), None).unwrap();
+    let (second, half) = (u64::from(rate), u64::from(rate / 2));
+    let later = MoveChange {
+        at: Some(9 * second),
+        at_s: None,
+        set: json!({"channels": {"0": {"fader": -40.0}}}),
+        release: Vec::new(),
+    };
+    c.moves_set("Service", &[later], None, Some("podcast"))
+        .unwrap();
+    c.soundcheck_transport(Transport::Locate(1.0)).unwrap();
+    c.soundcheck_transport(Transport::Play).unwrap();
+    let place = || soundcheck_at(&c.shared).unwrap();
+    wait_for("the soundcheck playing", LONG, || place() > second);
+    // (Each with the places it was made between.)
+    let fader = |db: f32| {
+        let from = place();
+        c.set_fader(1, db).unwrap();
+        (from, place())
+    };
+    // (Longer than what is held back, and than the writer idles.)
+    let rest = || std::thread::sleep(Duration::from_millis(100));
+    let old = |(a, b): (u64, u64)| (a - half, b - half);
+    c.moves_record(true).unwrap();
+    let mut want = vec![(-10.0, old(fader(-10.0)))];
+    rest();
+    let mut end = None;
+    let turns = EDITS.of(&dir);
+    std::thread::scope(|s| {
+        // (A disk that is slow: the touch's writer waits here with the ripple.)
+        let slow = turns.lock_ok();
+        let cut = json!([{"op": "delete", "from": half / 2, "to": half / 2 + half,
+            "lanes": "all", "ripple": "all"}]);
+        let edit = s.spawn({
+            let c = &c;
+            move || c.edit_ops(&cut, None, None, None)
+        });
+        wait_for("the ripple under way", LONG, || {
+            c.shared.moves.rippling.try_lock().is_err()
+        });
+        rest();
+        for db in [-20.0, -25.0] {
+            want.push((f64::from(db), old(fader(db))));
+            rest();
+        }
+        if let_go {
+            let from = place();
+            c.moves_record(false).unwrap();
+            end = Some(old((from, place())));
+        }
+        drop(slow);
+        edit.join().unwrap().unwrap();
+    });
+    if !let_go {
+        want.push((-30.0, fader(-30.0)));
+        rest();
+        let from = place();
+        c.moves_record(false).unwrap();
+        end = Some((from, place()));
+    }
+    touches_written(&c.shared, &dir);
+    let v = Version::load(&c.local_versions("Service"), "podcast", rate)
+        .unwrap()
+        .unwrap();
+    let mut sets = Vec::new();
+    let mut releases = Vec::new();
+    for l in &v.lines {
+        match l {
+            VersionLine::Set { at, set } => {
+                sets.push((*at, set["channels"]["0"]["fader"].as_f64().unwrap()));
+            }
+            VersionLine::Release { at, .. } => releases.push(*at),
+        }
+    }
+    assert_eq!(sets.pop(), Some((9 * second - half, -40.0)), "{v:?}");
+    assert_eq!(sets.len(), want.len(), "each once: {want:?} {v:?}");
+    for ((at, db), (wanted, (from, to))) in sets.iter().zip(&want) {
+        assert_eq!(db, wanted, "{v:?}");
+        assert!((from..=to).contains(&at), "{db}: {want:?} {v:?}");
+    }
+    let (from, to) = end.unwrap();
+    assert_eq!(releases.len(), 1, "{v:?}");
+    assert!(
+        (from + 1..=to + 1).contains(&releases[0]),
+        "{from} to {to}: {v:?}"
+    );
+}
+
+/// A touch on a desk located back, then forward: each stretch is written where it was played,
+/// and what the version has between them stays.
+#[test]
+fn a_touch_located_leaves_what_it_did_not_play() {
+    let root = TempDir::new("mixer-moves-stretches");
+    let rate = 48_000u32;
+    let n = 20 * rate as usize;
+    let (one, two) = (sine(440.0, 0.25, n, rate), sine(880.0, 0.1, n, rate));
+    let dir = testkit::recording(root.path(), "Service", rate, [&one, &two]);
+    let c = testkit::offline(root.path(), &dir, None);
+    c.mix_open(Some("podcast"), None).unwrap();
+    let second = u64::from(rate);
+    let between = [5, 13].map(|s| MoveChange {
+        at: Some(s * second),
+        at_s: None,
+        set: json!({"channels": {"0": {"fader": -40.0}}}),
+        release: Vec::new(),
+    });
+    c.moves_set("Service", &between, None, Some("podcast"))
+        .unwrap();
+    let place = || soundcheck_at(&c.shared).unwrap();
+    c.soundcheck_transport(Transport::Play).unwrap();
+    c.moves_record(true).unwrap();
+    for (at, db) in [(8u32, -10.0), (1, -20.0), (16, -30.0)] {
+        c.soundcheck_transport(Transport::Locate(f64::from(at)))
+            .unwrap();
+        wait_for("it plays there", LONG, || place() > u64::from(at) * second);
+        c.set_fader(1, db).unwrap();
+    }
+    c.moves_record(false).unwrap();
+    touches_written(&c.shared, &dir);
+    let local = c.local_versions("Service");
+    let faders = version_faders(&local, "podcast");
+    assert_eq!(faders, [-20.0, -40.0, -10.0, -40.0, -30.0]);
+}
+
+/// Another recording loaded while a control is held: the touch is written into the one it
+/// was made on, the control released where that one was then; nothing goes to the other.
+#[test]
+fn a_recording_loaded_ends_the_touch_where_it_was() {
+    let root = TempDir::new("mixer-moves-loaded");
+    let rate = 48_000u32;
+    let n = 10 * rate as usize;
+    let (one, two) = (sine(440.0, 0.25, n, rate), sine(880.0, 0.1, n, rate));
+    let dir = testkit::recording(root.path(), "Service", rate, [&one, &two]);
+    testkit::recording(root.path(), "Other", rate, [&one, &two]);
+    let c = testkit::offline(root.path(), &dir, None);
+    c.mix_open(Some("podcast"), None).unwrap();
+    let place = || soundcheck_at(&c.shared).unwrap();
+    c.soundcheck_transport(Transport::Play).unwrap();
+    wait_for("the soundcheck playing", LONG, || place() > 0);
+    c.moves_record(true).unwrap();
+    c.set_fader(1, -10.0).unwrap();
+    let moved = place();
+    // (Held for a while.)
+    let half = u64::from(rate / 2);
+    wait_for("half a second on", LONG, || place() > moved + half);
+    let held = place();
+    c.soundcheck(Some("Other")).unwrap();
+    let v = Version::load(&c.local_versions("Service"), "podcast", 0)
+        .unwrap()
+        .expect("the version");
+    let releases: Vec<u64> = v
+        .lines
+        .iter()
+        .filter(|l| matches!(l, VersionLine::Release { .. }))
+        .map(VersionLine::at)
+        .collect();
+    assert_eq!(releases.len(), 1, "{releases:?}");
+    assert!(releases[0] > held, "{releases:?}, held at {held}");
+    assert_eq!(
+        version_faders(&c.local_versions("Service"), "podcast"),
+        [-10.0]
+    );
+    let other = Version::load(&c.local_versions("Other"), "podcast", 0).unwrap();
+    assert!(other.is_none_or(|v| v.lines.is_empty()));
+}
+
+#[test]
+fn a_touch_goes_on_over_a_ripple() {
+    touched_over_a_ripple("mixer-moves-over-ripple", false);
+}
+
+#[test]
+fn a_touch_ends_while_a_ripple_is_written() {
+    touched_over_a_ripple("mixer-moves-ends-in-ripple", true);
+}
+
 /// Channel 1's fader values a mix version's lines set, in order.
 fn version_faders(dir: &Path, name: &str) -> Vec<f64> {
     let v = Version::load(dir, name, 0).unwrap().expect("the version");
@@ -749,7 +973,8 @@ fn mix_versions_are_stored_locally_or_with_the_recording() {
     std::thread::sleep(Duration::from_millis(100));
     c.moves_record(false).unwrap();
     touches_written(&c.shared, &dir);
-    assert_eq!(version_faders(&dir, "podcast"), [-10.0, -20.0]);
+    // (Past where the second stretch ended, what was there before it stays.)
+    assert_eq!(version_faders(&dir, "podcast"), [-10.0, -20.0, -10.0]);
     assert!(!local.join(file).exists());
     // Asked for where it isn't: refused.
     let e = c.mix_open(Some("podcast"), Some(Store::Local)).unwrap_err();
@@ -802,7 +1027,7 @@ fn mix_versions_are_stored_locally_or_with_the_recording() {
     c.mix_open(Some("other"), None).unwrap();
     c.mix_store(Some("Service"), "podcast", Store::Local, false)
         .unwrap();
-    assert_eq!(version_faders(&local, "podcast"), [-10.0, -20.0]);
+    assert_eq!(version_faders(&local, "podcast"), [-10.0, -20.0, -10.0]);
     assert!(!dir.join(file).exists());
     // The same the other way: the name in both places, the library's taken to this
     // machine only when asked to go over the local one, which is kept as the one before.
@@ -813,7 +1038,7 @@ fn mix_versions_are_stored_locally_or_with_the_recording() {
         .unwrap_err();
     assert!(e.contains("already"), "{e}");
     assert!(dir.join(file).is_file());
-    assert_eq!(version_faders(&local, "podcast"), [-10.0, -20.0]);
+    assert_eq!(version_faders(&local, "podcast"), [-10.0, -20.0, -10.0]);
     c.mix_store(Some("Service"), "podcast", Store::Local, true)
         .unwrap();
     assert!(!dir.join(file).exists());

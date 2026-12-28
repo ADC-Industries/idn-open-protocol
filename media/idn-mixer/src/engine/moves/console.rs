@@ -3,6 +3,38 @@
 use super::super::recording::To;
 use super::*;
 
+impl MovesEnd {
+    /// The recorder's moves writer taken out, if there is one: no more moves go to it. (Not
+    /// waited for: a stop that answers at once ends it behind its answer.)
+    pub(in crate::engine) fn take(sh: &Shared) -> Option<MovesEnd> {
+        let m = &sh.moves;
+        let mut slot = m.writer.lock_ok();
+        if !m.live.load(Ordering::Acquire) {
+            return None;
+        }
+        m.capturing.store(false, Ordering::Release);
+        m.live.store(false, Ordering::Release);
+        slot.take().map(MovesEnd)
+    }
+
+    /// The writer ended, what it had written to the disk.
+    pub(in crate::engine) fn wait(self, sh: &Shared) {
+        let Writer {
+            recording,
+            tx,
+            thread,
+            ..
+        } = self.0;
+        drop(tx);
+        // (Written as they came: nothing is kept in memory. A disk that takes nothing is
+        // left to it.)
+        if !idn_common::worker::join_within(thread, WRITER_WAIT) {
+            let why = "the disk doesn't answer: the last moves may not be written";
+            failed(&sh.events, &recording, why);
+        }
+    }
+}
+
 impl Console {
     /// The folder of this desk's local mix versions of the recording in the folder
     /// `recording` (§M.36, [`mv::local_dir`]).
@@ -79,33 +111,8 @@ impl Console {
     /// The recorder's writer ended, what it had written to the disk. Whether there was one
     /// (a touch's is left alone: [`Self::touch_ended`]).
     pub(super) fn moves_writer_end(&self) -> bool {
-        let m = &self.shared.moves;
-        let w = {
-            let mut slot = m.writer.lock_ok();
-            if !m.live.load(Ordering::Acquire) {
-                return false;
-            }
-            m.capturing.store(false, Ordering::Release);
-            m.live.store(false, Ordering::Release);
-            slot.take()
-        };
-        let Some(Writer {
-            recording,
-            tx,
-            thread,
-            ..
-        }) = w
-        else {
-            return false;
-        };
-        drop(tx);
-        // (Written as they came: nothing is kept in memory. A disk that takes nothing is
-        // left to it.)
-        if !idn_common::worker::join_within(thread, WRITER_WAIT) {
-            let why = "the disk doesn't answer: the last moves may not be written";
-            failed(&self.shared.events, &recording, why);
-        }
-        true
+        let taken = MovesEnd::take(&self.shared);
+        taken.map(|w| w.wait(&self.shared)).is_some()
     }
 
     /// The touch under way ended, put with those to be written. Never waits for the disk:
@@ -115,8 +122,6 @@ impl Console {
     pub(super) fn touch_ended(&self) {
         let sh = &self.shared;
         let m = &sh.moves;
-        // (Where the hand lets go: a control set and held keeps its value to here.)
-        let until = soundcheck_at(sh).unwrap_or(0);
         let version = m.version.lock_ok().clone().map(|(n, _)| n);
         let mut slot = m.writer.lock_ok();
         if m.live.load(Ordering::Acquire) {
@@ -127,6 +132,10 @@ impl Console {
             return;
         };
         *m.touched.lock_ok() = Arc::default();
+        // (Where the hand lets go: a control set and held keeps its value to here. The
+        // timeline doesn't switch until the touch is with those ended, which are moved then.)
+        let on = m.timeline.lock_ok();
+        let ends = stretches_at(sh).unwrap_or_default();
         // (Before the writer's place is let go: a ripple finds the touch in one or the
         // other. What the writer is sent ends with `w`.)
         m.unwritten.lock_ok().push(Touch {
@@ -135,7 +144,8 @@ impl Console {
             version,
             writer: Some(w.thread),
             moves: Vec::new(),
-            until,
+            ends,
+            on: *on,
             why: None,
         });
     }
@@ -155,6 +165,15 @@ impl Console {
         };
         let file = mv::Appender::new(&dir, sh.rate);
         self.moves_writer_start(dir, Some(file));
+    }
+
+    /// The recording loaded is about to be replaced: on an offline desk, the touch on it ends
+    /// here and is written into it.
+    pub(in crate::engine) fn moves_source_leaves(&self) {
+        if self.shared.cfg.offline {
+            // (One that can't be written is kept and tried again, with a problem shown.)
+            let _ = self.moves_record_end();
+        }
     }
 
     /// The soundcheck loaded `name` (`None`: none): on an offline desk, the moves played
@@ -439,18 +458,23 @@ impl Console {
         let save = open.map(|(n, _)| {
             let (dir, rate) = (dir.clone(), self.moves_rate(&dir));
             let sh = Arc::downgrade(&self.shared);
-            Box::new(move |kept: &[Move]| {
+            Box::new(move |kept: &mut [Stretch], last: Option<&Rippled>| {
                 let Some(sh) = sh.upgrade() else {
                     return Ok(());
                 };
-                let until = soundcheck_at(&sh).unwrap_or(0);
+                // (On the timeline the moves are on: the soundcheck may not play on it yet.)
+                let (mut ends, on) = on_timeline(&sh, stretches_at).unwrap_or_default();
+                for (_, end) in &mut ends {
+                    *end = last.map_or(*end, |r| r.placed(on, &[], *end));
+                }
+                note_ends(kept, &ends);
                 let turn = EDITS.of(&dir);
                 let _turn = turn.lock_ok();
                 let places = places(&sh, &dir);
                 let at = places.dir(version_target(&sh, &dir, &n));
                 let edit = super::edit::open_on_dir(&sh, &dir).map(|(l, _)| l.edit);
                 version_edit(at, &n, rate, edit, |v| {
-                    v.merge(kept, until);
+                    v.merge(kept);
                     Ok(())
                 })
                 .map(|_| ())
@@ -465,6 +489,9 @@ impl Console {
         {
             return Err("the desk is recording: its moves are written with that recording".into());
         }
+        // (Nor while a ripple moves what lies on the timeline: its first moves would stay
+        // where the old one had them.)
+        let _no_ripple = rippling(&self.shared);
         self.moves_writer_start_saving(dir, None, save);
         self.bump();
         Ok(())

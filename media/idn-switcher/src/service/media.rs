@@ -599,12 +599,14 @@ impl Media {
 
     /// Starts taking a stream in (§S.22) as the source `label`, by `idn-codec ingest`:
     /// the address the switcher takes it from. `channels`: those its sound is sent as
-    /// (null: [`CHANNELS`](crate::streams::CHANNELS)).
+    /// (null: [`CHANNELS`](crate::streams::CHANNELS)). `downmix`: whether the switcher itself
+    /// plays three or more of them mixed down to two (null: yes), or the first two alone.
     pub(super) fn open_stream(
         &self,
         url: &str,
         label: &str,
         channels: &Value,
+        downmix: &Value,
     ) -> Result<(String, crate::streams::StreamIn), String> {
         use crate::streams::{CHANNELS, MAX_CHANNELS};
         let channels = match channels {
@@ -614,6 +616,10 @@ impl Media {
                 .and_then(|n| u32::try_from(n).ok())
                 .filter(|n| (1..=MAX_CHANNELS).contains(n))
                 .ok_or(format!("channels: 1 to {MAX_CHANNELS}"))?,
+        };
+        let downmix = match downmix {
+            Value::Null => true,
+            v => v.as_bool().ok_or("downmix: true or false")?,
         };
         let ok = [
             "srt://", "rist://", "rtmp://", "rtmps://", "rtsp://", "rtsps://", "udp://", "http://",
@@ -631,6 +637,7 @@ impl Media {
         let exe = crate::streams::ingest_exe();
         let i = crate::streams::StreamIn::start(&exe, url, label, channels, self.no_node)
             .map_err(|e| e.to_string())?;
+        i.downmix().set_on(downmix);
         Ok((i.address(), i))
     }
 
@@ -700,7 +707,8 @@ impl Media {
                     "url": url, "state": state, "video": st.video,
                     "pictures": st.pictures, "reconnects": st.reconnects, "receivers": st.receivers,
                     "channels": i.channels(), "source_channels": st.source_channels,
-                    "sent_channels": st.sent_channels,
+                    "sent_channels": st.sent_channels, "layout": st.layout,
+                    "downmix": i.downmix().is_on(),
                 }, "path": url, "state": if st.state == "receiving" { "playing" } else { "waiting" },
                    "error": "", "position": Value::Null, "duration": Value::Null}),
             );

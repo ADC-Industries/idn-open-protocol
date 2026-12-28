@@ -31,11 +31,11 @@ pub use pump::{DEFAULT_WINDOW, EventPump, MAX_WINDOW, PumpHandle, blocking};
 
 pub(crate) use snapshot::MOVED_STORE;
 pub use snapshot::{
-    SnapshotOptions, backup_copy, move_redb_into, put_snapshot, renew_after_restore,
-    renew_after_restore_store, restore_snapshot,
+    SnapshotOptions, SnapshotRestored, backup_copy, move_redb_into, put_snapshot,
+    renew_after_restore, renew_after_restore_store, restore_snapshot,
 };
 pub use stop::{Closed, StillOpen};
-pub(crate) use voice_health::{VoiceHealth, VoiceRecordingsHealth};
+pub(crate) use voice_health::{Unread, VoiceHealth, VoiceRecordingsHealth};
 #[cfg(test)]
 pub(crate) use voice_health::{VoiceProblem, VoiceSetAside, VoiceStoreHealth};
 #[cfg(test)]

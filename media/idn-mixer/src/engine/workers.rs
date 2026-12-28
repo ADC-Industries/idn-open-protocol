@@ -6,7 +6,7 @@ use super::*;
 mod clock;
 mod routing;
 mod switchers;
-pub(super) use clock::{Behind, WorstLate, run};
+pub(super) use clock::{Behind, Held, HeldAt, WorstLate, run};
 use routing::*;
 pub(super) use routing::{
     feed_outputs, outputs_late_ms, say_late, send_feeds, send_routes, update_routed,
@@ -88,6 +88,8 @@ pub(super) struct Watched {
     rate_said: u32,
     /// How late the outputs were last said to be, and when.
     late_said: Option<(Instant, Vec<f64>)>,
+    /// The files not read at the start, tried again.
+    unread: late_settings::Tries,
     saved: SavedDesk,
 }
 
@@ -103,6 +105,7 @@ impl Watched {
             restart_wait: Duration::ZERO,
             rate_said: 0,
             late_said: None,
+            unread: late_settings::Tries::new(&sh.cfg),
             saved: SavedDesk {
                 bytes: sh
                     .cfg
@@ -128,6 +131,7 @@ pub(super) fn watch_plugins(sh: &Arc<Shared>, st: &mut Watched) {
         restart_wait,
         rate_said,
         late_said,
+        unread,
         saved,
     } = st;
     while !sh.stop.load(Ordering::Relaxed) {
@@ -187,6 +191,7 @@ pub(super) fn watch_plugins(sh: &Arc<Shared>, st: &mut Watched) {
             // The failure watch (§M.27), each second.
             super::problems::watch(sh);
             store_states(sh, false, None);
+            late_settings::look(sh, unread);
             save_desk(sh, saved);
             save_again(sh);
             // (Every 5 s: what couldn't be read of the lists taken up once it can be.)
@@ -280,7 +285,7 @@ pub(super) struct SavedDesk {
 }
 
 /// Before a change of what `file` holds: the file read again if it couldn't be, and taken up;
-/// refused with why while it can't be, or when it is read only as the desk starts.
+/// refused with why while it can't be, or while it is one [`late_settings`] takes.
 pub(super) fn file_known(sh: &Shared, file: &'static str) -> Result<(), String> {
     state_files::look(sh, file);
     // (Held until it is taken up: a change meanwhile would be lost.)
@@ -604,6 +609,37 @@ mod late_tests {
         assert_eq!(b.state(48_000).threshold_ms, 10.0);
         // Skipped blocks don't count as run.
         assert_eq!(b.samples_run(), 512);
+    }
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::{Held, HeldAt};
+    use std::time::{Duration, Instant};
+
+    /// A wake later than a block is counted with its CPU, the latest kept with its own; one
+    /// within a block, or within a millisecond of a shorter block, isn't.
+    #[test]
+    fn a_late_wake_is_counted_with_its_cpu() {
+        let h = Held::default();
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        h.woke(t, t + ms(2), ms(2), || panic!("on time: no CPU asked for"));
+        h.woke(t, t + ms(1), Duration::from_micros(333), || Some(9));
+        assert_eq!(h.state(), Default::default());
+        assert_eq!(h.take_round_worst(), HeldAt::default());
+        h.woke(t, t + ms(7), ms(2), || Some(0));
+        h.woke(t, t + ms(3), ms(2), || None);
+        let s = h.state();
+        assert_eq!((s.count, s.worst_ms, s.worst_cpu), (2, 7.0, Some(0)));
+        assert_eq!((s.last_ms, s.last_cpu), (3.0, None));
+        let latest = HeldAt {
+            ms: 7.0,
+            cpu: Some(0),
+        };
+        assert_eq!(h.take_round_worst(), latest);
+        assert_eq!(h.take_round_worst(), HeldAt::default(), "taken once");
+        assert_eq!(h.state().count, 2);
     }
 }
 

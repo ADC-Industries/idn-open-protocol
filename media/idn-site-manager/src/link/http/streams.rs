@@ -29,7 +29,8 @@ pub(super) async fn machine_stream(
         },
     };
     let user = c.name;
-    let mut st = match app.sm.open_stream_by(&fp, &service, &user, class).await {
+    let opened = app.sm.open_stream_by(&fp, &service, &user, c.role, class);
+    let mut st = match opened.await {
         Ok(s) => s,
         Err(e) => return stream_refused(&e),
     };
@@ -93,7 +94,13 @@ pub(super) async fn machine_display(
     let user = c.name;
     let mut st = match app
         .sm
-        .open_stream_by(&fp, "display.api", &user, idn_link::stream::Class::Normal)
+        .open_stream_by(
+            &fp,
+            "display.api",
+            &user,
+            c.role,
+            idn_link::stream::Class::Normal,
+        )
         .await
     {
         Ok(s) => s,

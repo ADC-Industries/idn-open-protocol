@@ -103,7 +103,8 @@ fn place_of(r: &Value) -> Value {
 }
 
 /// [`place_of`] an rclone remote, as rclone writes it (`:sftp,host=nas,user=a,pass=…:path`):
-/// its options without those of the sign-in, and its path.
+/// its options without those of the sign-in (nor what of it stands in an address, or in a
+/// remote of theirs), and its path.
 fn rclone_place(fs: &str) -> Value {
     const SIGN_IN: &[&str] = &["user", "username", "domain", "client_id", "key_file"];
     let (lead, rest) = match fs.strip_prefix(':') {
@@ -133,10 +134,17 @@ fn rclone_place(fs: &str) -> Value {
         options.push(&rest[from..]);
     }
     let first = format!("{lead}{}", options.remove(0));
-    options.retain(|o| {
-        let of_sign_in = o.split_once('=').is_some_and(|(k, _)| SIGN_IN.contains(&k));
-        !of_sign_in && idn_rclone::rc::secrets_in(o).is_empty()
-    });
+    let hidden = idn_rclone::rc::HIDDEN;
+    let mut options: Vec<String> = options
+        .into_iter()
+        .filter_map(|o| {
+            let shown = idn_rclone::rc::hidden(o);
+            let of_sign_in = shown
+                .split_once('=')
+                .is_some_and(|(k, v)| SIGN_IN.contains(&k) || v == hidden);
+            (!of_sign_in).then(|| shown.replace(&format!("{hidden}@"), ""))
+        })
+        .collect();
     options.sort_unstable();
     json!([
         "rclone",
@@ -820,6 +828,9 @@ mod tests {
         let drive = json!({"kind": "drive", "token": "{}"});
         let folder = json!({"kind": "folder", "path": "/srv/a"});
         let sftp = json!({"kind": "rclone", "fs": ":sftp,host=nas,user=a,pass='x:,y':media/idn"});
+        let dav = json!({"kind": "rclone", "fs": ":webdav,url='https://a:p@nas/dav':idn"});
+        let crypt = json!({"kind": "rclone",
+            "fs": ":crypt,remote=':sftp,host=nas,pass=''x,y'':m',password=z:"});
         for (r, same) in [
             (
                 &s3,
@@ -836,6 +847,13 @@ mod tests {
             (
                 &sftp,
                 json!({"fs": ":sftp,user=b,host=nas,pass=z:media/idn"}),
+            ),
+            // (What signs in within an address, or in a remote of its options.)
+            (&dav, json!({"fs": ":webdav,url='https://b:q@nas/dav':idn"})),
+            (&dav, json!({"fs": ":webdav,url='https://nas/dav':idn"})),
+            (
+                &crypt,
+                json!({"fs": ":crypt,remote=':sftp,host=nas,pass=q:m',password=w:"}),
             ),
         ] {
             assert!(!moved(r.clone(), same.clone()), "{same}");
@@ -858,6 +876,14 @@ mod tests {
                 json!({"fs": ":sftp,host=nas2,user=a,pass=z:media/idn"}),
             ),
             (&sftp, json!({"fs": ":sftp,host=nas,user=a,pass=z:media"})),
+            (
+                &dav,
+                json!({"fs": ":webdav,url='https://a:p@nas2/dav':idn"}),
+            ),
+            (
+                &crypt,
+                json!({"fs": ":crypt,remote=':sftp,host=nas2,pass=q:m',password=w:"}),
+            ),
         ] {
             assert!(moved(r.clone(), other.clone()), "{other}");
         }

@@ -30,6 +30,7 @@ impl Default for SwitcherConfig {
             title_pictures_check: Duration::from_secs(2),
             restart_within: Duration::from_secs(60),
             stop_wait: Duration::from_secs(10),
+            state_retry: (Duration::from_secs(2), Duration::from_secs(30)),
             local_cue_web: false,
             held_mb: None,
             data_access: crate::data::Access::default(),
@@ -128,6 +129,17 @@ impl InputTap {
     /// The pictures it went without so far: left out by its level, or as it was behind.
     pub fn skipped_pictures(&self) -> u64 {
         self.state.skipped()
+    }
+
+    /// How long it has waited for its input's first picture; `None` once there was one. An
+    /// input with sound alone never has one, and nothing of it is handed over.
+    pub fn waits_for_picture(&self) -> Option<Duration> {
+        (!self.state.pictured()).then(|| self.since.elapsed())
+    }
+
+    /// Whether it gets nothing any more: its input was removed.
+    pub fn ended(&self) -> bool {
+        self.worker.as_ref().is_none_or(|t| t.is_finished())
     }
 }
 

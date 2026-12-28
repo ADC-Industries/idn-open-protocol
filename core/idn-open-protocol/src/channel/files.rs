@@ -4,11 +4,22 @@
 use super::*;
 
 impl PathSink {
-    /// A sink for `path`.
+    /// A sink for `path`: the file replaces one that is there.
     pub fn new(path: impl Into<PathBuf>) -> Self {
         PathSink {
             path: path.into(),
             part: None,
+            new_file: false,
+        }
+    }
+
+    /// A sink for a new file at `path`: with something there once the transfer is whole (it may
+    /// have come meanwhile), that is left as it is and [`finish`](FileSink::finish) fails with
+    /// the code `in_use` (an error of the kind `AlreadyExists`), the `.part` file kept.
+    pub fn new_file(path: impl Into<PathBuf>) -> Self {
+        PathSink {
+            new_file: true,
+            ..PathSink::new(path)
         }
     }
 
@@ -185,7 +196,19 @@ impl FileSink for PathSink {
                 format!("{}: SHA-256 mismatch", info.name),
             ));
         }
-        idn_common::fsutil::put_in_place(&part, &self.path)?;
+        if self.new_file {
+            idn_common::fsutil::put_in_place_new(&part, &self.path).map_err(|e| {
+                if e.kind() != io::ErrorKind::AlreadyExists {
+                    return e;
+                }
+                idn_common::code::Code::InUse.io(format!(
+                    "{}: a file of this name came to be there meanwhile",
+                    info.name
+                ))
+            })?;
+        } else {
+            idn_common::fsutil::put_in_place(&part, &self.path)?;
+        }
         let _ = std::fs::remove_file(self.version_path());
         Ok(())
     }

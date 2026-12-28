@@ -60,7 +60,8 @@ fn removal_and_retention_remove_the_object() {
         hub.recordings_status().last_error.is_none()
     });
     // The retention: the entry and the object.
-    hub.prune_before(i64::MAX, &|| true).unwrap();
+    hub.prune_before(i64::MAX, crate::store::Numbers::ALL, &|| true)
+        .unwrap();
     assert!(hub.store.transmission(b).unwrap().is_none());
     wait_until("the retention's removal", || mem.keys().is_empty());
 }

@@ -65,6 +65,10 @@ pub struct SwitcherState {
     pub gpu_ms: Value,
     pub scene_gpu_ms: Value,
     pub late_frames: u64,
+    /// The program's sound not sent since the start, ms: that of a stall of the frame clock
+    /// beyond its last second (the rest goes out with the next frame, in its place).
+    #[serde(default)]
+    pub late_sound_lost_ms: u64,
     /// The preview output's frames not sent since the start: the one before was still being
     /// made.
     #[serde(default)]
@@ -140,7 +144,8 @@ pub struct Input {
     /// What it is: one of the keys set.
     pub source: InputSource,
     pub connected: bool,
-    /// Receiving now (in use, or kept active).
+    /// Receiving now: in use, kept active, or still connected while the machine's Node or the
+    /// site's list of sources is away.
     pub active: bool,
     pub keep_active: bool,
     /// A scene's desk snapshot recalled as it goes live: `{desk, snapshot}`.
@@ -163,6 +168,15 @@ pub struct Input {
     /// in was due, ms; 0 while off.
     #[serde(default)]
     pub frame_sync_ms: f64,
+    /// What its own sound is held back by for the pictures its frame synchroniser holds, ms,
+    /// on top of what it waits anyway (its lane's buffer and the frame's share, some 40 to
+    /// 50 ms at 30 a second; the input's delays), and less what a desk as its source has it
+    /// late beyond those delays. Not the sound's whole wait: 0 to a few ms beside a
+    /// `frame_sync_ms` of tens is usual, the sound being with its picture. It moves only
+    /// when more than 5 ms from what is wanted; its own recording has a hold of its own, not
+    /// told here. 0 while off.
+    #[serde(default)]
+    pub frame_sync_sound_ms: f64,
     /// Of its pictures, those its receiver left out so far as above the program's rate
     /// (a source at twice it or more: every second picture of 60 a second on a 30
     /// program), by their times, so every switcher of the site keeps the same ones. They
@@ -545,12 +559,16 @@ pub struct Stream {
     /// Pictures it went without: its encoder couldn't keep up, or (an input's own recording)
     /// it gave way to the program.
     pub skipped_pictures: u64,
+    /// How far its sound is still to be moved to meet its pictures, ms (above zero later,
+    /// below earlier), by 1 ms a second; 0: in its place.
+    #[serde(default)]
+    pub sound_move_ms: f64,
     /// An input's own recording while it gives way to the program: `half` (every second
     /// picture) or `paused` (its sound alone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reduced: Option<String>,
-    /// A recording: times its file was ended and a new one begun because the disk couldn't
-    /// keep up; what came between the two files is missing.
+    /// A recording: times it was cut because the disk couldn't keep up. The file ends there,
+    /// and a new one begins once the disk caught up; what came between the two is missing.
     pub disk_cuts: u64,
     pub paused: bool,
     pub adaptive: bool,

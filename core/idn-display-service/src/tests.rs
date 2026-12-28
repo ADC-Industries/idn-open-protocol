@@ -403,7 +403,11 @@ fn settings_are_checked_and_kept() {
     };
     ok(json!({"screen": "DP-1", "rotation": 90, "fit": "fill"}));
     ok(json!({"screen": "DP-1", "overscan": 2.5}));
-    ok(json!({"screen": "DP-1", "audio": {"device": "", "channels": [2, 3], "volume_db": -6}}));
+    bad(json!({"screen": "DP-1", "audio": {"hold_pictures": true, "hold_max_ms": 300}}));
+    ok(
+        json!({"screen": "DP-1", "audio": {"device": "", "channels": [2, 3], "volume_db": -6,
+        "hold_pictures": true}}),
+    );
     ok(
         json!({"screen": "DP-1", "fallback": {"after_s": 3, "show": "logo", "logo": "church.jpg", "reconnect_cap": 5}}),
     );
@@ -420,6 +424,12 @@ fn settings_are_checked_and_kept() {
     );
     assert_eq!(s0["overscan"], 2.5);
     assert_eq!(s0["audio"]["channels"], json!([2, 3]));
+    assert_eq!(s0["audio"]["hold_pictures"], true);
+    assert_eq!(s0["audio"]["hold_max_ms"], 60);
+    assert_eq!(
+        st["screens"][1]["settings"]["audio"]["hold_pictures"],
+        false
+    );
     assert_eq!(s0["fallback"]["reconnect_cap"], 5);
     assert_eq!(st["screens"][1]["settings"]["wall"]["col"], 1);
     // The screen's process gets the files as full paths.

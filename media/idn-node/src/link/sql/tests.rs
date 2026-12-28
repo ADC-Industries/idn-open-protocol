@@ -95,7 +95,7 @@ fn only_one_reading_statement_passes() {
         "SELECT a FROM t WHERE s = 'it''s; DROP TABLE t'",
         "SELECT REPLACE(name, 'x', 'y') AS load, copy, lock FROM loads",
     ] {
-        assert_eq!(read_only(ok), Ok(()), "{ok}");
+        assert_eq!(read_only(ok, Dialect::Mssql), Ok(()), "{ok}");
     }
     for bad in [
         "UPDATE t SET a = 1",
@@ -112,8 +112,160 @@ fn only_one_reading_statement_passes() {
         "SELECT 1 # '\n; DELETE FROM t; -- '",
         "SELECT 'a\\' ; DELETE FROM t; -- '",
     ] {
-        assert!(read_only(bad).is_err(), "{bad}");
+        for d in DIALECTS {
+            assert!(read_only(bad, d).is_err(), "{d:?}: {bad}");
+        }
     }
+}
+
+const DIALECTS: [Dialect; 4] = [
+    Dialect::Mssql,
+    Dialect::Postgres,
+    Dialect::Mysql,
+    Dialect::Other,
+];
+
+/// Statements hidden in what one server takes for a comment or a string and another runs:
+/// refused for the server that runs them, and where the server isn't known.
+#[test]
+fn a_statement_hidden_in_a_comment_or_a_string_is_found() {
+    use Dialect::{Mssql, Mysql, Other, Postgres};
+    let hidden: &[(Dialect, &str)] = &[
+        // Comments in comments.
+        (Mssql, "SELECT 1 /* /* */ ' */; COMMIT; DELETE FROM t; --'"),
+        (
+            Postgres,
+            "SELECT 1 /* /* */ ' */; COMMIT; DELETE FROM t; --'",
+        ),
+        (Mysql, "SELECT 1 /* /* */; COMMIT; DELETE FROM t; -- */ */"),
+        // Dollar quotes, with and without a tag, and what only looks like one.
+        (
+            Postgres,
+            "SELECT $$'$$; COMMIT; DELETE FROM t; SELECT $$'$$",
+        ),
+        (
+            Postgres,
+            "SELECT $a$'$$ $a$; COMMIT; DELETE FROM t; SELECT $$'$$",
+        ),
+        (
+            Postgres,
+            "SELECT 1 AS a$$; COMMIT; DELETE FROM t; SELECT 1 AS b$$",
+        ),
+        (
+            Postgres,
+            "SELECT 1 AS \u{20ac}$$; COMMIT; DELETE FROM t; SELECT 1 AS b$$",
+        ),
+        (
+            Postgres,
+            "SELECT 1e5$$'$$; COMMIT; DELETE FROM t; SELECT $$'$$",
+        ),
+        // Escapes.
+        (Postgres, r"SELECT E'\''; COMMIT; DELETE FROM t; --'"),
+        (Postgres, r"SELECT '\'; COMMIT; DELETE FROM t; --'"),
+        (Postgres, "SELECT E'a''; b'; COMMIT; DELETE FROM t"),
+        // Names in brackets or backticks where they are none.
+        (Postgres, "SELECT a[1; COMMIT; DELETE FROM t; SELECT b[1]"),
+        (Mssql, "SELECT 1 `; COMMIT; DELETE FROM t; SELECT 2 `"),
+        // A line's end.
+        (Postgres, "SELECT 1 -- a\r; COMMIT; DELETE FROM t"),
+        (Mysql, "SELECT 1 --; COMMIT; DELETE FROM t"),
+        (Mysql, "SELECT 1 /*M! INTO OUTFILE '/x' */"),
+    ];
+    for (d, sql) in hidden {
+        for d in [*d, Other] {
+            assert!(read_only(sql, d).is_err(), "{d:?}: {sql}");
+        }
+    }
+    // Whatever ends or changes the transaction, alone or after a read.
+    for word in [
+        "COMMIT",
+        "END",
+        "ROLLBACK",
+        "ABORT",
+        "BEGIN",
+        "START TRANSACTION",
+        "SAVEPOINT a",
+        "RELEASE a",
+        "PREPARE TRANSACTION 'a'",
+        "SET TRANSACTION READ WRITE",
+        "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
+    ] {
+        for d in DIALECTS {
+            for sql in [
+                word.to_owned(),
+                format!("/* a */ {word}"),
+                format!("SELECT 1; {word}"),
+                format!("SELECT 1;; {word}"),
+            ] {
+                assert!(read_only(&sql, d).is_err(), "{d:?}: {sql}");
+            }
+        }
+    }
+    // What isn't closed, and what follows a `;`, be it no word.
+    for bad in [
+        "SELECT 'a",
+        "SELECT \"a",
+        "SELECT 1 /* a",
+        "SELECT 1 /* /* */",
+        "SELECT 1; 'a'",
+        "SELECT 1\0",
+    ] {
+        assert!(read_only(bad, Postgres).is_err(), "{bad:?}");
+    }
+    assert!(read_only("SELECT $a$ $A$", Postgres).is_err());
+}
+
+/// Comments, strings and quoted names hold whatever text they like, read as the server does.
+#[test]
+fn comments_and_strings_are_read_as_the_server_reads_them() {
+    use Dialect::{Mssql, Mysql, Other, Postgres};
+    let fine: &[(Dialect, &str)] = &[
+        (
+            Postgres,
+            "SELECT 1 /* a /* DELETE */ ; COMMIT */ -- ; DROP\n;",
+        ),
+        (Postgres, "SELECT 'it''s; DELETE', \"a\"\"; DROP\" FROM t"),
+        (Postgres, r"SELECT E'it\'s; DELETE', e'\\', 1"),
+        (
+            Postgres,
+            "SELECT $$it's; DELETE$$, $a_1$ $$ ; DROP $a$ $a_1$",
+        ),
+        (Postgres, "SELECT a$b, c[1], $1 FROM t WHERE d @> e"),
+        (
+            Mssql,
+            "SELECT [a]]; DELETE], 'x' FROM [Update] /* /* */ DROP */",
+        ),
+        (Mysql, "SELECT `a``; DELETE`, 5--1 -- ; DROP\n FROM t"),
+        (
+            Other,
+            "SELECT a, 'DELETE', \"Insert\" FROM t /* drop */ -- it's\r\n;",
+        ),
+    ];
+    for (d, sql) in fine {
+        assert_eq!(read_only(sql, *d), Ok(()), "{d:?}: {sql}");
+    }
+    let marks = "SELECT ?, '?', $$?$$ /* /* ? */ ? */ FROM t WHERE a = ? -- ?";
+    assert_eq!(statement::placeholders(marks, Postgres), 2);
+}
+
+#[test]
+fn the_server_is_known_by_its_name() {
+    for (name, d) in [
+        ("mssql", Dialect::Mssql),
+        ("ODBC Driver 18 for SQL Server", Dialect::Mssql),
+        ("Microsoft SQL Server", Dialect::Mssql),
+        ("PostgreSQL Unicode", Dialect::Postgres),
+        ("postgres", Dialect::Postgres),
+        ("MySQL ODBC 8.0 Unicode Driver", Dialect::Mysql),
+        ("MariaDB", Dialect::Mysql),
+        ("SQLite3", Dialect::Other),
+    ] {
+        assert_eq!(Dialect::named(name), d, "{name}");
+    }
+    // Where the server can, every transaction is read-only.
+    let (session, each) = Dialect::Postgres.read_only_first();
+    assert!(session[0].ends_with("READ ONLY") && each[0].ends_with("READ ONLY"));
+    assert!(Dialect::Mysql.read_only_first().0[0].ends_with("READ ONLY"));
 }
 
 #[test]

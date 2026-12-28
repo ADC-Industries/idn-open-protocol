@@ -140,6 +140,8 @@ impl Switcher {
             "frame_ms_worst_10s": sh.clock.worst.lock_ok().last.0 as f64 / 1000.0,
             "start_late_ms_worst_10s": sh.clock.worst.lock_ok().last.1 as f64 / 1000.0,
             "late_frames": sh.clock.late.load(Ordering::Relaxed),
+            "late_sound_lost_ms": sh.clock.late_sound.load(Ordering::Relaxed) * 1000
+                / u64::from(sh.rate().max(1)),
             // What the frame clock follows: "site" (the site's time: frames at the same
             // moments and rate on every machine of the site) or "own".
             "clock_source": *sh.clock.source.lock_ok(),
@@ -255,6 +257,7 @@ fn input_state(
         fps: i.status.fps.load(Ordering::Relaxed) as f64 / 100.0,
         grid_skipped: i.status.off_grid.load(Ordering::Relaxed),
         frame_sync_ms: f64::from(i.pics.sync_us.load(Ordering::Relaxed)) / 1000.0,
+        frame_sync_sound_ms: f64::from(i.sound.sync_held_us.load(Ordering::Relaxed)) / 1000.0,
         // Left out by its receiver above the program's rate (its own count,
         // this connection's).
         thinned: {

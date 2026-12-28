@@ -7,6 +7,7 @@
 //! No I/O but [`run_external`] (a mixer, HTTP, OSC) and [`Pco`] (Planning Center); the
 //! switcher's own commands are run by the program that owns the switcher.
 
+use crate::address::hide_password;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -449,7 +450,8 @@ pub fn cue_may_run(command: &str) -> Result<(), String> {
 
 /// Runs a mixer (by `url`), web or OSC action (the switcher's own, and a desk's by name,
 /// are the caller's: [`crate::Switcher::desk_snapshot`]). `local`: a web or OSC action may
-/// go to this machine ([`crate::SwitcherConfig::local_cue_web`]).
+/// go to this machine ([`crate::SwitcherConfig::local_cue_web`]). An error has the action's
+/// address without its secrets.
 pub fn run_external(a: &Action, local: bool) -> Result<(), String> {
     match a {
         Action::Switcher { .. } => Err("a switcher action runs in the switcher".into()),
@@ -481,7 +483,10 @@ pub fn run_external(a: &Action, local: bool) -> Result<(), String> {
 /// nothing after it (a `/` at most) — the action adds the snapshot command's own path,
 /// so the address can't choose another of the desk's commands.
 fn desk_address(url: &str) -> Result<(), String> {
-    let bad = || format!("a desk's address is http(s)://host[:port] or osc://host:port, not {url}");
+    let bad = || {
+        let shown = hide_password(url);
+        format!("a desk's address is http(s)://host[:port] or osc://host:port, not {shown}")
+    };
     let rest = ["http://", "https://", "osc://"]
         .iter()
         .find_map(|p| url.strip_prefix(p))
@@ -504,6 +509,8 @@ fn http_action(method: &str, url: &str, body: &str, local: bool) -> Result<(), S
     web(url, method, body, &[], &policy)
 }
 
+/// Its errors have `url` without its secrets, also where the answer quotes it (a page not
+/// found often says its path and query): an error may outlast the cue that has the address.
 fn web(
     url: &str,
     method: &str,
@@ -525,6 +532,7 @@ fn web(
         ));
     }
     let b = (!body.is_empty()).then_some(body.as_bytes());
+    let shown = hide_password(url);
     match idn_web::httpc::request_with(
         method,
         url,
@@ -536,18 +544,41 @@ fn web(
     ) {
         Ok((s, _)) if (200..300).contains(&s) => Ok(()),
         Ok((s, b)) => Err(format!(
-            "{url}: {s} {}",
-            String::from_utf8_lossy(&b)
+            "{shown}: {s} {}",
+            hide_quoted(&String::from_utf8_lossy(&b), url, &shown)
                 .chars()
                 .take(120)
                 .collect::<String>()
         )),
         // (Only a cue's web request has an address check: this machine's refused.)
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(format!(
-            "{url}: is this machine: not allowed here (`local_cue_web`)"
+            "{shown}: is this machine: not allowed here (`local_cue_web`)"
         )),
-        Err(e) => Err(format!("{url}: {e}")),
+        Err(e) => {
+            let why = hide_quoted(&e.to_string(), url, &shown);
+            Err(format!("{shown}: {why}"))
+        }
     }
+}
+
+/// `text`, about a request to `url` (its answer, why it failed), with that address as `shown`
+/// where it quotes it: whole, from its path on, or its login.
+fn hide_quoted(text: &str, url: &str, shown: &str) -> String {
+    /// An address's login (`user:password@`), and its path and query, as a request has them
+    /// (no `#` part); "" for one it doesn't have.
+    fn parts(url: &str) -> [&str; 2] {
+        let rest = url.split_once("://").map_or(url, |(_, r)| r);
+        let rest = rest.split('#').next().unwrap_or(rest);
+        let (host, target) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+        [host.rfind('@').map_or("", |at| &host[..=at]), target]
+    }
+    let mut text = text.replace(url, shown);
+    for (whole, hidden) in parts(url).into_iter().zip(parts(shown)) {
+        if whole != hidden {
+            text = text.replace(whole, hidden);
+        }
+    }
+    text
 }
 
 /// A cue's OSC message (`to`: `host:port`, `[v6]:port`): never to this machine unless

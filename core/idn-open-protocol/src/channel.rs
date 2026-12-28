@@ -148,6 +148,8 @@ pub trait FileSink: Send {
 pub struct PathSink {
     path: PathBuf,
     part: Option<std::fs::File>,
+    /// Never over a file there ([`PathSink::new_file`]).
+    new_file: bool,
 }
 
 /// Opens `path` without following a link at its end, refusing anything but a plain file

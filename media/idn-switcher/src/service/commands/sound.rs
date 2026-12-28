@@ -28,7 +28,7 @@ impl Service {
         };
         let (take, denoise) = (flag("take_feed")?, flag("denoise")?);
         if v.get("gain_db").is_some() || v.get("delay_ms").is_some() {
-            return Err("gain_db and delay_ms go with source".into());
+            return Err("gain_db and delay_ms need \"source\" in the same call (the present one is in the state)".into());
         }
         if let Some(on) = take {
             sw.take_feed(on)?;

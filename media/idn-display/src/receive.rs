@@ -4,6 +4,7 @@ use idn_common::sync::LockOk as _;
 use idn_open_protocol::color::{AlphaMode, ColorConfig, Transfer};
 use idn_open_protocol::input::{Input, InputConfig, InputEvent};
 use idn_open_protocol::shq::Plane;
+use idn_open_protocol::sync::{SyncSound, SyncStats};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -263,6 +264,16 @@ pub struct Link {
     /// The sound: the source's channels on the card's first outputs and the gain (`None`:
     /// left and right, as they come).
     pub sound: Mutex<Option<(Vec<u16>, f32)>>,
+    /// Whether the sound makes its group's pictures wait.
+    pub hold: Mutex<Hold>,
+}
+
+/// Whether a wall's pictures wait until this screen's sound can be on time with them
+/// (§D.8.7, `audio.hold_pictures`), and how much longer at most.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Hold {
+    pub on: bool,
+    pub max: Duration,
 }
 
 /// What a feed's receiver has seen (§D.8): its connection, its pictures.
@@ -340,6 +351,26 @@ fn lane_ms(now: u32, ours: bool, present_site_us: Option<i64>, timestamp: i64) -
     }
 }
 
+/// What a lane by time that needs `card` of the group's delay ([`idn_audio::Lane::card_need`])
+/// has the input measure, with `hold` as set; and how far the delay is still from what the
+/// sound needs, ms, by `sync`, the input's figures (for [`idn_audio::Lane::cover_margin`]):
+/// `None` where the delay isn't made for the sound, or it isn't known yet.
+fn sound_and_delay(
+    card: Option<Duration>,
+    hold: Hold,
+    sync: Option<&SyncStats>,
+) -> (Option<SyncSound>, Option<f64>) {
+    let sound = card.map(|card| SyncSound {
+        card,
+        hold_pictures: hold.on,
+        hold_max: hold.max,
+    });
+    let short = sync
+        .filter(|_| card.is_some() && hold.on)
+        .and_then(|s| Some((s.sound_need_ms? - s.delay_ms).max(0.0)));
+    (sound, short)
+}
+
 /// What to receive and where its sound goes.
 pub struct Config {
     /// The source, `HOST (name)` or `address:port`.
@@ -391,6 +422,8 @@ fn receive(
     stop: &Arc<AtomicBool>,
     woken: &impl Fn(),
 ) {
+    // (Its sound goes to the card's lane, resampled, on this thread.)
+    idn_common::rt::flush_denormals();
     let sound = link.sound.lock_ok().clone();
     let mut asked = channels_asked(cfg.audio.is_some(), sound.as_ref());
     let make = || input_config(cfg, &asked);
@@ -440,6 +473,8 @@ fn receive(
             sound_last = None;
             sound_said = None;
             link.seen.lock_ok().sound = None;
+            // (Nor does the group wait for it any more.)
+            input.set_sync_sound(None);
         }
         // Other channels chosen, or the card closed or opened: asked for from now on.
         let want = channels_asked(
@@ -474,6 +509,7 @@ fn receive(
                 on_audio(
                     a,
                     lane.as_deref(),
+                    &input,
                     link,
                     &mut picked,
                     &mut sound_last,
@@ -656,6 +692,43 @@ mod tests {
         assert_eq!(lane_ms(SOUND_MS, true, at(0.0), ts), 1);
         // The lead is the latency by level: sound by level is heard at its moment.
         assert_eq!(SOUND_LEAD.as_millis(), u128::from(SOUND_MS));
+    }
+
+    #[test]
+    fn the_groups_delay_is_made_for_the_sound_only_when_asked() {
+        let card_ms = Duration::from_millis(27);
+        let card = Some(card_ms);
+        let hold = |on| Hold {
+            on,
+            max: Duration::from_millis(60),
+        };
+        let stats = |delay_ms, sound_need_ms| SyncStats {
+            delay_ms,
+            sound_need_ms,
+            ..Default::default()
+        };
+        let before = stats(20.0, Some(43.0));
+        // Off: measured, the lane's margin its own.
+        let (sound, short) = sound_and_delay(card, hold(false), Some(&before));
+        let sound = sound.unwrap();
+        assert_eq!((sound.card, sound.hold_pictures), (card_ms, false));
+        assert_eq!(sound.hold_max, Duration::from_millis(60));
+        assert_eq!(short, None);
+        // On: 23 ms to go, then none, also where another display needs more.
+        let (sound, short) = sound_and_delay(card, hold(true), Some(&before));
+        assert!(sound.unwrap().hold_pictures);
+        assert_eq!(short, Some(23.0));
+        for delay in [43.0, 120.0] {
+            let there = stats(delay, Some(43.0));
+            assert_eq!(sound_and_delay(card, hold(true), Some(&there)).1, Some(0.0));
+        }
+        // Not measured yet; no lane by time.
+        let unknown = stats(20.0, None);
+        assert_eq!(sound_and_delay(card, hold(true), Some(&unknown)).1, None);
+        assert_eq!(
+            sound_and_delay(None, hold(true), Some(&before)),
+            (None, None)
+        );
     }
 
     #[test]

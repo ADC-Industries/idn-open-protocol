@@ -885,7 +885,14 @@ impl FileSink for Counting {
         self.inner.write(data)
     }
     fn finish(&mut self, info: &FileInfo) -> io::Result<()> {
-        self.inner.finish(info)?;
+        if let Err(e) = self.inner.finish(info) {
+            // (Its name was taken meanwhile: sent again it goes beside that file, and what
+            // came in now is of no more use.)
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                let _ = self.inner.restart();
+            }
+            return Err(e);
+        }
         // (Asked again there: the item may be protected since the file began to come.)
         if let Some(o) = &self.over {
             let Some(library) = o.library.upgrade() else {
@@ -1082,11 +1089,13 @@ impl Handler for Media {
         };
         // (Replacing: the new file comes in as NAME.part and is renamed over the old one
         // only once complete and its SHA-256 checked; a failed transfer leaves it.)
+        // (Not replacing: one that takes the name while this one comes in is left as it is,
+        // and this one ends with `in_use`.)
         // The name picked and noted under one hold of the transfers: not one another
         // transfer is still coming in under (two machines' files of one name wrote into
         // one .part). The same offer resumed keeps its own.
         let done = Arc::new(AtomicU64::new(0));
-        let (path, over) = {
+        let (inner, over) = {
             let mut l = self.transfers.lock_ok();
             let busy = |p: &Path| {
                 let f = p.file_name().map(|f| f.to_string_lossy());
@@ -1098,6 +1107,8 @@ impl Handler for Media {
                 })
             };
             let path = target_with(&dir, &name, replace, &busy);
+            // (Only the file it was asked to replace, which is there now.)
+            let replaces = replace && std::fs::symlink_metadata(&path).is_ok();
             let file = path.file_name()?.to_string_lossy().into_owned();
             let over = match over.filter(|_| path == dir.join(&name)) {
                 Some((library, item)) => Some(Over {
@@ -1108,6 +1119,7 @@ impl Handler for Media {
                 }),
                 None => None,
             };
+            let replaces = replaces || over.is_some();
             let path = over.as_ref().map_or(path, |o| o.file.clone());
             // (What it holds already, from a push cut before, needs no more room.)
             let mut part = path.clone().into_os_string();
@@ -1130,10 +1142,15 @@ impl Handler for Media {
                 at: idn_common::epoch::secs(),
             });
             drop_ended(&mut l);
-            (path, over)
+            let inner = if replaces {
+                PathSink::new(path)
+            } else {
+                PathSink::new_file(path)
+            };
+            (inner, over)
         };
         Some(Box::new(Counting {
-            inner: PathSink::new(path),
+            inner,
             done,
             media: self.me.clone(),
             finished: false,
@@ -1573,6 +1590,56 @@ mod tests {
                 assert!(m.on_push(&from, &big).is_none());
             }
         }
+    }
+
+    /// A file that takes the name while a pushed one comes in stays as it is: the transfer ends
+    /// with `in_use`, and sent again it goes beside it.
+    #[test]
+    fn a_push_never_replaces_a_file_that_came_meanwhile() {
+        let tmp = idn_common::testing::TempDir::new("idn-media-meanwhile");
+        let dir = tmp.path().join("media");
+        let m = Media::new(dir.clone(), Storage::at(&tmp.path().join("state")));
+        let from = Peer {
+            fingerprint: "fp-a".into(),
+            name: "a".into(),
+            kind: "app".into(),
+        };
+        let sent = b"the bytes sent";
+        let info = |prefix: &str| FileInfo {
+            id: format!("{prefix}1"),
+            name: "clip.mp4".into(),
+            size: sent.len() as u64,
+            version: idn_open_protocol::hash::sha256_hex(sent),
+        };
+        let push = |prefix: &str, between: &dyn Fn()| -> io::Result<()> {
+            let info = info(prefix);
+            let mut sink = m
+                .on_push(&from, &info)
+                .ok_or_else(|| io::Error::other("refused"))?;
+            sink.begin(&info)?;
+            sink.write(sent)?;
+            between();
+            sink.finish(&info)
+        };
+        let clip = dir.join("clip.mp4");
+        for prefix in [ID_PREFIX, REPLACE_PREFIX] {
+            let e = push(prefix, &|| std::fs::write(&clip, b"another").unwrap()).unwrap_err();
+            assert_eq!(
+                idn_common::code::code_of(&e),
+                idn_common::code::Code::InUse,
+                "{e}"
+            );
+            assert_eq!(std::fs::read(&clip).unwrap(), b"another");
+            assert!(!dir.join("clip.mp4.part").exists());
+            std::fs::remove_file(&clip).unwrap();
+        }
+        std::fs::write(&clip, b"another").unwrap();
+        push(ID_PREFIX, &|| ()).unwrap();
+        assert_eq!(std::fs::read(&clip).unwrap(), b"another");
+        assert_eq!(std::fs::read(dir.join("clip (2).mp4")).unwrap(), sent);
+        // Asked to replace the one that is there: it does.
+        push(REPLACE_PREFIX, &|| ()).unwrap();
+        assert_eq!(std::fs::read(&clip).unwrap(), sent);
     }
 
     /// Two machines' files of one name coming in at once go to two files; an offer

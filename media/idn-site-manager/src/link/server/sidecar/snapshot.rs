@@ -27,6 +27,7 @@ const CA_FILES: &[&str] = &[
     "denied.txt",
     "relays.txt",
     "passphrases-spent.txt",
+    "revoked.tsv",
     "crl.number",
 ];
 
@@ -297,10 +298,10 @@ pub fn move_redb_into(store: &Store, data: &Path) -> io::Result<Option<u64>> {
     snap::move_from_redb(store, &data.join("site.redb"), SNAPSHOT_TABLES)
 }
 
-/// Puts a snapshot back into a stopped Site Manager's state folder `data` (empty, or
-/// emptied first with `replace`, but for the site's backups there, which no snapshot
-/// holds): every file of it, the manifest checked first. Returns how many files were
-/// copied. The Site Manager then starts as usual (§SC.4.2). Its named API keys are switched
+/// Puts a snapshot back into a stopped Site Manager's state folder `data` (empty, or with
+/// `replace` in the place of what is there, which is set aside first and kept, but for the
+/// site's backups there, which no snapshot holds: see [`put_snapshot`]; the log says where):
+/// every file of it, the manifest checked first. Returns how many files were copied. The Site Manager then starts as usual (§SC.4.2). Its named API keys are switched
 /// off here and its login tokens at the next start (§SM.8: those revoked since it was made
 /// would work again).
 ///
@@ -309,11 +310,59 @@ pub fn move_redb_into(store: &Store, data: &Path) -> io::Result<Option<u64>> {
 /// state is restored by restoring the database.
 pub fn restore_snapshot(from: &Path, data: &Path, replace: bool) -> io::Result<u64> {
     // (As the command line's `restore-snapshot` does, nothing kept.)
-    let files = put_snapshot(from, data, replace, &crate::restore_note(false, false))?;
+    let done = put_snapshot(from, data, replace, &crate::restore_note(false, false))?;
     crate::switch_off_api_keys(data)?;
     crate::mark_logins_off(data)?;
     crate::restores::restore_ends(data)?;
-    Ok(files)
+    for line in done.said() {
+        idn_open_protocol::log::log(&format!("site manager: snapshot restored: {line}"));
+    }
+    Ok(done.files)
+}
+
+/// What [`put_snapshot`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SnapshotRestored {
+    /// Files copied from the snapshot.
+    pub files: u64,
+    /// Voice's recordings that were in the folder and not in the snapshot, kept in place.
+    pub recordings_kept: u64,
+    /// Those left with the state set aside: the snapshot holds a recording of the same
+    /// number, or the file couldn't be moved back (the log says so).
+    pub recordings_left: u64,
+    /// Where the state that was in the folder is now, whole but for the recordings kept in
+    /// place; `None`: there was none. Nothing deletes it.
+    pub set_aside: Option<PathBuf>,
+}
+
+impl SnapshotRestored {
+    /// What a person should know of it, beside the files copied.
+    pub fn said(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.recordings_kept > 0 {
+            out.push(format!(
+                "{} of Voice's recordings that the snapshot doesn't hold kept in {VOICE_REC_FOLDER}",
+                self.recordings_kept
+            ));
+        }
+        if let Some(at) = &self.set_aside {
+            out.push(format!(
+                "what was in the folder before is in {}: delete it once the site runs as it \
+                 should (it holds the site's keys)",
+                at.display()
+            ));
+        }
+        if self.recordings_left > 0 {
+            out.push(format!(
+                "{} of Voice's recordings stayed with what was set aside (the snapshot has others \
+                 of their numbers, or they couldn't be moved)",
+                self.recordings_left
+            ));
+        }
+        out.push(crate::REVOKED_SINCE.to_owned());
+        out
+    }
 }
 
 /// [`restore_snapshot`], with the folder left marked as being restored
@@ -321,7 +370,18 @@ pub fn restore_snapshot(from: &Path, data: &Path, replace: bool) -> io::Result<u
 /// snapshot is kept, [`crate::restore_note`]): the caller does what is left to do, then
 /// takes the marks away ([`crate::restore_ends`]). Cut off anywhere before that, the folder
 /// doesn't start until the restore is run again, or the next start does the rest.
-pub fn put_snapshot(from: &Path, data: &Path, replace: bool, note: &str) -> io::Result<u64> {
+///
+/// With `replace`, what is in the folder is never deleted: it is moved into a new folder
+/// `restore-pending.before-DATE-TIME` in it (in it, as the folder may be a disk of its own),
+/// which is in no backup and no snapshot. A copy that fails puts it all back, and the folder is
+/// as it was. Voice's recordings that the snapshot doesn't hold go back in place at the end.
+/// There must be room for the snapshot beside what is there.
+pub fn put_snapshot(
+    from: &Path,
+    data: &Path,
+    replace: bool,
+    note: &str,
+) -> io::Result<SnapshotRestored> {
     let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(from.join(MANIFEST))?)
         .map_err(|e| idn_common::err::invalid_data(format!("{MANIFEST}: {e}")))?;
     if manifest.get("stream").and_then(|s| s.as_str()).is_none() {
@@ -353,39 +413,243 @@ pub fn put_snapshot(from: &Path, data: &Path, replace: bool, note: &str) -> io::
     // database would never reach the store, and the folder's files come back from the
     // store at the next start.
     refuse_moved_into_postgres(data)?;
-    if !snap::is_empty_dir(data)? {
-        if !replace {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!(
-                    "{} isn't empty (restore-snapshot … --replace)",
-                    data.display()
-                ),
-            ));
-        }
-        crate::restores::restore_begins(data, note)?;
-        snap::empty_dir(
-            data,
-            &[
-                BACKUPS_DIR,
-                crate::restores::UNDER_WAY,
-                crate::restores::RENEW,
-            ],
-        )?;
-    } else {
-        crate::restores::restore_begins(data, note)?;
+    if !replace && !snap::is_empty_dir(data)? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "{} isn't empty (restore-snapshot … --replace)",
+                data.display()
+            ),
+        ));
     }
+    let before = crate::restores::Marks::of(data)?;
+    crate::restores::restore_begins(data, note)?;
+    let aside = set_state_aside(data, &before)?;
     // The database too (the snapshot's own copy), not the manifest, nor what a snapshot
     // never copies.
-    let (files, _) = snap::copy_dir(
+    let copied = snap::copy_dir(
         from,
         data,
         // (Voice's database in a snapshot is its consistent copy: put back.)
         &|rel: &str| rel == MANIFEST || (rel != "site.redb" && skipped(rel, false)),
         None,
-    )?;
-    renew_after_restore(data)?;
-    Ok(files)
+    )
+    .and_then(|(files, _)| renew_after_restore(data).map(|_| files));
+    let files = match (copied, &aside) {
+        (Ok(files), _) => files,
+        (Err(e), Some(aside)) => return Err(copy_undone(&e, data, aside, &before)),
+        // (Nothing was there: marked as cut off, it isn't started as a new site.)
+        (Err(e), None) => return Err(e),
+    };
+    let mut done = SnapshotRestored {
+        files,
+        ..Default::default()
+    };
+    // (A restore cut off before this one set the state itself aside: its recordings first,
+    // then those the cut-off one had in place already.)
+    let theirs = recording_numbers(&data.join(VOICE_REC_FOLDER));
+    let earlier = before.set_aside().into_iter().map(|n| data.join(n));
+    for from in earlier.chain(aside.clone()) {
+        recordings_back(&from, data, &theirs, &mut done);
+    }
+    done.set_aside = aside;
+    Ok(done)
+}
+
+/// Whether the entry `name` at the top of the state folder stays there while a snapshot is
+/// put back.
+fn stays(name: &str) -> bool {
+    [
+        BACKUPS_DIR,
+        crate::restores::UNDER_WAY,
+        crate::restores::RENEW,
+    ]
+    .contains(&name)
+        || name.starts_with(crate::restores::BEFORE)
+}
+
+/// Everything in `from` moved into `to` (on the same disk: a rename each), but what `keep`
+/// says stays, by its name.
+fn move_entries(from: &Path, to: &Path, keep: &dyn Fn(&str) -> bool) -> io::Result<()> {
+    let all: Vec<_> = std::fs::read_dir(from)?.collect::<io::Result<_>>()?;
+    for e in all {
+        let name = e.file_name();
+        if name.to_str().is_some_and(keep) {
+            continue;
+        }
+        std::fs::rename(e.path(), to.join(&name)).map_err(|why| {
+            io::Error::new(
+                why.kind(),
+                format!("{} can't be moved: {why}", e.path().display()),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// What is in `data`, but for what stays ([`stays`]), moved into a new folder in it, which is
+/// given back; `None` when there is nothing to move. On an error all is as it was, the marks
+/// as in `before`.
+fn set_state_aside(data: &Path, before: &crate::restores::Marks) -> io::Result<Option<PathBuf>> {
+    let mut any = false;
+    for e in std::fs::read_dir(data)? {
+        any |= !e?.file_name().to_str().is_some_and(stays);
+    }
+    if !any {
+        return Ok(None);
+    }
+    let stamp = idn_open_protocol::localtime::now().file_stamp();
+    let mut name = format!("{}{stamp}", crate::restores::BEFORE);
+    let mut n = 2;
+    while data.join(&name).symlink_metadata().is_ok() {
+        name = format!("{}{stamp}-{n}", crate::restores::BEFORE);
+        n += 1;
+    }
+    let aside = data.join(&name);
+    let moved = crate::restores::note_set_aside(data, &name)
+        .and_then(|()| std::fs::create_dir(&aside))
+        // (As closed to others as the folder itself, at least.)
+        .and_then(|()| idn_common::fsutil::private_dir(&aside).map(|_| ()))
+        .and_then(|()| move_entries(data, &aside, &stays));
+    match moved {
+        Ok(()) => {
+            let _ = idn_common::fsutil::sync_dir(&aside);
+            let _ = idn_common::fsutil::sync_dir(data);
+            Ok(Some(aside))
+        }
+        Err(e) => Err(put_back(&e, data, &aside, before)),
+    }
+}
+
+/// The copy into `data` failed with `e`: what it put there is removed, and the state in
+/// `aside` is back in its place. The error to give.
+fn copy_undone(
+    e: &io::Error,
+    data: &Path,
+    aside: &Path,
+    before: &crate::restores::Marks,
+) -> io::Error {
+    let emptied = std::fs::read_dir(data)
+        .and_then(|l| l.collect::<io::Result<Vec<_>>>())
+        .and_then(|l| {
+            let keep: Vec<String> = l
+                .iter()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| stays(n))
+                .collect();
+            snap::empty_dir(data, &keep.iter().map(String::as_str).collect::<Vec<_>>())
+        });
+    match emptied {
+        Ok(()) => put_back(e, data, aside, before),
+        Err(why) => not_put_back(e, aside, &why),
+    }
+}
+
+/// What was moved from `data` into `aside` moved back, and the marks as in `before`; the
+/// error to give for `e`, which stopped the restore.
+fn put_back(
+    e: &io::Error,
+    data: &Path,
+    aside: &Path,
+    before: &crate::restores::Marks,
+) -> io::Error {
+    let back = match aside.symlink_metadata() {
+        Err(gone) if gone.kind() == io::ErrorKind::NotFound => Ok(()),
+        _ => move_entries(aside, data, &|_| false).and_then(|()| std::fs::remove_dir(aside)),
+    };
+    match back.and_then(|()| before.put_back(data)) {
+        Ok(()) => io::Error::new(
+            e.kind(),
+            format!(
+                "{e} (nothing was restored: {} is as it was)",
+                data.display()
+            ),
+        ),
+        Err(why) => not_put_back(e, aside, &why),
+    }
+}
+
+/// The error of a restore stopped by `e` whose state set aside in `aside` couldn't be put back
+/// because of `why`.
+fn not_put_back(e: &io::Error, aside: &Path, why: &io::Error) -> io::Error {
+    io::Error::new(
+        e.kind(),
+        format!(
+            "{e}; what was there before couldn't be put back whole ({why}): the rest of it is in \
+             {}",
+            aside.display()
+        ),
+    )
+}
+
+/// The number of the recording a file of Voice's belongs to, as text: the sound `ID.vfr`, and
+/// what goes with it, `ID.…`.
+fn recording_number(name: &str) -> String {
+    name.split('.').next().unwrap_or_default().to_owned()
+}
+
+/// The numbers of the recordings in the folder `dir` ([`recording_number`]).
+fn recording_numbers(dir: &Path) -> std::collections::HashSet<String> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| !t.is_dir()))
+        .map(|e| recording_number(&e.file_name().to_string_lossy()))
+        .collect()
+}
+
+/// Voice's recordings in the state set aside in `aside` moved back into `data`, but those of a
+/// number the snapshot has (`theirs`), or that are there already; counted in `done`. What can't
+/// be moved stays, and is logged.
+fn recordings_back(
+    aside: &Path,
+    data: &Path,
+    theirs: &std::collections::HashSet<String>,
+    done: &mut SnapshotRestored,
+) {
+    let (from, to) = (aside.join(VOICE_REC_FOLDER), data.join(VOICE_REC_FOLDER));
+    let mut folders = vec![PathBuf::new()];
+    while let Some(folder) = folders.pop() {
+        let list = match std::fs::read_dir(from.join(&folder)) {
+            Ok(list) => list,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                idn_open_protocol::log::log(&format!(
+                    "site manager: {}: {e}",
+                    from.join(&folder).display()
+                ));
+                continue;
+            }
+        };
+        for e in list.flatten() {
+            let rel = folder.join(e.file_name());
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                folders.push(rel);
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            let sound = u64::from(name.ends_with(".vfr"));
+            let at = to.join(&rel);
+            let taken = at.symlink_metadata().is_ok()
+                || (folder.as_os_str().is_empty() && theirs.contains(&recording_number(&name)));
+            let moved = !taken
+                && std::fs::create_dir_all(to.join(&folder))
+                    .and_then(|()| std::fs::rename(e.path(), &at))
+                    .inspect_err(|why| {
+                        idn_open_protocol::log::log(&format!(
+                            "site manager: {} not moved back: {why}",
+                            e.path().display()
+                        ));
+                    })
+                    .is_ok();
+            if moved {
+                done.recordings_kept += sound;
+            } else {
+                done.recordings_left += sound;
+            }
+        }
+    }
 }
 
 /// The name `site.redb` is given once moved into Postgres (`snap::move_from_redb`).
@@ -582,6 +846,96 @@ mod tests {
         assert!(again.await.is_err());
         crate::restores::restore_ends(&other).unwrap();
         assert!(other.join("voice/rec/1.vfr").is_file());
+    }
+
+    /// A small snapshot in `d` and a state folder with a site in it: both folders.
+    fn snapshot_and_state(d: &Path) -> (PathBuf, PathBuf) {
+        let (from, data) = (d.join("snapshot"), d.join("site"));
+        let put = idn_common::testing::put_file;
+        put(&from, MANIFEST, r#"{"stream":"0123"}"#, None);
+        put(&from, "ca.key", "the snapshot's", None);
+        put(&from, "voice/rec/7.vfr", "seven of the snapshot", None);
+        put(&data, "ca.key", "the present one", None);
+        put(&data, "old.json", "{}", None);
+        put(&data, "backups/a.idnsite", "kept", None);
+        put(&data, "voice/rec/7.vfr", "seven", None);
+        put(&data, "voice/rec/8.vfr", "eight", None);
+        put(&data, "voice/rec/8.json", "its note", None);
+        put(&data, "voice/rec/unlisted/3.vfr", "three", None);
+        (from, data)
+    }
+
+    /// The state a snapshot takes the place of is set aside, not deleted, and the recordings
+    /// the snapshot doesn't hold stay where they were.
+    #[test]
+    fn a_restore_keeps_the_state_before_it_and_the_recordings() {
+        let d = idn_common::testing::TempDir::new("idn-sm-restore-aside");
+        let (from, data) = snapshot_and_state(&d);
+        let read = |p: PathBuf| std::fs::read_to_string(p).unwrap_or_default();
+        let done = put_snapshot(&from, &data, true, "").unwrap();
+        assert_eq!((done.files, done.recordings_kept), (2, 2));
+        assert_eq!(done.recordings_left, 1);
+        let aside = done.set_aside.clone().unwrap();
+        assert!(done.said()[1].contains(&aside.display().to_string()));
+        assert_eq!(read(data.join("ca.key")), "the snapshot's");
+        assert!(!data.join("old.json").exists());
+        assert_eq!(read(data.join("backups/a.idnsite")), "kept");
+        let rec = data.join("voice/rec");
+        assert_eq!(read(rec.join("7.vfr")), "seven of the snapshot");
+        assert_eq!(read(rec.join("8.vfr")), "eight");
+        assert_eq!(read(rec.join("8.json")), "its note");
+        assert_eq!(read(rec.join("unlisted/3.vfr")), "three");
+        assert_eq!(read(aside.join("ca.key")), "the present one");
+        assert_eq!(read(aside.join("voice/rec/7.vfr")), "seven");
+        assert!(aside.join("old.json").exists());
+        // In no backup and no snapshot.
+        assert!(skipped(aside.file_name().unwrap().to_str().unwrap(), false));
+        // Cut off here (its mark still there) and run again: what the first one set aside is
+        // left alone, and its recordings come back though the cut-off one had moved none.
+        std::fs::rename(rec.join("8.vfr"), aside.join("voice/rec/8.vfr")).unwrap();
+        let again = put_snapshot(&from, &data, true, "").unwrap();
+        assert_eq!(read(rec.join("8.vfr")), "eight");
+        assert_eq!(read(rec.join("8.json")), "its note");
+        assert_eq!(read(rec.join("unlisted/3.vfr")), "three");
+        assert_ne!(again.set_aside.unwrap(), aside);
+        assert_eq!(read(aside.join("ca.key")), "the present one");
+        let e = crate::restores::refuse_under_way(&data).unwrap_err();
+        assert!(e.to_string().contains(crate::restores::BEFORE), "{e}");
+    }
+
+    /// A snapshot that can't be copied whole leaves the folder as it was, with no mark.
+    #[cfg(unix)]
+    #[test]
+    fn a_restore_that_fails_puts_the_state_back() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let d = idn_common::testing::TempDir::new("idn-sm-restore-undone");
+        let (from, data) = snapshot_and_state(&d);
+        // (A name no copy takes: the copy fails there, for any user.)
+        let odd = std::ffi::OsStr::from_bytes(b"zz\xff");
+        if std::fs::write(from.join(odd), b"x").is_err() {
+            return;
+        }
+        let list = |dir: &Path| {
+            let mut all: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            all.sort();
+            all
+        };
+        let before = list(&data);
+        let e = put_snapshot(&from, &data, true, "").unwrap_err();
+        assert!(e.to_string().contains("as it was"), "{e}");
+        assert_eq!(list(&data), before);
+        assert_eq!(
+            std::fs::read(data.join("ca.key")).unwrap(),
+            b"the present one"
+        );
+        assert_eq!(
+            std::fs::read(data.join("voice/rec/7.vfr")).unwrap(),
+            b"seven"
+        );
+        crate::restores::refuse_under_way(&data).unwrap();
     }
 
     /// Voice's open database is left to its consistent copy; closed, its file is copied.

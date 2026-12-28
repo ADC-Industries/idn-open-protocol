@@ -18,14 +18,72 @@ pub(crate) const UNDER_WAY: &str = "restore-pending.under-way";
 /// The mark of [`idn_open_protocol::backup::mark_renew`], left by a restore that empties the
 /// folder first.
 pub(crate) const RENEW: &str = "restore-pending.renew";
+/// How the folder begins in which a restore set aside the state that was there before it.
+pub(crate) const BEFORE: &str = "restore-pending.before-";
+
+/// What a person must know after every restore: a backup doesn't hold what was revoked after
+/// it was made (idn-site-manager-sidecar.md §SC.5).
+pub const REVOKED_SINCE: &str = "machines revoked after it was made count as let in until a \
+    machine that holds the newer revocation list connects again: revoke those you know of now; an \
+    application that keeps its own list of revoked machines must apply it again";
 
 /// The start of a restore into the stopped Site Manager's folder `dir` (made if missing),
 /// before anything in it changes: both marks written, `note` saying what of the backup is
 /// kept ([`crate::restore_note`]).
 pub fn restore_begins(dir: &Path, note: &str) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    idn_common::fsutil::write(dir.join(UNDER_WAY), b"")?;
+    // (One cut off before left word of where the state before it is: kept.)
+    let mark = dir.join(UNDER_WAY);
+    if !there(&mark)? {
+        idn_common::fsutil::write(mark, b"")?;
+    }
     idn_open_protocol::backup::mark_renew(dir, note)
+}
+
+/// The marks of a restore in a folder, as they were at one moment.
+pub(crate) struct Marks {
+    under_way: Option<String>,
+    renew: Option<String>,
+}
+
+impl Marks {
+    /// Those in `dir` now.
+    pub(crate) fn of(dir: &Path) -> io::Result<Marks> {
+        Ok(Marks {
+            under_way: mark(&dir.join(UNDER_WAY))?,
+            renew: pending_renewal(dir)?,
+        })
+    }
+
+    /// The folders in which restores cut off so far set aside what was there before each, the
+    /// first one's first.
+    pub(crate) fn set_aside(&self) -> Vec<String> {
+        let names = self.under_way.iter().flat_map(|t| t.lines());
+        names
+            .filter(|n| n.starts_with(BEFORE) && !n.contains(['/', '\\']))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Put back in `dir` as they were.
+    pub(crate) fn put_back(&self, dir: &Path) -> io::Result<()> {
+        match &self.renew {
+            Some(note) => idn_open_protocol::backup::mark_renew(dir, note)?,
+            None => idn_open_protocol::backup::renewed(dir)?,
+        }
+        match &self.under_way {
+            Some(names) => idn_common::fsutil::write(dir.join(UNDER_WAY), names),
+            None => restore_in_place(dir),
+        }
+    }
+}
+
+/// The restore under way in `dir` sets the state that was there aside in its folder `name`:
+/// noted before anything is moved.
+pub(crate) fn note_set_aside(dir: &Path, name: &str) -> io::Result<()> {
+    let path = dir.join(UNDER_WAY);
+    let so_far = mark(&path)?.unwrap_or_default();
+    idn_common::fsutil::write(path, format!("{so_far}{name}\n"))
 }
 
 /// The restored files are all in `dir`; what follows a restore may still be to do (the next
@@ -54,9 +112,16 @@ pub(crate) fn refuse_under_way(dir: &Path) -> io::Result<()> {
     if !there(&dir.join(UNDER_WAY))? {
         return Ok(());
     }
+    // (Not known: said without it.)
+    let before = match Marks::of(dir).map(|m| m.set_aside()) {
+        Ok(names) if !names.is_empty() => {
+            format!(" (what was there before is in {} there)", names.join(", "))
+        }
+        _ => String::new(),
+    };
     Err(invalid_data(format!(
         "a restore into {} was cut off before its end, so the folder holds only a part of the \
-         site: run the restore again, with --replace",
+         site: run the restore again, with --replace{before}",
         dir.display()
     )))
 }
@@ -65,8 +130,12 @@ pub(crate) fn refuse_under_way(dir: &Path) -> io::Result<()> {
 /// A mark that can't be read now is an error (taken for none, the backup's API keys and
 /// unused tokens stayed good); one that isn't text keeps nothing of the backup's.
 pub(crate) fn pending_renewal(dir: &Path) -> io::Result<Option<String>> {
-    let path = dir.join(RENEW);
-    match std::fs::read(&path) {
+    mark(&dir.join(RENEW))
+}
+
+/// The text of the mark at `path`, `None` when it isn't there.
+fn mark(path: &Path) -> io::Result<Option<String>> {
+    match std::fs::read(path) {
         Ok(b) => Ok(Some(String::from_utf8(b).unwrap_or_default())),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
@@ -92,6 +161,7 @@ pub(crate) fn finish(
     mut renewed: bool,
     say: &(dyn Fn(String) + Send + Sync),
 ) -> bool {
+    say(format!("restored from a backup: {REVOKED_SINCE}"));
     // Every person's tokens, unless kept: marked here, withdrawn once the site authority
     // is open (`tokens::switch_off_logins`).
     if !crate::tokens::note_has(note, crate::tokens::KEEP_LOGIN_TOKENS)

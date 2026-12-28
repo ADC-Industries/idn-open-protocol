@@ -31,6 +31,8 @@ struct Mem {
     down_after_put: AtomicBool,
     /// Done once, as the next put's object is there.
     after_put: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Done once, as the next delete is asked for.
+    on_remove: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Fetches wait while it is set; how many were begun.
     hold_fetches: AtomicBool,
     /// A put or a fetch of a key with this in it waits half way, asking whether it goes on.
@@ -256,6 +258,10 @@ impl Place for Mem {
     }
     fn remove(&self, key: &str) -> io::Result<()> {
         self.up()?;
+        let first = self.on_remove.lock_ok().take();
+        if let Some(first) = first {
+            first();
+        }
         if self.refuse_deletes.load(Ordering::Relaxed) {
             return Err(denied());
         }
@@ -570,6 +576,96 @@ fn a_restore_checks_what_an_earlier_try_fetched() {
     assert_eq!(std::fs::read(dir.join("01 Vox.wav")).unwrap(), vox);
 }
 
+/// A recording's file an earlier try put at its place is neither fetched again nor asked room
+/// for; the others are, and the recording is whole.
+#[test]
+fn a_restore_goes_on_after_the_files_already_at_their_places() {
+    let mem = Arc::new(Mem::default());
+    let go = AtomicBool::new(false);
+    let (_base, s, _, _) = library("lib-archive-placed", &mem, 3000, None);
+    let dir = crate::recording::fake(s.dir(), "Sunday", 4800);
+    s.rescan();
+    let id = s.id_of("Recordings/Sunday").unwrap();
+    let vox = std::fs::read(dir.join("01 Vox.wav")).unwrap();
+    let keys = std::fs::read(dir.join("02 Keys.wav")).unwrap();
+    s.archive_one(&id, &go).unwrap();
+    let files = s
+        .index
+        .lock_ok()
+        .get(&id)
+        .unwrap()
+        .archived
+        .clone()
+        .unwrap()
+        .files;
+    let kept = files.iter().find(|f| f.file == "01 Vox.wav").unwrap();
+    std::fs::write(dir.join("01 Vox.wav"), &vox).unwrap();
+    set_time(&dir.join("01 Vox.wav"), kept.mtime);
+    mem.fetched.store(0, Ordering::Relaxed);
+    s.restore_one(&id, &go).unwrap();
+    let all: u64 = files.iter().map(|f| f.size).sum();
+    assert_eq!(mem.fetched.load(Ordering::Relaxed), all - kept.size);
+    assert_eq!(std::fs::read(dir.join("01 Vox.wav")).unwrap(), vox);
+    assert_eq!(std::fs::read(dir.join("02 Keys.wav")).unwrap(), keys);
+}
+
+/// What was fetched on another disk than its place's is copied there with the index let go, and
+/// stops when the job does; the restored files are whole, with no copy left beside them.
+#[cfg(unix)]
+#[test]
+fn a_restore_to_another_disk_copies_beside_the_place() {
+    use idn_common::testing::skip;
+    /// A folder gone when dropped.
+    struct Other(PathBuf);
+    impl Drop for Other {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let mem = Arc::new(Mem::default());
+    let go = AtomicBool::new(false);
+    let (_base, s, id, bytes) = library("lib-archive-other-disk", &mem, 3000, LONG_AGO);
+    let other = Path::new("/dev/shm").join(format!("idn-restore-{}", index::new_id()));
+    if std::fs::create_dir(&other).is_err() {
+        skip("host", "no /dev/shm to make a second disk of");
+        return;
+    }
+    let other = Other(other);
+    if !idn_common::fsutil::other_disk(&other.0, s.dir()) {
+        skip("host", "the tests' folder is on /dev/shm itself");
+        return;
+    }
+    s.archive_one(&id, &go).unwrap();
+    let sunday = s.dir().join("Sunday");
+    std::fs::create_dir_all(&sunday).unwrap();
+    let left = || {
+        let names = std::fs::read_dir(&sunday).unwrap().flatten();
+        let names = names.map(|f| f.file_name().to_string_lossy().into_owned());
+        names.collect::<Vec<_>>()
+    };
+    let from = other.0.join("one");
+    std::fs::write(&from, &bytes).unwrap();
+    let far = [(String::new(), from, sunday.join("clip.mp4"))];
+    {
+        let _held = s.index.lock_ok();
+        let made = super::moves::Beside::made(&far, &go).unwrap();
+        assert_eq!(left().len(), 1);
+        drop(made);
+        assert_eq!(left(), Vec::<String>::new());
+        let r = super::moves::Beside::made(&far, &AtomicBool::new(true));
+        assert_eq!(code_of(r.map(drop)), Code::Cancelled);
+        assert_eq!(left(), Vec::<String>::new());
+    }
+    // (The folder files are fetched to is on the other disk.)
+    let archive = s.dir().join(META_DIR).join(ARCHIVE_DIR);
+    std::fs::create_dir_all(&archive).unwrap();
+    let _ = std::fs::remove_dir_all(archive.join("restore"));
+    std::os::unix::fs::symlink(&other.0, archive.join("restore")).unwrap();
+    s.restore_one(&id, &go).unwrap();
+    assert_eq!(std::fs::read(s.path_of(&id).unwrap()).unwrap(), bytes);
+    assert_eq!(left(), ["clip.mp4"]);
+}
+
 /// A restore looks at the free space before anything is fetched; the item stays where it is, and
 /// comes back once there is room.
 #[test]
@@ -710,6 +806,28 @@ fn an_archived_item_opened_twice_at_once_is_fetched_once() {
     assert!(s.staged(&id, None).is_err());
     mem.down.store(false, Ordering::Relaxed);
     assert!(s.staged(&id, None).is_ok());
+}
+
+/// A copy kept from before is served again only when it is the item's: one of its size with
+/// other bytes is fetched again, a good one isn't, also after a restart.
+#[test]
+fn a_staged_copy_is_checked_before_it_is_used_again() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, bytes) = library("lib-archive-staged-again", &mem, 5000, None);
+    s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    let staged = s.staged(&id, None).unwrap();
+    let fetched = mem.fetches.load(Ordering::Relaxed);
+    // (As after a restart: nothing known of it.)
+    s.archive.staged_checked.lock_ok().clear();
+    s.staged(&id, None).unwrap();
+    assert_eq!(mem.fetches.load(Ordering::Relaxed), fetched);
+    std::fs::write(&staged, vec![0xA5; bytes.len()]).unwrap();
+    let f = std::fs::File::options().write(true).open(&staged).unwrap();
+    f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000))
+        .unwrap();
+    drop(f);
+    assert_eq!(std::fs::read(s.staged(&id, None).unwrap()).unwrap(), bytes);
+    assert_eq!(mem.fetches.load(Ordering::Relaxed), fetched + 1);
 }
 
 /// Restored: the file back at its place with its bytes and time, the entry no longer
@@ -861,8 +979,8 @@ fn an_item_archived_from_anothers_old_place_never_takes_its_object() {
     assert!(mem.objects.lock_ok().is_empty());
 }
 
-/// Deleted: into the trash with its object kept; once the trash's days are up the object
-/// goes, then the entry. A bucket that refuses the delete is tried its times, counted,
+/// Deleted: into the trash with its object kept; once the trash's days are up the entry
+/// goes, then the object. A bucket that refuses the delete is tried its times, counted,
 /// and the object left.
 #[test]
 fn a_deleted_archived_item_goes_from_the_bucket_after_the_trash_days() {
@@ -896,6 +1014,54 @@ fn a_deleted_archived_item_goes_from_the_bucket_after_the_trash_days() {
     assert!(mem.has(&other_key), "left in the bucket");
     assert_eq!(s.archive_status()["delete_failed"], 1);
     assert!(s.index.lock_ok().trash.is_empty());
+}
+
+/// Restored from the trash as its object is being deleted: too late, and said so. (It was
+/// listed again, its only bytes gone a moment later.) With the bucket out of reach the item
+/// has left the trash all the same, its object noted; with the index not to be written, both
+/// stay and it can be restored.
+#[test]
+fn a_restore_from_the_trash_comes_before_the_delete_or_is_refused() {
+    let mem = Arc::new(Mem::default());
+    let (base, s, id, _) = library("lib-archive-restore-race", &mem, 3000, None);
+    let go = AtomicBool::new(false);
+    let trashed = |id: &str| -> String {
+        s.archive_one(id, &go).unwrap();
+        let key = key_of(&s, id);
+        s.delete(id, "test", None).unwrap();
+        s.index.lock_ok().trash.get_mut(id).unwrap().at = 1;
+        key
+    };
+    let key = trashed(&id);
+    let writable = unwritable(&s);
+    s.delete_due();
+    writable();
+    assert!(s.saved_whether(&s.index.lock_ok()));
+    assert!(mem.has(&key) && s.index.lock_ok().trash.contains_key(&id));
+    assert!(s.index.lock_ok().unneeded.is_empty());
+
+    let said = Arc::new(Mutex::new(None));
+    let (lib, late, to) = (Arc::downgrade(&s), id.clone(), said.clone());
+    *mem.on_remove.lock_ok() = Some(Box::new(move || {
+        *to.lock_ok() = Some(lib.upgrade().unwrap().restore(&late).err());
+    }));
+    s.delete_due();
+    let e = said.lock_ok().take().expect("asked for").expect("refused");
+    assert!(e.contains("not in the trash"), "{e}");
+    assert!(!mem.has(&key));
+    assert!(s.item(&id).is_none() && s.index.lock_ok().trash.is_empty());
+
+    let other = add(&base, &s, "other.mp4", 3000, None);
+    let key = trashed(&other);
+    mem.down.store(true, Ordering::Relaxed);
+    s.delete_due();
+    assert!(s.restore(&other).is_err());
+    assert!(mem.has(&key));
+    assert_eq!(s.archive_status()["delete_waiting"], 1);
+    assert_eq!(Index::load(s.dir()).unwrap().unneeded.len(), 1);
+    mem.down.store(false, Ordering::Relaxed);
+    until_deleted(&s);
+    assert!(!mem.has(&key));
 }
 
 /// The bucket down: a read fails at once, saying so; a job waits and is tried again once
@@ -1666,8 +1832,8 @@ fn the_rule_archives_recordings_by_their_own_days() {
 }
 
 /// A deleted archived recording: into the trash with its small files and its objects
-/// kept; restored from there archived still; once the trash's days are up its objects
-/// go, then it does.
+/// kept; restored from there archived still; once the trash's days are up it goes, then
+/// its objects do.
 #[test]
 fn a_deleted_archived_recording_goes_from_the_bucket_after_the_trash_days() {
     let mem = Arc::new(Mem::default());
@@ -2963,7 +3129,8 @@ fn a_copy_is_dropped_and_brought_back_with_no_second_upload() {
 }
 
 /// A file changed behind the library's back is never removed on the strength of its old
-/// copy: it is sent as it is now under a key of its own, and the old object goes.
+/// copy: it is sent as it is now under a key of its own, and the old object stays for the
+/// trash's days.
 #[test]
 fn a_changed_file_is_sent_again_before_it_is_dropped() {
     let mem = Arc::new(Mem::default());
@@ -2987,8 +3154,127 @@ fn a_changed_file_is_sent_again_before_it_is_dropped() {
     assert_ne!(new, old);
     assert_eq!(mem.objects.lock_ok()[&new], vec![5; 2000]);
     assert!(!file.exists());
+    s.delete_due();
+    assert!(mem.has(&old) && mem.has(&new));
+    trash_days_go_by(&s);
     until_deleted(&s);
     assert!(!mem.has(&old) && mem.has(&new));
+}
+
+/// The trash's days gone by for what is kept by count, and the trash emptied.
+fn trash_days_go_by(s: &LibraryServer) {
+    let mut ix = s.index.lock_ok();
+    ix.purge_trash();
+    ix.trash_age.counted += ix.trash_days() * 86_400;
+    ix.purge_trash();
+    s.saved(&ix);
+}
+
+/// The versions of item `id` kept in the bucket.
+fn in_store(s: &LibraryServer, id: &str) -> Vec<Value> {
+    let v = s.replaced(&Caller::local(&json!({})), Some(id));
+    let all = v["versions"].as_array().unwrap().iter();
+    all.filter(|r| r["in_store"] == true).cloned().collect()
+}
+
+/// A file changed by damage or mistake: its good copy stays in the bucket through a restart, is
+/// listed, and is brought back to the item's place, the changed file kept as a version.
+#[test]
+fn a_changed_files_old_copy_is_kept_and_brought_back() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, bytes) = library("lib-cloud-kept", &mem, 3000, LONG_AGO);
+    s.copy_one(&id, &AtomicBool::new(false)).unwrap();
+    let old = copy_key(&s, &id);
+    let dir = s.dir().to_owned();
+    let file = dir.join("Sunday/clip.mp4");
+    std::fs::write(&file, b"damaged").unwrap();
+    s.rescan();
+    assert_eq!(state(&s, &id), "local");
+    s.delete_due();
+    assert!(mem.has(&old));
+    s.close().unwrap();
+
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    s.set_archive_bucket(settings(), mem.clone()).unwrap();
+    s.delete_due();
+    assert!(mem.has(&old));
+    let v = in_store(&s, &id);
+    assert_eq!((v.len(), &v[0]["size"]), (1, &json!(3000)));
+    assert!(v[0]["since"].is_null());
+    let version = v[0]["id"].as_str().unwrap();
+    let admin = Caller::local(&json!({}));
+    let back = || s.replaced_restore(&admin, version, Default::default(), None);
+    // The bucket out of reach, or the object gone: nothing changes.
+    mem.down.store(true, Ordering::Relaxed);
+    assert!(back().is_err());
+    mem.down.store(false, Ordering::Relaxed);
+    let object = mem.objects.lock_ok().remove(&old).unwrap();
+    assert!(back().is_err());
+    mem.objects.lock_ok().insert(old, object);
+    assert_eq!(std::fs::read(&file).unwrap(), b"damaged");
+    assert_eq!(in_store(&s, &id).len(), 1);
+
+    back().unwrap();
+    until_restored(&s, &id);
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    assert!(in_store(&s, &id).is_empty());
+    let v = s.replaced(&admin, Some(&id));
+    assert_eq!(v["versions"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["versions"][0]["file"], true);
+    // And that one in turn.
+    let damaged = v["versions"][0]["id"].as_str().unwrap();
+    s.replaced_restore(&admin, damaged, Default::default(), None)
+        .unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), b"damaged");
+}
+
+/// A recording whose sound changed: its copy comes back as a recording of its own beside it.
+#[test]
+fn a_changed_recordings_old_copy_comes_back_beside_it() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, _, _) = library("lib-cloud-kept-recording", &mem, 3000, LONG_AGO);
+    let dir = crate::recording::fake(s.dir(), "Sunday", 4800);
+    s.rescan();
+    let id = s.id_of("Recordings/Sunday").unwrap();
+    s.copy_one(&id, &AtomicBool::new(false)).unwrap();
+    let vox = std::fs::read(dir.join("01 Vox.wav")).unwrap();
+    std::fs::write(dir.join("01 Vox.wav"), &vox[..vox.len() - 400]).unwrap();
+    s.rescan();
+    assert_eq!(state(&s, &id), "local");
+    let v = in_store(&s, &id);
+    assert_eq!(v.len(), 1);
+    let admin = Caller::local(&json!({}));
+    let it = s
+        .replaced_restore(
+            &admin,
+            v[0]["id"].as_str().unwrap(),
+            Default::default(),
+            None,
+        )
+        .unwrap();
+    let new = it["id"].as_str().unwrap();
+    assert_ne!(new, id);
+    until_restored(&s, new);
+    assert_eq!(s.id_of("Recordings/Sunday (2)").as_deref(), Some(new));
+    let back = s.dir().join("Recordings/Sunday (2)/01 Vox.wav");
+    assert_eq!(std::fs::read(back).unwrap(), vox);
+    assert_eq!(state(&s, &id), "local");
+}
+
+/// A file replaced through the library, its old bytes kept here: its copy goes at once.
+#[test]
+fn a_replaced_files_copy_goes_at_once() {
+    let mem = Arc::new(Mem::default());
+    let (base, s, id, _) = library("lib-cloud-replaced", &mem, 3000, LONG_AGO);
+    s.copy_one(&id, &AtomicBool::new(false)).unwrap();
+    let old = copy_key(&s, &id);
+    let new = base.join("new.mp4");
+    std::fs::write(&new, b"new bytes").unwrap();
+    s.replace_from(&id, &new, Default::default(), "test")
+        .unwrap();
+    assert!(in_store(&s, &id).is_empty());
+    until_deleted(&s);
+    assert!(!mem.has(&old));
 }
 
 /// The object gone, cut short or another in the store: said, the item sent again, its file
@@ -3186,6 +3472,143 @@ fn a_forgotten_copy_is_deleted_and_the_file_stays() {
     until_deleted(&s);
     assert!(mem.objects.lock_ok().is_empty());
     assert_eq!(std::fs::read(s.path_of(&id).unwrap()).unwrap(), bytes);
+}
+
+/// A copy is let go of only while the item's file is here with the bytes that were sent: not
+/// with the file gone though no look has found that yet, with other bytes of the same size and
+/// time, nor with its disk away. The copy stays then, and its object.
+#[test]
+fn a_copy_that_may_be_the_only_one_is_not_forgotten() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, bytes) = library("lib-cloud-forget-only", &mem, 3000, LONG_AGO);
+    s.copy_one(&id, &AtomicBool::new(false)).unwrap();
+    let key = copy_key(&s, &id);
+    let file = s.dir().join("Sunday/clip.mp4");
+    let refused = |code: &str| {
+        let v = s.archive_forget_copy(Some(&id), None).unwrap();
+        assert_eq!(v["forgotten"], json!([]), "{v}");
+        assert_eq!(v["skipped"][0]["code"], code, "{v}");
+        assert_eq!(copy_key(&s, &id), key);
+        s.delete_due();
+        assert!(mem.has(&key));
+    };
+    std::fs::remove_file(&file).unwrap();
+    refused("cloud");
+    std::fs::write(&file, vec![5; 3000]).unwrap();
+    set_time(&file, 1_600_000_000);
+    refused("copy_differs");
+    std::fs::write(&file, &bytes).unwrap();
+    set_time(&file, 1_600_000_000);
+    let disk = |d: Option<index::OnDisk>| {
+        let mut ix = s.index.lock_ok();
+        let e = ix.items.get_mut(&id).unwrap();
+        std::mem::replace(&mut e.copy.as_mut().unwrap().disk, d)
+    };
+    let was = disk(Some(index::OnDisk {
+        folder: "Sunday".into(),
+        device: 77,
+    }));
+    refused("busy");
+    disk(was);
+    let v = s.archive_forget_copy(Some(&id), None).unwrap();
+    assert_eq!(v["forgotten"], json!([id]));
+
+    // The file gone before the object is: the object stays.
+    std::fs::remove_file(&file).unwrap();
+    s.delete_due();
+    assert!(mem.has(&key));
+    std::fs::write(&file, &bytes).unwrap();
+    set_time(&file, 1_600_000_000);
+    until_deleted(&s);
+    assert!(!mem.has(&key));
+}
+
+/// An item whose copy was let go of deleted before the object is: its file is in the trash,
+/// and the object goes.
+#[test]
+fn a_forgotten_copy_of_an_item_in_the_trash_is_deleted() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, _) = library("lib-cloud-forget-trash", &mem, 3000, LONG_AGO);
+    s.copy_one(&id, &AtomicBool::new(false)).unwrap();
+    s.archive_forget_copy(Some(&id), None).unwrap();
+    s.delete(&id, "test", None).unwrap();
+    until_deleted(&s);
+    assert!(mem.objects.lock_ok().is_empty());
+    s.restore(&id).unwrap();
+    assert!(s.path_of(&id).is_some());
+}
+
+/// The disk a recording is on gone between its job being queued and being done, its folder left
+/// empty: the job fails, and its copy, now the only one, stays. The same with the disk there and
+/// a sound file missing.
+#[test]
+fn a_job_never_lets_go_of_the_copy_of_a_recording_whose_disk_is_away() {
+    let mem = Arc::new(Mem::default());
+    let go = AtomicBool::new(false);
+    let (base, s, _, _) = library("lib-cloud-disk-away", &mem, 3000, LONG_AGO);
+    let dir = crate::recording::fake(s.dir(), "Sunday", 4800);
+    s.rescan();
+    let id = s.id_of("Recordings/Sunday").unwrap();
+    s.copy_one(&id, &go).unwrap();
+    let n = mem.objects.lock_ok().len();
+    let stays = || {
+        assert_eq!(code_of(s.archive_one(&id, &go)), Code::Busy);
+        assert_eq!(state(&s, &id), "both");
+        s.delete_due();
+        assert_eq!(mem.objects.lock_ok().len(), n);
+    };
+    let aside = base.join("aside.wav");
+    std::fs::rename(dir.join("01 Vox.wav"), &aside).unwrap();
+    stays();
+    std::fs::rename(&aside, dir.join("01 Vox.wav")).unwrap();
+
+    let disk = |d: Option<index::OnDisk>| {
+        let mut ix = s.index.lock_ok();
+        let e = ix.items.get_mut(&id).unwrap();
+        std::mem::replace(&mut e.copy.as_mut().unwrap().disk, d)
+    };
+    // (As if a disk had been mounted there: only its empty folder is left.)
+    let was = disk(Some(index::OnDisk {
+        folder: "Recordings/Sunday".into(),
+        device: 77,
+    }));
+    let away = base.join("away");
+    std::fs::rename(&dir, &away).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    stays();
+    s.send_small(&id, &go).unwrap();
+    assert_eq!(mem.objects.lock_ok().len(), n);
+    // The disk back: the job is done, with nothing sent.
+    std::fs::remove_dir(&dir).unwrap();
+    std::fs::rename(&away, &dir).unwrap();
+    disk(was);
+    let puts = mem.puts.load(Ordering::Relaxed);
+    s.archive_one(&id, &go).unwrap();
+    assert_eq!(state(&s, &id), "cloud");
+    assert_eq!(mem.puts.load(Ordering::Relaxed), puts);
+}
+
+/// A recording's copy stays while one of its sound files, or its manifest, isn't here.
+#[test]
+fn a_recordings_copy_is_forgotten_only_with_all_its_files_here() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, _, _) = library("lib-cloud-forget-recording", &mem, 3000, LONG_AGO);
+    let dir = crate::recording::fake(s.dir(), "Sunday", 4800);
+    s.rescan();
+    let id = s.id_of("Recordings/Sunday").unwrap();
+    s.copy_one(&id, &AtomicBool::new(false)).unwrap();
+    for f in ["01 Vox.wav", crate::recording::SESSION] {
+        let aside = s.dir().with_extension("aside");
+        std::fs::rename(dir.join(f), &aside).unwrap();
+        let v = s.archive_forget_copy(Some(&id), None).unwrap();
+        assert_eq!(v["skipped"][0]["code"], "cloud", "{f}: {v}");
+        std::fs::rename(&aside, dir.join(f)).unwrap();
+    }
+    let v = s.archive_forget_copy(Some(&id), None).unwrap();
+    assert_eq!(v["forgotten"], json!([id]));
+    s.rescan();
+    until_deleted(&s);
+    assert!(mem.objects.lock_ok().is_empty());
 }
 
 /// Asked over the site: a copy, a restore that keeps it, and what is wrong with a request;
@@ -3711,6 +4134,51 @@ fn room_is_made_of_the_longest_unread() {
     assert_eq!(mem.puts.load(Ordering::Relaxed), puts);
 }
 
+/// The rules ask the disk only about the items that may be due: for the days those old and big
+/// enough, for room the longest unread, until there is enough.
+#[test]
+fn the_rules_ask_the_disk_about_few_items() {
+    use super::jobs::ASKED;
+    let mem = Arc::new(Mem::default());
+    let (base, s, new, _) = library("lib-rule-asks", &mem, 2000, None);
+    let go = AtomicBool::new(false);
+    let old: Vec<String> = ["a", "b", "c"]
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let id = add(&base, &s, &format!("{name}.mp4"), 2000, LONG_AGO);
+            s.copy_one(&id, &go).unwrap();
+            let mut ix = s.index.lock_ok();
+            let e = ix.items.get_mut(&id).unwrap();
+            (e.added, e.used) = (1_500_000_000, 1_600_000_000 + i as u64);
+            id
+        })
+        .collect();
+    let tiny = add(&base, &s, "tiny.mp4", 10, LONG_AGO);
+    s.index.lock_ok().items.get_mut(&tiny).unwrap().added = 1_500_000_000;
+    s.pin(&old[2], true).unwrap();
+    let set = ArchiveSettings {
+        after_days: 30,
+        free_min_gb: 1,
+        min_bytes: 1000,
+        ..settings()
+    };
+    ASKED.set(0);
+    s.make_room(&set, (1 << 30) - 1500, &HashSet::new());
+    assert_eq!(ASKED.get(), 1);
+    until_state(&s, &old[0], "cloud");
+
+    let set = ArchiveSettings {
+        free_min_gb: 0,
+        ..set
+    };
+    s.set_archive_bucket(set, mem.clone()).unwrap();
+    ASKED.set(0);
+    assert_eq!(s.archive_rule_now().unwrap(), vec![old[1].clone()]);
+    assert_eq!(ASKED.get(), 1);
+    assert_eq!(state(&s, &new), "local");
+}
+
 /// Unread for the rule's days, an item in both places is archived with no upload.
 #[test]
 fn the_rule_of_days_sends_nothing_twice() {
@@ -3797,4 +4265,138 @@ fn the_files_in_the_bucket_alone_are_known_from_the_index() {
     told.sort();
     assert_eq!(told, want);
     assert!(index::files_in_bucket("not an index").is_empty());
+}
+
+/// The small files of recording `id` that the index says are in the bucket.
+fn small_of(s: &LibraryServer, id: &str) -> Vec<index::ArchivedFile> {
+    let ix = s.index.lock_ok();
+    let e = ix.get(id).unwrap();
+    let a = e.archived.as_ref().or(e.copy.as_ref()).unwrap();
+    a.small.clone()
+}
+
+/// Waits until the bucket and the index have small file `file` of recording `id` as `bytes`
+/// (`None`: not at all).
+fn until_small(s: &LibraryServer, mem: &Mem, id: &str, key: &str, file: &str, bytes: Option<&str>) {
+    let object = format!("{key}/{file}");
+    let sha = bytes.map(|b| idn_common::hex::hex(&<sha2::Sha256 as sha2::Digest>::digest(b)));
+    idn_common::testing::wait_for(
+        "the small file in the bucket",
+        Duration::from_secs(60),
+        || {
+            let there = mem.objects.lock_ok().get(&object).cloned();
+            let listed = small_of(s, id).into_iter().find(|f| f.file == file);
+            there.as_deref() == bytes.map(str::as_bytes) && listed.map(|f| f.sha256) == sha
+        },
+    );
+}
+
+/// What is changed in a recording whose sound is in the bucket is sent there again by itself, its
+/// sound not: once it has stayed as it is for a while, also when it was changed while the library
+/// was closed. With its folder gone it comes back as it was last.
+#[test]
+fn a_recordings_changed_small_files_are_sent_again() {
+    const EDIT: &str = "edit.Main.json";
+    let mem = Arc::new(Mem::default());
+    let go = AtomicBool::new(false);
+    let (_base, s, _, _) = library("lib-small-again", &mem, 3000, None);
+    let dir = crate::recording::fake(s.dir(), "Sunday", 4800);
+    s.rescan();
+    let id = s.id_of("Recordings/Sunday").unwrap();
+    s.copy_one(&id, &go).unwrap();
+    let key = copy_key(&s, &id);
+    let puts = || mem.puts.load(Ordering::Relaxed);
+    let before = puts();
+    let markers = dir.join(crate::recording::MARKERS);
+    let look = |s: &LibraryServer| {
+        let left = s.archive.jobs.lock_ok().left_alone(settings().rule_every);
+        s.queue_changed_small(&settings(), &left);
+    };
+
+    // Nothing has changed; then a change made just now.
+    s.archive_hold_uploads(true).unwrap();
+    look(&s);
+    assert!(waiting_up(&s).is_empty());
+    let first = r#"{"rate": 48000, "next_id": 1, "markers": []}"#;
+    std::fs::write(&markers, first).unwrap();
+    look(&s);
+    assert!(waiting_up(&s).is_empty());
+
+    // Left alone since, and an edit list made: one job, once.
+    set_time(&markers, 1_700_000_000);
+    crate::recording::put(&dir, EDIT, b"{}").unwrap();
+    set_time(&dir.join(EDIT), 1_700_000_000);
+    look(&s);
+    look(&s);
+    assert_eq!(waiting_up(&s), [(id.clone(), What::Small)]);
+    s.archive_hold_uploads(false).unwrap();
+    until_small(&s, &mem, &id, &key, crate::recording::MARKERS, Some(first));
+    until_small(&s, &mem, &id, &key, EDIT, Some("{}"));
+    assert_eq!(puts(), before + 2, "no sound sent");
+    let last = small_of(&s, &id).pop().unwrap();
+    assert_eq!(last.file, crate::recording::SESSION);
+    assert_eq!(state(&s, &id), "both");
+
+    // An edit list deleted: its copy too. (The job before is over first.)
+    idn_common::testing::wait_for("the job over", Duration::from_secs(60), || {
+        s.archive.jobs.lock_ok().up.running.is_none()
+    });
+    crate::recording::take_out(&dir, EDIT).unwrap();
+    look(&s);
+    until_small(&s, &mem, &id, &key, EDIT, None);
+
+    // Changed while the library is closed.
+    let at = s.dir().to_owned();
+    s.close().unwrap();
+    let second = r#"{"rate": 48000, "next_id": 2, "markers": []}"#;
+    std::fs::write(&markers, second).unwrap();
+    set_time(&markers, 1_700_000_100);
+    let s = LibraryServer::open(&at, "Lib").unwrap();
+    s.set_archive_bucket(settings(), mem.clone()).unwrap();
+    until_small(&s, &mem, &id, &key, crate::recording::MARKERS, Some(second));
+    assert_eq!(puts(), before + 3);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    s.rescan();
+    assert_eq!(state(&s, &id), "cloud");
+    s.restore_from_cloud(&id, Some(true), &go).unwrap();
+    assert_eq!(std::fs::read_to_string(&markers).unwrap(), second);
+    assert!(!dir.join(EDIT).exists());
+    assert!(dir.join("01 Vox.wav").exists());
+}
+
+/// A changed small file the bucket refuses leaves the copy sent before. Nothing is sent over an
+/// object that may be another library's.
+#[test]
+fn a_refused_small_file_leaves_the_one_before() {
+    let mem = Arc::new(Mem::default());
+    let go = AtomicBool::new(false);
+    let (_base, s, _, _) = library("lib-small-refused", &mem, 3000, None);
+    let dir = crate::recording::fake(s.dir(), "Sunday", 4800);
+    s.rescan();
+    let id = s.id_of("Recordings/Sunday").unwrap();
+    s.archive_one(&id, &go).unwrap();
+    let object = format!("{}/{}", key_of(&s, &id), crate::recording::MARKERS);
+    let (old, was) = (mem.objects.lock_ok()[&object].clone(), small_of(&s, &id));
+    let markers = dir.join(crate::recording::MARKERS);
+    std::fs::write(&markers, "{}").unwrap();
+
+    *mem.refuse_puts.lock_ok() = Some(crate::recording::MARKERS.to_owned());
+    assert!(matches!(s.send_small(&id, &go), Err(JobError::Fail(_))));
+    assert_eq!(mem.objects.lock_ok()[&object], old);
+    assert_eq!(small_of(&s, &id), was);
+    *mem.refuse_puts.lock_ok() = None;
+
+    let from_copy = |yes: bool| {
+        let mut ix = s.index.lock_ok();
+        let e = ix.items.get_mut(&id).unwrap();
+        e.archived.as_mut().unwrap().from_copy = yes;
+    };
+    from_copy(true);
+    s.send_small(&id, &go).unwrap();
+    assert_eq!(mem.objects.lock_ok()[&object], old);
+    from_copy(false);
+    s.send_small(&id, &go).unwrap();
+    assert_eq!(mem.objects.lock_ok()[&object], b"{}");
+    assert_eq!(state(&s, &id), "cloud");
 }

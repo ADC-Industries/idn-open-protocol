@@ -159,6 +159,11 @@ impl Service {
             let _ = self.sw.remove_global_layer(g.id);
         }
         self.unplaced_globals.lock_ok().clear();
+        self.add_globals(saved, not_here);
+    }
+
+    /// [`restore_globals`](Self::restore_globals), those there are now staying.
+    pub(super) fn add_globals(&self, saved: Vec<Value>, not_here: &mut Missing) {
         for g in saved {
             let name = g["name"].as_str().unwrap_or("").to_owned();
             let mut v = g.clone();
@@ -329,25 +334,30 @@ impl Service {
     /// threads.)
     pub(super) fn save_unsaved(&self) {
         for name in self.store.to_save_again() {
-            match name.as_str() {
-                SOURCES_FILE => self.save_sources(),
-                GLOBALS_FILE => self.save_globals(),
-                SCENES_FILE => self.save_scenes(),
-                MIXES_FILE => self.save_mixes(),
-                MULTIVIEW_FILE => self.save_multiview(),
-                SCREENS_FILE => self.save_screens(),
-                MONITOR_FILE => self.save_monitor(),
-                CHROMA_FILE => self.save_chroma(),
-                CLOCK_FILE => self.save_clock(),
-                RECORDINGS_FILE => self.save_recordings(),
-                TIMERS_FILE => self.save_timers(),
-                SHOW_FILE => {
-                    // (The show held first, then the store: as everywhere.)
-                    let r = self.show.lock_ok();
-                    self.store.keep(SHOW_FILE, &r.show.to_json());
-                }
-                _ => {}
+            self.save_file(&name);
+        }
+    }
+
+    /// Writes the file `name` as things are now, if it is one of those saved here.
+    pub(super) fn save_file(&self, name: &str) {
+        match name {
+            SOURCES_FILE => self.save_sources(),
+            GLOBALS_FILE => self.save_globals(),
+            SCENES_FILE => self.save_scenes(),
+            MIXES_FILE => self.save_mixes(),
+            MULTIVIEW_FILE => self.save_multiview(),
+            SCREENS_FILE => self.save_screens(),
+            MONITOR_FILE => self.save_monitor(),
+            CHROMA_FILE => self.save_chroma(),
+            CLOCK_FILE => self.save_clock(),
+            RECORDINGS_FILE => self.save_recordings(),
+            TIMERS_FILE => self.save_timers(),
+            SHOW_FILE => {
+                // (The show held first, then the store: as everywhere.)
+                let r = self.show.lock_ok();
+                self.store.keep(SHOW_FILE, &r.show.to_json());
             }
+            _ => {}
         }
     }
 
@@ -367,6 +377,11 @@ impl Service {
     /// What isn't as saved is said in `not_here`.
     pub(super) fn restore_mixes(&self, saved: Vec<Value>, not_here: &mut Missing) {
         self.unmade_mixes.lock_ok().clear();
+        self.add_mixes(saved, not_here);
+    }
+
+    /// Makes the `saved` mixes beside those here ([`restore_mixes`](Self::restore_mixes)).
+    pub(super) fn add_mixes(&self, saved: Vec<Value>, not_here: &mut Missing) {
         for m in saved {
             let (w, h) = (
                 m["width"].as_u64().unwrap_or(0),
@@ -392,29 +407,35 @@ impl Service {
                     continue;
                 }
             };
-            let by_uid = |u: &Value| {
-                u.as_str()
-                    .and_then(|u| self.sw.input_by_uid(u))
-                    .map(u64::from)
-            };
-            if let Some(p) = by_uid(&m["program"]) {
-                let _ = self.sw.mix_program(id, p as u32);
-            }
-            if let Some(p) = by_uid(&m["preview"]) {
-                let _ = self.sw.mix_preview(id, p as u32);
-            }
-            for bus in ["program", "preview"] {
-                if m[bus].is_string() && by_uid(&m[bus]).is_none() {
-                    not_here.gone("mix", name, &format!("the scene on its {bus} isn't here"));
-                }
-            }
-            let kind = setups::transition_kind(&m, &by_uid);
-            if m["kind"] == "luma" && !matches!(kind, Kind::Luma { .. }) {
-                not_here.gone("mix", name, "its luma wipe's pattern isn't here: a mix");
-            }
-            let duration = m["duration"].as_f64().unwrap_or(1.0) as f32;
-            let _ = self.sw.mix_transition(id, kind, duration);
+            self.give_mix(id, &m, not_here);
         }
+    }
+
+    /// Gives the mix `id` its buses and transition as saved (`m`).
+    pub(super) fn give_mix(&self, id: u32, m: &Value, not_here: &mut Missing) {
+        let name = m["name"].as_str().unwrap_or("");
+        let by_uid = |u: &Value| {
+            u.as_str()
+                .and_then(|u| self.sw.input_by_uid(u))
+                .map(u64::from)
+        };
+        if let Some(p) = by_uid(&m["program"]) {
+            let _ = self.sw.mix_program(id, p as u32);
+        }
+        if let Some(p) = by_uid(&m["preview"]) {
+            let _ = self.sw.mix_preview(id, p as u32);
+        }
+        for bus in ["program", "preview"] {
+            if m[bus].is_string() && by_uid(&m[bus]).is_none() {
+                not_here.gone("mix", name, &format!("the scene on its {bus} isn't here"));
+            }
+        }
+        let kind = setups::transition_kind(m, &by_uid);
+        if m["kind"] == "luma" && !matches!(kind, Kind::Luma { .. }) {
+            not_here.gone("mix", name, "its luma wipe's pattern isn't here: a mix");
+        }
+        let duration = m["duration"].as_f64().unwrap_or(1.0) as f32;
+        let _ = self.sw.mix_transition(id, kind, duration);
     }
 
     /// Keeps `mixes.json` up to date: written whenever the saved form of the mixes changes
@@ -495,16 +516,19 @@ impl Service {
                 json!({"input": input, "view": src["virtual"]["to"]}),
             ))
         } else {
-            if let Some((url, channels)) = i["id"].as_u64().and_then(|id| {
+            if let Some((url, channels, downmix)) = i["id"].as_u64().and_then(|id| {
                 self.media
                     .streams_in
                     .lock_ok()
                     .get(&(id as u32))
-                    .map(|(u, s)| (u.clone(), s.channels()))
+                    .map(|(u, s)| (u.clone(), s.channels(), s.downmix().is_on()))
             }) {
                 let mut x = kept("stream", json!(url));
                 if channels != crate::streams::CHANNELS {
                     x["channels"] = json!(channels);
+                }
+                if !downmix {
+                    x["downmix"] = json!(false);
                 }
                 return Some(x);
             }
@@ -849,7 +873,7 @@ impl Service {
     }
 
     /// The global layers whose input wasn't here, shown as saved now that it is.
-    fn place_globals(&self) {
+    pub(super) fn place_globals(&self) {
         let waiting = self.unplaced_globals.lock_ok().clone();
         for (gid, saved) in waiting {
             let Some(input) = self.input_of_saved(&saved) else {
@@ -871,7 +895,7 @@ impl Service {
     }
 
     /// The scenes' layers whose input wasn't here, in their places now that it is.
-    fn place_layers(&self) {
+    pub(super) fn place_layers(&self) {
         let waiting = self.unplaced_items.lock_ok().clone();
         for (scene, layers) in waiting {
             let Some(id) = self.sw.input_by_uid(&scene) else {
@@ -957,10 +981,13 @@ impl Service {
     pub(super) fn restore_screens(&self) {
         // A file that can't be read or parsed is set aside and said so, not saved over
         // at the next change.
-        let list = match self.store.list(SCREENS_FILE) {
-            Some(v) => v,
-            None => return,
-        };
+        if let Some(list) = self.store.list(SCREENS_FILE) {
+            self.give_screens(&list);
+        }
+    }
+
+    /// Puts the screens of `list`, as saved, up in place of those there are.
+    pub(super) fn give_screens(&self, list: &[Value]) {
         self.displays.set(
             list.iter()
                 .filter_map(crate::displays::Screen::from_json)
@@ -989,9 +1016,13 @@ impl Service {
     /// tried again ([`keep_monitor_card`](Self::keep_monitor_card)); the others stand
     /// without it. (None was given back then, and the next change saved them as gone.)
     pub(super) fn restore_monitor(&self) {
-        let Some(m) = self.store.value(MONITOR_FILE) else {
-            return;
-        };
+        if let Some(m) = self.store.value(MONITOR_FILE) {
+            self.give_monitor(&m);
+        }
+    }
+
+    /// Gives the monitor its settings `m`, as saved.
+    pub(super) fn give_monitor(&self, m: &Value) {
         let r = self.sw.monitor(
             m["preview"].as_bool(),
             None,
@@ -1088,9 +1119,13 @@ impl Service {
 
     /// Brings the compositor's chroma setting back (§S.2a).
     pub(super) fn restore_chroma(&self) {
-        let Some(v) = self.store.value(CHROMA_FILE) else {
-            return;
-        };
+        if let Some(v) = self.store.value(CHROMA_FILE) {
+            self.give_chroma(&v);
+        }
+    }
+
+    /// Gives the compositor its chroma setting `v`, as saved.
+    pub(super) fn give_chroma(&self, v: &Value) {
         let setting = v["setting"]
             .as_str()
             .and_then(|s| crate::chroma::ChromaSetting::parse(s).ok());
@@ -1117,12 +1152,17 @@ impl Service {
     /// Brings the frame clock's setting back.
     pub(super) fn restore_clock(&self) {
         if let Some(v) = self.store.value(CLOCK_FILE) {
-            let _ = self.sw.set_frame_clock(v["follow"].as_str() == Some("own"));
-            // (A file from before the setting: on.)
-            let _ = self
-                .sw
-                .set_frame_sync(v["frame_sync"].as_bool().unwrap_or(true));
+            self.give_clock(&v);
         }
+    }
+
+    /// Gives the frame clock its setting `v`, as saved.
+    pub(super) fn give_clock(&self, v: &Value) {
+        let _ = self.sw.set_frame_clock(v["follow"].as_str() == Some("own"));
+        // (A file from before the setting: on.)
+        let _ = self
+            .sw
+            .set_frame_sync(v["frame_sync"].as_bool().unwrap_or(true));
     }
 
     /// Keeps the timers' names and modes in the state directory (`timers.json`).
@@ -1167,16 +1207,25 @@ impl Service {
         let Some(saved) = self.store.list(SOURCES_FILE) else {
             return false;
         };
-        // The network sources given at this start (the only inputs yet): each is the first
-        // saved input of its source, not another beside it.
-        let mut given: Vec<(u64, String)> = self.sw.state_to_keep()["inputs"]
+        self.add_sources(saved, &mut Missing::default());
+        true
+    }
+
+    /// Makes the `saved` inputs beside those here, each under its uid and label.
+    pub(super) fn add_sources(&self, saved: Vec<Value>, not_here: &mut Missing) {
+        // The network sources here (given at this start, or added before the file could be
+        // read): each is the first saved input of its source, not another beside it; one
+        // named by hand since keeps its name.
+        let mut given: Vec<(u64, String, bool)> = self.sw.state_to_keep()["inputs"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|i| {
+                let source = i["source"]["network"].as_str()?;
                 Some((
                     i["id"].as_u64()?,
-                    i["source"]["network"].as_str()?.to_owned(),
+                    source.to_owned(),
+                    i["label"].as_str() != Some(source),
                 ))
             })
             .collect();
@@ -1184,18 +1233,18 @@ impl Service {
         for x in saved {
             if let Some(k) = x["network"]
                 .as_str()
-                .and_then(|n| given.iter().position(|(_, g)| g == n))
+                .and_then(|n| given.iter().position(|(_, g, _)| g == n))
             {
-                let (id, _) = given.remove(k);
+                let (id, _, named) = given.remove(k);
                 if let Some(uid) = uid_in(&x) {
-                    self.sw.take_uid(id as u32, uid, x["label"].as_str());
+                    let label = x["label"].as_str().filter(|_| !named);
+                    self.sw.take_uid(id as u32, uid, label);
                 }
                 continue;
             }
             left.push(x);
         }
-        self.restore_inputs("saved", left, &mut Missing::default());
-        true
+        self.restore_inputs("saved", left, not_here);
     }
 
     /// Lets go of what the files keep for inputs that are gone for good: removed in an

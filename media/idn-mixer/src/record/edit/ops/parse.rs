@@ -4,6 +4,7 @@
 use super::{Lanes, Op, RippleMode, SNAP_MS, SNAP_MS_MAX, Snap, StretchTo, To, Values};
 use crate::record::edit::{Curve, Fade, GAIN_MAX, GAIN_MIN, Lane, NAME_MAX};
 use crate::record::markers;
+use idn_common::text::unknown_key;
 use serde_json::Value;
 
 fn samples(s: f64, rate: u32) -> Option<i64> {
@@ -174,6 +175,60 @@ fn fade_of(v: &Value, key: &str, rate: u32) -> Result<Option<Option<Fade>>, Stri
     }
 }
 
+/// An op's names, and those of its places and lengths, which may have `_s` after them
+/// (seconds).
+type Names = (&'static [&'static str], &'static [&'static str]);
+
+/// [`Names`] of the op `what`; `None`: no such op.
+fn names_of(what: &str) -> Option<Names> {
+    let names: Names = match what {
+        "split" => (&["lanes", "snap", "snap_ms", "snap_lane"], &["at"]),
+        "trim" => (
+            &["region", "ripple", "snap", "snap_ms", "snap_lane"],
+            &["start", "end"],
+        ),
+        "slip" => (&["region"], &["by"]),
+        "stretch" => (&["region", "speed", "ripple"], &["length", "end"]),
+        "move" => (&["region", "ripple"], &["at", "by"]),
+        "delete" => (&["region", "lanes", "ripple"], &["from", "to"]),
+        "duplicate" => (&["region", "ripple"], &["at"]),
+        "insert" => (&["lane", "ripple"], &["in", "out", "at"]),
+        "set" => (
+            &[
+                "region", "gain_db", "mute", "name", "colour", "fade_in", "fade_out",
+            ],
+            &[],
+        ),
+        "crossfade" => (&["left", "right", "curve"], &["len"]),
+        "marker_add" => (&["name", "color"], &["at"]),
+        "marker_set" => (&["marker", "name", "color"], &["at"]),
+        "marker_delete" => (&["marker"], &[]),
+        "region_marker_add" => (&["region", "name"], &["at"]),
+        "region_marker_set" => (&["region", "marker", "name"], &["at"]),
+        "region_marker_delete" => (&["region", "marker"], &[]),
+        _ => return None,
+    };
+    Some(names)
+}
+
+/// The first name in the op `v` that means nothing there, with its place in it
+/// (`fade_in.curv`). It was passed over, and the op did something else than asked.
+fn misnamed(v: &Value) -> Option<String> {
+    let (plain, places) = names_of(v["op"].as_str()?)?;
+    let known = |k: &str| {
+        let place = k.strip_suffix("_s").unwrap_or(k);
+        k == "op" || plain.contains(&k) || places.contains(&place)
+    };
+    let mut given = v.as_object()?.iter().filter(|(_, x)| !x.is_null());
+    let unknown = given.find(|(k, _)| !known(k)).map(|(k, _)| k.clone());
+    unknown.or_else(|| {
+        ["fade_in", "fade_out"].into_iter().find_map(|f| {
+            let k = unknown_key(&v[f], &["len", "len_s", "curve"])?;
+            Some(format!("{f}.{k}"))
+        })
+    })
+}
+
 impl Op {
     /// An op as a command gives it (`{"op": "split", …}`), places in samples or, with
     /// `_s` after the name, in seconds at `rate`.
@@ -336,7 +391,45 @@ impl Op {
         }
         a.iter()
             .enumerate()
-            .map(|(i, o)| Op::parse(o, rate).map_err(|e| format!("op {}: {e}", i + 1)))
+            .map(|(i, o)| {
+                if let Some(name) = misnamed(o) {
+                    return Err(format!(
+                        "no such field {:?}",
+                        format!("ops.{}.{name}", i + 1)
+                    ));
+                }
+                Op::parse(o, rate).map_err(|e| format!("op {}: {e}", i + 1))
+            })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_misspelt_name_is_refused_with_its_place() {
+        let mark = json!({"op": "marker_add", "at_s": 1.5, "name": null});
+        for (op, why) in [
+            (json!({"op": "trim", "regoin": "r1", "end": 5}), "regoin"),
+            (json!({"op": "split", "at_ms": 5, "lanes": "all"}), "at_ms"),
+            (
+                json!({"op": "slip", "region": "r1", "by": 1, "region_s": 1}),
+                "region_s",
+            ),
+            (
+                json!({"op": "set", "region": "r1", "fade_in": {"len_s": 1, "curv": "s"}}),
+                "fade_in.curv",
+            ),
+        ] {
+            let e = Op::parse_all(&json!([mark, op]), 48_000).unwrap_err();
+            assert_eq!(e, format!("no such field \"ops.2.{why}\""));
+        }
+        assert_eq!(Op::parse_all(&json!([mark]), 48_000).unwrap().len(), 1);
+        // (An op there isn't is named itself.)
+        let e = Op::parse_all(&json!([{"op": "wobble", "x": 1}]), 48_000).unwrap_err();
+        assert_eq!(e, "op 1: no such op: wobble");
     }
 }

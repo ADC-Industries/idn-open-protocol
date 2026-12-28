@@ -13,8 +13,8 @@
 use super::*;
 use crate::record::edit::{EditList, Lengths};
 use crate::record::moves::{
-    self as mv, Coalescer, Keys, Log, Move, MoveChange, MovesSpan, Player, Select, Store, Version,
-    VersionLine,
+    self as mv, Coalescer, Keys, Log, Move, MoveChange, MovesSpan, Player, Select, Store, Stretch,
+    Version, VersionLine,
 };
 use idn_library::recording::{NamedFiles, Places, file_name_ok};
 use std::cell::Cell;
@@ -35,7 +35,8 @@ use playback::*;
 pub(super) use playback::{ExportMoves, own_settings, placed_again, start};
 use versions::*;
 pub(super) use versions::{
-    places, stored, touch_moved, touch_turn, touches_written, unwritten, versions_on_list,
+    places, rippling, stored, touch_moved, touch_turn, touches_switched, touches_written,
+    unwritten, versions_on_list,
 };
 
 /// Changes waiting for the writer, at most (more dropped and counted).
@@ -97,24 +98,48 @@ pub(super) fn works_locked(cmd: &str) -> bool {
 /// A change of the settings, for the writer: its sample, the settings before and after.
 struct Change {
     at: u64,
+    /// The timeline that sample is on ([`Moves::timeline`]).
+    on: u64,
+    /// The stretch played it is in ([`Stretch::id`]).
+    stretch: u64,
     before: Arc<Settings>,
     after: Arc<Settings>,
 }
 
 /// Where a ripple of an edit list (§M.37) puts a control's sample: its keys and the
 /// sample, at the desk's rate.
-pub(super) type Place = Box<dyn Fn(&[String], u64) -> u64 + Send>;
+pub(super) type Place = Arc<dyn Fn(&[String], u64) -> u64 + Send + Sync>;
+
+/// A ripple of an edit list, for the writer of a touch under way: samples on the timeline `on`
+/// (or one before) are put on the next by `place`.
+struct Rippled {
+    on: u64,
+    place: Place,
+}
+
+impl Rippled {
+    /// Where sample `at` of timeline `on` is on the one after the ripple, for the control at
+    /// `keys`.
+    fn placed(&self, on: u64, keys: &[String], at: u64) -> u64 {
+        if on <= self.on {
+            (self.place)(keys, at)
+        } else {
+            at
+        }
+    }
+}
 
 /// What the writer's thread is sent.
 enum Msg {
     Change(Change),
     /// An edit list's ripple: `first` (the mix versions on its timeline moved), then the
-    /// moves of the touch under way moved by `place`, on the thread (no save of the touch
-    /// between the two); then told on `done`, `place` given back.
+    /// moves of the touch under way moved by it, on the thread (no save of the touch
+    /// between the two), and told on `done`; the changes that come after it but are still on
+    /// the timeline before are moved as they come.
     Moved {
         first: Box<dyn FnOnce() + Send>,
-        place: Place,
-        done: SyncSender<Place>,
+        rippled: Rippled,
+        done: SyncSender<()>,
     },
 }
 
@@ -124,11 +149,16 @@ struct Writer {
     recording: String,
     dir: PathBuf,
     tx: SyncSender<Msg>,
-    thread: JoinHandle<Vec<Move>>,
+    thread: JoinHandle<Vec<Stretch>>,
 }
 
-/// Writes the moves a writer keeps in memory somewhere as they grow.
-type SaveKept = Box<dyn FnMut(&[Move]) -> Result<(), String> + Send>;
+/// A recording's moves writer taken out, no more moves going to it: ended, what it had
+/// written to the disk, by [`MovesEnd::wait`].
+pub(super) struct MovesEnd(Writer);
+
+/// Writes the moves a writer keeps in memory somewhere as they grow, how far each stretch was
+/// played noted first; with the last ripple they were moved by.
+type SaveKept = Box<dyn FnMut(&mut [Stretch], Option<&Rippled>) -> Result<(), String> + Send>;
 
 /// Leaves changed by hand while moves are recorded, each with its last change's sample.
 type Touched = Vec<(Keys, u64)>;
@@ -173,6 +203,16 @@ pub(super) struct Moves {
     /// A touch's end and an edit list's ripple (§M.37) take turns here: a touch is never
     /// written where its moves were before a ripple moved them.
     touch_turn: Mutex<()>,
+    /// Held from before an edit list's ripple looks for a touch under way until the
+    /// soundcheck plays on the new timeline: a touch begun waits for it. (Begun while the
+    /// ripple was written, its first moves stayed on the old timeline, and its merge took
+    /// out what the version had from there to its end.) Locked after `touch_turn`, and after
+    /// the desk's `starting`.
+    rippling: Mutex<()>,
+    /// The ripples the soundcheck's timeline has had: a place is read with it held, so which
+    /// timeline it is on is known. Locked after `writer`, and before the soundcheck and the
+    /// recorder.
+    timeline: Mutex<u64>,
     /// Touches ended, not written yet: those that couldn't be are tried again. Taken out
     /// and changed only with `touch_turn` held; a touch that ends is added without it.
     unwritten: Mutex<Vec<Touch>>,
@@ -183,22 +223,56 @@ pub(super) struct Moves {
     saver: Mutex<Option<JoinHandle<()>>>,
 }
 
-/// Where the moves of changes made now go: the recording's sample now (`None`: none).
-fn here(sh: &Shared) -> Option<u64> {
+/// Where the moves of changes made now go: the recording's sample now, and the stretch it is
+/// in (`None`: none).
+fn here(sh: &Shared) -> Option<(u64, u64)> {
     if sh.moves.live.load(Ordering::Acquire) {
-        return sh
-            .recorder
-            .lock_ok()
-            .as_ref()
-            .map(crate::record::Recorder::position);
+        let r = sh.recorder.lock_ok();
+        return Some((r.as_ref()?.position(), 0));
     }
-    let (at, playing) = sh.soundcheck.lock_ok().as_ref()?.place(sh.rate);
-    playing.then_some(at)
+    let (at, playing, stretch) = sh.soundcheck.lock_ok().as_ref()?.place_in(sh.rate);
+    playing.then_some((at, stretch))
+}
+
+/// A place, read by `at`, and the timeline it is on ([`Moves::timeline`]).
+fn on_timeline<T>(sh: &Shared, at: impl FnOnce(&Shared) -> Option<T>) -> Option<(T, u64)> {
+    let on = sh.moves.timeline.lock_ok();
+    Some((at(sh)?, *on))
+}
+
+/// The soundcheck set on another edit list by `f`, or on the open one as it is now; the
+/// timeline is another one when it `rippled`.
+pub(super) fn timeline_switch(sh: &Shared, rippled: bool, f: impl FnOnce()) {
+    let mut on = sh.moves.timeline.lock_ok();
+    f();
+    *on += u64::from(rippled);
 }
 
 /// The soundcheck's place, samples.
 fn soundcheck_at(sh: &Shared) -> Option<u64> {
     Some(sh.soundcheck.lock_ok().as_ref()?.place(sh.rate).0)
+}
+
+/// Each stretch the soundcheck played, with the sample it was played to.
+fn stretches_at(sh: &Shared) -> Option<Vec<(u64, u64)>> {
+    Some(sh.soundcheck.lock_ok().as_ref()?.stretches(sh.rate))
+}
+
+/// How far each of `kept` was played noted, as `ends` say (one they don't name: as it was).
+fn note_ends(kept: &mut [Stretch], ends: &[(u64, u64)]) {
+    for s in kept {
+        if let Some((_, end)) = ends.iter().find(|(id, _)| *id == s.id) {
+            s.until = *end;
+        }
+    }
+}
+
+/// `kept` moved along a timeline by `place`, and how far each was played.
+fn stretches_moved(kept: &mut [Stretch], place: &(dyn Fn(&[String], u64) -> u64 + Send + Sync)) {
+    for s in kept {
+        s.moves = mv::moved(std::mem::take(&mut s.moves), place);
+        s.until = place(&[], s.until);
+    }
 }
 
 /// A change of the settings swapped in (by `change_settings`, `before` the settings it
@@ -209,9 +283,6 @@ pub(super) fn changed(sh: &Shared, before: &Arc<Settings>) {
     if !m.capturing.load(Ordering::Acquire) || replaying() {
         return;
     }
-    let Some(at) = here(sh) else {
-        return;
-    };
     let after = sh.said.settings();
     if Arc::ptr_eq(before, &after) {
         return;
@@ -220,8 +291,15 @@ pub(super) fn changed(sh: &Shared, before: &Arc<Settings>) {
     let Some(w) = w.as_ref() else {
         return;
     };
+    // (Read with the writer held: a ripple finds the writer after this is sent, or its
+    // place is read after the ripple was.)
+    let Some(((at, stretch), on)) = on_timeline(sh, here) else {
+        return;
+    };
     let c = Change {
         at,
+        on,
+        stretch,
         before: before.clone(),
         after,
     };
@@ -233,7 +311,7 @@ pub(super) fn changed(sh: &Shared, before: &Arc<Settings>) {
 /// Where the writer's moves go: the recording's file, or kept in memory.
 struct Out {
     file: Option<mv::Appender>,
-    kept: Vec<Move>,
+    kept: Vec<Stretch>,
     count: Arc<AtomicU64>,
     /// Why the file couldn't be written, said once.
     say: Box<dyn Fn(String) + Send>,
@@ -245,12 +323,21 @@ struct Out {
 }
 
 impl Out {
-    fn put(&mut self, moves: Vec<Move>) {
+    /// `moves`, made in the stretch `id`.
+    fn put(&mut self, moves: Vec<Move>, id: u64) {
         for m in moves {
             let r = match self.file.as_mut() {
                 Some(f) => f.put(&m),
                 None => {
-                    self.kept.push(m);
+                    if self.kept.last().is_none_or(|s| s.id != id) {
+                        self.kept.push(Stretch {
+                            id,
+                            ..Default::default()
+                        });
+                    }
+                    if let Some(s) = self.kept.last_mut() {
+                        s.moves.push(m);
+                    }
                     Ok(())
                 }
             };
@@ -277,14 +364,15 @@ impl Out {
     }
 
     /// What is kept written by `save`, when there is more of it than the last time.
-    fn save(&mut self) {
-        if self.kept.len() == self.saved {
+    fn save(&mut self, last: Option<&Rippled>) {
+        let has: usize = self.kept.iter().map(|s| s.moves.len()).sum();
+        if has == self.saved {
             return;
         }
-        match self.save.as_mut().map(|f| f(&self.kept)) {
+        match self.save.as_mut().map(|f| f(&mut self.kept, last)) {
             // (Not taken for saved: tried again, also with the hand at rest.)
             Some(Err(e)) => self.failed(e),
-            _ => self.saved = self.kept.len(),
+            _ => self.saved = has,
         }
     }
 }
@@ -298,20 +386,28 @@ fn writing(
     live: bool,
     touched: &Mutex<Touched>,
     mut out: Out,
-) -> Vec<Move> {
+) -> Vec<Stretch> {
     let mut co = Coalescer::new(rate);
     let mut seen: Option<Arc<Settings>> = None;
+    let mut last: Option<Rippled> = None;
+    let mut stretch = 0;
     let (mut synced, mut saved) = (Instant::now(), Instant::now());
     loop {
         match rx.recv_timeout(IDLE) {
-            Ok(Msg::Moved { first, place, done }) => {
+            Ok(Msg::Moved {
+                first,
+                rippled,
+                done,
+            }) => {
                 first();
-                out.kept = mv::moved(std::mem::take(&mut out.kept), &place);
-                co.moved(&place);
+                let place = &*rippled.place;
+                stretches_moved(&mut out.kept, place);
+                co.moved(place);
                 for (k, at) in touched.lock_ok().iter_mut() {
                     *at = place(k.as_slice(), *at);
                 }
-                let _ = done.send(place);
+                last = Some(rippled);
+                let _ = done.send(());
             }
             Ok(Msg::Change(c)) => {
                 let before = if live {
@@ -319,17 +415,31 @@ fn writing(
                 } else {
                     c.before
                 };
+                // (What is held back belongs to the stretch it was made in.)
+                if c.stretch != stretch {
+                    out.put(co.flush(), stretch);
+                    co = Coalescer::new(rate);
+                    stretch = c.stretch;
+                }
                 if let Some(p) = mv::change(&before, &c.after) {
-                    if !live {
-                        touch(&mut touched.lock_ok(), &p, c.at);
+                    let mut moves = vec![Move { at: c.at, set: p }];
+                    // (Made while the ripple was written, and on the timeline before it: they
+                    // stayed at their places there.)
+                    if let Some(r) = last.as_ref().filter(|r| c.on <= r.on) {
+                        moves = mv::moved(moves, &*r.place);
                     }
-                    out.put(co.push(c.at, &p));
+                    for m in moves {
+                        if !live {
+                            touch(&mut touched.lock_ok(), &m.set, m.at);
+                        }
+                        out.put(co.push(m.at, &m.set), stretch);
+                    }
                 }
                 if live {
                     seen = Some(c.after);
                 }
             }
-            Err(RecvTimeoutError::Timeout) => out.put(co.flush()),
+            Err(RecvTimeoutError::Timeout) => out.put(co.flush(), stretch),
             Err(RecvTimeoutError::Disconnected) => break,
         }
         if synced.elapsed() >= SYNC_EVERY {
@@ -337,11 +447,11 @@ fn writing(
             synced = Instant::now();
         }
         if saved.elapsed() >= VERSION_SAVE_EVERY {
-            out.save();
+            out.save(last.as_ref());
             saved = Instant::now();
         }
     }
-    out.put(co.flush());
+    out.put(co.flush(), stretch);
     out.sync();
     out.kept
 }

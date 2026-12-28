@@ -1,6 +1,7 @@
 //! Tests of the site authority.
 
 use super::*;
+use idn_common::sync::RwLockOk as _;
 use std::io::Write as _;
 
 /// A machine's alert as its Node sends it: the event's name and fields apart from the
@@ -344,12 +345,184 @@ fn revoke_covers_every_certificate_of_the_device() {
         let (_, crl) = x509_parser::parse_x509_crl(&st.crl_der).unwrap();
         assert_eq!(
             crl.iter_revoked_certificates().count(),
-            2,
-            "both serials listed"
+            3,
+            "both serials and the machine itself listed"
         );
     }
     // Revoking again finds nothing active.
     assert!(a.revoke(&first.info.fingerprint).is_err());
+}
+
+/// A machine denied by its fingerprint whose certificate the site doesn't know (enrolled
+/// after the backup it was restored from): the site's machines refuse it by the list they
+/// are sent, over a restart too; let in again, its new certificate is good and the old one
+/// stays refused.
+#[test]
+fn a_denied_machine_is_refused_by_the_sites_machines() {
+    let dir = idn_common::testing::TempDir::new("auth-deny-listed");
+    let lists = Arc::new(FailingLists::default());
+    let a = authority_on(&dir, lists.clone());
+    let dev = KeyFile::generate().unwrap();
+    let fp = dev.fingerprint();
+    // (Issued by the site's CA, in no list of the site.)
+    let (old, _) = a.0.ca.issue(&dev.spki(), "Booth", "app").unwrap();
+    let machine = Anchor::new(a.ca_der()).unwrap();
+    assert!(machine.verify(&old).is_ok());
+    let mut other = online_peer(&a, "someone-else", 7);
+    assert_eq!(a.deny_fingerprints(&[fp.as_str()]).unwrap(), 1);
+    assert!(a.unlisted(std::slice::from_ref(&fp)).is_empty());
+    let m = proto::recv(&mut other).unwrap().expect("a message");
+    assert_eq!(m.name, "idn_crl", "sent to the machines at once");
+    machine
+        .accept_crl(&unb64(m.attr("crl").unwrap()).unwrap())
+        .unwrap();
+    assert!(machine.verify(&old).is_err());
+    a.close();
+    drop(a);
+    let a = authority_on(&dir, lists.clone());
+    let fresh = Anchor::new(a.ca_der()).unwrap();
+    fresh.accept_crl(&a.crl_der()).unwrap();
+    assert!(fresh.verify(&old).is_err(), "listed after a restart");
+    a.clear_denied(&fp).unwrap();
+    let (new, _) = a.enrol_approved(&dev.spki(), "Booth", "app").unwrap();
+    machine.accept_crl(&a.crl_der()).unwrap();
+    for anchor in [&fresh, &machine] {
+        assert!(anchor.verify(&new).is_ok(), "let in again");
+        assert!(anchor.verify(&old).is_err());
+    }
+    // Revoked once more: the new one too.
+    a.revoke(&fp).unwrap();
+    machine.accept_crl(&a.crl_der()).unwrap();
+    assert!(machine.verify(&new).is_err());
+    // The authority's own key is never named, nor what is no fingerprint.
+    let own = a.0.server.key.fingerprint();
+    a.deny_fingerprints(&[own.as_str(), "someone"]).unwrap();
+    assert_eq!(a.0.lists.lock_ok().machines.len(), 1);
+}
+
+/// A site restored from a backup takes back what was revoked since from the list one of its
+/// machines holds: a machine it still had as active, one it never knew, and the certificate of
+/// one that left; a list another CA signed, one it has already and the machines let in again
+/// since change nothing.
+#[test]
+fn a_restored_site_takes_its_revocations_back() {
+    let dir = idn_common::testing::TempDir::new("auth-take-back");
+    let lists = Arc::new(FailingLists::default());
+    let a = authority_on(&dir, lists.clone());
+    let devs: Vec<KeyFile> = (0..4).map(|_| KeyFile::generate().unwrap()).collect();
+    let [revoked, left, good, later] = &devs[..] else {
+        unreachable!()
+    };
+    let enrol = |a: &Authority, d: &KeyFile| a.enrol_approved(&d.spki(), "Cam", "app").unwrap().0;
+    let certs = [revoked, left, good].map(|d| enrol(&a, d));
+    // (Revoked and let in again before the backup: named in the list, and good.)
+    a.revoke(&good.fingerprint()).unwrap();
+    a.clear_denied(&good.fingerprint()).unwrap();
+    let good_cert = enrol(&a, good);
+    let backup = lists.parts.lock_ok().clone();
+    let later_cert = enrol(&a, later);
+    a.revoke(&revoked.fingerprint()).unwrap();
+    a.revoke(&later.fingerprint()).unwrap();
+    a.leave(&left.fingerprint()).unwrap();
+    let machine = Anchor::new(a.ca_der()).unwrap();
+    machine.accept_crl(&a.crl_der()).unwrap();
+    a.close();
+    drop(a);
+
+    *lists.parts.lock_ok() = backup;
+    let a = authority_on(&dir, lists.clone());
+    assert!(a.has_active_certificate(&revoked.fingerprint()));
+    assert!(a.take_back(&a.crl_der()).unwrap().is_empty());
+    let other = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+    let named = BTreeMap::from([(good.fingerprint(), i64::from(u32::MAX))]);
+    assert!(
+        a.take_back(&other.crl_with(99, &[], &named).unwrap())
+            .is_err()
+    );
+    let held = machine.crl.read_ok().der.clone();
+    let got = a.take_back(&held).unwrap();
+    assert_eq!(
+        got.machines.iter().collect::<BTreeSet<_>>(),
+        BTreeSet::from([&revoked.fingerprint(), &later.fingerprint()])
+    );
+    // (Left; and the serial of the one it never knew.)
+    assert_eq!(got.certificates, 2);
+    assert!(a.take_back(&held).unwrap().is_empty(), "once");
+    a.revoke(&revoked.fingerprint()).unwrap();
+    for d in [revoked, later] {
+        assert!(a.is_denied(&d.fingerprint()));
+    }
+    assert!(!a.is_denied(&good.fingerprint()) && !a.is_denied(&left.fingerprint()));
+    a.close();
+    drop(a);
+    // Kept over a restart, and in the list a machine that never had the older one gets.
+    let a = authority_on(&dir, lists);
+    let fresh = Anchor::new(a.ca_der()).unwrap();
+    fresh.accept_crl(&a.crl_der()).unwrap();
+    for cert in certs.iter().chain([&later_cert]) {
+        assert!(fresh.verify(cert).is_err());
+    }
+    assert!(fresh.verify(&good_cert).is_ok());
+}
+
+/// The list names so many machines and no more: the first ones stay, and the rest are said.
+#[test]
+fn the_revocation_list_has_an_end() {
+    let dir = idn_common::testing::TempDir::new("auth-deny-most");
+    let a = authority_on(&dir, Arc::default());
+    let fps: Vec<String> = (0..devices::MACHINES_MOST + 2)
+        .map(|i| format!("{i:064x}"))
+        .collect();
+    assert_eq!(a.deny_fingerprints(&fps).unwrap(), fps.len());
+    assert_eq!(a.unlisted(&fps), fps[devices::MACHINES_MOST..]);
+    assert!(fps.iter().all(|f| a.is_denied(f)));
+    // Twice over (an older list beside it), as the message carries it: within its room.
+    assert!(b64(&a.crl_der()).len() * 2 < proto::MAX_MESSAGE);
+}
+
+/// The part that can't be read stops the authority, its place and line said.
+#[test]
+fn a_damaged_revoked_list_is_reported_not_dropped() {
+    let dir = idn_common::testing::TempDir::new("auth-revoked-damaged");
+    let lists = Arc::new(FailingLists::default());
+    drop(authority_on(&dir, lists.clone()));
+    let put = |t: &str| {
+        lists
+            .parts
+            .lock_ok()
+            .insert(REVOKED_PART.to_owned(), t.as_bytes().to_vec())
+    };
+    let open = || {
+        Authority::open_with_stores(
+            AuthorityConfig {
+                state_dir: dir.to_path_buf(),
+                passphrase: None,
+            },
+            Arc::new(idn_open_protocol::trust::options::OptionsFile(
+                dir.join("options.xml"),
+            )),
+            lists.clone(),
+        )
+    };
+    let fp = "ab".repeat(32);
+    put(&format!("machine\t{fp}\t17\n\ncertificate\t0a0b\n"));
+    {
+        let a = open().unwrap();
+        let st = a.0.lists.lock_ok();
+        assert_eq!(st.machines, BTreeMap::from([(fp.clone(), 17)]));
+        assert_eq!(st.serials, BTreeSet::from([vec![10, 11]]));
+    }
+    for bad in [
+        format!("machine\t{fp}"),
+        format!("machine\t{fp}\t-1"),
+        "machine\tab\t17".to_owned(),
+        "certificate\t".to_owned(),
+        "certificate\tzz".to_owned(),
+    ] {
+        put(&format!("certificate\t0a\n{bad}\n"));
+        let e = open().expect_err("refused").to_string();
+        assert!(e.contains(REVOKED_PART) && e.contains("line 2"), "{e}");
+    }
 }
 
 #[test]
@@ -544,6 +717,10 @@ fn join_names_cannot_carry_terminal_controls() {
     assert_eq!(display_name("  Lobby TV  "), "Lobby TV");
 }
 
+/// The gateway's own address a relayed connection was made to, in these tests.
+const REACHED: std::net::SocketAddr =
+    std::net::SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)), 5959);
+
 /// A join relayed by the site gateway is limited and listed under the address the gateway
 /// vouches for, never under one an ordinary client claims, one signed by a machine that
 /// isn't the site's (or no longer is), or one vouched for before (§E.10.10).
@@ -582,11 +759,15 @@ fn a_gateways_relayed_address_is_believed_and_no_one_elses() {
     };
     let plain = Element::new("idn_trust").with_attr("version", "2");
     // A member neither named a gateway nor marked a pairing relay: its word isn't taken.
-    let unmarked = proto::vouched(&plain, &gw, &gw_cert, far).unwrap().to_xml();
+    let unmarked = proto::vouched(&plain, &gw, &gw_cert, far, REACHED)
+        .unwrap()
+        .to_xml();
     assert_ne!(state(&unmarked), "code_limited");
     a.set_relay(&gw.fingerprint(), true).unwrap();
     // Vouched for by the gateway: the far address's limit applies.
-    let good = proto::vouched(&plain, &gw, &gw_cert, far).unwrap().to_xml();
+    let good = proto::vouched(&plain, &gw, &gw_cert, far, REACHED)
+        .unwrap()
+        .to_xml();
     assert_eq!(state(&good), "code_limited");
     // The same vouching again (a replay) is ignored: the connection's own address.
     assert_ne!(state(&good), "code_limited");
@@ -607,12 +788,12 @@ fn a_gateways_relayed_address_is_believed_and_no_one_elses() {
     let (stranger_cert, _) = other
         .enrol_approved(&stranger.spki(), "Stranger", "app")
         .unwrap();
-    let foreign = proto::vouched(&plain, &stranger, &stranger_cert, far)
+    let foreign = proto::vouched(&plain, &stranger, &stranger_cert, far, REACHED)
         .unwrap()
         .to_xml();
     assert_ne!(state(&foreign), "code_limited");
     // The gateway's certificate with another machine's key signing.
-    let forged = proto::vouched(&plain, &stranger, &gw_cert, far)
+    let forged = proto::vouched(&plain, &stranger, &gw_cert, far, REACHED)
         .unwrap()
         .to_xml();
     assert_ne!(state(&forged), "code_limited");
@@ -624,7 +805,7 @@ fn a_gateways_relayed_address_is_believed_and_no_one_elses() {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
     let (s, _) = l.accept().unwrap();
-    let hello = proto::vouched(&plain, &gw, &gw_cert, near)
+    let hello = proto::vouched(&plain, &gw, &gw_cert, near, REACHED)
         .unwrap()
         .to_xml();
     let a2 = a.clone();
@@ -670,7 +851,9 @@ fn a_gateways_relayed_address_is_believed_and_no_one_elses() {
         .unwrap();
     a.issue_join_code("test").unwrap();
     a.revoke(&gw.fingerprint()).unwrap();
-    let late = proto::vouched(&plain, &gw, &gw_cert, far).unwrap().to_xml();
+    let late = proto::vouched(&plain, &gw, &gw_cert, far, REACHED)
+        .unwrap()
+        .to_xml();
     assert_ne!(state(&late), "code_limited");
 }
 
@@ -952,7 +1135,7 @@ fn a_crl_is_pushed_even_when_its_number_cannot_be_written() {
     assert_eq!(m.name, "idn_crl");
     let st = a.0.lists.lock_ok();
     let (_, crl) = x509_parser::parse_x509_crl(&st.crl_der).unwrap();
-    assert_eq!(crl.iter_revoked_certificates().count(), 1);
+    assert_eq!(crl.iter_revoked_certificates().count(), 2);
 }
 
 #[test]
@@ -1044,7 +1227,9 @@ fn a_relayed_session_is_listed_under_its_vouched_address() {
     let (dev_cert, booth) = a.enrol_approved(&dev.spki(), "Booth", "app").unwrap();
     let far: IpAddr = "203.0.113.7".parse().unwrap();
     let plain = Element::new("idn_trust").with_attr("version", "2");
-    let hello = proto::vouched(&plain, &gw, &gw_cert, far).unwrap().to_xml();
+    let hello = proto::vouched(&plain, &gw, &gw_cert, far, REACHED)
+        .unwrap()
+        .to_xml();
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
     c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -2010,6 +2195,62 @@ fn a_device_revoked_while_connected_is_served_nothing_more() {
     ending.join().unwrap();
 }
 
+/// A machine in the site over its trust connection alone brings back what a restored site
+/// lost: the machine revoked since is revoked again, told with where it came from. Lists that
+/// aren't the site's, cut short or none at all change nothing and don't end its session.
+#[test]
+fn revocations_come_back_on_the_trust_connection() {
+    let dir = idn_common::testing::TempDir::new("auth-crl-offered");
+    let a = authority_on(&dir, Arc::default());
+    let dev = |name: &str| {
+        let key = KeyFile::generate().unwrap();
+        let (cert, d) = a.enrol_approved(&key.spki(), name, "app").unwrap();
+        (key, cert, d.fingerprint)
+    };
+    let ((key, cert, holder), (_, lost, fp)) = (dev("Hall"), dev("Booth"));
+    while a.recv(Duration::ZERO).is_some() {}
+    // As the site signed it before its restore.
+    let at = idn_common::epoch::secs() as i64;
+    let names = BTreeMap::from([(fp.clone(), at)]);
+    let list = a.0.ca.crl_with(7, &[], &names).unwrap();
+    let other = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+    let (mut tls, _) = device_tls(&a, &key, &cert, "<idn_starttls/>");
+    let offer = |crl: &str| format!(r#"<idn_crl crl="{crl}"/>"#);
+    for bad in [
+        b64(&other.crl_with(99, &[], &names).unwrap()),
+        b64(&list[..list.len() - 1]),
+        "?".to_owned(),
+    ] {
+        proto::send(&mut tls, &offer(&bad)).unwrap();
+    }
+    proto::send(&mut tls, "<idn_directory/>").unwrap();
+    heard_named(&mut tls, "idn_directory_result");
+    assert!(a.has_active_certificate(&fp));
+    proto::send(&mut tls, &offer(&b64(&list))).unwrap();
+    let told = loop {
+        match a.recv(Duration::from_secs(10)).expect("told") {
+            AuthorityEvent::TakenBack {
+                fingerprint, taken, ..
+            } => break (fingerprint, taken.machines),
+            AuthorityEvent::Revoked(d) => panic!("before what brought it: {d:?}"),
+            _ => {}
+        }
+    };
+    assert_eq!(told, (holder, vec![fp.clone()]));
+    idn_common::testing::wait_for("revoked again", Duration::from_secs(10), || {
+        !a.has_active_certificate(&fp)
+    });
+    assert!(a.is_denied(&fp));
+    // The other machines get the list with it, this one too.
+    let mine = Anchor::new(a.ca_der()).unwrap();
+    idn_common::testing::wait_for("the new list", Duration::from_secs(10), || {
+        let m = heard_named(&mut tls, "idn_crl");
+        mine.accept_crl(&unb64(m.attr("crl").unwrap()).unwrap())
+            .unwrap();
+        mine.verify(&lost).is_err()
+    });
+}
+
 /// Only the machine a setting was sent to answers for it.
 #[test]
 fn a_settings_answer_from_another_machine_is_not_taken() {
@@ -2162,31 +2403,43 @@ fn a_relayed_address_is_believed_while_fresh_and_from_a_site_s_link_end() {
             idn_open_protocol::random::secure_random::<16>(),
         );
         let sig = gw
-            .sign(&proto::relayed_message("203.0.113.7", &at, &n))
+            .sign(&proto::relayed_message(
+                "203.0.113.7",
+                "192.0.2.1:5959",
+                &at,
+                &n,
+            ))
             .unwrap();
         Element::new("idn_trust")
             .with_attr("version", "2")
             .with_attr("relayed_from", "203.0.113.7")
+            .with_attr("relayed_to", "192.0.2.1:5959")
             .with_attr("relayed_at", &at)
             .with_attr("relayed_n", &b64(&n))
             .with_attr("relayed_cert", &b64(&cert))
             .with_attr("relayed_sig", &b64(&sig))
     };
     let now = idn_common::epoch::secs();
-    assert_eq!(a.relayed_from(&said_at(now), None), None, "not a link end");
+    let relayed_from = |hello: &Element, via| a.relayed_from(hello, via);
+    // The gateway's own address counts whoever of the site's says it, whatever its clock.
+    for at in [now, now - 700, now + 700] {
+        assert_eq!(a.relay_address(&said_at(at)), Some(REACHED));
+    }
+    assert_eq!(relayed_from(&said_at(now), None), None, "not a link end");
     a.set_option(
         &idn_open_protocol::trust::options::OptionScope::Device(d.fingerprint.clone()),
         "sitelink.mode",
         "remote",
     )
     .unwrap();
-    assert_eq!(a.relayed_from(&said_at(now), None), Some(far));
+    assert_eq!(relayed_from(&said_at(now), None), Some(far));
     // (Well past the ten minutes on both sides, and well within them.)
-    assert_eq!(a.relayed_from(&said_at(now - 540), None), Some(far));
-    assert_eq!(a.relayed_from(&said_at(now - 700), None), None, "too old");
-    assert_eq!(a.relayed_from(&said_at(now + 700), None), None, "ahead");
+    assert_eq!(relayed_from(&said_at(now - 540), None), Some(far));
+    assert_eq!(relayed_from(&said_at(now - 700), None), None, "too old");
+    assert_eq!(relayed_from(&said_at(now + 700), None), None, "ahead");
     a.revoke(&d.fingerprint).unwrap();
-    assert_eq!(a.relayed_from(&said_at(now), None), None, "revoked");
+    assert_eq!(relayed_from(&said_at(now), None), None, "revoked");
+    assert_eq!(a.relay_address(&said_at(now)), None, "revoked");
 }
 
 /// A machine gets one certificate for its HTTPS ports in ten seconds on a connection.
@@ -2204,4 +2457,60 @@ fn https_certificates_asked_for_in_a_row_are_refused() {
     let second = heard_named(&mut tls, "idn_lan_cert");
     assert_eq!(second.attr("code"), Some("too_many"));
     assert!(second.attr("cert").is_none());
+}
+
+/// A device that asks which address it reached is told this end's own; through a gateway,
+/// the one the gateway signed, named a remote site's end or not, and never one its own hello
+/// claims; and the addresses the administrator named.
+#[test]
+fn a_device_is_told_the_address_it_reached() {
+    let dir = idn_common::testing::TempDir::new("auth-reached");
+    let a = authority_on(&dir, Arc::default());
+    let gw = KeyFile::generate().unwrap();
+    let (gw_cert, _) = a.enrol_approved(&gw.spki(), "Campus", "app").unwrap();
+    a.set_public_addresses(vec!["[::ffff:198.51.100.4]:15959".parse().unwrap()]);
+    let dev = KeyFile::generate().unwrap();
+    let (cert, _) = a.enrol_approved(&dev.spki(), "Booth", "app").unwrap();
+    let creds = Arc::new(DeviceCreds {
+        key: dev,
+        cert_der: cert,
+        anchor: Arc::new(Anchor::new(a.ca_der()).unwrap()),
+    });
+    let plain = Element::new("idn_trust").with_attr("version", "2");
+    let far: IpAddr = "203.0.113.7".parse().unwrap();
+    let vouched = proto::vouched(&plain, &gw, &gw_cert, far, REACHED).unwrap();
+    let claimed = plain
+        .clone()
+        .with_attr("relayed_from", "203.0.113.7")
+        .with_attr("relayed_to", &REACHED.to_string());
+    for (hello, by_gateway) in [(plain, false), (vouched, true), (claimed, false)] {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let here = l.local_addr().unwrap();
+        let mut c = TcpStream::connect(here).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let (s, _) = l.accept().unwrap();
+        let (a2, hello) = (a.clone(), hello.to_xml());
+        let t = std::thread::spawn(move || a2.serve_relayed(s, &hello));
+        assert_eq!(heard(&mut c).name, "idn_trust_ok");
+        proto::send(&mut c, r#"<idn_starttls stream="true"/>"#).unwrap();
+        assert_eq!(heard(&mut c).name, "idn_starttls_ok");
+        let config = creds
+            .client_config_for(proto::TRUST_ALPN, Some("authority"))
+            .unwrap();
+        let conn = rustls::ClientConnection::new(Arc::new(config), "idn-site".try_into().unwrap())
+            .unwrap();
+        let mut tls = idn_open_protocol::secure::wrap(c, rustls::Connection::Client(conn)).unwrap();
+        tls.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        proto::send(&mut tls, "<idn_address/>").unwrap();
+        let said = heard(&mut tls);
+        assert_eq!(said.name, "idn_address_result");
+        let want = if by_gateway { REACHED } else { here };
+        assert_eq!(said.attr("at"), Some(want.to_string().as_str()));
+        let also: Vec<_> = said
+            .children_named("also")
+            .filter_map(|x| x.attr("at"))
+            .collect();
+        assert_eq!(also, ["198.51.100.4:15959"]);
+        t.join().unwrap();
+    }
 }

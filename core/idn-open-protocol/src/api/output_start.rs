@@ -216,9 +216,9 @@ impl Output {
             status: Vec::new(),
         };
         // (An output started unlisted has no monitoring advertisement.)
-        if let (Some(sv), true, true) = (p.server, p.monitoring, monitored) {
+        if p.monitoring && monitored && !matches!(p.server, ListServer::None) {
             let a = crate::discovery::ds::Advertiser::source(
-                sv,
+                p.server.clone(),
                 full_name,
                 sender.port(),
                 &p.groups,
@@ -338,15 +338,10 @@ impl Presence {
     /// kept across server restarts (a server that is down is retried).
     fn list(&mut self) {
         let p = &self.publisher.0;
-        if let Some(r) = &p.responder {
-            r.add(self.published.clone());
-        } else if let Some(l) = &p.listing {
-            l.add(self.published.clone());
-        }
-        self.listed = Some(
-            p.server
-                .map(|sv| crate::discovery::ds::SourceRegistration::start(sv, &self.published)),
-        );
+        p.announced.add(&self.published);
+        self.listed = Some((!matches!(p.server, ListServer::None)).then(|| {
+            crate::discovery::ds::SourceRegistration::start(p.server.clone(), &self.published)
+        }));
     }
 
     /// Takes it out of mDNS or the listing, and of the Discovery Server (its registration,
@@ -355,12 +350,7 @@ impl Presence {
         if self.listed.take().is_none() {
             return;
         }
-        let (p, s) = (&self.publisher.0, &self.published);
-        if let Some(r) = &p.responder {
-            r.remove(&s.name, s.port);
-        } else if let Some(l) = &p.listing {
-            l.remove(&s.name, s.port);
-        }
+        self.publisher.0.announced.remove(&self.published);
     }
 }
 

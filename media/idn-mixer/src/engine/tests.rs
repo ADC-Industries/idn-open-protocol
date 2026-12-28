@@ -877,7 +877,7 @@ fn one_unreadable_snapshot_leaves_the_others() {
 
 /// Files of the desk's that can't be read (folders in their places) are not saved over, and
 /// are problems. The lists are changed again once they can be read, beside what they hold;
-/// the desk comes back at its next start.
+/// the desk stays unsaved until it is tried again (here: not within the test).
 #[test]
 fn files_that_cant_be_read_are_not_saved_over() {
     let dir = idn_common::testing::TempDir::new("mixer-unread");
@@ -886,6 +886,7 @@ fn files_that_cant_be_read_are_not_saved_over() {
             name: "Unread test".into(),
             channels: 4,
             mdns: Some(false),
+            state_retry: (Duration::from_secs(3600), Duration::from_secs(3600)),
             state_dir: Some(dir.path().to_owned()),
             ..Default::default()
         })
@@ -1341,6 +1342,25 @@ fn the_state_says_the_desks_clock_and_how_it_fell_behind() {
     assert_eq!(c.settings().behind_ms, 2.5);
 }
 
+/// The state counts the clock's late wakes (`clock_held`), and how many a minute are a
+/// problem is a setting: 0 to 600, 3 by default; a wrong value or null leaves it.
+#[test]
+fn how_often_the_clock_may_be_woken_late_is_a_setting() {
+    let c = small("Held setting test");
+    let h = c.state()["clock_held"].clone();
+    assert!(h["count"].as_u64().is_some(), "{h}");
+    assert!(h["worst_ms"].as_f64().is_some(), "{h}");
+    assert_eq!(c.settings().clock_held_max, 3);
+    c.desk(&json!({"clock_held_max": 0})).unwrap();
+    assert_eq!(c.settings().clock_held_max, 0);
+    for bad in [json!(601), json!(-1), json!("5")] {
+        let e = c.desk(&json!({"clock_held_max": bad})).unwrap_err();
+        assert!(e.starts_with("clock_held_max:"), "{e}");
+    }
+    c.desk(&json!({"clock_held_max": null})).unwrap();
+    assert_eq!(c.settings().clock_held_max, 0);
+}
+
 /// The most silence a recording has for one gap: 1 to 3600 s, 60 by default; a wrong value
 /// or null leaves it as it was.
 #[test]
@@ -1682,7 +1702,7 @@ fn a_locked_desk_still_hears_which_mix_a_phone_plays() {
 }
 
 /// The `desk` keys a null leaves as they are.
-const DESK_KEYS: [&str; 22] = [
+const DESK_KEYS: [&str; 23] = [
     "solo_afl",
     "auto_park",
     "automix",
@@ -1701,6 +1721,7 @@ const DESK_KEYS: [&str; 22] = [
     "edit_cut_fade_ms",
     "osc_client_keep_s",
     "behind_ms",
+    "clock_held_max",
     "record_gap_max_s",
     "plugins_run_without_failed",
     "plugins_sleep",
@@ -2317,6 +2338,7 @@ fn what_is_kept_with_the_desk_is_taken_from_no_snapshot() {
     other.edit_cut_fade_ms = 9;
     other.osc_client_keep_s = 77;
     other.behind_ms = 33.0;
+    other.clock_held_max = 12;
     other.record_gap_max_s = 11;
     other.plugins_run_without_failed = !desk.plugins_run_without_failed;
     other.plugins_sleep = !desk.plugins_sleep;

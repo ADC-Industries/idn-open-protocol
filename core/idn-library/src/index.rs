@@ -41,6 +41,7 @@ mod aside;
 mod cloud;
 mod expected;
 mod forms;
+pub(crate) mod late;
 pub(crate) mod reach;
 mod scan;
 mod store;
@@ -127,7 +128,9 @@ pub struct Entry {
     /// Its bytes are in the library's bucket too, the same as its file's here: where, when they
     /// were sent, and the file as it was sent ([`Archived::files`], an item's own under the
     /// path ""). Never with `archived`, and never of other bytes than the item's: gone in the
-    /// step that gives it others ([`Index::put`]).
+    /// step that gives it others ([`Index::put`]), kept as a version then
+    /// ([`Replaced::in_store`]). While its file has only another time, whether it has other
+    /// bytes waits for it to be read (`unsettled`).
     pub copy: Option<Archived>,
     /// Never archived by the rule ([`crate::archive`]).
     pub pinned: bool,
@@ -135,8 +138,8 @@ pub struct Entry {
     pub protected: Option<Protected>,
     /// Which item it is waits for its file's bytes to be read ([`Index::set_sha`]).
     /// Without a SHA-256: a look found its file new, and it may be an item kept aside. With
-    /// one: it was taken for moved by its file's size and time, and its SHA-256 is still
-    /// to be checked.
+    /// one: it was taken for moved by its file's size and time, or its file, sent to the
+    /// bucket, has another time now, and its SHA-256 is still to be checked.
     pub unsettled: bool,
     /// Its SHA-256 was read from the file at its path, not taken over with the item when
     /// that was told by size and time. Such an item whose file has other bytes at the same
@@ -162,7 +165,8 @@ pub struct Archived {
     pub files: Vec<ArchivedFile>,
     /// Copies in the bucket of what a recording can't be put together again without, and of
     /// what people made in it ([`crate::recording::kept_file`]: its manifest, markers, mix
-    /// versions and edit lists), each as it was when its sound was sent. The files themselves
+    /// versions and edit lists), each as it was when it was last sent: with the sound, and again
+    /// after a change ([`crate::archive::ArchiveSettings::small_files_after`]). The files themselves
     /// stay in its folder; these are put back when that folder is gone. None for any other
     /// item.
     pub small: Vec<ArchivedFile>,
@@ -208,7 +212,8 @@ pub(crate) struct Unneeded {
     /// Where it is: deleted there, wherever the archive is kept by then. `None`: noted while
     /// the library had no archive set; it is where the next one set is.
     pub(crate) place: Option<ObjectPlace>,
-    /// The item it was being sent for, whose file was still here then: deleted only while
+    /// The item it was being sent for, or was a copy of that was let go of on request, whose
+    /// file was still here then: deleted only while
     /// that item has its bytes elsewhere ([`Index::has_its_bytes`]).
     pub(crate) item: Option<String>,
 }
@@ -252,8 +257,8 @@ pub struct Protected {
     pub by: String,
     /// When (Unix seconds).
     pub at: u64,
-    /// The machine's key fingerprint ("" the library's machine) and the user, as asked over
-    /// the site: who else than an administrator may unprotect it (`None`: nobody).
+    /// The machine's key fingerprint (never "") and the user, as asked over the site: who
+    /// else than an administrator may unprotect it (`None`: nobody).
     pub(crate) who: Option<(String, String)>,
 }
 
@@ -440,20 +445,64 @@ pub struct Trashed {
 }
 
 /// A version an overwrite replaced (a change sent with `overwrite` over one made
-/// elsewhere): kept for the trash's days, so a wrong choice can be undone.
+/// elsewhere), the bytes an item had, or a set, entries or a folder of a set deleted: kept for
+/// the trash's days, so a wrong choice can be undone.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Replaced {
     /// Its own id (16 hex digits).
     pub id: String,
-    /// What it was a version of: `item` or `set`.
+    /// What it was a version of: `item`, `set`, `entry` (one of a set); or what was deleted:
+    /// `set`, `entries`, `folder` ([`deleted`](Self::deleted)).
     pub what: String,
-    /// That item's or set's id.
+    /// That item's, set's or entry's id; of entries or a folder deleted, their set's.
     pub of: String,
     /// The item or set as it was ([`Entry`]'s or [`Set`]'s JSON as kept).
     pub was: Value,
     /// When it was replaced (Unix seconds), and by whom.
     pub at: u64,
     pub by: String,
+    /// Where the count of the trash's age was when its days began ([`TrashAge`]); `None`: not
+    /// begun, or its days go by `at` ([`by_count`](Self::by_count)).
+    pub(crate) since: Option<u64>,
+}
+
+/// The time what is kept by it ([`Replaced::by_count`]) has been in the trash, counted while the
+/// library is looked after: a clock that jumps, also while the library is closed, takes nothing
+/// out of the trash early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct TrashAge {
+    /// The clock when it was last counted (Unix seconds; 0: not yet).
+    pub(crate) seen: u64,
+    /// Seconds counted.
+    pub(crate) counted: u64,
+}
+
+impl TrashAge {
+    /// The longest between two counts that is taken for time gone by (a machine that was off
+    /// for some days); more is taken for a clock set anew.
+    const GAP_MOST_S: u64 = 8 * 86_400;
+
+    /// The time since it was last counted added, the clock at `now`.
+    pub(crate) fn count(&mut self, now: u64) {
+        if self.seen != 0
+            && let Some(gap) = now.checked_sub(self.seen)
+            && gap <= Self::GAP_MOST_S
+        {
+            self.counted = self.counted.saturating_add(gap);
+        }
+        self.seen = now;
+    }
+
+    pub(crate) fn to_json(self) -> Value {
+        json!({"seen": self.seen, "counted": self.counted})
+    }
+
+    pub(crate) fn from_json(v: &Value) -> TrashAge {
+        TrashAge {
+            seen: v["seen"].as_u64().unwrap_or(0),
+            counted: v["counted"].as_u64().unwrap_or(0),
+        }
+    }
 }
 
 impl Replaced {
@@ -464,7 +513,47 @@ impl Replaced {
             v["file"] = json!(true);
             v["size"] = self.was["size"].clone();
         }
+        if self.in_store() {
+            v["in_store"] = json!(true);
+            v["size"] = self.was["size"].clone();
+        }
+        if self.deleted() {
+            v["deleted"] = json!(true);
+        }
+        if let Some(since) = self.since {
+            v["since"] = json!(since);
+        }
         v
+    }
+
+    /// Whether it is an item's bytes as they were sent to the library's bucket, the item's file
+    /// having changed since: only the objects there have them.
+    pub fn in_store(&self) -> bool {
+        self.what == "item" && self.was["store"].is_object()
+    }
+
+    /// Whether it is a set, or entries or a folder of one, that was deleted, not replaced.
+    pub fn deleted(&self) -> bool {
+        matches!(self.what.as_str(), "set" | "entries" | "folder") && self.was["deleted"] == true
+    }
+
+    /// Where the bytes of one kept in the bucket are ([`in_store`](Self::in_store)): the
+    /// objects, and the place they are in (`None`: kept while the library had no archive set).
+    pub(crate) fn stored(&self) -> Option<(Archived, Option<ObjectPlace>)> {
+        if !self.in_store() {
+            return None;
+        }
+        let v = &self.was["store"];
+        let place = v["location"].as_str().map(|l| {
+            let folder = v["folder"].as_str().unwrap_or("");
+            (l.to_owned(), folder.to_owned())
+        });
+        Some((Archived::from_json(v)?, place))
+    }
+
+    /// Whether its days in the trash are counted ([`TrashAge`]), not told by its date.
+    pub(crate) fn by_count(&self) -> bool {
+        self.in_store() || self.deleted()
     }
 
     /// Whether it is an item's bytes as they were before new ones came
@@ -481,6 +570,7 @@ impl Replaced {
             was: v["was"].clone(),
             at: v["at"].as_u64().unwrap_or(0),
             by: v["by"].as_str().unwrap_or("").to_owned(),
+            since: v["since"].as_u64(),
         })
     }
 }
@@ -544,6 +634,8 @@ pub struct Index {
     pub(crate) dir: PathBuf,
     /// Days a deleted item stays in the trash (0 in a fresh index: [`TRASH_DAYS`]).
     pub(crate) trash_days: u64,
+    /// How long what is kept by count has been in the trash.
+    pub(crate) trash_age: TrashAge,
     /// The preview copies' settings (kept in the file only when not the defaults).
     pub(crate) previews: crate::proxy::Previews,
     /// Switchers' recordings are left out of the library's cloud backup (kept in the file
@@ -588,6 +680,9 @@ pub struct Index {
     pub(crate) top_sets: Vec<String>,
     /// What the files on disk hold now ([`journal`]).
     pub(crate) written: std::cell::RefCell<journal::Written>,
+    /// Of an index kept on a share: the servers that may write there, each with the days it
+    /// keeps the trash ([`Index::server_id`]). Empty in a library's own.
+    pub(crate) servers: BTreeMap<String, u64>,
     /// What this server knows of the shares whose index is kept on them ([`shared`]).
     pub(crate) shares: std::cell::RefCell<BTreeMap<String, shared::ShareState>>,
     /// What the library's own files kept for a share ([`Index::owe`]) has reached the share
@@ -596,6 +691,9 @@ pub struct Index {
     /// Files and folders copied to another disk for the change being made now
     /// ([`Index::with_copies`]).
     pub(crate) copies: std::cell::RefCell<Vec<crate::copies::Copied>>,
+    /// What was given up on an indexed folder's disk, to be put right once it answers
+    /// ([`Index::settle_late`]).
+    pub(crate) late: std::cell::RefCell<late::LateSteps>,
     /// Those are read and written by the library's server with this index let go
     /// ([`Index::begin_reads`]), not as part of a change or a save.
     pub(crate) shares_apart: bool,

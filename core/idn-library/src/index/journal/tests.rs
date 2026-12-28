@@ -20,6 +20,16 @@ fn records(ix: &Index) -> Vec<Value> {
     vs
 }
 
+/// The journal's folder is synced as the journal is made, not at each line after.
+#[test]
+fn a_journal_just_made_has_its_folder_synced() {
+    let d = dir("made");
+    let path = d.join(META_DIR).join(JOURNAL_FILE);
+    assert!(append(&path, b"one").unwrap());
+    assert!(!append(&path, b"two").unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(), b"onetwo");
+}
+
 #[test]
 fn changes_go_to_the_journal_and_come_back() {
     let d = dir("back");

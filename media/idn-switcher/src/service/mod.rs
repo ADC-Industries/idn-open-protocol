@@ -28,6 +28,7 @@ mod format;
 mod give_way;
 mod held;
 mod http;
+mod inside;
 mod library;
 mod media;
 pub mod problems;
@@ -45,6 +46,7 @@ pub use typed::{Command, InputRef};
 
 mod files;
 mod kept_program;
+mod late_files;
 mod lifecycle;
 mod parsing;
 mod recordings;
@@ -372,7 +374,8 @@ impl ShowErrors {
         self.list.drain(..extra);
     }
 
-    /// The cues moved: `new_of(k)` is where cue `k` is now (`None`: gone, its errors too).
+    /// The cues moved: `new_of(k)` is where cue `k` is now (`None`: gone or changed, its errors
+    /// go).
     fn follow(&mut self, new_of: impl Fn(usize) -> Option<usize>) {
         self.list.retain_mut(|(k, _)| match new_of(*k) {
             Some(j) => {

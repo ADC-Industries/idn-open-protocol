@@ -128,8 +128,10 @@ impl Enrollment {
         let Some(c) = self.creds() else { return };
         if let Ok(der) = std::fs::read(self.path("crl.der"))
             && let Ok(Some(crl)) = c.anchor.accept_crl(&der)
+            && self.crl_taken(&c, &crl)
         {
-            self.crl_taken(&c, &crl);
+            // (Lists the link brought: the site's trust connection may lack them.)
+            self.offer_crl(&c);
         }
     }
 

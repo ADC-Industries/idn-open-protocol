@@ -142,6 +142,70 @@ pub fn read_or_busy<T>(
     Ok(read)
 }
 
+/// The disk `path` (a file or a folder) is on, as the system numbers it: another number is
+/// another disk. `None`: `path` isn't there, or the system doesn't say.
+#[cfg(unix)]
+pub fn disk_of(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(path).ok().map(|m| m.dev())
+}
+
+/// The disk `path` (a file or a folder) is on, by its volume's serial number: another number
+/// is another disk. `None`: `path` isn't there, or the system doesn't say.
+#[cfg(windows)]
+pub fn disk_of(path: &Path) -> Option<u64> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetVolumePathNameW(file: *const u16, volume: *mut u16, len: u32) -> i32;
+        fn GetVolumeInformationW(
+            root: *const u16,
+            name: *mut u16,
+            name_len: u32,
+            serial: *mut u32,
+            longest: *mut u32,
+            flags: *mut u32,
+            system: *mut u16,
+            system_len: u32,
+        ) -> i32;
+    }
+    // (Its links followed; not there: an error, where the volume of the folder above it
+    // would be given.)
+    let full = std::fs::canonicalize(path).ok()?;
+    let full = crate::win::wide_os(full.as_os_str());
+    let mut volume = vec![0u16; full.len().max(64) + 2];
+    let mut serial = 0u32;
+    let none = std::ptr::null_mut();
+    // SAFETY: `full` ends in a NUL, and so does what is written to `volume`, whose length is
+    // given; the serial number is ours to fill, and every other result is not asked for.
+    let told = unsafe {
+        GetVolumePathNameW(full.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) != 0
+            && GetVolumeInformationW(
+                volume.as_ptr(),
+                none,
+                0,
+                &mut serial,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                none,
+                0,
+            ) != 0
+    };
+    told.then_some(u64::from(serial))
+}
+
+/// (Not told on this system.)
+#[cfg(not(any(unix, windows)))]
+pub fn disk_of(_path: &Path) -> Option<u64> {
+    None
+}
+
+/// Whether another disk or share than its parent folder's is at `path`: a disk mounted there.
+/// (`/`, and a drive's own root, is not one here; nor is what [`disk_of`] can't tell.)
+pub fn is_mount_point(path: &Path) -> bool {
+    let up = path.parent().and_then(disk_of);
+    up.is_some_and(|up| disk_of(path).is_some_and(|own| own != up))
+}
+
 /// How long after a file that couldn't be read a look at what it holds tries it again
 /// ([`Unread::look`]).
 const READ_AGAIN: Duration = Duration::from_secs(5);
@@ -941,6 +1005,20 @@ pub fn put_in_place(part: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// [`put_in_place`] that never writes over anything: an `AlreadyExists` error when `to` is
+/// there, also when it came to be there just now ([`move_aside`]'s way), both left as they are.
+pub fn put_in_place_new(part: &Path, to: &Path) -> io::Result<()> {
+    sync_file(part)?;
+    if let Some(e) = move_aside(part, to, |p| std::fs::remove_file(p))? {
+        // (`part` can't go: it would be the finished file under a second name, and what is
+        // written into it next would change that one.)
+        let _ = std::fs::remove_file(to);
+        return Err(e);
+    }
+    sync_folder_of(to);
+    Ok(())
+}
+
 fn put(path: &Path, data: &[u8], private: bool, sync: bool) -> io::Result<()> {
     // Unchanged: nothing to write (a short file read is far cheaper than a sync). Not for
     // a private file: written again, it is also made private again.
@@ -1729,6 +1807,38 @@ pub fn free_name(path: &str, mut taken: impl FnMut(&str) -> bool) -> String {
         }
         n += 1;
     }
+}
+
+/// A new, empty file made at `path`, or, where that name is taken (by a file or a folder), at
+/// the first of its numbered names that is free ([`numbered_name`]): the path made. The name is
+/// taken by making the file, so of two that ask at once each gets its own, and what was there
+/// is never written over. An error: the folder takes no new file, or 10 000 names are taken.
+pub fn take_new_file(path: &Path) -> io::Result<PathBuf> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    for n in 1..10_000 {
+        let at = if n == 1 {
+            path.to_path_buf()
+        } else {
+            path.with_file_name(numbered_name(&name, n))
+        };
+        let made = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&at);
+        match made {
+            Ok(_) => return Ok(at),
+            // (A folder of that name, too: Windows says that otherwise.)
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists || at.is_dir() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "every name like it is taken",
+    ))
 }
 
 /// [`free_name`] for a folder's name, where a dot begins no ending: "9.30 service (2)".

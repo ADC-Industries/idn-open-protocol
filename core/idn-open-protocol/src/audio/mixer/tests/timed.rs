@@ -1400,6 +1400,153 @@ fn a_walking_target_is_a_steady_correction() {
     assert_eq!(stats.lock_ok().jumps, 0);
 }
 
+/// What moves the lateness of a lane playing by time in [`moved`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Moves {
+    /// Site time gone and back, another by then.
+    Back,
+    /// Its mapping steps.
+    Mapping,
+    /// The source's sound against its stamps: nothing says so.
+    Source,
+}
+
+/// What a lane did in [`moved`].
+struct Moved {
+    /// The cuts and pads made, and the jumps counted.
+    made: u32,
+    jumps: u64,
+    /// The furthest the correction went from the drift, ppm.
+    ppm: f64,
+    /// How far the sound was from its time, ms, from 3 s after the move on: the largest
+    /// either way, the way of the move above zero; and at the end, 20 s after it.
+    off: f64,
+    past: f64,
+    end: f64,
+}
+
+/// A lane playing by time in simulated time, 20 ms its target, 40 ppm its drift, learned:
+/// at 20.5 s (the source's: just after 20) what `what` says moves it by `ms`.
+fn moved(what: Moves, ms: f64) -> Moved {
+    let (shared, mut inner, cfg, stats) = rig(20);
+    inner.rate = Some((48000, 0, Rate::new(48000, 48000, 2, 96, 0.003).unwrap()));
+    inner.timed = true;
+    shared.ready.store(true, Ordering::Relaxed);
+    shared
+        .ring
+        .lock_ok()
+        .extend(std::iter::repeat_n(0.1f32, 9600 * 2));
+    let cfg = PushCfg::of(&cfg);
+    let t0 = Instant::now();
+    let mut map = Mapping {
+        mono_ns: 0,
+        site_ns: 0,
+        rate: 1.0,
+    };
+    let at = if what == Moves::Source { 2001 } else { 2050 };
+    let mut delay = 20.0;
+    let mut did = Moved {
+        made: 0,
+        jumps: 0,
+        ppm: 0.0,
+        off: 0.0,
+        past: 0.0,
+        end: 0.0,
+    };
+    // A push every 10 ms.
+    for n in 0..at + 2000 {
+        let now = t0 + Duration::from_millis(n * 10);
+        let mono = n as i64 * 10_000_000;
+        if n == at {
+            match what {
+                Moves::Back => follow_clock(&mut inner, None, mono),
+                Moves::Mapping => map.site_ns += (ms * 1e6) as Ns,
+                Moves::Source => {}
+            }
+            delay += ms;
+        }
+        follow_clock(&mut inner, Some(map), mono);
+        delay += (inner.applied_ppm - 40.0) * 0.01 / 1000.0;
+        inner.late_sum += (delay - 20.0) * 1e6;
+        inner.late_n += 1;
+        shared.fill_n.store(1, Ordering::Relaxed);
+        let had = shared.ring.lock_ok().len();
+        servo_second(
+            &shared,
+            &mut inner,
+            &cfg,
+            &stats,
+            Measured {
+                now,
+                per_ms: 48.0,
+                rw: 2,
+                fade: 240,
+                hold: 20.0,
+                in_ring_ms: 20.0,
+                in_block_ms: 10.0,
+                dropped: 0.0,
+                recovering: false,
+            },
+        );
+        let has = shared.ring.lock_ok().len();
+        if has != had {
+            did.made += 1;
+            delay += (has as f64 - had as f64) / 2.0 / 48.0;
+        }
+        if n >= at {
+            did.ppm = did.ppm.max((inner.applied_ppm - 40.0).abs());
+        }
+        if n >= at + 300 {
+            let off = (delay - 20.0) * ms.signum();
+            did.off = did.off.max(off);
+            did.past = did.past.max(-off);
+        }
+    }
+    did.jumps = stats.lock_ok().jumps;
+    did.end = (delay - 20.0).abs();
+    did
+}
+
+/// Site time back after a while away, or moved: up to 5 ms the lane pulls in smoothly, with
+/// no cut and not past its time; more is one cut, all of it, also where the move fell in the
+/// middle of a second (cut by the part that second's mean showed, then by the rest).
+#[test]
+fn a_moved_clock_is_pulled_in_or_cut_once() {
+    for what in [Moves::Back, Moves::Mapping] {
+        for ms in [0.8, 2.0, 4.0, -4.0] {
+            let m = moved(what, ms);
+            assert_eq!((m.made, m.jumps), (0, 0), "{what:?} by {ms} ms");
+            assert!(m.ppm < 450.0, "{what:?} by {ms} ms: {} ppm", m.ppm);
+            assert!(m.past < 0.1, "{what:?} by {ms} ms: {} ms past", m.past);
+            assert!(m.end < 1.0, "{what:?} by {ms} ms: still {} ms off", m.end);
+        }
+        for ms in [12.0, -12.0] {
+            let m = moved(what, ms);
+            assert_eq!((m.made, m.jumps), (1, 1), "{what:?} by {ms} ms");
+            assert!(m.ppm < 30.0, "{what:?} by {ms} ms: {} ppm", m.ppm);
+            let off = m.off.max(m.past);
+            assert!(off < 0.1, "{what:?} by {ms} ms: still {off} ms off");
+        }
+    }
+}
+
+/// A jump of over 5 ms that nothing announced is cut at the next look, and the lane goes on
+/// at the speed it had: what was cut is not pulled in as well.
+#[test]
+fn a_jump_is_not_pulled_in_after_its_cut() {
+    for ms in [8.0, -8.0] {
+        let m = moved(Moves::Source, ms);
+        assert_eq!((m.made, m.jumps), (1, 1), "by {ms} ms");
+        assert!(m.ppm < 30.0, "by {ms} ms: {} ppm off its speed", m.ppm);
+        let off = m.off.max(m.past);
+        assert!(off < 0.1, "by {ms} ms: still {off} ms off");
+    }
+    // (A small one is the servo's.)
+    let m = moved(Moves::Source, 3.0);
+    assert_eq!((m.made, m.jumps), (0, 0));
+    assert!((200.0..400.0).contains(&m.ppm), "{} ppm", m.ppm);
+}
+
 /// While its target moves down gradually a lane filters, trusted or not and however
 /// steady; it passes through once the target has stood still for 15 s. The move is
 /// not measured as drift.

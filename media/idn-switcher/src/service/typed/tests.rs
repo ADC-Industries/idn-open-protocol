@@ -79,10 +79,13 @@ fn samples() -> Vec<(&'static str, Value)> {
             "media",
             json!({"id": 4, "action": "seek", "position": 12.5}),
         ),
-        ("filters", json!({"id": 1, "filters": [{"kind": "crop"}]})),
+        (
+            "filters",
+            json!({"id": 1, "filters": [{"type": "sharpen", "amount": 0.5}]}),
+        ),
         (
             "title",
-            json!({"id": "Lower third", "layers": [{"kind": "text", "text": "Hi"}], "fields": {"name": "A"}}),
+            json!({"id": "Lower third", "layers": [{"type": "text", "text": "Hi"}], "fields": {"name": "A"}}),
         ),
         ("title_fields", json!({"id": 5, "fields": {"score": 3}})),
         (

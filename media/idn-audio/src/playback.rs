@@ -478,6 +478,9 @@ impl Called {
         if thread != self.thread {
             self.thread = thread;
             self.last = None;
+            if new {
+                idn_common::rt::flush_denormals();
+            }
             if new && idn_common::switches::on("IDN_CARD_REALTIME") {
                 idn_common::rt::audio_this_thread_from_callback();
             }
@@ -558,6 +561,23 @@ mod tests {
         called.end(t);
         assert!(timing.take().0 >= 5_000);
         assert_eq!(this_thread(), (this_thread().0, false));
+    }
+
+    /// A card's thread has very small floats as zero from its first callback on.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn a_cards_thread_flushes_very_small_floats() {
+        use std::hint::black_box;
+        let half = || black_box(black_box(f32::MIN_POSITIVE) * black_box(0.5));
+        std::thread::spawn(move || {
+            assert!(half() != 0.0, "before");
+            let mut called = Called::new(&Arc::default(), 48_000);
+            let t = called.begin(480);
+            assert_eq!(half(), 0.0);
+            called.end(t);
+        })
+        .join()
+        .unwrap();
     }
 
     /// A device with no clock is found out; a full buffer asked for at the start isn't one,

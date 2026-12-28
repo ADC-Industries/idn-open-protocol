@@ -59,6 +59,10 @@ pub struct ArchiveSettings {
     /// How long a recording's files must have gone unread (no machine following it, no
     /// mix of it being exported) before it is archived (default 10 min; 1 min to 1 day).
     pub recording_idle: Duration,
+    /// How long a recording's changed markers, manifest, edit lists and mix versions must have
+    /// stayed as they are before they are sent to the bucket again, its sound being there
+    /// (default 60 s; at most 1 day).
+    pub small_files_after: Duration,
     /// A fetch of an archived item over the file channel, or a recording's track (the
     /// recording opened), brings it back by itself (on by default): answered
     /// [`RESTORING`](super::RESTORING) until it is back. Off: the fetch is served from a copy fetched first.
@@ -101,6 +105,7 @@ impl Default for ArchiveSettings {
             rule_every: Duration::from_secs(3600),
             stage_keep: Duration::from_secs(3600),
             recording_idle: Duration::from_secs(600),
+            small_files_after: Duration::from_secs(60),
             restore_on_open: true,
             restore_on_open_max_mb: 0,
             keep_copy_on_restore: false,
@@ -187,6 +192,12 @@ impl ArchiveSettings {
             60,
             86_400,
         )?;
+        within(
+            "small_files_after (seconds)",
+            self.small_files_after.as_secs(),
+            0,
+            86_400,
+        )?;
         within("drop_idle (seconds)", self.drop_idle.as_secs(), 0, 86_400)?;
         within(
             "restore_on_open_max_mb",
@@ -215,6 +226,7 @@ impl ArchiveSettings {
             "delete_tries": self.delete_tries, "cache_ranges": self.cache_ranges,
             "rule_every_s": self.rule_every.as_secs(), "stage_keep_s": self.stage_keep.as_secs(),
             "recording_idle_s": self.recording_idle.as_secs(),
+            "small_files_after_s": self.small_files_after.as_secs(),
             "restore_on_open": self.restore_on_open,
             "restore_on_open_max_mb": self.restore_on_open_max_mb,
             "keep_copy_on_restore": self.keep_copy_on_restore,
@@ -231,7 +243,8 @@ impl ArchiveSettings {
     /// `_COPY_KINDS` (joined by commas) and `_FREE_MIN_GB`; bringing items back on
     /// open: `_RESTORE_ON_OPEN` (`off`: not) and `_RESTORE_ON_OPEN_MAX_MB`; items in both
     /// places: `_KEEP_COPY_ON_RESTORE` (`on`), `_VERIFY_BEFORE_DROP` (`off`: not),
-    /// `_DROP_NEEDS_CONTENT_CHECK` (`off`: not) and `_DROP_IDLE_S`. A number that
+    /// `_DROP_NEEDS_CONTENT_CHECK` (`off`: not) and `_DROP_IDLE_S`; a recording's small files
+    /// sent again: `_SMALL_FILES_AFTER_S`. A number that
     /// can't be read is refused naming its variable; the rest is checked by
     /// [`check`](Self::check).
     pub fn from_env() -> Result<Option<ArchiveSettings>, String> {
@@ -286,6 +299,9 @@ impl ArchiveSettings {
             idn_common::switches::on("IDN_LIBRARY_ARCHIVE_DROP_NEEDS_CONTENT_CHECK");
         if let Some(n) = number("IDN_LIBRARY_ARCHIVE_DROP_IDLE_S")? {
             s.drop_idle = Duration::from_secs(n);
+        }
+        if let Some(n) = number("IDN_LIBRARY_ARCHIVE_SMALL_FILES_AFTER_S")? {
+            s.small_files_after = Duration::from_secs(n);
         }
         s.check()?;
         Ok(Some(s))

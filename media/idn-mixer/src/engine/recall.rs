@@ -26,6 +26,8 @@ pub(super) fn keep_parking(s: &mut Settings, desk: &Settings) {
     s.osc_client_keep_s = desk.osc_client_keep_s;
     // How late a block may start before the desk counts itself behind.
     s.behind_ms = desk.behind_ms;
+    // How often its clock may be woken late before that is a problem.
+    s.clock_held_max = desk.clock_held_max;
     // The most silence a recording has for one gap.
     s.record_gap_max_s = desk.record_gap_max_s;
     // Whether a strip plays without a plugin that can't be loaded.

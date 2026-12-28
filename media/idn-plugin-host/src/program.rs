@@ -17,6 +17,7 @@ mod commands;
 mod fade;
 mod main_thread;
 mod runloop;
+mod said;
 mod scan;
 mod vst3;
 mod window;
@@ -413,6 +414,8 @@ pub fn main_with(args: impl IntoIterator<Item = String>) -> ExitCode {
         scan::run(&args[1..], pipe);
         return ExitCode::SUCCESS;
     }
+    // (What this thread has to say is written by another.)
+    said::ready();
     // This thread hands the blocks out and gathers them: as urgent as the audio threads.
     priority::audio_this_thread();
     let mut input = BufReader::new(std::io::stdin().lock());

@@ -17,6 +17,12 @@ pub struct Setup {
     /// Other folders of recordings the new one's name must be free in too: a recording is
     /// asked for by its folder's name, whichever place it is in.
     pub others: Vec<PathBuf>,
+    /// The folder's files are made by the writer as it starts, not by
+    /// [`Recorder::start_with`]: that one answers once the folder is there, and what the desk
+    /// plays from then on waits for its files (4 s of it at most, as with a disk that stalls
+    /// later). Files that can't be made end the recording as an error while it runs does
+    /// ([`Recorder::failure`]), and its stop takes the folder away.
+    pub later: bool,
 }
 
 /// The longest a recording's folder name is made, bytes (as a rename takes it).
@@ -121,6 +127,8 @@ pub struct Recorder {
     pub(super) beat: Arc<AtomicU64>,
     /// The longest a stop waits for a writer that does nothing ([`DISK_WAIT`]).
     pub(super) disk_wait: Duration,
+    /// Its files couldn't be made ([`Setup::later`]): nothing of it is kept.
+    pub(super) unmade: Arc<AtomicBool>,
     /// The writer, giving back the tracks' peaks to be finished.
     pub(super) thread: Option<std::thread::JoinHandle<PeaksOut>>,
 }
@@ -151,6 +159,10 @@ impl Drop for Ended {
         self.ended.store(true, Ordering::Release);
     }
 }
+
+/// A recording's files as made: its tracks, their peaks, and what notes its first sample's
+/// site time in `session.json`.
+type Made = (TrackOuts, PeaksOut, Box<dyn FnOnce() + Send>);
 
 /// A block for the writer, with the samples lost before it (silence in their place).
 pub(super) struct Queued {
@@ -222,7 +234,7 @@ impl Recorder {
 
     /// [`Recorder::start_with`] in its folder `dir`, just made. (What an error leaves in it
     /// is the caller's to take away.)
-    fn start_in(
+    pub(super) fn start_in(
         dir: PathBuf,
         tracks: Vec<Track>,
         rate: u32,
@@ -246,27 +258,37 @@ impl Recorder {
         if let Some(d) = &setup.desk {
             session["desk"] = json!(d);
         }
-        idn_common::fsutil::write_atomic(
-            &dir.join(SESSION),
-            &serde_json::to_vec_pretty(&session).unwrap_or_default(),
-        )?;
-        // Growing from before its first track is made: the library leaves it alone.
-        idn_library::recording::mark_growing(&dir)?;
-        making(&dir, true);
-        let (outs, peaks) = Recorder::make_files(&dir, &files, rate, setup)?;
         // The site time of its first sample into `session.json`, by the writer once that
         // sample is written (the desk's clock takes it, with the first block).
         let site_start = Arc::new(AtomicI64::new(NO_TIME));
-        let note_start: Box<dyn FnOnce() + Send> = {
-            let (site, path, mut session) = (site_start.clone(), dir.join(SESSION), session);
-            Box::new(move || {
-                let ns = site.load(Ordering::Acquire);
-                if ns != NO_TIME {
-                    session["start_site_ns"] = json!(ns);
-                    let b = serde_json::to_vec_pretty(&session).unwrap_or_default();
-                    let _ = idn_common::fsutil::write_atomic(&path, &b);
-                }
-            })
+        // The folder's files, in their order: made here, or by the writer as it starts
+        // ([`Setup::later`]).
+        let make = {
+            let (dir, setup, site) = (dir.clone(), setup.clone(), site_start.clone());
+            move || -> io::Result<Made> {
+                idn_common::fsutil::write_atomic(
+                    &dir.join(SESSION),
+                    &serde_json::to_vec_pretty(&session).unwrap_or_default(),
+                )?;
+                // Growing from before its first track is made: the library leaves it alone.
+                idn_library::recording::mark_growing(&dir)?;
+                let (outs, peaks) = Recorder::make_files(&dir, &files, rate, &setup)?;
+                let (path, mut session) = (dir.join(SESSION), session);
+                let note_start: Box<dyn FnOnce() + Send> = Box::new(move || {
+                    let ns = site.load(Ordering::Acquire);
+                    if ns != NO_TIME {
+                        session["start_site_ns"] = json!(ns);
+                        let b = serde_json::to_vec_pretty(&session).unwrap_or_default();
+                        let _ = idn_common::fsutil::write_atomic(&path, &b);
+                    }
+                });
+                Ok((outs, peaks, note_start))
+            }
+        };
+        making(&dir, true);
+        let made = match setup.later {
+            true => Err(make),
+            false => Ok(make()?),
         };
         // 4 s of blocks waiting at most, whatever their size (the disk stalling that long
         // drops blocks, counted, rather than holding up the desk).
@@ -293,6 +315,8 @@ impl Recorder {
         let (fi, ov, at) = (filled.clone(), over.clone(), ended_at.clone());
         let (tail, beat) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         let (ta, be) = (tail.clone(), beat.clone());
+        let unmade = Arc::new(AtomicBool::new(false));
+        let un = unmade.clone();
         let thread = std::thread::Builder::new()
             .name("idn-mixer-record".into())
             .spawn(move || {
@@ -301,7 +325,16 @@ impl Recorder {
                     at: at.clone(),
                     error: er.clone(),
                 };
-                let mut peaks = peaks;
+                let made = made.or_else(|make| make());
+                let (outs, mut peaks, note_start) = match made {
+                    Ok(made) => made,
+                    Err(e) => {
+                        let why = format!("the recording's files couldn't be made: {e}");
+                        *er.lock_ok() = Some(Failure::new(Cause::of(&e), why));
+                        un.store(true, Ordering::Release);
+                        return PeaksOut::new();
+                    }
+                };
                 let files = Files {
                     outs,
                     peaks: &mut peaks,
@@ -347,6 +380,7 @@ impl Recorder {
             tail,
             beat,
             disk_wait: DISK_WAIT,
+            unmade,
             thread: Some(thread),
         })
     }
@@ -579,6 +613,9 @@ impl Recorder {
         let Some(peaks) = peaks else {
             return st;
         };
+        if self.unmake() {
+            return st;
+        }
         if let Err(e) = markers::finish(&self.markers, self.error().is_some()) {
             st["markers_error"] = json!(e.to_string());
             markers::owe(&self.dir);
@@ -640,9 +677,15 @@ impl Recorder {
             *error = Some(Failure::new(Cause::DiskGone, why).after(before));
         }
         let (dir, markers) = (self.dir.clone(), self.markers.clone());
+        let unmade = self.unmade.clone();
         let name = "idn-mixer-record-end".to_owned();
         let _ = std::thread::Builder::new().name(name).spawn(move || {
             finish_peaks(t.join().unwrap_or_default());
+            if unmade.load(Ordering::Acquire) {
+                making(&dir, false);
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
             if markers::finish(&markers, true).is_err() {
                 markers::owe(&dir);
             }
@@ -652,6 +695,17 @@ impl Recorder {
                 dir.display()
             ));
         });
+    }
+
+    /// Whether its files couldn't be made ([`Setup::later`]), its writer ended: its folder,
+    /// which holds nothing of it, is taken away then.
+    fn unmake(&self) -> bool {
+        let unmade = self.unmade.load(Ordering::Acquire);
+        if unmade {
+            making(&self.dir, false);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+        unmade
     }
 
     /// Its folder made ready: each track's file and peaks.
@@ -690,6 +744,9 @@ impl Drop for Recorder {
             && let Some(peaks) = self.finish()
         {
             finish_peaks(peaks);
+            if self.unmake() {
+                return;
+            }
             // (Ended at an error: its headers may say less than its files hold.)
             if self.error().is_some() {
                 let _ = markers::finish(&self.markers, true);

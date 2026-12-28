@@ -114,6 +114,7 @@ impl Desk {
                 prev: Vec::new(),
                 delay: Vec::new(),
                 dry: Vec::new(),
+                wet: Vec::new(),
                 group_stage: Stage::new(hz),
                 bus_stage: Stage::new(hz),
                 out_stage: Stage::new(hz),
@@ -126,6 +127,8 @@ impl Desk {
                 lag_rest_fx: Lag::for_chans(2 * FX, hz),
                 lag_stream_sums: Lag::for_chans(2, hz),
                 lag_rest_stream: Lag::for_chans(2, hz),
+                lag_solo_sums: Lag::for_chans(2, hz),
+                lag_solo: Lag::for_chans(2, hz),
             },
             rest: Rest {
                 quiet_blocks: 0,
@@ -206,6 +209,7 @@ impl Desk {
         self.lineup.prev = vec![vec![0.0; block]; n];
         self.lineup.delay = vec![Delay::new(hz); n];
         self.lineup.dry = vec![Delay::new(hz); n];
+        self.lineup.wet = vec![Wet::default(); n];
         self.metering.meters = Meters {
             channel_in: vec![Meter::default(); n],
             channel_out: vec![Meter::default(); n],

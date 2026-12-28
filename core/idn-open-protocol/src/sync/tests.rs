@@ -96,6 +96,7 @@ fn a_decode_allowance_counts_in_the_need() {
             ..SyncConfig::new("g", SyncDelay::Auto)
                 .with_decode_allowance(Duration::from_millis(allow))
         });
+        r.settle = Duration::ZERO;
         r.set_peer(true);
         for _ in 0..10 {
             r.when(wall_us() * 10, None, Some((30, 1)), Instant::now());
@@ -487,11 +488,11 @@ fn the_group_delay_rises_at_once_and_falls_slowly() {
     report(b, true, &group, Some(60.0), 120.0, 33.3, w.clone());
     tick();
     assert_eq!(delay(&group), 120.0);
-    // After 30 s: one frame period down at a time.
+    // After 30 s: a frame period down (more than a quarter of the way).
     {
         let mut reg = REGISTRY.lock_ok();
         let g = reg.as_mut().unwrap().groups.get_mut(&group).unwrap();
-        g.changed = Some(Instant::now() - DECREASE_AFTER);
+        g.asked = Some(Instant::now() - fall_after());
     }
     tick();
     assert!((delay(&group) - 86.7).abs() < 0.1, "{}", delay(&group));
@@ -518,11 +519,11 @@ fn group_delay(group: &str) -> Option<f64> {
     REGISTRY.lock_ok().as_ref()?.groups.get(group)?.delay_ms
 }
 
-/// As if the group's last change were 30 s ago.
+/// As if no need had asked for the group's delay for as long as it is held.
 fn long_unchanged(group: &str) {
     let mut reg = REGISTRY.lock_ok();
     let g = reg.as_mut().unwrap().groups.get_mut(group).unwrap();
-    g.changed = Some(Instant::now() - DECREASE_AFTER);
+    g.asked = Some(Instant::now() - fall_after());
 }
 
 /// The larger of the floor and the needs is the delay; the floor is followed down at once,
@@ -720,6 +721,7 @@ fn absurd_figures_are_held_to_sense() {
 #[test]
 fn another_source_starts_without_the_last_ones_lateness() {
     let mut r = system_clocked(SyncDelay::Auto, Duration::ZERO);
+    r.settle = Duration::ZERO;
     let late = |r: &mut Receiver, ms: i64| {
         let ts = (wall_us() - ms * 1000) * 10;
         r.when(ts, None, Some((50, 1)), Instant::now());
@@ -849,6 +851,7 @@ fn the_moment_follows_the_timestamp_or_the_arrival() {
 fn only_pictures_count_in_the_need() {
     let (now, now_wall) = (Instant::now(), 1_700_000_000_000_000_i64);
     let mut r = system_clocked(SyncDelay::Millis(100), Duration::ZERO);
+    r.settle = Duration::ZERO;
     let mut counted = |stamped: i64, lateness| {
         let t = Timed {
             timestamp: (now_wall + stamped) * 10,
@@ -871,6 +874,193 @@ fn only_pictures_count_in_the_need() {
     assert_eq!(counted(9_000_000, Some(0.0)), [0.0; 0], "a step");
 }
 
+/// A connection's first pictures, late by its start, don't count in the need, and it is said
+/// once it settled; one that stays late counts then. Another connection settles anew, and so
+/// does another source; one that only moved to the link keeps what it needed meanwhile.
+#[test]
+fn a_new_connections_first_pictures_dont_count_in_the_need() {
+    let (start, start_wall) = (Instant::now(), 1_700_000_000_000_000_i64);
+    // 25 pictures a second from `from` ms until `to` ms, each `late` ms late.
+    let show = |r: &mut Receiver, from: u64, to: u64, late: i64| {
+        for ms in (from..to).step_by(40) {
+            let now_wall = start_wall + ms as i64 * 1000;
+            let t = Timed {
+                timestamp: (now_wall - late * 1000) * 10,
+                metadata: None,
+                frame_rate: Some((25, 1)),
+                field_id: 0,
+                received: start,
+                lateness: Some(0.0),
+            };
+            r.moment(&t, start + Duration::from_millis(ms), now_wall);
+        }
+    };
+    let fresh = || {
+        let mut r = system_clocked(SyncDelay::Auto, Duration::ZERO);
+        r.settle = Duration::from_secs(1);
+        r
+    };
+    let mut r = fresh();
+    show(&mut r, 0, 1000, 300);
+    assert_eq!(r.need_ms(), None, "its start");
+    assert_eq!(r.delay_ms(), 120.0, "three frames meanwhile");
+    r.announced("g", 60.0);
+    assert_eq!(r.delay_ms(), 60.0, "or the group's delay");
+    show(&mut r, 1000, 2000, 10);
+    assert_eq!(r.need_ms(), Some(50.0));
+    // Truly late: counted.
+    let mut late = fresh();
+    show(&mut late, 0, 2000, 300);
+    assert_eq!(late.need_ms(), Some(340.0));
+    // Moved to the link: what it needed goes on, the new connection's start doesn't count.
+    r.new_session(true);
+    r.set_peer(true);
+    show(&mut r, 2000, 3000, 300);
+    assert_eq!(r.need_ms(), Some(50.0));
+    // Another connection, and another source on it.
+    r.new_session(false);
+    r.set_peer(true);
+    show(&mut r, 3000, 4000, 300);
+    assert_eq!(r.need_ms(), None);
+    show(&mut r, 4000, 5000, 10);
+    assert_eq!(r.need_ms(), Some(50.0));
+    r.forget_lateness();
+    show(&mut r, 5000, 6000, 300);
+    assert_eq!(r.need_ms(), None);
+}
+
+/// Lateness counts in the need once it was seen in two separate seconds: not one late
+/// picture among a connection's first, nor one stall, also at the turn of a second; the
+/// second stall does. With 1, the first does.
+#[test]
+fn lateness_counts_once_seen_in_two_seconds() {
+    let (start, start_wall) = (Instant::now(), 1_700_000_000_000_000_i64);
+    // 25 pictures a second from `from` ms until `to` ms, each `late` ms late.
+    let show = |r: &mut Receiver, from: u64, to: u64, late: i64| {
+        for ms in (from..to).step_by(40) {
+            let now_wall = start_wall + ms as i64 * 1000;
+            let t = Timed {
+                timestamp: (now_wall - late * 1000) * 10,
+                metadata: None,
+                frame_rate: Some((25, 1)),
+                field_id: 0,
+                received: start,
+                lateness: Some(0.0),
+            };
+            r.moment(&t, start + Duration::from_millis(ms), now_wall);
+        }
+    };
+    let fresh = |rise| {
+        let mut r = system_clocked(SyncDelay::Auto, Duration::ZERO);
+        r.settle = Duration::ZERO;
+        r.rise = rise;
+        r
+    };
+    let mut r = fresh(2);
+    show(&mut r, 0, 200, 10);
+    show(&mut r, 200, 240, 400);
+    show(&mut r, 240, 600, 10);
+    assert_eq!(r.need_ms(), Some(50.0), "one late picture at the start");
+    show(&mut r, 600, 3000, 10);
+    assert_eq!(r.need_ms(), Some(50.0), "and later");
+    let stalled = |rise| {
+        let mut r = fresh(rise);
+        show(&mut r, 0, 2960, 10);
+        show(&mut r, 2960, 3200, 300);
+        r
+    };
+    assert_eq!(stalled(1).need_ms(), Some(340.0));
+    let mut r = stalled(2);
+    assert_eq!(r.need_ms(), Some(50.0), "one stall");
+    show(&mut r, 3200, 4200, 10);
+    assert_eq!(r.need_ms(), Some(50.0));
+    show(&mut r, 4200, 4320, 300);
+    assert_eq!(r.need_ms(), Some(340.0), "late in a second second");
+}
+
+/// A group's delay as its members' needs, a look a second: `(id, need)` of those there.
+struct Looks {
+    g: Group,
+    now: Instant,
+}
+
+const FRAME_MS: f64 = 1000.0 / 30.0;
+const HOLD: Duration = Duration::from_secs(30);
+
+impl Looks {
+    /// Raised to 2 s by an outage, over now.
+    fn after_an_outage() -> Looks {
+        let mut l = Looks {
+            g: Group::default(),
+            now: Instant::now(),
+        };
+        assert_eq!(l.look(&[(1, 40.0), (2, 30.0), (3, 35.0)]), 40.0);
+        assert_eq!(l.look(&[(1, 2000.0), (2, 30.0), (3, 35.0)]), 2000.0);
+        l
+    }
+
+    fn look(&mut self, needs: &[(u64, f64)]) -> f64 {
+        self.now += Duration::from_secs(1);
+        let top = *needs.iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+        let here = |s| needs.iter().any(|(id, _)| *id == s);
+        self.g.follow(top, FRAME_MS, here, self.now, HOLD);
+        self.g.own_ms.unwrap()
+    }
+}
+
+/// A delay an outage raised to the cap is held for the time set, then back within two
+/// frames of the need in under two minutes (it took half an hour), never below the need.
+#[test]
+fn a_delay_raised_by_an_outage_comes_back_in_time() {
+    let mut l = Looks::after_an_outage();
+    let needs = [(1, 40.0), (2, 30.0), (3, 35.0)];
+    for s in 1..30 {
+        assert_eq!(l.look(&needs), 2000.0, "held, second {s}");
+    }
+    let (mut last, mut back) = (2000.0, None);
+    for s in 0..120 {
+        let d = l.look(&needs);
+        assert!(d <= last && d >= 40.0, "second {s}: {last} to {d} ms");
+        last = d;
+        if d <= 40.0 + 2.0 * FRAME_MS {
+            back.get_or_insert(s);
+        }
+    }
+    let back = back.expect("back in two minutes");
+    assert!((20..60).contains(&back), "after {back} s");
+    assert_eq!(last, 40.0);
+    // A need that rises on the way down stops it there, and it is held anew.
+    let mut l = Looks::after_an_outage();
+    for _ in 0..31 {
+        l.look(&needs);
+    }
+    let more = [(1, 1200.0), (2, 30.0), (3, 35.0)];
+    let lowest = (0..60).map(|_| l.look(&more)).fold(f64::MAX, f64::min);
+    assert_eq!(lowest, 1200.0);
+    assert_eq!(l.look(&needs), 1200.0);
+}
+
+/// A member that leaves on the way down doesn't stop it; when it is the one that leads,
+/// the delay is at the largest need left at once.
+#[test]
+fn a_member_that_leaves_does_not_freeze_the_fall() {
+    let (mut all, mut less) = (Looks::after_an_outage(), Looks::after_an_outage());
+    for s in 0..60 {
+        let here = all.look(&[(1, 40.0), (2, 30.0), (3, 35.0)]);
+        let left = if s < 35 {
+            less.look(&[(1, 40.0), (2, 30.0), (3, 35.0)])
+        } else {
+            less.look(&[(1, 40.0), (3, 35.0)])
+        };
+        assert_eq!(here, left, "second {s}");
+    }
+    let mut l = Looks::after_an_outage();
+    for _ in 0..35 {
+        l.look(&[(1, 40.0), (2, 30.0), (3, 35.0)]);
+    }
+    assert_eq!(l.look(&[(2, 30.0), (3, 35.0)]), 35.0);
+}
+
 /// A new session starts with nothing of the last one's: neither the sender's clock and the
 /// pings that measured it, nor its delay, its fields, or how late its pictures were. One
 /// that only moved to the link keeps the last of these.
@@ -886,6 +1076,8 @@ fn a_new_session_starts_without_the_last_ones_clock() {
         r.peer.site = true;
         r.peer.field1_ts = Some(1);
         r.peer.lateness.push_back((Instant::now(), 5.0));
+        r.peer.sound.push_back((Instant::now(), 40.0));
+        r.peer.first_timed = Some(Instant::now());
         r
     };
     for same_source in [false, true] {
@@ -899,9 +1091,201 @@ fn a_new_session_starts_without_the_last_ones_clock() {
             field1_ts,
             site,
             lateness,
+            sound,
+            first_timed,
         } = &r.peer;
+        assert_eq!(*first_timed, None, "its pictures settle anew");
         assert!(!clocked && !site && pings.is_empty() && samples.is_empty());
         assert_eq!((*announced_ms, *field1_ts), (None, None));
         assert_eq!(lateness.len(), usize::from(same_source));
+        assert_eq!(sound.len(), usize::from(same_source));
     }
+}
+
+/// A display that plays sound: 25 pictures a second 10 ms late (it needs 50 ms for them),
+/// and sound that is 45 ms old when it comes.
+struct Playing {
+    r: Receiver,
+    start: Instant,
+    ms: u64,
+}
+
+impl Playing {
+    fn new() -> Playing {
+        let mut r = system_clocked(SyncDelay::Auto, Duration::ZERO);
+        r.settle = Duration::ZERO;
+        r.rise = 2;
+        Playing {
+            r,
+            start: Instant::now(),
+            ms: 0,
+        }
+    }
+
+    /// Its card needs `card` ms.
+    fn card(&mut self, card: u64, hold_pictures: bool, hold_max: u64) {
+        self.r.set_sound(Some(SyncSound {
+            card: Duration::from_millis(card),
+            hold_pictures,
+            hold_max: Duration::from_millis(hold_max),
+        }));
+    }
+
+    /// Plays for `ms`, the sound (if any) `sound_age` ms old.
+    fn play(&mut self, ms: u64, sound_age: Option<i64>) {
+        for _ in 0..ms / 40 {
+            let now = self.start + Duration::from_millis(self.ms);
+            let now_wall = 1_700_000_000_000_000 + self.ms as i64 * 1000;
+            let t = Timed {
+                timestamp: (now_wall - 10_000) * 10,
+                metadata: None,
+                frame_rate: Some((25, 1)),
+                field_id: 0,
+                received: now,
+                lateness: Some(0.0),
+            };
+            self.r.moment(&t, now, now_wall);
+            if let Some(age) = sound_age {
+                // (On this machine's site clock.)
+                self.r.peer.site = true;
+                self.r
+                    .note_sound((now_wall - age * 1000) * 10, now, now_wall);
+            }
+            self.ms += 40;
+        }
+    }
+
+    /// (The need, what the sound needs, what it adds.)
+    fn needs(&self) -> (Option<f64>, Option<f64>, Option<f64>) {
+        let s = self.r.stats();
+        (s.need_ms, s.sound_need_ms, s.sound_adds_ms)
+    }
+}
+
+/// What a display's sound needs over its pictures is always said, and counts in its need
+/// only when asked, up to the limit; sound that stops needs nothing.
+#[test]
+fn sound_counts_in_the_need_only_when_asked() {
+    let mut p = Playing::new();
+    p.play(3000, Some(45));
+    assert_eq!(p.needs(), (Some(50.0), None, None), "no card");
+    p.card(27, false, 60);
+    p.play(3000, Some(45));
+    assert_eq!(p.needs(), (Some(50.0), Some(72.0), Some(22.0)), "off");
+    p.card(27, true, 60);
+    assert_eq!(p.needs(), (Some(72.0), Some(72.0), Some(22.0)), "on");
+    p.card(27, true, 5);
+    assert_eq!(p.needs().0, Some(55.0), "a lower limit");
+    p.card(27, false, 60);
+    assert_eq!(p.needs().0, Some(50.0), "off again");
+    // The sound stops, said or not.
+    p.card(27, true, 60);
+    p.play(11_000, None);
+    assert_eq!(p.needs(), (Some(50.0), None, None));
+    p.play(3000, Some(45));
+    assert_eq!(p.needs().0, Some(72.0));
+    p.r.set_sound(None);
+    assert_eq!(p.needs(), (Some(50.0), None, None));
+    // A bad card: the limit.
+    p.card(500, true, 60);
+    p.play(3000, Some(45));
+    assert_eq!(p.needs(), (Some(110.0), Some(545.0), Some(60.0)));
+    // A card quicker than the pictures adds nothing.
+    let mut p = Playing::new();
+    p.card(3, true, 60);
+    p.play(3000, Some(5));
+    assert_eq!(p.needs(), (Some(50.0), Some(8.0), Some(0.0)));
+}
+
+/// One odd second of the sound raises nothing, as of the pictures; a second one does.
+#[test]
+fn one_late_second_of_sound_raises_nothing() {
+    let mut p = Playing::new();
+    p.card(27, true, 60);
+    p.play(3000, Some(45));
+    p.play(240, Some(75));
+    p.play(1000, Some(45));
+    assert_eq!(p.needs().0, Some(72.0));
+    p.play(240, Some(75));
+    assert_eq!(p.needs().0, Some(102.0));
+}
+
+/// The delay made from the sound's need doesn't raise that need: with one card it is there
+/// in one step and stays. Off again, the group comes down as from any need.
+#[test]
+fn the_sounds_need_settles_in_one_step() {
+    let mut p = Playing::new();
+    p.card(27, false, 60);
+    p.play(3000, Some(45));
+    let mut l = Looks {
+        g: Group::default(),
+        now: Instant::now(),
+    };
+    let mut round = |p: &mut Playing| {
+        let delay = l.look(&[(1, p.r.need_ms().unwrap()), (2, 40.0)]);
+        p.r.announced("g", delay);
+        p.play(1000, Some(45));
+        assert_eq!(p.r.delay_ms(), delay);
+        delay
+    };
+    assert_eq!(round(&mut p), 50.0);
+    p.card(27, true, 60);
+    for s in 0..60 {
+        assert_eq!(round(&mut p), 72.0, "second {s}");
+    }
+    p.card(27, false, 60);
+    for s in 1..30 {
+        assert_eq!(round(&mut p), 72.0, "held, second {s}");
+    }
+    let last = (0..10).fold(0.0, |_, _| round(&mut p));
+    assert_eq!(last, 50.0);
+}
+
+/// Sound the pictures wait for is handed over as early as its card needs, and keeps its
+/// order when that begins while blocks are held.
+#[test]
+fn sound_the_pictures_wait_for_is_handed_over_in_time_for_its_card() {
+    let gm = "00-1d-00-00-00-00-5e-04";
+    crate::node::clock::set_test(gm);
+    let mut r = Receiver::new(
+        SyncConfig::new("g", SyncDelay::Millis(500)).with_audio_lead(Duration::from_millis(40)),
+    );
+    r.set_peer(true);
+    let first = wall_us() * 10;
+    // A block stamped `ms` after the first; when the newest held is handed over, after the
+    // first one's timestamp.
+    let block = |r: &mut Receiver, ms: i64| {
+        let mut b = media();
+        if let InputEvent::Audio(a) = &mut b {
+            a.header.metadata = Some(crate::ext::clock_metadata(gm));
+        }
+        let ts = first + ms * 10_000;
+        assert!(
+            r.schedule(b, false, ts, None, 0, Instant::now()).is_none(),
+            "held"
+        );
+        let at = r.held.iter().max_by_key(|h| h.seq).unwrap();
+        let (moment, site) = presented(&at.event);
+        assert_eq!(site, Some(ts / 10 + 500_000), "its moment stays");
+        let lead = moment.unwrap().duration_since(at.at).as_millis() as i64;
+        (ms + 500 - lead, lead)
+    };
+    assert_eq!(block(&mut r, 0).1, 40);
+    let sound = |hold_pictures| {
+        Some(SyncSound {
+            card: Duration::from_millis(70),
+            hold_pictures,
+            hold_max: Duration::from_millis(60),
+        })
+    };
+    r.set_sound(sound(false));
+    assert_eq!(block(&mut r, 10).1, 40, "off: as set");
+    r.set_sound(sound(true));
+    // 70 ms before its moment would be 20 ms before the block ahead of it.
+    let (at, lead) = block(&mut r, 20);
+    assert!((468..=472).contains(&at) && lead < 55, "{at} {lead}");
+    assert_eq!(block(&mut r, 60).1, 70);
+    let order: Vec<_> = std::iter::from_fn(|| r.held.pop()).map(|h| h.seq).collect();
+    assert!(order.is_sorted(), "{order:?}");
+    crate::node::clock::clear_here();
 }

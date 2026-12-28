@@ -58,7 +58,9 @@ pub fn set_log_mode(mode: String) -> napi::Result<()> {
 }
 
 /// Puts a snapshot back into a stopped endpoint's state folder (sidecar §SC.4.2): `replace`
-/// empties the folder first, else it must be empty. The database gets a new stream id and
+/// sets what is in the folder aside first, in it (`restore-pending.before-DATE-TIME`, kept until
+/// you delete it; the log says where), else it must be empty. A copy that fails puts it back.
+/// Voice's recordings that the snapshot doesn't hold stay in place. The database gets a new stream id and
 /// every unused enrolment token is voided; the snapshot's named API keys are switched off
 /// (make new ones), and its login tokens at the next start (people sign in again). Refused,
 /// the folder left as it is, while an endpoint on that folder runs, in this process or
