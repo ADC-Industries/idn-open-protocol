@@ -1,27 +1,33 @@
-//! IDN → network: the routable receiver `NAME` on the Node, its routes in a mixer of lanes
-//! by site time (as IDN Return), written into the transmit rings the engine sends from.
+//! IDN → network: the routable receiver `NAME` on the Node, its routes played by the
+//! sound engine and written into the transmit rings the device's engine sends from.
 //!
 //! The engine sends the packet for frames T… when the media clock reaches T
-//! (idn-aoip-device.md §5.3), so the mixer's block is written at now + the lead
+//! (idn-aoip-device.md §5.3), so each block is written at now + the lead
 //! ([`lead`]): room for the largest packet a receiver asked for, a block, and the thread
 //! waking late. The block half a ring away is silenced with each one written, so a stall,
 //! a clock step or the writer's end plays silence, not sound from a ring ago. While a
 //! desk on this machine writes the rings itself (R.33), the channels it claims are left
 //! to it (the routes' sound there taken and left out); the routes keep playing on the
 //! others.
+//!
+//! All of it is played by its place on the sample timeline, each transmitter at a delay of
+//! its own (`idn_audio::timed_pull`): from the moment it was taken to the moment the
+//! receiving devices play it. The writer's blocks take the place of a sound card's, each by
+//! the moment it was due. The channels go to the network apart from each other, so there is
+//! no last stage over all of them: a sample over full scale is cut as it is written.
 
 use crate::clock::{SiteClock, rate};
 use idn_aoip_device::engine::MediaClock;
+use idn_audio::timed_pull::{PulledIn, PulledOut};
+use idn_audio::timed_recv::DelayMode;
 use idn_common::netrings::{Claim, LEN as RING, Rings};
-use idn_common::sync::LockOk as _;
-use idn_open_protocol::audio::{Follow, LaneConfig, Mixer, RoutedLanes};
 use idn_open_protocol::node::Node;
 use idn_open_protocol::node::routing::{AudioReceiver, Route, Router, RouterConfig, RouterEvent};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Blocks taken from the mixer: about 1 ms (44, 48 or 96 samples).
+/// The blocks written: about 1 ms (44, 48 or 96 samples).
 fn block() -> usize {
     crate::clock::ms() as usize
 }
@@ -33,8 +39,11 @@ const FPP_USUAL: usize = 32;
 fn tx_margin() -> usize {
     2 * block()
 }
-/// A receiver lane's latency unless the site sets the receiver's (§A.12).
-const LANE_LATENCY_MS: u32 = 20;
+/// How a transmitter's delay is chosen: the site's figure where it sets one, exactly, else
+/// what the path needs.
+fn delay_mode(site_ms: Option<u32>) -> DelayMode {
+    site_ms.map_or(DelayMode::Auto, DelayMode::Set)
+}
 
 /// How far ahead of the media clock the sound for the network is written, for packets of
 /// up to `fpp` frames. the engine reads a packet's frames when the clock reaches its first,
@@ -45,25 +54,13 @@ pub fn lead(fpp: usize) -> usize {
     fpp.max(FPP_USUAL) + block() + tx_margin()
 }
 
-/// How long after the block after the mixer's current one it is heard (the mixer's model:
-/// a block filled at `cb` is heard at `cb` + a block + this): a block written at its
-/// boundary starts `lead` − a block ahead, the engine stamps it 0.5 ms early, then the
-/// receiving devices' latency (`receivers_latency`, samples). Lanes playing by site time
-/// count it in (§C.4).
+/// How long after it was due a block is heard ([`due_at`]): written then, it is `lead` less
+/// a block ahead of the clock, the engine stamps it 0.5 ms early, and the receiving devices
+/// play it their latency later (`receivers_latency`, samples).
 pub fn output_delay(lead: usize, receivers_latency: usize) -> Duration {
     Duration::from_micros(
         ((lead - block() - block() / 2 + receivers_latency) as u64) * 1_000_000 / u64::from(rate()),
     )
-}
-
-/// The least latency of a lane into the mixer, in ms: the output delay (sound can't be
-/// heard sooner), a block, and room for the source's own blocks (up to 4 ms).
-pub fn lane_floor_ms(lead: usize, receivers_latency: usize) -> u32 {
-    output_delay(lead, receivers_latency)
-        .as_micros()
-        .div_ceil(1000) as u32
-        + 1
-        + 4
 }
 
 /// What the writer does at a wake.
@@ -77,8 +74,7 @@ pub enum Step {
 
 /// The writer's step: write up to `target` (media time, `lead` ahead of the clock) from
 /// `written`. Behind by more than the lead and four blocks (the engine has read past what
-/// is written, so catching up through the mixer only delays it), or far off either way:
-/// a resync.
+/// is written, so catching up only delays it), or far off either way: a resync.
 pub fn plan(target: usize, written: Option<usize>, lead: usize) -> Step {
     let Some(w) = written else {
         return Step::Resync;
@@ -97,17 +93,14 @@ pub fn late(target: usize, written: usize, lead: usize, fpp: usize) -> bool {
     (written.wrapping_sub(target.wrapping_sub(lead)) as isize) < fpp.max(FPP_USUAL) as isize
 }
 
-/// The receiver `name` with `channels` channels on the Node, its routes into `mixer`. Its
-/// lanes' latency is at least `floor` ms ([`lane_floor_ms`]), adapting too (`min_ms`):
-/// the mixer's output is heard its output delay later, which a lane playing by time must
-/// cover (one below it waited for sound from the future and played silence: profile round
-/// 12; an adapting lane came back down below it within seconds).
+/// The receiver `name` with `channels` channels on the Node, its routes into `routed`. When
+/// the receiving devices play what is written ([`output_delay`]) is part of what that finds
+/// it needs.
 pub fn receiver(
     node: &Arc<Node>,
     name: &str,
     channels: u16,
-    mixer: &Arc<Mixer>,
-    floor: Arc<AtomicU32>,
+    routed: PulledIn,
 ) -> Result<(Router, Arc<AudioReceiver>), String> {
     let rx = Arc::new(
         AudioReceiver::register_as(
@@ -119,14 +112,9 @@ pub fn receiver(
         )
         .map_err(|e| format!("receiver {name:?}: {e}"))?,
     );
-    rx.attach_mixer(mixer);
-    let lanes: Arc<Mutex<RoutedLanes>> = Arc::default();
-    // Each route's lane lock to the Node, for its status and the Site Manager's.
-    RoutedLanes::report_to(&lanes, &rx);
-    let m = mixer.clone();
-    // The floor at the start; it grows if a receiver asks for larger packets (the writer
-    // then leads by more), and lanes are then held at it.
-    let floor_at_start = floor.load(Ordering::Relaxed);
+    // Each route's playout to the Node, for its status and the Site Manager's, with the
+    // receiver's need to the site.
+    routed.report_to(&rx);
     let router = Router::start(
         node.clone(),
         rx.clone(),
@@ -135,31 +123,8 @@ pub fn receiver(
             ..Default::default()
         },
         move |ev| match ev {
-            RouterEvent::Block(b) => {
-                let floor_ms = floor.load(Ordering::Relaxed);
-                let follow = Follow::Site(if floor_ms > floor_at_start {
-                    Some(b.latency_ms.unwrap_or(0).max(floor_ms))
-                } else {
-                    b.latency_ms.map(|l| l.max(floor_ms))
-                });
-                RoutedLanes::play_in(&lanes, &b, follow, || {
-                    Some(
-                        m.lane(&LaneConfig {
-                            latency_ms: b
-                                .latency_ms
-                                .unwrap_or(b.path.start_ms().min(LANE_LATENCY_MS))
-                                .max(floor_ms),
-                            max_correction_ppm: 1000.0,
-                            adaptive: true,
-                            min_ms: floor_ms,
-                            ..Default::default()
-                        }),
-                    )
-                });
-            }
-            RouterEvent::Gone(tx) => {
-                lanes.lock_ok().gone(tx);
-            }
+            RouterEvent::Block(b) => routed.arrived(&b, delay_mode(b.latency_ms)),
+            RouterEvent::Gone(tx) => routed.gone(tx),
             // Identify (not announced: this router leaves `identify` off) and later events.
             _ => {}
         },
@@ -305,7 +270,7 @@ pub fn routes_taken_line(taken: &[Route]) -> String {
     )
 }
 
-/// What the writing thread needs besides the rings and the mixer.
+/// What the writing thread needs besides the rings.
 pub struct Writer {
     pub clock: Arc<SiteClock>,
     pub stop: Arc<AtomicBool>,
@@ -315,16 +280,25 @@ pub struct Writer {
     pub tx: usize,
     /// The receiving devices' latency, samples.
     pub receivers_latency: usize,
-    /// The lanes' floor, raised when the lead grows.
-    pub floor: Arc<AtomicU32>,
+    /// What plays the routes.
+    pub pulled: PulledOut,
+}
+
+/// Fills `planes`, one buffer per transmit channel, with what `add` adds to a silent block of
+/// the same length, its channels side by side in `mix` (room kept from block to block).
+fn fill_planes(planes: &mut [Vec<f32>], mix: &mut [f32], add: impl FnOnce(&mut [f32])) {
+    mix.fill(0.0);
+    add(mix);
+    let channels = planes.len().max(1);
+    for (c, plane) in planes.iter_mut().enumerate() {
+        for (x, frame) in plane.iter_mut().zip(mix.chunks_exact(channels)) {
+            *x = frame[c];
+        }
+    }
 }
 
 /// The writing thread, until `stop`.
-pub fn spawn(
-    rings: &'static Rings,
-    mixer: Arc<Mixer>,
-    w: Writer,
-) -> std::io::Result<std::thread::JoinHandle<()>> {
+pub fn spawn(rings: &'static Rings, w: Writer) -> std::io::Result<std::thread::JoinHandle<()>> {
     let Writer {
         clock,
         stop,
@@ -332,16 +306,16 @@ pub fn spawn(
         max_fpp,
         tx,
         receivers_latency,
-        floor,
+        mut pulled,
     } = w;
     std::thread::Builder::new()
         .name("idn-aoip-out".into())
         .spawn(move || {
             idn_common::rt::audio_this_thread();
             idn_common::rt::flush_denormals();
-            // The routes' sound per transmit channel (summed straight into them, not
-            // interleaved to be split again).
+            // The routes' sound per transmit channel, and side by side as it is made.
             let mut planes = vec![vec![0.0f32; block()]; tx];
+            let mut mix = vec![0.0f32; block() * tx];
             let mut written: Option<usize> = None;
             let mut lead_now = lead(0);
             let mut desk = DeskWatch::new(rings.desk_beats());
@@ -370,21 +344,12 @@ pub fn spawn(
                     .desk
                     .store(taken.map_or(0, |k| k.word()), Ordering::Relaxed);
                 let Some(began) = clock.sample_now() else {
-                    // No clock: the mixer still runs (its lanes don't pile up).
-                    mixer.set_site_paced(false);
-                    mixer.fill_planar(&mut planes);
+                    // (No clock: nothing is written, and it begins anew with one.)
                     continue;
                 };
                 let now = began.0;
-                // Its blocks taken at the media clock, site time × rate (§C.4).
-                mixer.set_site_paced(true);
                 if lead(fpp) > lead_now {
                     lead_now = lead(fpp);
-                    mixer.set_output_delay(output_delay(lead_now, receivers_latency));
-                    floor.store(
-                        lane_floor_ms(lead_now, receivers_latency),
-                        Ordering::Relaxed,
-                    );
                     counts.lead.store(lead_now, Ordering::Relaxed);
                     counts.fpp.store(fpp, Ordering::Release);
                 }
@@ -393,6 +358,11 @@ pub fn spawn(
                     Step::Resync => {
                         if written.is_some() {
                             counts.skipped.fetch_add(1, Ordering::Relaxed);
+                        }
+                        // (A desk that left is no fault.)
+                        match written {
+                            Some(_) => pulled.skipped(),
+                            None => pulled.begin_anew(),
                         }
                         silence_free(
                             rings,
@@ -410,13 +380,16 @@ pub fn spawn(
                 if blocks > 0 && late(target, w, lead_now, fpp) {
                     counts.late.fetch_add(1, Ordering::Relaxed);
                 }
-                // The desk has them all: the routes' sound is only taken (the lanes don't
-                // pile up).
+                // The desk has them all: the routes' sound is only taken (it plays on in
+                // time, for when the desk leaves).
                 let all = taken.is_some_and(|k| (0..tx).all(|c| k.has(c)));
                 for _ in 0..blocks {
                     // (With the moment it was due, as a desk says it: this thread's own late
                     // wakes aren't the sound's lateness.)
-                    mixer.fill_planar_at(&mut planes, due_at(w, lead_now, began));
+                    let due = due_at(w, lead_now, began);
+                    // (Heard when the receiving devices play it.)
+                    let heard = output_delay(lead_now, receivers_latency).as_nanos() as i64;
+                    fill_planes(&mut planes, &mut mix, |mix| pulled.add_due(mix, due, heard));
                     if all {
                         w = w.wrapping_add(block());
                         continue;
@@ -467,6 +440,77 @@ impl DeskWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_site_s_delay_is_taken_as_it_is() {
+        assert_eq!(delay_mode(None), DelayMode::Auto);
+        assert_eq!(delay_mode(Some(12)), DelayMode::Set(12));
+    }
+
+    /// In pretend time: two transmitters, one's blocks 3 ms later on the way than the
+    /// other's, click at the same moments. Both clicks are played by the receiving devices
+    /// in the same frame, at the delay set after they were taken, although the writer wakes
+    /// up to 2 ms late; and nothing of the block before stays in the next.
+    #[test]
+    fn clicks_are_played_on_the_network_together_at_the_delay_set() {
+        use idn_audio::timed_pull::{PullSettings, ends};
+        use idn_audio::timed_recv::Arrival;
+        use idn_sound::time::{Account, Clock, Ns, length_ns};
+        const MS: i64 = 1_000_000;
+        const START_S: i64 = 1_000;
+        const SITE: Clock = Clock::Site(0x51DE);
+        let hz = i64::from(rate());
+        let start = Ns::from(START_S) * 1_000_000_000;
+        let (routed, mut pulled) = ends(rate(), 2, PullSettings::by_due_times());
+        let heard_after = output_delay(lead(0), 96).as_nanos() as i64;
+        let sources = [("A (Mic)", 0u16, MS), ("B (Mic)", 1, 4 * MS)];
+        let mut sent = [0i64; 2];
+        let mut heard = [Vec::new(), Vec::new()];
+        let mut mix = vec![0.0f32; block() * 2];
+        for k in 0..5_000i64 {
+            let frame = k * block() as i64;
+            let due = length_ns(frame, rate());
+            for (&(source, to, way), sent) in sources.iter().zip(&mut sent) {
+                while (*sent + 1) * 10 * MS + way <= due {
+                    let first = START_S * hz + *sent * 480;
+                    *sent += 1;
+                    let row: Vec<f32> = (0..480)
+                        .map(|i| f32::from((first + i) % hz == 0) * 0.8)
+                        .collect();
+                    let arrival = Arrival {
+                        source,
+                        account: &Account::taken(first, rate(), SITE),
+                        trip: None,
+                        channels: std::slice::from_ref(&row),
+                        numbers: None,
+                        map: &[(0, to)],
+                        mode: delay_mode(Some(40)),
+                    };
+                    routed.arrived_at(&arrival, start + Ns::from(*sent * 10 * MS + way), SITE);
+                }
+            }
+            let late = [0, 2 * MS, MS, 2 * MS][(k % 4) as usize];
+            let mut planes = vec![vec![0.125f32; block()]; 2];
+            fill_planes(&mut planes, &mut mix, |mix| {
+                pulled.add_at(mix, late, heard_after, start + Ns::from(due + late), SITE);
+            });
+            for (plane, heard) in planes.iter().zip(&mut heard) {
+                for (i, x) in plane.iter().enumerate() {
+                    if *x > 0.5 {
+                        heard.push(due + heard_after + length_ns(i as i64, rate()));
+                    }
+                }
+                assert!(k > 40 || plane.iter().all(|x| *x == 0.0));
+            }
+        }
+        for second in 2..5 {
+            let want = second * 1_000 * MS + 40 * MS;
+            for heard in &heard {
+                let near = heard.iter().map(|at| (at - want).abs()).min();
+                assert!(near.is_some_and(|off| off <= MS / 20), "{near:?} ns off");
+            }
+        }
+    }
 
     #[test]
     fn a_desk_is_seen_coming_and_going() {
@@ -568,9 +612,6 @@ mod tests {
             output_delay(176, 96).as_micros(),
             (176 - 72 + 96) * 1_000_000 / 48_000
         );
-        // A lane never under the output delay (rounded up), a block and 4 ms.
-        assert_eq!(lane_floor_ms(176, 96), 5 + 1 + 4);
-        assert!(lane_floor_ms(400, 480) as u128 > output_delay(400, 480).as_millis());
     }
 
     /// A block is due when the clock is the lead before its end, however late it is taken,

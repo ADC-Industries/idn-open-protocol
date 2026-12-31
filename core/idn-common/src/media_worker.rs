@@ -81,6 +81,9 @@ const LISTEN_LIMIT: Duration = Duration::from_secs(120);
 pub(crate) const SAID: &str = "no media worker: ";
 /// The refusal of a file without sound: [`Code::Unsupported`], said as text alone too.
 pub const NO_SOUND: &str = "the file has no sound";
+/// What starts the refusal of a file that is damaged or no media: [`Code::Unsupported`], said
+/// as text alone too, with why after it.
+pub const UNREADABLE: &str = "the file can't be read";
 
 /// What a sound file is made as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

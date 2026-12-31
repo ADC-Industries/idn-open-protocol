@@ -51,7 +51,8 @@ pub struct InputConfig {
     /// `None`: all interfaces.
     pub interface: Option<Ipv4Addr>,
     /// Keep trying while the source is missing or after it goes away (every 2 s, faster
-    /// right after an IDN source restarts). Default: on.
+    /// right after an IDN source restarts, and at once when it is announced again).
+    /// Default: on.
     pub reconnect: bool,
     /// Also convert decoded pictures to RGBA ([`VideoIn::rgba`]) with this alpha
     /// convention. `None` (the default): Y'CbCr planes only, e.g. for converting on the

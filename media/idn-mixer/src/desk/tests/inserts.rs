@@ -343,9 +343,11 @@ fn the_round_trip_is_measured_through_a_loop() {
         other => panic!("{other:?}"),
     }
     assert!(
-        matches!(run_loop(None, false), RoundTrip::Failed(e) if e.contains("didn't come back"))
+        matches!(run_loop(None, false), RoundTrip::Failed(e) if e.to_string().contains("didn't come back"))
     );
-    assert!(matches!(run_loop(Some(500), true), RoundTrip::Failed(e) if e.contains("quiet")));
+    assert!(
+        matches!(run_loop(Some(500), true), RoundTrip::Failed(e) if e.to_string().contains("quiet"))
+    );
     let mut d = Desk::new(2);
     assert!(d.start_round_trip(0, 1).is_err());
     assert!(d.start_round_trip(1, 999).is_err());
@@ -536,10 +538,9 @@ fn a_change_made_ahead_sounds_the_same() {
         s.channels[0].iem = round == 1;
         let (n, outputs) = ahead.shape();
         let norm = s.clone().normalised(n, outputs);
-        let (nr, fx) = (ahead.denoisers_needed(&norm), ahead.fx_needed(&norm));
-        let made = Prepared::make(&norm, outputs, ahead.rate_hz(), nr, fx);
+        let made = Prepared::make(&norm, ahead.rate_hz(), ahead.needed(&norm));
         assert_eq!(
-            made.fx.len(),
+            made.units(),
             usize::from(round > 0),
             "a unit for a new kind only"
         );

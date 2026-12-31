@@ -1,22 +1,16 @@
-//! The switcher's frame clock: each frame waited for, the state moved on, and its program
-//! composed (on the GPU, or the CPU). What goes out with the frame is beside it: its
-//! [`sound`], the pictures it [`send`]s, the [`multiview`]'s job and the [`monitor`]'s
-//! sound.
+//! The switcher's frame clock: each frame waited for, the state moved on, what is to be heard
+//! from it on said to the sound's own thread ([`TimedPlan`]), and its program composed (on the
+//! GPU, or the CPU). What goes out with the frame is beside it: the pictures it [`send`]s and
+//! the [`multiview`]'s job.
 
 use super::*;
 
-mod monitor;
 mod multiview;
 mod send;
-mod sound;
-pub(super) use monitor::*;
 pub(super) use multiview::*;
 pub(super) use send::*;
-pub(super) use sound::*;
 
 pub(super) fn frame_clock(sh: &Arc<Shared>) {
-    // (The program's sound is made here: its lanes' resampling, its noise suppression.)
-    idn_common::rt::flush_denormals();
     let mut clock = Clock::start(sh);
     while !sh.stop.load(Ordering::Relaxed) {
         clock.tick(sh);
@@ -25,8 +19,7 @@ pub(super) fn frame_clock(sh: &Arc<Shared>) {
 
 /// What the frame clock keeps from one frame to the next. Fields are dropped in the order
 /// they are declared: listed here in the reverse of the order they were made, so they are
-/// dropped as the loop's own variables were (the preview and mixes first, the GPU and the
-/// sound last).
+/// dropped as the loop's own variables were (the preview and mixes first, the GPU last).
 struct Clock {
     /// When each frame is due: on the site's time while this machine's site clock is
     /// usable (every switcher of the site then makes its frames at the same moments, at
@@ -49,6 +42,9 @@ struct Clock {
     chroma: (crate::frame::Sampling, bool),
     /// The program's planes as sent, used again once the library is done with them.
     pool: Vec<Arc<Vec<Plane>>>,
+    /// The pictures of the inputs recorded on their own, as this frame's compositor found
+    /// them ([`tapped_pictures`]): empty between frames, kept for its room.
+    tapped: Vec<(u32, Arc<Frame>)>,
     /// When the inputs' picture rates were last worked out, and each input's picture count
     /// then.
     fps_at: Instant,
@@ -57,9 +53,8 @@ struct Clock {
     /// as the compositor's frames come out a frame late.
     #[cfg(feature = "gpu")]
     held_direct: Option<Composed>,
-    /// Pipelined: the last frame's sound, its stamps (timecode, timestamp) and its sound's
-    /// offset from them, held for it.
-    held_audio: Option<(AudioBlock, i64, i64, i64)>,
+    /// Pipelined: the last frame's stamps (timecode, timestamp), held for its picture.
+    held_stamps: Option<(i64, i64)>,
     /// Shown for an empty bus (made once: 12 MB a frame at 2160p before, on the CPU path).
     black: Arc<Frame>,
     /// The same in 4:2:0, for the CPU compositor composing so (§S.2a).
@@ -70,16 +65,15 @@ struct Clock {
     mv_drawn: std::sync::Weak<Output>,
     /// Draws the mixes' scenes (see [`Clock::start`]).
     scene_drawer: SceneDrawer,
-    /// The GPU compositor, if there is one (pipelined: each frame comes out a frame later,
-    /// its sound held back with it).
+    /// The GPU compositor, if there is one (pipelined: each frame comes out a frame later).
     #[cfg(feature = "gpu")]
     gpu: Option<crate::gpu::Gpu>,
-    /// The program's sound (the monitor's too, §S.24).
-    sound: ProgramSound,
-    /// Samples sent so far, so each frame carries its exact share of the sound.
-    samples_sent: u64,
-    /// Sound lost to a stall of more than a second, said in the log now and then.
-    lost_said: idn_open_protocol::log::Throttle,
+    /// What the program's sound and those beside it are made of, said each frame to the
+    /// thread that makes them.
+    timed: TimedPlan,
+    /// The time of each input's picture as this frame was begun (0: none yet): what its sound
+    /// is placed by.
+    pictures: BTreeMap<u32, i64>,
     /// `IDN_CLOCK_CRASH_TEST` (read once: a lookup in the environment every block or frame
     /// otherwise).
     crash_test: bool,
@@ -128,9 +122,7 @@ impl Clock {
         let ring_read = idn_common::switches::on("IDN_SWITCHER_RING_READ");
         #[cfg(feature = "gpu")]
         let gpu_fail_test = idn_common::switches::on("IDN_SWITCHER_GPU_FAIL_TEST");
-        let samples_sent: u64 = 0;
-        let sound = ProgramSound::default();
-        drop_earlier_lanes(sh);
+        let timed = TimedPlan::new(sh.sound.timed.clone(), period);
         #[cfg(feature = "gpu")]
         let mut gpu = if sh.cfg.gpu { start_gpu(sh) } else { None };
         // Scenes drawn on the compositor's GPU when there is one (§S.12 stage 1e): those in
@@ -184,7 +176,6 @@ impl Clock {
             // it), 550 MB more than a start from the driver's shader cache on one GPU.
             idn_common::memory::trim();
         }
-        let held_audio = None;
         #[cfg(feature = "gpu")]
         let held_direct = None;
         let (fps_at, fps_seq) = (Instant::now(), BTreeMap::<u32, u64>::new());
@@ -227,9 +218,8 @@ impl Clock {
             said_too_large: false,
             #[cfg(feature = "gpu")]
             gpu_back: None,
-            samples_sent,
-            lost_said: idn_open_protocol::log::Throttle::new(Duration::from_secs(10)),
-            sound,
+            timed,
+            pictures: BTreeMap::new(),
             #[cfg(feature = "gpu")]
             gpu,
             scene_drawer,
@@ -237,12 +227,13 @@ impl Clock {
             mv_drawn: std::sync::Weak::new(),
             black,
             black_420,
-            held_audio,
+            held_stamps: None,
             #[cfg(feature = "gpu")]
             held_direct,
             fps_at,
             fps_seq,
             pool,
+            tapped: Vec::new(),
             shared_planes,
             chroma,
             mixes,
@@ -252,8 +243,8 @@ impl Clock {
         }
     }
 
-    /// One turn of the clock: waits for the frame due, then composes, sounds and sends it,
-    /// and notes how long that took.
+    /// One turn of the clock: waits for the frame due, says what is heard from it on, then
+    /// composes and sends it, and notes how long that took.
     fn tick(&mut self, sh: &Arc<Shared>) {
         #[cfg(feature = "gpu")]
         if self.gpu.is_none() {
@@ -268,19 +259,17 @@ impl Clock {
         }
         let (w, h) = (self.w, self.h);
         let t0 = Instant::now();
-        let stamps = frame_stamps(sh, due, t0);
-        // The frame's sound is taken from its lanes as at the frame's due moment, not at
-        // the moment this thread got to it (a late start read as the
-        // lanes' sound arriving early, and they never stayed locked).
-        idn_open_protocol::audio::block_due(Some(
-            idn_open_protocol::ptp::mono_ns() - t0.saturating_duration_since(due).as_nanos() as i64,
-        ));
+        let now = frame_stamps(sh, due, t0);
         let s = advance_state(sh, self.dt);
         let inputs = sh.inputs.lock_ok().clone();
         release_held(&inputs);
-        self.sound.note_pictures(&inputs);
+        note_pictures(&inputs, &mut self.pictures);
         // (Scenes in use are drawn by their own thread: `scene_worker`; a mix's here.)
         let scene_defs = effective_scenes(sh);
+        // (Before the pictures are made: the sound waits for this and for nothing else here.)
+        let frame = (due, self.period);
+        self.timed
+            .plan(sh, &s, &inputs, &scene_defs, &self.pictures, frame);
         let rs = resolve_buses(&s, &scene_defs, &inputs);
         // What is in use and on air this frame, by the one rule: for the chroma
         // choice, the multiview and tally here, and kept for the virtual shots' workers.
@@ -295,12 +284,16 @@ impl Clock {
         let mode = choose_chroma(sh, &rs, &inputs, &usage);
         self.chroma = (mode, feed_420(sh, mode));
         let cpu_chroma = self.cpu_chroma(sh, mode);
+        // Taken here, beside the compositor's read: an input's own recording has the picture
+        // the program has at this stamp, not one that came while the frame was made.
+        tapped_pictures(&inputs, &mut self.tapped);
         // On the GPU: this frame starts, the one before comes out.
         #[cfg(feature = "gpu")]
         let composed = self.compose_on_gpu(sh, &rs, &inputs, due);
         #[cfg(not(feature = "gpu"))]
         let composed: Option<Option<Composed>> = None;
-        let pipelined = composed.is_some();
+        let stamps = self.stamps_of_picture(now, composed.is_some());
+        note_sound_held(&inputs, self.dt * 1000.0);
         let t_compose = Instant::now();
         let out = match composed {
             Some(f) => f,
@@ -312,25 +305,10 @@ impl Clock {
                 &picker(&inputs, self.black_of(cpu_chroma), w, h, cpu_chroma),
             )),
         };
-        let FrameSound {
-            span,
-            audio,
-            stamps,
-            offset,
-            now,
-            mix_sound,
-            lost,
-        } = self.frame_sound(sh, &s, &inputs, &scene_defs, stamps, pipelined);
         let t_mv = Instant::now();
         self.send_multiview(sh, out.as_ref(), &s, &inputs, &scene_defs, &usage);
         let t_send = Instant::now();
         // The program, its planes moved (not copied) into a set the pool keeps for again.
-        // The sound on its own, stamped with its own time (above): a lost frame's first,
-        // to the program and the mixes that carry its sound.
-        if let Some((a, at, off)) = lost {
-            send_audio(sh, Some(a), &mix_sound, at, off, None);
-        }
-        send_audio(sh, audio, &mix_sound, stamps, offset, Some(now));
         if let Some(out) = out {
             self.send_program(sh, out, stamps);
         }
@@ -346,7 +324,7 @@ impl Clock {
         }
         // The preview's picture goes to its own thread: whatever it waits for there (the GPU
         // too), no frame does. This frame's stamps, as the mixes'.
-        self.send_preview(sh, &s, &rs, &inputs, &scene_defs, &span, now);
+        self.send_preview(sh, &rs, &inputs, now);
         // The mixes and the ISO taps are made from this frame's pictures: this frame's
         // stamps, not the held program's (a frame early on the GPU).
         self.mixes.frame(
@@ -357,7 +335,8 @@ impl Clock {
             &mut self.scene_drawer,
             (due, now),
         );
-        iso_frame(&inputs, now, &span);
+        iso_frame(&inputs, &self.tapped, now);
+        self.tapped.clear();
         tally(&inputs, &usage);
         let took = note_frame_parts(sh, t0, t_compose, t_mv, t_send);
         self.note_input_rates(&inputs);
@@ -374,6 +353,19 @@ impl Clock {
             panic!("IDN_CLOCK_CRASH_TEST: the frame clock stops, as asked");
         }
         self.k += 1;
+    }
+
+    /// The stamps (timecode, timestamp) of the picture that goes out this frame, whose own are
+    /// `now`. Pipelined, the one that came out of the GPU is the last frame's: so are its
+    /// stamps, held a frame (the first has nothing before it).
+    fn stamps_of_picture(&mut self, now: (i64, i64), pipelined: bool) -> (i64, i64) {
+        self.timed.set_pipelined(pipelined);
+        if pipelined {
+            self.held_stamps.replace(now).unwrap_or(now)
+        } else {
+            self.held_stamps = None;
+            now
+        }
     }
 
     /// The CPU compositor's chroma this frame (§S.2a): the mode's while there is no GPU
@@ -417,13 +409,8 @@ impl Clock {
         self.pacer.set_prefer(own.then_some(Source::Own));
         // In 64 bits (`period * k as u32` wraps after 2³² frames).
         let due_mono = self.pacer.due(self.k);
-        // What is followed, for the state, as soon as it changes; and the routed sound's
-        // lanes told whether the frames that take it are on the site clock (a desk's mix
-        // paced by it then passes through after two steady seconds, idn-clock.md §C.3).
+        // What is followed, for the state, as soon as it changes.
         *sh.clock.source.lock_ok() = self.pacer.source_name();
-        sh.routing
-            .routed_mixer
-            .set_site_paced(self.pacer.source() == Source::Site);
         // Its time stepped (site time set forward or back): it goes on from now, and no
         // frame is behind for it.
         let stepped = self.pacer.stepped();
@@ -440,9 +427,7 @@ impl Clock {
             let skip = ((now - due).as_nanos() / period.as_nanos()) as u64;
             sh.clock.late.fetch_add(skip, Ordering::Relaxed);
             self.k += skip;
-            // (The sound isn't skipped: the next frame carries what these frames would
-            // have, up to a second, [`Span::of`]. It was, and every stall left a gap in the
-            // program's sound: 85 gaps of 40–146 ms in 30 s were seen.)
+            // (The sound goes on meanwhile, on its own thread, as last said.)
             return None;
         }
         Some(due)
@@ -451,7 +436,7 @@ impl Clock {
     /// The GPU failed earlier: tried again when it is time, on a thread of its own, and
     /// taken into use here, between two frames, once it has composed a picture. (The CPU
     /// composed until the switcher started again.) The frame it starts with comes out with
-    /// the next, as at the start: a frame later, its sound with it, none lost.
+    /// the next, as at the start: a frame later.
     #[cfg(feature = "gpu")]
     fn gpu_again(&mut self, sh: &Arc<Shared>) {
         // (Never failed, only none at the start: nothing is due.)
@@ -687,8 +672,7 @@ impl Clock {
                     }
                 }
                 self.gpu = None;
-                // (Its frame in the pipeline is lost; the sound held for it goes out with
-                // the next frame's, `frame_sound`.)
+                // (Its frame in the pipeline is lost.)
                 self.held_direct = None;
                 // Virtual shots' workers make whole pictures again (they stayed small,
                 // a frame in four, on the CPU's program).
@@ -800,6 +784,17 @@ fn frame_stamps(sh: &Shared, due: Instant, t0: Instant) -> (i64, i64) {
     )
 }
 
+/// Into `into` (emptied first), by input, the time of its picture now (0: none yet): the
+/// frame begun is made of these.
+fn note_pictures(inputs: &BTreeMap<u32, Arc<Slot>>, into: &mut BTreeMap<u32, i64>) {
+    into.clear();
+    into.extend(
+        inputs
+            .iter()
+            .map(|(&id, slot)| (id, slot.sound.picture_ts.load(Ordering::Relaxed))),
+    );
+}
+
 /// The state moved on a frame (`dt` seconds): the transition, a stinger's cut, the mixes'
 /// transitions, fade to black; changed state announced. This frame's copy of it.
 fn advance_state(sh: &Shared, dt: f32) -> State {
@@ -897,8 +892,8 @@ pub(super) fn out_chroma_of(chroma: (crate::frame::Sampling, bool)) -> crate::gp
     }
 }
 
-/// How long the frame took (from `t0`, returned) and its parts noted: composing until
-/// the sound (`t_compose`); the multiview (`t_mv` to `t_send`); the sends (the
+/// How long the frame took (from `t0`, returned) and its parts noted: composing
+/// (until `t_compose`); the multiview (`t_mv` to `t_send`); the sends (the
 /// preview's, the program's) and the rest.
 fn note_frame_parts(
     sh: &Shared,

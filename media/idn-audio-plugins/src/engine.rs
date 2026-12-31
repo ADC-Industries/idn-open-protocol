@@ -16,16 +16,25 @@
 //! What a send sends is stamped with the time its first sample was due on the host's clock,
 //! counted in samples (`host_clock`), as the ASIO driver stamps its outputs: not with the
 //! moment the pump sends it.
+//!
+//! All a return gets is played by its place on the sample timeline, each transmitter at a
+//! delay of its own (`idn_audio::timed_pull`). The host's calls take the place of a sound
+//! card's: a block counts as heard when the host takes it, found from the earliest calls.
+//! What the host adds after that (its own output buffer) it doesn't tell. There is no last
+//! stage: the sound goes into the host's track, in floating point.
 
 use crate::host_clock::HostClock;
+use idn_audio::timed;
+use idn_audio::timed_pull::{self, PullSettings, PulledOut};
+use idn_audio::timed_recv::DelayMode;
 use idn_common::backoff::Backoff;
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::{
     AudioBlock, AudioOptions, Output, OutputConfig, Publisher, PublisherConfig, SamplePool, Samples,
 };
-use idn_open_protocol::audio::{Follow, LaneConfig, Mixer, RoutedLanes};
 use idn_open_protocol::node::Node;
 use idn_open_protocol::node::routing::{AudioReceiver, Router, RouterConfig, RouterEvent};
+use idn_sound::time::{Clock, Ns};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -54,9 +63,11 @@ const LOST_LOG_EVERY: Duration = Duration::from_secs(10);
 /// output and its receivers still hold).
 const POOL_BLOCKS: usize = 32;
 
-/// A return's latency unless the site sets the receiver's (§A.12): a DAW takes its sound
-/// in its own buffer's steps (often 512 frames, 10.7 ms), which the lane must ride over.
-pub const RETURN_LATENCY_MS: u32 = 20;
+/// How a transmitter's delay is chosen: the site's figure where it sets one, exactly,
+/// else what the path needs with a margin for the host's uneven calls.
+fn delay_mode(site_ms: Option<u32>) -> DelayMode {
+    site_ms.map_or(DelayMode::Auto, DelayMode::Set)
+}
 
 /// Which plugin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,10 +191,11 @@ pub struct Engine {
     offline: AtomicBool,
     /// Send: the output, while one is up.
     output: Mutex<Option<Arc<Output>>>,
-    /// Return: the lanes' mixer at the host's rate, and where its block goes before it is
-    /// added to the track (interleaved).
-    mixer: Mutex<Option<Arc<Mixer>>>,
+    /// Return: where a block goes before it is added to the track (interleaved).
     scratch: Mutex<Vec<f32>>,
+    /// Return: what plays the routes (`None`: no receiver is up yet). The control thread only
+    /// puts one there or takes it away.
+    pulled: Mutex<Option<PulledOut>>,
     /// Send: the track's sound (interleaved), copied in by the audio thread, sent by the
     /// pump. Its room is made once: the audio thread never allocates.
     ring: Mutex<SendRing>,
@@ -206,8 +218,8 @@ impl Engine {
             rate: AtomicU32::new(48_000),
             offline: AtomicBool::new(false),
             output: Mutex::new(None),
-            mixer: Mutex::new(None),
             scratch: Mutex::new(Vec::new()),
+            pulled: Mutex::new(None),
             ring: Mutex::new(SendRing {
                 sound: VecDeque::with_capacity(RING_FRAMES * CHANNELS),
                 front_at: 0,
@@ -281,8 +293,6 @@ impl Engine {
         self.deactivate();
         self.rate.store(rate.max(8000), Ordering::Relaxed);
         if self.kind == Kind::Return {
-            let host = self.host.lock_ok().clone();
-            *self.mixer.lock_ok() = Some(Mixer::new(rate.max(8000), CHANNELS as u16, &host));
             *self.scratch.lock_ok() = vec![0.0; max_frames.max(1) * CHANNELS];
         }
         let stop = Arc::new(AtomicBool::new(false));
@@ -328,7 +338,14 @@ impl Engine {
             }
         }
         *self.output.lock_ok() = None;
-        *self.mixer.lock_ok() = None;
+        self.set_pulled(None);
+    }
+
+    /// Return: what plays the routes from here on. The one before is freed here, with
+    /// the lock let go: the audio thread passes a block dry at most.
+    fn set_pulled(&self, pulled: Option<PulledOut>) {
+        let old = std::mem::replace(&mut *self.pulled.lock_ok(), pulled);
+        drop(old);
     }
 
     /// Keeps the source or receiver as the number says, until stopped.
@@ -457,11 +474,11 @@ impl Engine {
         Ok(Box::new(p))
     }
 
-    /// The routable receiver `DAW Return N` on the Node, its routes played into the mixer.
+    /// The routable receiver `DAW Return N` on the Node, its routes played by the sound
+    /// engine.
     fn start_return(&self) -> Result<Box<dyn std::any::Any>, String> {
         let node =
             node().map_err(|e| format!("a return needs the IDN Node on this machine ({e})"))?;
-        let mixer = self.mixer.lock_ok().clone().ok_or("not active")?;
         let rx = Arc::new(
             AudioReceiver::register_as(
                 &node,
@@ -472,11 +489,12 @@ impl Engine {
             )
             .map_err(|e| e.to_string())?,
         );
-        // In line with the site's other receivers of its sources (§A.14).
-        rx.attach_mixer(&mixer);
-        let lanes: Arc<Mutex<RoutedLanes>> = Arc::default();
-        // Each route's lane lock to the Node, for its status and the Site Manager's.
-        RoutedLanes::report_to(&lanes, &rx);
+        // Made anew with each receiver: nothing of the routes of the one before is left. What
+        // plays is told to the Node, for its status and the Site Manager's.
+        let rate = self.rate.load(Ordering::Relaxed);
+        let (routed, out) = timed_pull::ends(rate, CHANNELS as u16, PullSettings::default());
+        routed.report_to(&rx);
+        self.set_pulled(Some(out));
         let router = Router::start(
             node,
             rx.clone(),
@@ -485,26 +503,8 @@ impl Engine {
                 ..Default::default()
             },
             move |ev| match ev {
-                RouterEvent::Block(b) => {
-                    // Its own latency, unless the site sets the receiver's (§A.12).
-                    // Adapting to the path (R.30), from its start (at most the return's
-                    // own), in line with the return's other sources.
-                    RoutedLanes::play_in(&lanes, &b, Follow::Site(b.latency_ms), || {
-                        Some(
-                            mixer.lane(&LaneConfig {
-                                latency_ms: b
-                                    .latency_ms
-                                    .unwrap_or(b.path.start_ms().min(RETURN_LATENCY_MS)),
-                                max_correction_ppm: 1000.0,
-                                adaptive: true,
-                                ..Default::default()
-                            }),
-                        )
-                    });
-                }
-                RouterEvent::Gone(tx) => {
-                    lanes.lock_ok().gone(tx);
-                }
+                RouterEvent::Block(b) => routed.arrived(&b, delay_mode(b.latency_ms)),
+                RouterEvent::Gone(tx) => routed.gone(tx),
                 // Identify (not announced: this router leaves `identify` off) and later events.
                 _ => {}
             },
@@ -567,30 +567,42 @@ impl Engine {
                 }
                 self.hand_over(&mut own);
             }
-            Kind::Return => {
-                let (Some(mixer), Some(mut scratch)) =
-                    (self.mixer.try_lock_ok(), self.scratch.try_lock_ok())
-                else {
-                    return;
+            Kind::Return => self.add_return(channels, frames, timed::now),
+        }
+    }
+
+    /// A return's block, the time read by `now`.
+    fn add_return(
+        &self,
+        channels: &mut [&mut [f32]],
+        frames: usize,
+        now: impl FnOnce() -> (Ns, Clock),
+    ) {
+        let (Some(mut pulled), Some(mut scratch)) =
+            (self.pulled.try_lock_ok(), self.scratch.try_lock_ok())
+        else {
+            return;
+        };
+        let Some(pulled) = pulled.as_mut() else {
+            return;
+        };
+        if scratch.len() < frames * CHANNELS {
+            // A block longer than the host said (some hosts do): this once.
+            scratch.resize(frames * CHANNELS, 0.0);
+        }
+        let buf = &mut scratch[..frames * CHANNELS];
+        buf.fill(0.0);
+        let (now, clock) = now();
+        pulled.add_at(buf, 0, 0, now, clock);
+        let n = channels.len();
+        for (c, ch) in channels.iter_mut().enumerate() {
+            for (i, s) in ch[..frames].iter_mut().enumerate() {
+                // A mono track takes both sides.
+                *s += if n == 1 {
+                    0.5 * (buf[i * CHANNELS] + buf[i * CHANNELS + 1])
+                } else {
+                    buf[i * CHANNELS + c.min(CHANNELS - 1)]
                 };
-                let Some(mixer) = mixer.as_ref() else { return };
-                if scratch.len() < frames * CHANNELS {
-                    // A block longer than the host said (some hosts do): this once.
-                    scratch.resize(frames * CHANNELS, 0.0);
-                }
-                let buf = &mut scratch[..frames * CHANNELS];
-                mixer.fill(buf);
-                let n = channels.len();
-                for (c, ch) in channels.iter_mut().enumerate() {
-                    for (i, s) in ch[..frames].iter_mut().enumerate() {
-                        // A mono track takes both sides.
-                        *s += if n == 1 {
-                            0.5 * (buf[i * CHANNELS] + buf[i * CHANNELS + 1])
-                        } else {
-                            buf[i * CHANNELS + c.min(CHANNELS - 1)]
-                        };
-                    }
-                }
             }
         }
     }
@@ -667,7 +679,8 @@ mod tests {
     fn a_return_leaves_the_tracks_own_sound() {
         let e = Engine::new(Kind::Return, "Test");
         // As active, without the control and pump threads (nothing routed to it here).
-        *e.mixer.lock_ok() = Some(Mixer::new(48_000, 2, "Test"));
+        let (_routed, out) = timed_pull::ends(48_000, 2, PullSettings::default());
+        e.set_pulled(Some(out));
         *e.scratch.lock_ok() = vec![1.0; 128 * CHANNELS];
         for frames in [128, 480] {
             let (mut l, mut r) = (vec![0.25f32; frames], vec![-0.5f32; frames]);
@@ -685,6 +698,81 @@ mod tests {
         e.set_offline(false);
         e.process(&mut [&mut l[..], &mut r[..]], 128);
         assert_eq!(e.ring.lock_ok().len(), 128 * CHANNELS);
+    }
+
+    #[test]
+    fn the_site_s_delay_is_taken_as_it_is() {
+        assert_eq!(delay_mode(None), DelayMode::Auto);
+        assert_eq!(delay_mode(Some(25)), DelayMode::Set(25));
+    }
+
+    /// In pretend time: two transmitters, one's blocks 3 ms later on the way than the
+    /// other's, click at the same moments, one on each side. The track gets both clicks
+    /// together, at the delay set after they were taken, although the host calls up to 2 ms
+    /// late; and it keeps its own sound.
+    #[test]
+    fn clicks_reach_the_track_together_at_the_delay_set() {
+        use idn_audio::timed_recv::Arrival;
+        use idn_sound::time::{Account, length_ns};
+        const RATE: u32 = 48_000;
+        const FRAMES: usize = 128;
+        const MS: i64 = 1_000_000;
+        const START_S: i64 = 1_000;
+        const SITE: Clock = Clock::Site(0x51DE);
+        let start = Ns::from(START_S) * 1_000_000_000;
+        let e = Engine::new(Kind::Return, "Test");
+        // As active, without the control thread.
+        *e.scratch.lock_ok() = vec![0.0; FRAMES * CHANNELS];
+        let (routed, out) = timed_pull::ends(RATE, 2, PullSettings::default());
+        e.set_pulled(Some(out));
+        let sources = [("A (Mic)", 0u16, MS), ("B (Mic)", 1, 4 * MS)];
+        let mut sent = [0i64; 2];
+        let mut heard = [Vec::new(), Vec::new()];
+        for k in 0..1_900i64 {
+            let due = length_ns(k * FRAMES as i64, RATE);
+            for (&(source, to, way), sent) in sources.iter().zip(&mut sent) {
+                while (*sent + 1) * 10 * MS + way <= due {
+                    let first = START_S * i64::from(RATE) + *sent * 480;
+                    *sent += 1;
+                    let row: Vec<f32> = (0..480)
+                        .map(|i| f32::from((first + i) % i64::from(RATE) == 0) * 0.8)
+                        .collect();
+                    let arrival = Arrival {
+                        source,
+                        account: &Account::taken(first, RATE, SITE),
+                        trip: None,
+                        channels: std::slice::from_ref(&row),
+                        numbers: None,
+                        map: &[(0, to)],
+                        mode: delay_mode(Some(40)),
+                    };
+                    routed.arrived_at(&arrival, start + Ns::from(*sent * 10 * MS + way), SITE);
+                }
+            }
+            let late = [0, 2 * MS, MS, 2 * MS][(k % 4) as usize];
+            let (mut l, mut r) = (vec![0.125f32; FRAMES], vec![0.125f32; FRAMES]);
+            let now = start + Ns::from(due + late);
+            e.add_return(&mut [&mut l[..], &mut r[..]], FRAMES, || (now, SITE));
+            for (side, heard) in [&l, &r].into_iter().zip(&mut heard) {
+                for (i, x) in side.iter().enumerate() {
+                    if *x > 0.5 {
+                        heard.push(k * FRAMES as i64 + i as i64);
+                    }
+                }
+                assert!(k > 15 || side.iter().all(|x| *x == 0.125));
+            }
+        }
+        for second in 2..5 {
+            let want = second * i64::from(RATE) + 40 * 48;
+            let near = |heard: &Vec<i64>| {
+                let near = heard.iter().copied().min_by_key(|at| (at - want).abs());
+                near.expect("a click was heard")
+            };
+            let (a, b) = (near(&heard[0]), near(&heard[1]));
+            // (The host's calls are all it has to go by: within a millisecond.)
+            assert!((a - want).abs() <= 48, "{} frames off", a - want);
+            assert!((a - b).abs() <= 1, "{} frames apart", a - b);
+        }
     }
 
     /// A send without its Node isn't made, unless the Node is turned off for the process.
@@ -796,7 +884,8 @@ mod tests {
         for kind in [Kind::Send, Kind::Return] {
             let e = Engine::new(kind, "Bench");
             // As active, without the control and pump threads (no network here).
-            *e.mixer.lock_ok() = Some(Mixer::new(48_000, 2, "Bench"));
+            let (_routed, out) = timed_pull::ends(48_000, 2, PullSettings::default());
+            e.set_pulled(Some(out));
             *e.scratch.lock_ok() = vec![0.0; 128 * CHANNELS];
             let (mut l, mut r) = (vec![0.1f32; 128], vec![0.2f32; 128]);
             let n = 200_000;

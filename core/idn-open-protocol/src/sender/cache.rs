@@ -383,7 +383,8 @@ impl MachineRings {
         if m.sound_written.back().is_some_and(|e| e.0 > number) {
             return InRing::Stale;
         }
-        let need = crate::machine::sound_bytes(&f.audio, f.metadata.as_deref());
+        let need =
+            crate::machine::sound_bytes(&f.audio, f.metadata.as_deref(), f.account.is_some());
         if m.sound.as_ref().is_none_or(|r| !r.fits(need)) {
             // Room for longer blocks than this one (a source's block length varies).
             let Ok(r) = crate::machine::Ring::create(
@@ -410,6 +411,7 @@ impl MachineRings {
             f.timestamp,
             &f.audio,
             f.metadata.as_deref(),
+            f.account.as_ref(),
         ) {
             return InRing::No;
         }

@@ -695,9 +695,12 @@ impl LinkClient {
                 Ok(JoinAnswer::Waiting(_)) => continue,
                 Ok(JoinAnswer::Joined(joined)) => {
                     let me = self.clone();
-                    match tokio::task::spawn_blocking(move || me.joined(&joined))
-                        .await
-                        .unwrap_or_else(|e| Err(err(e)))
+                    // (Refused a thread: the system's own error, one that may pass.)
+                    match crate::blocking::run("keeping the joined site", move || {
+                        me.joined(&joined)
+                    })
+                    .await
+                    .and_then(|r| r)
                     {
                         Ok(()) => (None, format!("link: admitted to {named}: joined")),
                         Err(e) if may_pass(&e) => {
@@ -734,7 +737,14 @@ impl LinkClient {
                 }
             }
             let me = self.clone();
-            let _ = tokio::task::spawn_blocking(move || me.keep_waiting(turn, None)).await;
+            let kept = crate::blocking::run("removing the waiting join's file", move || {
+                me.keep_waiting(turn, None)
+            })
+            .await;
+            // (Refused a thread: removed here, a small file.)
+            if kept.is_err() {
+                self.keep_waiting(turn, None);
+            }
             idn_open_protocol::log::log(&line);
             return;
         }
@@ -864,12 +874,10 @@ impl LinkClient {
         let it = Item::new(wire::OP_LINK, LEAVE, b"{}".to_vec());
         let (tx, rx) = std::sync::mpsc::channel();
         // (On a thread of its own: the caller may be on a runtime's thread.)
-        let spawned = std::thread::Builder::new()
-            .name("idn-link-leave".into())
-            .spawn(move || {
-                let r = runtime().block_on(async move { ask(&link, &it, LEAVE_WAIT).await });
-                let _ = tx.send(r);
-            });
+        let spawned = crate::blocking::start("telling the Site Manager we leave", move || {
+            let r = runtime().block_on(async move { ask(&link, &it, LEAVE_WAIT).await });
+            let _ = tx.send(r);
+        });
         if spawned.is_err() {
             return;
         }

@@ -30,7 +30,7 @@ source and output types, its settings UI, and its structs turned into the kit's 
 | `SoundSink` | The host's side of a source's sound: `audio(&AudioFrame)`, called on another thread than `SourceSink`'s, at the same time, so a picture's work never holds up the sound. |
 | `Tally`, `TallyHandle` | Program and preview; `set` from the host's scene events, sent to the sender by the source's thread. |
 | `OutputSide` | One output: `start(&OutputSettings, OutputFormat, later) -> Result<Started, String>` (`Sending`, or `Waiting` for the IDN Node), `waiting()`, `video(&VideoFrame)` (I422 planes on the host's clock), `audio(ts_ns, Vec<Vec<f32>>)`, `stop()`, `abort()`, `sent()`, `dropped()`. |
-| `RoutedSide` | A routable receiver on the IDN Node: `update(&RoutedSettings, AudioSink)` hands 10 ms blocks to the host; `stop()`. |
+| `RoutedSide` | A routable receiver on the IDN Node: `update(&RoutedSettings, AudioSink)` hands 10 ms blocks to the host; `stop()`. All of it is played by its place on the sample timeline, counted here where it says none, each transmitter at the delay its path needs (low latency: without a margin) or the site sets, at least 30 ms (`idn-audio` without its `cards` feature). |
 | `VideoFrame`, `PlaneRef`, `FrameFormat`, `PixelFormat`, `ColorSpace`, `Range`, `Transfer`, `AudioFrame`, `ToneMap` | Plain types for pictures and sound, borrowed for the call. |
 | `find_sources(wait, &net)` | The sources a source with the settings `net` can find, for a source picker: those at the Discovery Server when there is one (the settings' own, else the IDN Node's), else those mDNS finds. An error when the server doesn't answer in `wait`. |
 | `output_page` | The model of a host's outputs settings (program and preview): defaults, a change checked, each output's settings. |
@@ -102,4 +102,5 @@ machine is refused.
 ## Tests
 
 `cargo test -p idn-plugin-kit`: the settings, the picture formats and tone-map choice,
-the output's plane copy, tally and the outputs settings model.
+the output's plane copy, tally, the outputs settings model, and routed sound on the sound
+engine in pretend time.

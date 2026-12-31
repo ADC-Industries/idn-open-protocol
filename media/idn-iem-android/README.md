@@ -11,7 +11,9 @@ AAudio in its low-latency mode. `scripts/build-android.sh` builds it into
   codes (`media/idn-iem/include/idn_iem.h`).
 - `src/sound.rs`: AAudio out (a data callback that renders the mix; an exclusive stream
   where there is one; the buffer grows by a burst at each underrun; a stream the system
-  ends is opened again) and in (talkback). Off Android there is none.
+  ends is opened again) and in (talkback). Each block is rendered with its own time to the
+  ear, from the stream's timestamps. Off Android there is none. How a stream is opened and
+  kept is `idn_audio::aaudio`, shared with the display library.
 - `android/`: the Kotlin API, the AAR's manifest, and the test app (`demo/`).
 
 On other systems the crate builds without sound, so its tests run with the workspace's.

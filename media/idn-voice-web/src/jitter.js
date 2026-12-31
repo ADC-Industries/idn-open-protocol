@@ -1,6 +1,6 @@
-// One talker's jitter buffer (docs/VOICE-CLIENT.md §7), with the same rules as the native
-// client library's: frames kept by `seq` until their turn, one taken a pop. Its clock is
-// the frames it gives (each the stream's frame length: 20 ms, or 10 ms), so it follows
+// One talker's jitter buffer (docs/VOICE-CLIENT.md §7), the browser library's own (the
+// native one plays by time): frames kept by `seq` until their turn, one taken a pop. Its
+// clock is the frames it gives (each the stream's frame length: 20 ms, or 10 ms), so it follows
 // whoever pops and needs no timer. Settings and limits are times, counted in frames of
 // the stream's length (rounded up).
 //

@@ -488,6 +488,7 @@ impl Output {
                 timestamp: m.timestamp,
                 audio: m.audio.clone(),
                 sample_rate: m.sample_rate,
+                account: m.account,
                 captions: m.captions.clone(),
                 #[cfg(feature = "gpu")]
                 gpu: m.gpu.clone(),

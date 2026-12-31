@@ -27,10 +27,10 @@ fn receive(sdp: &Sdp, jitter_ms: u32) -> (Aes67Receiver, Got) {
             jitter_ms,
             block_ms: 2,
         },
-        move |b, ts, _| {
+        move |r| {
             let mut g = g.lock_ok();
-            g.0.extend_from_slice(&b.channels[0]);
-            g.1.push(ts);
+            g.0.extend_from_slice(&r.block.channels[0]);
+            g.1.push(r.timestamp);
         },
     )
     .unwrap();
@@ -45,6 +45,9 @@ fn a_stream_sent_here_is_received_here() {
         port: free_port(),
         ttl: 0,
         announce: false,
+        // (What comes later than this is not sent, by design: the loop below pushes when it
+        // is woken, on a machine that is busy with other tests tens of ms late.)
+        latency_ms: 100,
         ..SendConfig::new("test tone")
     })
     .unwrap();
@@ -70,8 +73,9 @@ fn a_stream_sent_here_is_received_here() {
     let st = rx.stats();
     let (left, stamps) = got.lock_ok().clone();
     println!(
-        "sent {:?}, received {st:?}, {} samples",
+        "sent {:?}, {:?}, received {st:?}, {} samples",
         tx.stats(),
+        tx.playout(),
         left.len()
     );
     assert_eq!(st.lost, 0, "{st:?}");

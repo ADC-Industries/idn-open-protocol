@@ -20,7 +20,7 @@ impl Console {
     ///
     /// - `audio.transmitters`: `[{name, channels, labels, machine, known, origin}]`, and
     ///   `audio.receivers`: `[{name, channels, labels, app, rx_kind, machine, latency_ms,
-    ///   routes: [{ch, tx, tx_ch, state, signal, via, cast, transport, lock, cost}]}]`;
+    ///   routes: [{ch, tx, tx_ch, state, signal, via, cast, transport, playout}]}]`;
     ///   names without the machine's name, channels from 0.
     /// - `desk`: `{receiver, transmitter}`, the desk's own among them. `desk.receiver` is
     ///   the `receiver` a `route` command takes for the desk's inputs.

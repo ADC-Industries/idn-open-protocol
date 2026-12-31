@@ -134,7 +134,8 @@ Use these; don't write another. Below the library, in `idn_common`:
   before the start of one that can't be (it may outlive this process, or is started some
   other way); `supervisor::Keeper::start(ChildSpec::new(p).args(…)…)` for one kept running
   (the shared exit-status rules, back-off and quick-failure time, output lines logged with
-  a prefix, `stdin_goodbye` for one that says goodbye); `Supervisor` for the Node's
+  a prefix, `stdin_goodbye` for one that says goodbye; a stop is asked for first, by SIGTERM
+  or on Windows `ask_stop`); `Supervisor` for the Node's
   bridges. Never a restart loop of one's own.
 - **IDN's programs and state**: `paths::find_program(name, also_path)` /
   `program_or_name(name)` (IDN's programs folder, which an embedder sets with
@@ -205,12 +206,13 @@ In `idn_open_protocol`:
 - **Linux input events**: the numbers are in `idn_input::evdev`.
 - **Voice and phone sound** (crate `idn-voice-audio`, libopus only, builds for phones):
   Opus (`Encoder` with `EncoderConfig::handset`/`feed` or its own settings,
-  `StreamEncoder` for planar pieces, `Decoder`, `packet_samples`), the sequence jitter
-  buffer (`Jitter` with a `Policy`: `HANDSET` jumps a gap, `DESK` conceals it), a
-  talker played (`Talker`, `TalkerPolicy`), `Limiter` / `soft_clip`, the sound frame
-  (`AudioFrame`, `frame::uplink`), `Resampler`. In idn-ffmpeg an IDN source's sound to
-  Opus goes through `opus_feed::OpusFeed` (AAC decoded, `|ch=N`), and any 48 kHz step
-  through `opus_feed::To48k`.
+  `StreamEncoder` for planar pieces, `Decoder`, `packet_samples`), a talker received and
+  played (`timed::talk` with `TalkSettings::handset`, which hears all of a backlog, or
+  `::desk`, which stays near live; `timed::out::Speaker` adds talkers up), a numbered
+  stream's count (`jitter::SeqExtend`), `soft_clip`, the sound frame (`AudioFrame`,
+  `frame::uplink`) and `timed::mic::ToRate`. In idn-ffmpeg an IDN source's sound to Opus
+  goes through `opus_feed::OpusFeed` (AAC decoded, `|ch=N`), and any 48 kHz step through
+  `opus_feed::To48k`.
 - **NATs** (crate `idn-nat`): STUN (`stun`), hole punching and the socket QUIC shares
   with them (`punch::SharedUdp`), port mapping on the router (`portmap`: PCP, NAT-PMP,
   UPnP IGD), each with its options (`StunOptions`, `PunchOptions`, `portmap::Want`).

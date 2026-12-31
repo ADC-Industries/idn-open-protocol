@@ -148,6 +148,7 @@ fn hx_h264_and_aac_decode_after_receipt() {
         timecode: 0,
         timestamp: 0,
         metadata: None,
+        account: None,
     };
     for (i, f) in aframes.iter().enumerate() {
         let pkt = CompressedPacket {

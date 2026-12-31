@@ -239,6 +239,8 @@ fn small_service_waiting(dir: &std::path::Path, stop_wait: Duration) -> Arc<Serv
         rate: Some(48_000),
         machine_rate: None,
         recordings: None,
+        clips_in_process: true,
+        ..Default::default()
     })
     .unwrap()
 }
@@ -1294,6 +1296,7 @@ fn who_may_run_each_command() {
         "mix_auto",
         "mix_transition",
         "audio",
+        "last_stage",
         "monitor",
         "monitor_solo",
         "screen",
@@ -1304,6 +1307,9 @@ fn who_may_run_each_command() {
         "recordings",
         "stream_pause",
         "stream_remove",
+        "start_again_cancel",
+        "put_back",
+        "put_back_cancel",
         "setup_save",
         "setup_load",
         "setup_delete",
@@ -1420,6 +1426,36 @@ fn the_states_version_is_the_long_polls() {
     svc.close(Duration::from_secs(1));
 }
 
+/// `audio` takes null for `net_wait` and `net_wait_ms` as the desk does: unchanged, alone,
+/// beside the other one and with the source.
+#[test]
+fn a_null_wait_for_the_network_is_unchanged() {
+    let dir = idn_common::testing::TempDir::new("switcher-net-wait-null");
+    let svc = small_service(&dir);
+    let wait = |given: Value| {
+        svc.command("audio", &given)
+            .unwrap_or_else(|e| panic!("{given}: {e}"));
+        let audio = svc.state()["audio"].clone();
+        (audio["net_wait"].clone(), audio["net_wait_ms"].clone())
+    };
+    let fixed = (json!("fixed"), json!(40));
+    assert_eq!(wait(json!({"net_wait": "fixed", "net_wait_ms": 40})), fixed);
+    for nulls in [
+        json!({"net_wait": null}),
+        json!({"net_wait_ms": null}),
+        json!({"net_wait": null, "net_wait_ms": null}),
+        json!({"source": "none", "net_wait": null, "net_wait_ms": null}),
+    ] {
+        assert_eq!(wait(nulls), fixed);
+    }
+    let ceiling = (json!("ceiling"), json!(40));
+    let one = json!({"net_wait": "ceiling", "net_wait_ms": null});
+    assert_eq!(wait(one), ceiling);
+    let ceiling = (json!("ceiling"), json!(12));
+    assert_eq!(wait(json!({"net_wait": null, "net_wait_ms": 12})), ceiling);
+    svc.close(Duration::from_secs(1));
+}
+
 /// A new global layer undone, redone and undone again takes itself away, never the input
 /// whose number is the layer's; one removed comes back in the scenes it was in, in its place.
 #[test]
@@ -1531,6 +1567,8 @@ fn a_recording() -> idn_ffmpeg::gateway::DestinationStatus {
         skipped_pictures: 0,
         skipping: false,
         sound_move_us: 0,
+        sound_left_out: 0,
+        sound_moved: 0,
         paused: false,
         adaptive: false,
         target_kbps: 6000,
@@ -1714,6 +1752,8 @@ fn a_recordings_disk_away_at_the_start_is_known() {
         rate: Some(48_000),
         machine_rate: None,
         recordings: Some(takes.clone()),
+        clips_in_process: true,
+        ..Default::default()
     })
     .unwrap();
     let e = svc.streams.new_recording("lost.mp4").unwrap_err();
@@ -1770,7 +1810,8 @@ fn recordings_go_in_the_place_set() {
     let svc = small_service(&dir);
     assert_eq!(shown(&svc).0, "folder");
     let kept = json!({"timecode": "utc", "iso_gives_way": true,
-        "iso_gives_way_after_s": 2.0, "iso_back_after_s": 45.0});
+        "iso_gives_way_after_s": 2.0, "iso_back_after_s": 45.0, "start_again": true,
+        "back_on_air": true});
     assert_eq!(svc.state()["recordings"], kept);
     svc.command("recordings", &json!({"recordings_place": "library"}))
         .unwrap();
@@ -1853,6 +1894,8 @@ fn recordings_are_found_in_both_places() {
         rate: Some(48_000),
         machine_rate: None,
         recordings: Some(own.to_path_buf()),
+        clips_in_process: true,
+        ..Default::default()
     })
     .unwrap();
     svc.use_library(Some(library.to_path_buf()));
@@ -3034,6 +3077,8 @@ fn a_recording_goes_on_as_the_node_answers() {
         rate: Some(48_000),
         machine_rate: None,
         recordings: None,
+        clips_in_process: true,
+        ..Default::default()
     })
     .unwrap();
     assert_eq!(svc.state()["waiting_for_node"], true);
@@ -3078,4 +3123,91 @@ fn a_recording_goes_on_as_the_node_answers() {
     at.sort_by(f64::total_cmp);
     assert!(at.len() > 10, "{at:?}");
     assert!(at.windows(2).all(|w| w[1] - w[0] < 1.0), "a gap: {at:?}");
+}
+
+/// A clip and a list's item played by hand while their disk doesn't answer hold up nothing: the
+/// commands answer, and so do the state, another clip and the removal of an input.
+#[cfg(all(feature = "ffmpeg", unix))]
+#[test]
+fn a_disk_that_doesnt_answer_holds_up_no_command() {
+    use crate::clips::tests::{DiskAway, clips, needs_software, opens};
+    use crate::clips::{ClipPlayer, FilePlays, ListPlays};
+    use idn_ffmpeg::player::{ListConfig, ListItem};
+
+    let dir = idn_common::testing::TempDir::new("idn-sw-disk-away");
+    let svc = small_service(&dir.join("state"));
+    let file = |name: &str| {
+        let file = dir.join(name);
+        std::fs::write(&file, "good\n").unwrap();
+        file.to_string_lossy().into_owned()
+    };
+    let (away, here) = (file("away"), file("here"));
+    let script = opens(&dir.join("here"), "while read -r l; do :; done");
+    let clips = clips(&dir, &script, 3);
+    // (Nothing is looked at where nothing is known of a file.)
+    needs_software(&clips, &away);
+    let input = |label: &str| {
+        let made = svc.command("add_input", &json!({"colour": "#808080", "label": label}));
+        made.unwrap()["id"].as_u64().unwrap() as u32
+    };
+    let [clip, other, list] = ["Clip", "Other", "List"].map(input);
+    for (id, path) in [(clip, &away), (other, &here)] {
+        let p = ClipPlayer::open(clips.clone(), "Clip".into(), false, path, false, &|| false);
+        let p = FilePlays::Own(p.expect("opened"));
+        svc.media.players.lock_ok().insert(id, (path.clone(), p));
+    }
+    let item = ListItem {
+        path: away.clone(),
+        seconds: 1.0,
+        id: None,
+    };
+    let cfg = ListConfig::default();
+    let p = ClipPlayer::list(clips, "List".into(), false, vec![item], cfg).unwrap();
+    let made = json!({"items": [{"file": away}]});
+    svc.media
+        .lists
+        .lock_ok()
+        .insert(list, (made, ListPlays::Own(p)));
+
+    let disk = DiskAway::of(&away);
+    // (On a thread of its own: one that is held up fails here, and not by never ending.)
+    let answers = |what: &str, ask: Box<dyn FnOnce(&Service) + Send>| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let svc = svc.clone();
+        std::thread::spawn(move || {
+            ask(&svc);
+            drop(svc);
+            let _ = tx.send(());
+        });
+        let answer = rx.recv_timeout(Duration::from_secs(1));
+        assert!(answer.is_ok(), "{what}: {answer:?}");
+    };
+    let command = |cmd: &'static str, v: Value| {
+        let what = format!("{cmd} {v}");
+        let ask = move |svc: &Service| {
+            svc.command(cmd, &v).unwrap();
+        };
+        answers(&what, Box::new(ask));
+    };
+    let state = || {
+        let ask = |svc: &Service| {
+            svc.state();
+        };
+        answers("the state", Box::new(ask));
+    };
+    command("media", json!({"id": clip, "action": "play"}));
+    command("list", json!({"id": list, "action": "goto", "n": 0}));
+    let looks = Duration::from_secs(20);
+    idn_common::testing::wait_for("both looks", looks, || disk.waiting() >= 2);
+    state();
+    // Again, while the first look isn't over.
+    command("media", json!({"id": clip, "action": "restart"}));
+    command("list", json!({"id": list, "action": "goto", "n": 0}));
+    command("media", json!({"id": other, "action": "pause"}));
+    command("media", json!({"id": other, "action": "play"}));
+    command("remove_input", json!({"id": other}));
+    command("remove_input", json!({"id": clip}));
+    state();
+    drop(disk);
+    svc.close(Duration::from_secs(5));
 }

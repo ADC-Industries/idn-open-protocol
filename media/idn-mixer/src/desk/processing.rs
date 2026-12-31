@@ -1,6 +1,7 @@
 //! A desk's block: every channel through its chain into the buses, the buses through
 //! theirs, the meters; and its automation (snapshots recalled over time).
 
+use super::events::Span;
 use super::*;
 use idn_common::pcm::clean;
 
@@ -34,34 +35,47 @@ impl Desk {
         if testing {
             self.round_trip_listen(input);
         }
-        self.process_inner(input, out, fetched);
+        let ran = self.process_inner(input, out, fetched);
         if testing {
             self.round_trip_send(out);
         }
+        self.rest.silent_out = if self.puts_out_silence(out, ran) {
+            self.rest.silent_out.saturating_add(1)
+        } else {
+            0
+        };
+        self.events.ran(self.block);
         // (At rest too: a block whose copy a reader kept from being made is made up for.)
         self.said.put_meters(&self.metering.meters);
         self.said.put_denoise_latency(self.denoise_latency());
+        self.said.put_last_delay(self.last_delay());
     }
 
+    /// Whether the chains ran (else the desk rests).
     fn process_inner(
         &mut self,
         input: &[Vec<f32>],
         out: &mut [Vec<f32>],
         fetched: Option<Fetched>,
-    ) {
+    ) -> bool {
         // (Before the rest below: an analyzer's time runs on a resting desk too.)
         self.metering.analyzers.pass(self.block);
         let quiet_in = input.iter().all(|c| c.iter().all(|&v| v == 0.0));
+        self.rest.silent_in = if quiet_in {
+            self.rest.silent_in.saturating_add(1)
+        } else {
+            0
+        };
         let settings = Arc::as_ptr(&self.settings) as usize;
         let still = quiet_in
             && settings == self.rest.quiet_settings
             && self.inserts.chains.is_empty()
-            && self.ramps.ramp <= 1;
+            && self.events.still(self.block);
         if still && self.rest.quiet_blocks >= self.rest_after {
             for o in out.iter_mut() {
                 o.fill(0.0);
             }
-            return;
+            return false;
         }
         self.process_block(input, out, fetched);
         let quiet_out = out.iter().all(|o| o.iter().all(|&v| v == 0.0));
@@ -71,6 +85,7 @@ impl Desk {
             self.rest.quiet_blocks = 0;
             self.rest.quiet_settings = settings;
         }
+        true
     }
 
     /// One block through the desk's stages in order: the channels (inputs, inserts,
@@ -84,13 +99,13 @@ impl Desk {
     ) {
         let (hz, rate) = (self.hz, self.rate());
         let secs = self.block as f32 / rate;
+        // The block's parts: one, but for a change that begins inside it. (What is no level
+        // is by the last one's settings throughout.)
+        let spans = self.take_spans();
         // (A clone of the settings' Arc, so that the stages below can take `self`.)
         let settings = self.settings.clone();
         let s = &*settings;
         self.clear_sums();
-        let ramp = self.ramps.ramp.max(1) as f32;
-        // (The short ramp, for the levels a change moved during a recall's fade.)
-        let quick = self.ramps.quick.max(1) as f32;
         // Last block's plugin results, if they came in time (else that block goes on dry,
         // counted late). This block is sent whether or not they came: the plugins get
         // every block, in order. (Not sent after a late answer, the plugins' sound had a
@@ -143,7 +158,7 @@ impl Desk {
             block,
         };
         // The channels: inputs up to the insert point, inserts, automation, then their mix.
-        let (active, run) = self.channels_in(s, input);
+        let (active, run) = self.channels_in(s, input, &spans);
         let chain_tier = self.channel_inserts(s, &run, &mut out_chains, &result, &late);
         Desk::automate(
             s,
@@ -154,25 +169,19 @@ impl Desk {
             &run,
             secs,
         );
-        let (group_fed, mut aux_fed, fx_fed, stream_fed) = self.channel_feeds(s, &run);
-        self.channel_mix(&run, chain_tier, ramp, quick);
-        if self.ramps.ramp > 1 {
-            self.ramps.ramp -= 1;
-        }
-        if self.ramps.quick > 1 {
-            self.ramps.quick -= 1;
-        }
-        self.talkback_to_buses(s, ramp, quick);
+        let (group_fed, mut aux_fed, fx_fed, stream_fed) = self.channel_feeds(&spans, &run);
+        self.channel_mix(&run, chain_tier, &spans);
+        self.talkback_to_buses(&spans);
         // The bus stages, in order: groups and FX returns; main, aux and stream; matrix
         // mixes and headphones.
         self.group_fx_dynamics(s, &group_fed, &mut aux_fed, &fx_fed, rate, &mut out_chains);
-        self.group_fx_returns(s, &result, &late, ramp, quick);
-        self.fx_aux_sends(s, &mut aux_fed, ramp, quick);
+        self.group_fx_returns(s, &result, &late, &spans);
+        self.fx_aux_sends(&mut aux_fed, &spans);
         self.main_aux_dynamics(s, &aux_fed, stream_fed, &mut out_chains, &result, &late);
-        self.main_aux_faders(s, ramp, quick);
-        self.matrix_mixes(s, &mut out_chains, ramp, quick);
+        self.main_aux_faders(s, &spans);
+        self.matrix_mixes(s, &mut out_chains, &spans);
         self.headphones_mix(s, &mut out_chains);
-        self.last_stage(s, &result, &late, ramp, quick);
+        self.last_stage(s, &result, &late, &spans);
         self.bus_meters(s, secs);
         self.feedback_rings(s);
         // This block to the plugins.
@@ -205,6 +214,7 @@ impl Desk {
         self.desk_outputs(s, input, out, rate);
         self.chans.active_buf = active;
         self.rest.run_buf = run;
+        self.done_spans(spans);
     }
 
     /// Per channel, up to the insert point: its input, trim, delay, filters, gate, EQ,
@@ -219,16 +229,18 @@ impl Desk {
         active: &[bool],
         run: &[bool],
         nr_late: usize,
+        spans: &[Span],
     ) {
         let (hz, rate) = (self.hz, self.rate());
         let s = &self.settings;
         let n = s.channels.len();
         let secs = self.block as f32 / rate;
-        let (ramp, quick) = (
-            self.ramps.ramp.max(1) as f32,
-            self.ramps.quick.max(1) as f32,
-        );
+        let changes = spans.iter().any(Span::changes);
         for i in 0..n {
+            // (A trim changed while its strip isn't run: there when it is.)
+            if changes && !run[i] {
+                self.chans.strips[i].trim = Level::default();
+            }
             // At rest in its bank (§M.24): silence through, its strip as it was; muted, its
             // input still metered (cheaply: its source, trimmed).
             if active[i] && !run[i] {
@@ -331,29 +343,12 @@ impl Desk {
                 }
             }
             self.chans.tap_in[i].copy_from_slice(x);
-            // Ramped over 2 ms at least.
-            let trim = db(c.trim) * if c.polarity { -1.0 } else { 1.0 };
-            let from = st.trim_now.unwrap_or(trim);
-            if from == trim {
-                for v in x.iter_mut() {
-                    *v *= trim;
-                }
-            } else {
-                let ramp = if st.taken { quick } else { ramp };
-                let steps = (x.len() as f32 * ramp).max(ramp_samples(hz) as f32);
-                let step = (trim - from) / steps;
-                let mut g = from;
-                for v in x.iter_mut() {
-                    g += step;
-                    if (step > 0.0 && g > trim) || (step < 0.0 && g < trim) {
-                        g = trim;
-                    }
-                    *v *= g;
-                }
-                st.trim_now = Some(g);
-            }
-            if from == trim {
-                st.trim_now = Some(trim);
+            // (As every level: a step was a click.)
+            for sp in spans {
+                let c = &sp.s.channels[sp.s.lead_of(i)];
+                let trim = db(c.trim) * if c.polarity { -1.0 } else { 1.0 };
+                let run = st.trim.follow(trim, sp.strip(i), sp.at, sp.len());
+                run.scale(&mut x[sp.range()]);
             }
             st.delay.run(x, strip_delay(c, hz));
             // Its noise suppression; without it, the wait for the channels that have it.

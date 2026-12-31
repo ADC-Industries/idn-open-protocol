@@ -47,6 +47,8 @@ impl Plugins {
         }
         *h = Some(host.clone());
         *self.current.lock_ok() = Arc::downgrade(&host);
+        // (Once it is the current one: a share set meanwhile is told by one or the other.)
+        self.ask_costs(&host);
         Ok(host)
     }
 

@@ -29,8 +29,61 @@ pub const SILENT_UNITS: usize = 32;
 /// Access units remembered in the decoder at most.
 pub const MAX_PENDING: usize = 64;
 
-/// An access unit waiting to go to the decoder (synced: until shortly before its
-/// moment, so a long wall delay waits here, compressed, not in the decoder's buffers).
+/// A stamped picture further ahead than this waits for a clock's step, not for its moment:
+/// shown at once.
+pub const MOST_AHEAD_NS: i64 = 10_000_000_000;
+/// Notes of decoded pictures kept until they are read ([`Queue::ready`]), at most.
+const MAX_READY: usize = 256;
+
+/// When a picture is to be on the screen. Times in ns of the monotonic clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum When {
+    /// At this moment (a wall's).
+    At(i64),
+    /// The queue's delay in force ([`Queue::follow`]) after its stamp.
+    Stamped(Stamped),
+}
+
+/// A picture placed by its stamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamped {
+    /// The moment it is stamped with, and when it arrived.
+    pub stamp: i64,
+    pub came: i64,
+    /// How long it was kept from the decoder because its time hadn't come.
+    held: i64,
+}
+
+impl When {
+    /// Stamped `stamp`, come at `came`.
+    pub fn stamped(stamp: i64, came: i64) -> When {
+        When::Stamped(Stamped {
+            stamp,
+            came,
+            held: 0,
+        })
+    }
+
+    /// Its moment with the delay `delay` in force.
+    fn moment(self, delay: i64) -> i64 {
+        match self {
+            When::At(at) => at,
+            When::Stamped(s) => s.stamp.saturating_add(delay),
+        }
+    }
+}
+
+/// A stamped picture came out of the decoder: what it says of how late pictures are ready.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ready {
+    pub stamp: i64,
+    pub came: i64,
+    /// When it would have been ready had it gone to the decoder as it came.
+    pub ready: i64,
+}
+
+/// An access unit waiting to go to the decoder until shortly before its moment (a long
+/// delay waits here, compressed, not in the decoder's buffers).
 #[derive(Debug)]
 pub struct Waiting {
     pub data: Arc<Vec<u8>>,
@@ -38,40 +91,41 @@ pub struct Waiting {
     pub codec: Codec,
     pub size: (u32, u32),
     pub us: u64,
-    pub at: Option<i64>,
+    pub at: When,
 }
 
 impl Waiting {
-    /// Whether its time to go to the decoder has come at `now` (monotonic ns; synced:
-    /// `DECODE_AHEAD` before its moment; else at once).
-    fn is_due(&self, now: i64) -> bool {
-        self.at
-            .is_none_or(|at| at - DECODE_AHEAD.as_nanos() as i64 <= now)
+    /// Whether its time to go to the decoder has come at `now` (monotonic ns):
+    /// `DECODE_AHEAD` before its moment, with the delay `delay` for stamped ones.
+    fn is_due(&self, now: i64, delay: i64) -> bool {
+        let at = self.at.moment(delay);
+        at - DECODE_AHEAD.as_nanos() as i64 <= now
+            || (matches!(self.at, When::Stamped(_)) && at - now > MOST_AHEAD_NS)
     }
 }
 
 /// Access units in one open decoder, in decode order: their presentation time (µs, as
-/// queued) and the moment they should be on screen (monotonic ns), if synced. Output
+/// queued) and when they should be on screen. Output
 /// comes in presentation order (B-pictures): each is found by its exact time.
 #[derive(Debug, Default)]
-pub struct Pending(VecDeque<(u64, Option<i64>)>);
+pub struct Pending(VecDeque<(u64, When)>);
 
 impl Pending {
     fn has(&self, us: u64) -> bool {
         self.0.iter().any(|(p, _)| *p == us)
     }
 
-    fn push(&mut self, us: u64, at: Option<i64>) {
+    fn push(&mut self, us: u64, at: When) {
         self.0.push_back((us, at));
         while self.0.len() > MAX_PENDING {
             self.0.pop_front();
         }
     }
 
-    /// The moment of the picture that came out with time `us`, which is forgotten.
-    fn take(&mut self, us: u64) -> Option<i64> {
+    /// When the picture that came out with time `us` is to be shown; it is forgotten.
+    fn take(&mut self, us: u64) -> Option<When> {
         let i = self.0.iter().position(|(p, _)| *p == us)?;
-        self.0.remove(i).and_then(|(_, at)| at)
+        self.0.remove(i).map(|(_, at)| at)
     }
 }
 
@@ -93,7 +147,7 @@ pub enum Release {
     Late,
     /// Shown at this moment (monotonic ns).
     At(i64),
-    /// Shown at once (unsynced).
+    /// Shown at once (a stamped one whose moment has come, or one no longer known).
     Now,
 }
 
@@ -120,9 +174,24 @@ pub struct Queue {
     /// That wait is for the first keyframe since the Surface came back: the pictures up to
     /// it couldn't have been shown, and don't count as dropped.
     coming_back: bool,
+    /// How long after its stamp a stamped picture is shown (ns).
+    delay: i64,
+    /// Stamped pictures that came out since this was last read.
+    ready: VecDeque<Ready>,
 }
 
 impl Queue {
+    /// Stamped pictures are shown `delay` ns after their stamps from now on, those that wait
+    /// already too.
+    pub fn follow(&mut self, delay: i64) {
+        self.delay = delay;
+    }
+
+    /// The stamped pictures that came out of the decoder since this was last asked.
+    pub fn ready(&mut self) -> Vec<Ready> {
+        self.ready.drain(..).collect()
+    }
+
     /// The decoder is gone (it failed, or didn't take the new Surface): on from a keyframe.
     pub fn need_key(&mut self) {
         self.need_key = true;
@@ -170,7 +239,12 @@ impl Queue {
     pub fn silent(&self, now: i64) -> bool {
         let most = if self.came { SILENT_NS } else { FIRST_NS };
         self.quiet_from.is_some_and(|t| now - t >= most)
-            && self.quiet_units + self.waiting.iter().filter(|w| w.is_due(now)).count()
+            && self.quiet_units
+                + self
+                    .waiting
+                    .iter()
+                    .filter(|w| w.is_due(now, self.delay))
+                    .count()
                 >= SILENT_UNITS
     }
 
@@ -179,9 +253,11 @@ impl Queue {
         self.clear();
         self.need_key = false;
         self.coming_back = false;
+        self.ready.clear();
     }
 
-    /// `take_shared` at the clock's 0, with a copy of the unit's own bytes.
+    /// `take_shared` at the clock's 0, with a copy of the unit's own bytes, to be shown at
+    /// `at` (`None`: at the clock's 0, so due at once).
     #[cfg(test)]
     pub fn take(
         &mut self,
@@ -189,6 +265,7 @@ impl Queue {
         at: Option<i64>,
         pending: Option<&Pending>,
     ) -> bool {
+        let at = When::At(at.unwrap_or(0));
         self.take_shared(v, Arc::new(v.data.clone()), at, pending, 0)
     }
 
@@ -198,7 +275,7 @@ impl Queue {
     fn full(&self, now: i64) -> bool {
         let (mut due, mut early_bytes) = (0, 0);
         for w in &self.waiting {
-            if w.is_due(now) {
+            if w.is_due(now, self.delay) {
                 due += 1;
             } else {
                 early_bytes += w.data.len();
@@ -207,14 +284,14 @@ impl Queue {
         due >= MAX_WAITING || early_bytes >= MAX_EARLY_BYTES
     }
 
-    /// Takes access unit `v`, come at `now` to be on screen at `at` (both monotonic ns; no
-    /// `at`: unsynced), with `pending` in the open decoder. `false`: it was let go, a keyframe is waited for. Its
+    /// Takes access unit `v`, come at `now` (monotonic ns) to be on screen at `at`, with
+    /// `pending` in the open decoder. `false`: it was let go, a keyframe is waited for. Its
     /// bytes are `data` (`v.data` isn't read), shared with whoever else keeps them.
     pub fn take_shared(
         &mut self,
         v: &CompressedVideo,
         data: Arc<Vec<u8>>,
-        at: Option<i64>,
+        at: When,
         pending: Option<&Pending>,
         now: i64,
     ) -> bool {
@@ -229,7 +306,11 @@ impl Queue {
         if self.full(now) {
             // The decoder can't keep up: what waits goes, up to a keyframe.
             let n = self.waiting.len() as u64;
-            self.quiet_units += self.waiting.iter().filter(|w| w.is_due(now)).count();
+            self.quiet_units += self
+                .waiting
+                .iter()
+                .filter(|w| w.is_due(now, self.delay))
+                .count();
             self.waiting.clear();
             self.dropped += n;
             self.overflows += 1;
@@ -256,10 +337,10 @@ impl Queue {
         true
     }
 
-    /// The first access unit waiting, if its time has come at `now` (monotonic ns; synced:
-    /// `DECODE_AHEAD` before its moment; else at once).
+    /// The first access unit waiting, if its time has come at `now` (monotonic ns):
+    /// `DECODE_AHEAD` before its moment.
     pub fn due(&self, now: i64) -> Option<&Waiting> {
-        self.waiting.front().filter(|w| w.is_due(now))
+        self.waiting.front().filter(|w| w.is_due(now, self.delay))
     }
 
     /// What to do for the first access unit waiting (`None`: none waits), with a decoder
@@ -284,7 +365,14 @@ impl Queue {
 
     /// The first access unit waiting went into the decoder.
     pub fn fed(&mut self, pending: &mut Pending) {
-        if let Some(w) = self.waiting.pop_front() {
+        if let Some(mut w) = self.waiting.pop_front() {
+            if let When::Stamped(s) = &mut w.at {
+                let moment = s.stamp.saturating_add(self.delay);
+                let due = moment - DECODE_AHEAD.as_nanos() as i64;
+                if moment - s.came <= MOST_AHEAD_NS {
+                    s.held = (due - s.came).max(0);
+                }
+            }
             pending.push(w.us, w.at);
             self.quiet_units += 1;
         }
@@ -297,12 +385,13 @@ impl Queue {
     }
 
     /// What to do at `now` (monotonic ns) with the picture that came out of the decoder
-    /// with time `us`: dropped when late, else shown. Counted here.
+    /// with time `us`: dropped when late, else shown. Counted here. (A stamped one is
+    /// never dropped: late, it is shown at once, and its lateness is learned from.)
     pub fn release(&mut self, pending: &mut Pending, us: u64, now: i64) -> Release {
         self.heard();
         self.came = true;
         match pending.take(us) {
-            Some(ns) if ns < now - LATE_NS => {
+            Some(When::At(ns)) if ns < now - LATE_NS => {
                 self.dropped += 1;
                 self.late += 1;
                 Release::Late
@@ -310,8 +399,29 @@ impl Queue {
             at => {
                 self.shown += 1;
                 self.shown_since = true;
-                at.map_or(Release::Now, Release::At)
+                match at {
+                    None => Release::Now,
+                    Some(When::At(ns)) => Release::At(ns),
+                    Some(When::Stamped(s)) => self.release_stamped(s, now),
+                }
             }
+        }
+    }
+
+    fn release_stamped(&mut self, s: Stamped, now: i64) -> Release {
+        if self.ready.len() >= MAX_READY {
+            self.ready.pop_front();
+        }
+        self.ready.push_back(Ready {
+            stamp: s.stamp,
+            came: s.came,
+            ready: (now - s.held).max(s.came),
+        });
+        let moment = s.stamp.saturating_add(self.delay);
+        if moment <= now || moment - now > MOST_AHEAD_NS {
+            Release::Now
+        } else {
+            Release::At(moment)
         }
     }
 
@@ -394,7 +504,7 @@ mod tests {
         assert_eq!(times(&q), [100, 200], "100 ns units as µs");
         let w = q.due(0).unwrap();
         assert_eq!((w.keyframe, w.codec, w.size), (true, Codec::H264, SIZE));
-        assert_eq!((w.data.as_slice(), w.at), (&[7u8, 7, 7][..], Some(5)));
+        assert_eq!((w.data.as_slice(), w.at), (&[7u8, 7, 7][..], When::At(5)));
         assert_eq!(q.load().waiting, 2);
         assert_eq!(q.dropped, 0);
     }
@@ -403,8 +513,8 @@ mod tests {
     fn a_time_given_out_is_moved_on() {
         let mut q = Queue::default();
         let mut inside = Pending::default();
-        inside.push(100, None);
-        inside.push(102, None);
+        inside.push(100, When::At(0));
+        inside.push(102, When::At(0));
         assert!(q.take(&key(1000), None, Some(&inside)));
         // 101 waits now, 100 and 102 are in the decoder.
         assert!(q.take(&delta(1000), None, Some(&inside)));
@@ -423,10 +533,10 @@ mod tests {
         q.take(&key(0), Some(at), None);
         q.take(&delta(10), None, None);
         assert!(q.due(at - ahead - 1).is_none(), "too early");
-        assert!(q.due(at - ahead).is_some_and(|w| w.at == Some(at)));
-        // An unsynced one is due at once, but behind the one before it.
+        assert!(q.due(at - ahead).is_some_and(|w| w.at == When::At(at)));
+        // One whose moment is sooner is due already, but behind the one before it.
         q.fed(&mut Pending::default());
-        assert!(q.due(i64::MIN).is_some_and(|w| w.at.is_none()));
+        assert!(q.due(0).is_some_and(|w| w.at == When::At(0)));
     }
 
     #[test]
@@ -549,7 +659,7 @@ mod tests {
         );
         // Their time come and none taken by the decoder: now it is behind.
         let v = delta(5000);
-        assert!(!q.take_shared(&v, Arc::new(vec![7]), Some(at), None, at));
+        assert!(!q.take_shared(&v, Arc::new(vec![7]), When::At(at), None, at));
         assert_eq!(
             (q.load().waiting, q.dropped, q.load().overflows),
             (0, 201, 1)
@@ -559,7 +669,7 @@ mod tests {
     #[test]
     fn early_units_are_held_to_their_bytes() {
         let mut q = Queue::default();
-        let at = Some(2_000 * MS);
+        let at = When::At(2_000 * MS);
         // (One block of bytes, shared.)
         let quarter = Arc::new(vec![0; MAX_EARLY_BYTES / 4]);
         assert!(q.take_shared(&key(0), quarter.clone(), at, None, 0));
@@ -578,10 +688,9 @@ mod tests {
         let now = 1000 * MS;
         assert!(!q.shown_since());
         // Out in another order than in (B-pictures).
-        inside.push(1, Some(now + 5 * MS));
-        inside.push(2, Some(now - LATE_NS));
-        inside.push(3, Some(now - LATE_NS - 1));
-        inside.push(4, None);
+        inside.push(1, When::At(now + 5 * MS));
+        inside.push(2, When::At(now - LATE_NS));
+        inside.push(3, When::At(now - LATE_NS - 1));
         assert_eq!(q.release(&mut inside, 3, now), Release::Late);
         assert!(!q.shown_since());
         assert_eq!((q.shown, q.dropped, q.load().late), (0, 1, 1));
@@ -591,10 +700,9 @@ mod tests {
             "a little late is shown"
         );
         assert_eq!(q.release(&mut inside, 1, now), Release::At(now + 5 * MS));
-        assert_eq!(q.release(&mut inside, 4, now), Release::Now);
         // One not known (no longer remembered): shown at once.
         assert_eq!(q.release(&mut inside, 1, now), Release::Now);
-        assert_eq!((q.shown, q.dropped, q.load().late), (4, 1, 1));
+        assert_eq!((q.shown, q.dropped, q.load().late), (3, 1, 1));
         assert!(q.shown_since());
         assert!(!q.shown_since(), "said once");
     }
@@ -630,6 +738,66 @@ mod tests {
         assert!(!q.silent(i64::MAX));
     }
 
+    /// A stamped picture goes to the decoder shortly before its moment and is shown at it,
+    /// by the delay in force at that time, also when that changed while it waited.
+    #[test]
+    fn a_stamped_picture_is_shown_the_delay_after_its_stamp() {
+        let (mut q, mut inside) = (Queue::default(), Pending::default());
+        let ahead = DECODE_AHEAD.as_nanos() as i64;
+        let (stamp, came) = (1_000 * MS, 1_010 * MS);
+        q.follow(300 * MS);
+        let v = key(0);
+        assert!(q.take_shared(
+            &v,
+            Arc::new(vec![7]),
+            When::stamped(stamp, came),
+            None,
+            came
+        ));
+        assert!(q.due(stamp + 300 * MS - ahead - 1).is_none(), "too early");
+        // The delay rises: later by as much.
+        q.follow(320 * MS);
+        assert!(q.due(stamp + 320 * MS - ahead - 1).is_none());
+        let fed = stamp + 320 * MS - ahead;
+        assert!(q.due(fed).is_some());
+        q.fed(&mut inside);
+        // Decoded in 12 ms.
+        let r = q.release(&mut inside, 0, fed + 12 * MS);
+        assert_eq!(r, Release::At(stamp + 320 * MS));
+        // The time it was kept waiting is not the decoder's: ready 12 ms after it came.
+        let ready = came + 12 * MS;
+        assert_eq!(q.ready(), [Ready { stamp, came, ready }]);
+        assert!(q.ready().is_empty(), "said once");
+    }
+
+    /// A stamped picture that is ready after its moment is shown at once and says how late
+    /// it was; it is no sign of a slow decoder. One stamped by a clock that was set waits
+    /// for nothing.
+    #[test]
+    fn a_late_stamped_picture_is_shown_and_learned_from() {
+        let (mut q, mut inside) = (Queue::default(), Pending::default());
+        q.follow(50 * MS);
+        let (stamp, came) = (1_000 * MS, 1_200 * MS);
+        let far = came + 2 * MOST_AHEAD_NS;
+        for (n, stamp) in [stamp, far].into_iter().enumerate() {
+            let v = key(n as i64 * 10);
+            assert!(q.take_shared(
+                &v,
+                Arc::new(vec![7]),
+                When::stamped(stamp, came),
+                None,
+                came
+            ));
+            assert!(q.due(came).is_some(), "at once");
+            q.fed(&mut inside);
+            let r = q.release(&mut inside, n as u64, came + 20 * MS);
+            assert_eq!(r, Release::Now);
+        }
+        assert_eq!((q.shown, q.dropped, q.load().late), (2, 0, 0));
+        let ready = came + 20 * MS;
+        assert_eq!(q.ready()[0], Ready { stamp, came, ready });
+    }
+
     #[test]
     fn only_so_many_are_remembered_in_the_decoder() {
         let (mut q, mut inside) = (Queue::default(), Pending::default());
@@ -639,7 +807,7 @@ mod tests {
         }
         assert_eq!(inside.0.len(), MAX_PENDING);
         assert!(!inside.has(0), "the oldest forgotten");
-        assert_eq!(inside.take(1), Some(1));
+        assert_eq!(inside.take(1), Some(When::At(1)));
         assert_eq!(q.load().waiting, 0);
     }
 

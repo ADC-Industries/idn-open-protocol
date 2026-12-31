@@ -23,11 +23,13 @@
 //!   machine), a UDP session (SUBSCRIBE, unicast or multicast; KEEPALIVE every second; subscribed
 //!   again on UNKNOWN or when the desk stops answering), the push channel
 //!   (`GET /api/v1/events`) for the mix. A REPLY's refusal is a typed [`Error`].
-//! - **Receiving:** a jitter buffer by seq ([`jitter`]), one Opus decoder per channel the
-//!   mix uses, lost frames concealed (Opus PLC).
+//! - **Receiving** (`timed`, on the sound engine, idn-sound): each packet is decoded as it
+//!   arrives, one Opus decoder per channel the mix uses, into a ring by sample number; what
+//!   doesn't come in time is concealed (Opus PLC, then the engine's own).
 //! - **Mixing** ([`mixing`]): levels, pans (a pair's balance), mutes, solos, master; gains
-//!   glide over each 5 ms frame. Output: stereo f32, 48 kHz, pulled by
-//!   [`Receiver::render`] from the app's audio callback.
+//!   glide over 5 ms. Output: stereo f32, pulled from the app's audio callback by
+//!   [`Receiver::render`] or, by an output that knows when each block is heard,
+//!   [`Receiver::render_timed`].
 //! - **Following the mix:** the desk's `state` (the musician's and the sound person's
 //!   changes alike) applied live; this phone's changes ([`Receiver::set_level`] …) heard
 //!   at once and sent as partial `iem_mix` commands with per-control sequence numbers.
@@ -37,27 +39,25 @@
 //!   each flow channel over the push channel while asked for, and this phone's own mix
 //!   as it plays.
 //!
-//! Threads: two of its own (the UDP session and audio; the push channel and the
-//! description) and, while multicast, a third. [`Receiver::render`] runs on the caller's
-//! (audio) thread: it decodes there. It holds the mixing engine's lock while it runs
-//! (no other thread takes it but `Receiver::last_frame`, for tests), the jitter
-//! buffer's only to take the next frame, and the mix's never waits (`try_lock`).
+//! Threads: three of its own (the UDP session and audio, whose packets are decoded there;
+//! the push channel and the description; the one that covers the frames that don't come)
+//! and, while multicast, a fourth. [`Receiver::render`] runs on the caller's (audio)
+//! thread: it mixes and plays there. It holds the playing side's lock while it runs (taken
+//! elsewhere only by [`Receiver::prepare_output`]) and waits for no other.
 
 pub mod http;
-pub mod jitter;
 pub mod mixing;
 mod net;
+mod timed;
 mod types;
 
-pub use jitter::Counters;
 pub use mixing::{Channel, ChannelMix, Mix, Side};
 pub use types::*;
 
 use net::*;
 
 use crate::wire::{self, Packet, Status as Reply};
-use jitter::Jitter;
-use mixing::{Compiled, Engine, Handover};
+use mixing::Compiled;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
@@ -294,6 +294,10 @@ fn stopped_why(said: Option<String>, since_render: Duration) -> Option<String> {
 
 type Callback = Arc<dyn Fn(&Event) + Send + Sync>;
 
+/// The site's time now, ns since the PTP epoch, while this machine follows the site clock
+/// ([`Receiver::set_site_clock`]). Called on the library's network threads, once a packet.
+pub type SiteClock = Arc<dyn Fn() -> Option<i128> + Send + Sync>;
+
 /// The event callback, and its calls in flight counted by the setting they started under
 /// ([`Receiver::set_event_callback`] waits for the older ones).
 #[derive(Default)]
@@ -323,14 +327,12 @@ pub(crate) struct Core {
     net: Mutex<Net>,
     net_cv: Condvar,
     ctl: Mutex<Ctl>,
-    compiled: Mutex<Arc<Compiled>>,
-    compiled_version: AtomicU64,
-    /// The mix compiled last, with its decoders, for the audio thread.
-    handover: Mutex<Handover>,
-    jitter: Mutex<Jitter>,
-    /// See [`Counters::held`].
-    held: AtomicU64,
-    engine: Mutex<Engine>,
+    /// The mix compiled last.
+    compiled: Mutex<Compiled>,
+    /// The flow on the sound engine.
+    timed: timed::Timed,
+    /// How this machine tells the site's time, if it does.
+    site_clock: Mutex<Option<SiteClock>>,
     events: Mutex<VecDeque<Event>>,
     events_cv: Condvar,
     callback: Mutex<Sink>,
@@ -360,7 +362,22 @@ pub(crate) struct Core {
 }
 
 impl Core {
-    /// How long ago [`Receiver::render`] last ran (`None`: never).
+    /// This receiver's steady clock, ns: what the flow is timed by.
+    fn steady_ns(&self) -> idn_sound::time::Ns {
+        self.born.elapsed().as_nanos() as idn_sound::time::Ns
+    }
+
+    /// The output meter's reading, for `meters` (no lock for it), and that sound was taken.
+    fn rendered(&self, level: [(f32, f32); 2]) {
+        for (k, (peak, ms)) in level.into_iter().enumerate() {
+            self.output_level[2 * k].store(peak.to_bits(), Ordering::Relaxed);
+            self.output_level[2 * k + 1].store(ms.to_bits(), Ordering::Relaxed);
+        }
+        let us = self.born.elapsed().as_micros() as u64;
+        self.rendered_us.store(us.max(1), Ordering::Relaxed);
+    }
+
+    /// How long ago [`Receiver::render_timed`] last ran (`None`: never).
     fn since_render(&self) -> Option<Duration> {
         match self.rendered_us.load(Ordering::Relaxed) {
             0 => None,
@@ -373,9 +390,9 @@ impl Core {
     }
 }
 
-/// A lock a panicked holder left is still taken. (`idn_common::sync::LockOk`'s shape: this
-/// crate depends on nothing of IDN's own but idn-pin, for the phone builds (idn-audio and idn-common only with `play`); so too its random id and
-/// its push channel's retry wait below.)
+/// A lock a panicked holder left is still taken. (`idn_common::sync::LockOk`'s shape: on the
+/// phones this library has no idn-common of its own, only with `play`; so too its random id
+/// and its push channel's retry wait below.)
 pub(crate) trait LockOk<T> {
     fn lock_ok(&self) -> MutexGuard<'_, T>;
     /// `None` only while another thread holds it.
@@ -489,12 +506,8 @@ impl Receiver {
     /// for the desk's answer: a refusal comes back as its [`Error`]) and the push channel,
     /// and waits briefly for the mix.
     pub fn connect(cfg: Config) -> Result<Receiver, Error> {
-        if !(cfg.buffer_ms.is_finite()
-            && cfg.min_buffer_ms.is_finite()
-            && cfg.max_buffer_ms.is_finite())
-            || cfg.max_buffer_ms < cfg.min_buffer_ms
-        {
-            return Err(Error::Config("buffer: min ≤ max, in ms".into()));
+        if !cfg.buffer_ms.is_finite() {
+            return Err(Error::Config("buffer_ms: a number of ms".into()));
         }
         // One end for the whole call. (Each part had a limit of its own, and the app
         // waited for their sum.)
@@ -526,7 +539,8 @@ impl Receiver {
         };
         let socket = UdpSocket::bind(bind).map_err(|e| Error::Io(format!("UDP: {e}")))?;
         let _ = socket.set_read_timeout(Some(Duration::from_millis(20)));
-        let frame_ms = crate::FRAME_SAMPLES as f32 * 1000.0 / crate::RATE as f32;
+        let timed = timed::Timed::new(timed::TimedSettings::of(&cfg))
+            .ok_or_else(|| Error::Config("the sound engine at 48 kHz".into()))?;
         let now = Instant::now();
         let core = Arc::new(Core {
             token: Mutex::new(cfg.token.clone()),
@@ -579,16 +593,8 @@ impl Receiver {
             }),
             desc: Mutex::new(desc),
             compiled: Mutex::default(),
-            compiled_version: AtomicU64::new(0),
-            handover: Mutex::default(),
-            jitter: Mutex::new(Jitter::new(
-                frame_ms,
-                cfg.buffer_ms,
-                cfg.min_buffer_ms,
-                cfg.max_buffer_ms,
-            )),
-            held: AtomicU64::new(0),
-            engine: Mutex::new(Engine::new()),
+            timed,
+            site_clock: Mutex::new(None),
             events: Mutex::default(),
             events_cv: Condvar::new(),
             callback: Mutex::default(),
@@ -615,6 +621,7 @@ impl Receiver {
         for (name, f) in [
             ("idn-iem-net", net_loop as fn(Arc<Core>)),
             (PUSH_THREAD, push_loop as fn(Arc<Core>)),
+            ("idn-iem-late", late_loop as fn(Arc<Core>)),
         ] {
             let c = core.clone();
             let t = std::thread::Builder::new()
@@ -637,41 +644,51 @@ impl Receiver {
         Ok(rx)
     }
 
-    /// Fills `out` with the mix: stereo, interleaved, 48 kHz (`out.len() / 2` frames).
-    /// Call it from the audio output's callback, at its pace: the jitter buffer's clock.
+    /// Fills `out` with the mix: stereo, interleaved, 48 kHz (`out.len() / 2` frames), to be
+    /// heard [`set_output_latency_ms`](Self::set_output_latency_ms) from now. Call it from
+    /// the audio output's callback, at its pace. (An output that knows the latency of each
+    /// block calls [`render_timed`](Self::render_timed).)
     pub fn render(&self, out: &mut [f32]) {
         let core = &self.core;
-        let mut eng = core.engine.lock_ok();
-        eng.render(out, |e| {
-            let v = core.compiled_version.load(Ordering::Acquire);
-            if v != e.version
-                && let Ok(mut h) = core.handover.try_lock()
-            {
-                e.take(&mut h);
-                e.version = v;
-            }
-            // Never waited for: held by a network thread (or a status being read), this
-            // frame is concealed as one that is late, the buffer a frame longer for it.
-            // (The sound card's thread waited until that thread ran again.)
-            match core.jitter.try_lock_ok() {
-                Some(mut j) => {
-                    j.give_back(&mut e.played);
-                    j.pop()
-                }
-                None if e.silent => jitter::Pop::Silence,
-                None => {
-                    core.held.fetch_add(1, Ordering::Relaxed);
-                    jitter::Pop::Stall
-                }
-            }
-        });
-        // The output meter's, for `meters` (no lock for it).
-        for (k, &(peak, ms)) in eng.level.iter().enumerate() {
-            core.output_level[2 * k].store(peak.to_bits(), Ordering::Relaxed);
-            core.output_level[2 * k + 1].store(ms.to_bits(), Ordering::Relaxed);
+        // (An output prepared for another rate is gone: this one is 48 kHz.)
+        let mut playing = core.timed.out.lock_ok();
+        if playing.rate() != crate::RATE {
+            playing.prepare(crate::RATE);
         }
-        let us = core.born.elapsed().as_micros() as u64;
-        core.rendered_us.store(us.max(1), Ordering::Relaxed);
+        drop(playing);
+        let us = core.output_us.load(Ordering::Relaxed);
+        self.render_timed(out, us.saturating_mul(1000) as i64);
+    }
+
+    /// How this machine tells the site's time (`None`: it can't, as at first). Where the
+    /// desk's times are the site's too, its frames are placed by them, not by when they
+    /// arrive, and the time they take on the network is known: it is in
+    /// [`Status::latency_ms`] as it is, not as half a round trip. As long as the desk's times
+    /// can be right: [`Status::clock`]. (`play` gives its own, if the program is connected
+    /// to the Node.)
+    pub fn set_site_clock(&self, clock: Option<SiteClock>) {
+        *self.core.site_clock.lock_ok() = clock;
+    }
+
+    /// The sound output runs at `rate` frames a second, and
+    /// [`render_timed`](Self::render_timed) fills blocks of that rate from now on. Before
+    /// the output starts (it takes memory).
+    pub fn prepare_output(&self, rate: u32) -> Result<(), Error> {
+        if self.core.timed.out.lock_ok().prepare(rate) {
+            Ok(())
+        } else {
+            Err(Error::Config(format!("no sound output at {rate} Hz")))
+        }
+    }
+
+    /// Fills `out` (stereo, interleaved, at the rate of
+    /// [`prepare_output`](Self::prepare_output), 48 kHz without) with what is to be heard
+    /// `latency_ns` from now on, as the sound output says of this block.
+    pub fn render_timed(&self, out: &mut [f32], latency_ns: i64) {
+        let core = &self.core;
+        let mut playing = core.timed.out.lock_ok();
+        playing.block(out, core.steady_ns(), latency_ns);
+        core.rendered(playing.level);
     }
 
     /// The mix as played now (`None` until the desk's state came).
@@ -790,18 +807,16 @@ impl Receiver {
     pub fn status(&self) -> Status {
         // (One lock at a time: the threads take them in their own orders.)
         let core = &self.core;
-        let (buffer_ms, target_ms, loss, mut counters) = {
-            let j = core.jitter.lock_ok();
-            (j.level_ms(), j.target_ms(), j.loss(), j.counters)
-        };
-        counters.held = core.held.load(Ordering::Relaxed);
+        let (figures, loss, counters) = core.timed.figures();
+        let clock = core.timed.desk_clock();
         let mix = {
             let c = core.ctl.lock_ok();
             c.mix.as_ref().map(|m| m.id.clone()).or(c.mix_id.clone())
         };
         let channels = core.compiled.lock_ok().chans.len();
         let desc = core.desc.lock_ok().clone();
-        let output_ms = core.output_us.load(Ordering::Relaxed) as f32 / 1000.0;
+        // (The coder's part of the engine's sum is in the desk's figure already.)
+        let here_ms = (figures.whole_ms - figures.source_ms).max(0.0);
         let output_error = core.output_error.lock_ok().clone();
         let n = core.net.lock_ok();
         let session = n.session == Session::Ok;
@@ -809,19 +824,30 @@ impl Receiver {
             .audio_at
             .is_some_and(|t| t.elapsed() < Duration::from_secs(1));
         let rtt = n.rtt_ms;
+        // (On the site clock the way here is in the engine's sum.)
+        let way_ms = if figures.network_whole {
+            0.0
+        } else {
+            rtt.map_or(1.0, |r| r / 2.0)
+        };
         Status {
             connected: session && fresh,
             session,
             push: core.push_up.load(Ordering::Relaxed),
             transport: n.transport,
             asked: n.asked,
-            buffer_ms,
-            target_ms,
+            buffer_ms: figures.buffer_ms,
+            target_ms: figures.target_ms,
+            net_ms: figures.net_ms,
+            net_learned_ms: figures.net_learned_ms,
             loss_pct: loss * 100.0,
             rtt_ms: rtt,
+            clock: clock.name,
+            clock_off_ms: clock.off_ns.map(|ns| ns as f32 / 1e6),
+            way_or_clock_ms: clock.way_or_ns.map(|ns| ns as f32 / 1e6),
             desk_ms: desc.desk_ms,
-            output_ms,
-            latency_ms: desc.desk_ms + rtt.map_or(1.0, |r| r / 2.0) + buffer_ms + output_ms,
+            output_ms: figures.output_ms,
+            latency_ms: desc.desk_ms + way_ms + here_ms,
             channels,
             counters,
             subscribes: n.subscribes,
@@ -899,7 +925,8 @@ impl Receiver {
         }
     }
 
-    /// The sound output's latency (ms), for [`Status::latency_ms`].
+    /// The sound output's latency (ms), for [`render`](Self::render): how long after a call
+    /// what it fills is heard.
     pub fn set_output_latency_ms(&self, ms: f32) {
         let us = if ms.is_finite() {
             (ms.max(0.0) * 1000.0) as u64
@@ -939,6 +966,7 @@ impl Receiver {
     /// empty): [`Status::output_errors`]. (`play` counts its own.)
     pub fn note_output_error(&self) {
         self.core.output_errors.fetch_add(1, Ordering::Relaxed);
+        self.core.timed.card_fault();
     }
 
     /// A new token (the old one expiring): used from now on, the session renewed with it
@@ -982,13 +1010,6 @@ impl Receiver {
     /// Ends the session (BYE) and stops; [`render`](Self::render) plays silence after.
     pub fn close(&self) {
         self.core.shut();
-    }
-
-    /// The last frame played: its desk time (ns), its AUDIO flags and when it was
-    /// played (tests measure the latency with it).
-    #[doc(hidden)]
-    pub fn last_frame(&self) -> Option<(u64, u8, Instant)> {
-        self.core.engine.lock_ok().last
     }
 }
 

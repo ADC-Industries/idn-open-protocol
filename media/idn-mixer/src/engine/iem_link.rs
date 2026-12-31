@@ -20,6 +20,7 @@ mod meters;
 mod out;
 mod serve;
 mod sessions;
+pub(super) use flow::frame_samples;
 use flow::{flow, flow_blocks};
 use meters::Meters;
 use serve::serve;
@@ -110,6 +111,8 @@ struct Ready {
 /// The IEM side's shared state.
 pub(super) struct Hub {
     pub cfg: IemConfig,
+    /// The desk's `iem_frame_ms`, the bits of the number; 0: none, `cfg`'s.
+    desk_frame_ms: AtomicU64,
     /// The flow's id (random at the start, never 0).
     pub flow: u32,
     /// What the multicast copy is tagged with (random at the start; every phone is given
@@ -225,6 +228,7 @@ impl Hub {
         }
         let hub = Hub {
             cfg,
+            desk_frame_ms: AtomicU64::new(0),
             flow,
             flow_key: wire::Key::new(idn_open_protocol::random::secure_random()),
             socket,
@@ -370,13 +374,6 @@ impl Hub {
     /// The IDN output's full name (`HOST (Mixer IEM)`), while it exists.
     pub fn source(&self) -> Option<String> {
         self.source.lock_ok().clone()
-    }
-
-    /// The full name desk `desk`'s IDN output for the flow has, made or not.
-    pub(super) fn full_name(&self, desk: &str) -> String {
-        self.publisher
-            .lock_ok()
-            .full_name(&extra_source_name(desk, IEM_FLOW_NAME))
     }
 
     /// The IDN output is made on `p` from now on (a waiting desk's Node answered).

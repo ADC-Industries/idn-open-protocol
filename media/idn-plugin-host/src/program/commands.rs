@@ -1,6 +1,7 @@
 //! A chain's commands, run on its main thread: its plugins opened, asked, told, saved and
 //! let go of.
 
+use super::cost::Listed;
 use super::fade::Place;
 use super::runloop::RunLoop;
 use super::window::{self, HostWindow, Parent};
@@ -129,6 +130,7 @@ pub(super) fn command(
                 .iter_mut()
                 .map(|s| Place::new(s.plugin.processor(), s.bypass))
                 .collect();
+            let costs = procs.iter().map(Place::cost).collect();
             // The new audio side in place (the old one dropped there), then the old plugins.
             let (ack, done) = channel();
             audio
@@ -143,6 +145,7 @@ pub(super) fn command(
                 return Err("the chain's audio thread didn't answer".into());
             }
             let mut c = Chain::new(plugins, channels, rate, block);
+            c.listed = Some(Listed::new(id, costs));
             let (latency, tails) = (c.latency(), c.tails());
             let described: Vec<Value> = c
                 .plugins
@@ -199,7 +202,8 @@ pub(super) fn command(
             if !freed {
                 // Stuck in a plugin: the plugins outlive their processors, kept for good
                 // (as for "chain").
-                if let Some(c) = chain.take() {
+                if let Some(mut c) = chain.take() {
+                    c.listed = None;
                     for s in &c.plugins {
                         rl.remove_owner(s.owner);
                     }

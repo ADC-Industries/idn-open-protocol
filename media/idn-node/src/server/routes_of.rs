@@ -377,20 +377,10 @@ impl NodeCore {
                 Some((n_of(c)?, v.to_owned()))
             })
             .collect();
-        // Each playing channel's lane lock (`lock`, `lock_ms`, `lock_ppm`, `lock_ended`).
-        let lock: BTreeMap<u16, idn_open_protocol::audio::LaneLock> = m
+        // How each playing channel is played: its delay and faults (`playout`).
+        let playout: BTreeMap<u16, idn_open_protocol::node::routing::RoutePlayout> = m
             .children_named("ch")
-            .filter_map(|c| {
-                Some((
-                    c.attr("n")?.parse().ok()?,
-                    idn_open_protocol::node::routing::lock_from(c)?,
-                ))
-            })
-            .collect();
-        // And its lane's cost (`cost`).
-        let cost: BTreeMap<u16, idn_open_protocol::audio::LaneCost> = m
-            .children_named("ch")
-            .filter_map(|c| Some((n_of(c)?, idn_open_protocol::node::routing::cost_from(c)?)))
+            .filter_map(|c| Some((n_of(c)?, idn_open_protocol::node::routing::playout_from(c)?)))
             .collect();
         if let Some(c) = self.clients.lock_ok().get_mut(&cid) {
             for r in c.regs.values_mut() {
@@ -399,8 +389,7 @@ impl NodeCore {
                     r.need_ms = need;
                     r.signal = signal.clone();
                     r.via = via.clone();
-                    r.lock = lock.clone();
-                    r.cost = cost.clone();
+                    r.playout = playout.clone();
                 }
             }
         }

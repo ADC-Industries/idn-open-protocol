@@ -8,31 +8,56 @@
 //! - Plugins: `plugin_failed` (the plugin host stopped and started again; a strip's
 //!   plugins failing, with the plugin's `index`, `name` and `key` where it is one, and
 //!   whether it alone is out or the whole strip's: `scope`), `over` when that error clears.
+//! - A strip's plugins: `plugins_late` (not done with several blocks in time, which played
+//!   without them, with the plugin of the strip that takes the most time; `over` after
+//!   [`CALM_AFTER`] without). Only counted while nothing goes through the desk, as `behind`.
 //! - The multitrack recorder: `recorder_failed` (it stopped at an error, or a recording was
 //!   refused as its folder's disk isn't there), `disk_low` (its disk, or while
 //!   nothing records the next one's; `over` with room again).
+//!   `recorder_late` (its disk can't keep up: blocks of it were lost, or it is more than
+//!   the desk's `record_late_s` behind; `over` after `record_late_clear_s` without).
 //! - The virtual soundcheck: `soundcheck_late` (its files not read in time, so blocks of it
 //!   were silent; `over`).
 //! - The X32's control link: `x32_unreachable` (`over` once it answers).
 //! - The desk's sound card (or network-audio device): `card_lost` (`over`).
-//! - The DSP: `overloaded` (blocks skipped, or taking longer than their time; `over`).
+//! - The DSP: `overloaded` (blocks skipped, or taking longer than their time; `over`), with
+//!   the desk's own reason (`why`: [`LateBy`]) and, beside it, the plugins that take the most
+//!   time ([`COSTLIEST`]): they run in a program of their own, which a block waits for no
+//!   longer than a quarter of its time (0.5 ms at most). Nothing is switched off for it. Only counted while nothing goes
+//!   through the desk, as `behind`.
 //! - The desk's own files: `state_not_saved` (a problem only): one couldn't be written,
 //!   until it is saved. `state_set_aside` (a problem only): one was damaged as the desk
 //!   started, and kept beside the new one; until its next start. `state_unread` (an event
 //!   only, beside `state_not_saved`): its settings or switcher inputs can't be read, until
 //!   they are (`over`, with what was changed meanwhile and stays: `kept`).
 //! - The clock: `behind` (blocks started past the desk's `behind_ms`; once a second at
-//!   most, no `over`).
+//!   most, no `over`). Only counted while nothing goes through the desk
+//!   ([`ThroughLook::nothing`]).
 //! - The clock: `clock_held` (its thread woken more than a block late more often than the
 //!   desk's `clock_held_max` a minute; `over` after a minute without). Each such wake is in
-//!   the desk's own log, gathered ([`HELD_LOG_EVERY`]).
-//! - The clock: `clock_device_missing` (the transmitter chosen as the desk's clock isn't
-//!   followed: not received, or stopped, or the desk's clock itself not running; `over`
-//!   once followed, or another clock or transmitter chosen).
+//!   the desk's own log, gathered ([`HELD_LOG_EVERY`]); no problem either while nothing
+//!   goes through the desk.
+//! - The sources' clocks: `source_clock_wrong` (a source says it is on this machine's
+//!   clock and its numbers can't be right, so it is played by when its sound arrives;
+//!   `over` once it is believed again) and, in place of those, `clock_here_wrong` (all of
+//!   them are off by the same: it is this machine's clock; `over`).
 //! - IEM phones: `iem_phone_dropped` (said by the sessions' thread, `iem_link`: its sweep,
 //!   or a keepalive whose token no longer holds).
+//! - The clock: `realtime_refused` (the system refused its thread real-time priority; the
+//!   desk runs all the same; `over` once it is given). Not one given up by a desk that
+//!   can't keep up.
+//! - The clock: `clock_restarted` (its thread stopped on an error and was started again: an
+//!   event each time, `times` since the look before; a problem until the desk's
+//!   `clock_restarted_keep_s` after the last one, then `over`).
+//! - A source's sound: `sound_missing` (samples not there when they were to play, while the
+//!   source was sending; `over` after the desk's `sound_missing_clear_s` without). Where
+//!   the desk's `net_wait` is set to less than the source needs, it says so, with both
+//!   figures. Not a source that stops: that is `lost`.
 
 use super::*;
+use idn_audio::timed_desk::{NetState, here_is_off};
+use idn_common::fine_wait::Timer;
+use idn_sound::delay::NetWait;
 use idn_web::problems::{disk_level, loss_cause, problem};
 use std::collections::{BTreeSet, VecDeque};
 
@@ -47,12 +72,13 @@ pub const X32_GRACE: Duration = Duration::from_secs(3);
 pub const CARD_GRACE: Duration = Duration::from_secs(3);
 /// A lost card is back after this long without an error.
 pub const CARD_CALM: Duration = Duration::from_secs(5);
-/// The transmitter chosen as the desk's clock not followed this long is missing (the
-/// clock looks at its source every 500 blocks: up to 2.9 s of 256-frame blocks at
-/// 44.1 kHz).
-pub const CLOCK_GRACE: Duration = Duration::from_secs(6);
 /// Blocks a round (about 1 s) over their time that make the DSP overloaded.
 pub const SLOW_PER_ROUND: u64 = 10;
+/// Blocks a strip's plugins weren't done with in time, no [`CALM_AFTER`] without one between
+/// them, that make them late: one alone is no problem yet.
+pub const STRIP_LATE_BLOCKS: u64 = 3;
+/// Plugins named with `overloaded` at most: those with the largest mean time a block.
+const COSTLIEST: usize = 3;
 /// While nothing records, the disk the next recording goes to is asked for its free space
 /// this often (a recording's own every 2 s: it fills).
 pub const NEXT_DISK_LOOK: Duration = Duration::from_secs(10);
@@ -102,6 +128,11 @@ pub struct RecordLook {
     pub ended: bool,
     /// Its disk's free space and size, bytes.
     pub free: Option<(u64, u64)>,
+    /// The blocks lost so far, the disk too slow for them.
+    pub dropped: u64,
+    /// How far its writer is behind the desk's clock, seconds, and how much can wait.
+    pub lag_s: f64,
+    pub buffer_s: u64,
 }
 
 /// The recording playing in place of the inputs.
@@ -132,6 +163,37 @@ pub struct CardLook {
     pub errors: u64,
 }
 
+/// What goes through the desk.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ThroughLook {
+    /// Every input exactly silent for 10 s ([`Desk::inputs_silent`]).
+    pub silent_inputs: bool,
+    /// All it puts out exactly silent for 10 s ([`Desk::outputs_silent`]).
+    pub silent_outputs: bool,
+    /// A recording is there, starts or is being finished.
+    pub recording: bool,
+    /// An export runs.
+    pub export: bool,
+}
+
+impl ThroughLook {
+    /// Whether nothing goes through the desk, so that nothing heard or kept suffers when its
+    /// clock is late. All of these:
+    ///
+    /// - every input (a card's, a routed source's, a host's, the track player's, a
+    ///   soundcheck's) has been exactly silent for 10 s;
+    /// - all the desk puts out has been exactly silent for 10 s: its outputs, and so its
+    ///   endpoints, every bus, and the IEM flow's channels (a plugin that sounds by itself, a
+    ///   tail or the round-trip test's click is sound);
+    /// - no recording is there, starts or is being finished;
+    /// - no export runs.
+    ///
+    /// Who listens doesn't matter: a card, a receiver or a tap gets silence.
+    pub fn nothing(&self) -> bool {
+        self.silent_inputs && self.silent_outputs && !self.recording && !self.export
+    }
+}
+
 /// What one round looks at.
 #[derive(Debug, Clone, Default)]
 pub struct Look {
@@ -145,6 +207,11 @@ pub struct Look {
     /// `None`: not one plugin, or not known): the state's `plugins.errors` entries.
     pub plugin_errors: BTreeMap<(String, Option<u64>), Value>,
     pub record: Option<RecordLook>,
+    /// How far behind a recording may be before that is a problem, seconds, and how long its
+    /// disk must keep up before that is over (the desk's `record_late_s`,
+    /// `record_late_clear_s`).
+    pub record_late_s: f64,
+    pub record_late_clear: Duration,
     /// The folder a recording was refused in, its disk not there, and why.
     pub record_away: Option<(String, String)>,
     /// While nothing records, the folder the next recording goes in and its disk's free
@@ -153,33 +220,155 @@ pub struct Look {
     pub soundcheck: Option<SoundcheckLook>,
     pub x32: Option<X32Look>,
     pub cards: Vec<CardLook>,
-    /// The transmitter chosen as the desk's clock (`clock` "device"), and whether the
-    /// clock follows it now.
-    pub clock_device: Option<(String, bool)>,
+    /// The sources, and how their clocks are.
+    pub by_time: Vec<NetState>,
     pub late_blocks: u64,
     pub slow_blocks: u64,
+    /// Those over their time, by why.
+    pub(in crate::engine) slow_by: SlowCounts,
     pub block_ms: f64,
     pub period_ms: f64,
+    /// The plugins that take the most time a block, the largest first.
+    pub(in crate::engine) costliest: Vec<plugins::PluginTime>,
+    /// The strips with plugins, by name.
+    pub(in crate::engine) strips: BTreeMap<String, StripLook>,
     /// How the desk fell behind real time, and its clock's frames run (§M.39).
     pub behind: BehindState,
     /// The latest block start behind since the round before, ms.
     pub behind_round_worst_ms: f64,
+    /// The blocks behind since the round before, and by how much the desk fell behind, ms:
+    /// the latest start of each time behind, added up, of one going on what it grew by.
+    pub behind_round_fell: (u64, f64),
     pub samples_run: u64,
+    pub through: ThroughLook,
     /// How often the clock's thread was woken late, the latest since the round before, and
     /// how many a minute are no problem (the desk's `clock_held_max`).
     pub held: ClockHeldState,
     pub(in crate::engine) held_round_worst: HeldAt,
     pub held_max: u32,
+    /// How fine that thread's timed wait is (`None`: it hasn't run yet).
+    pub timer: Option<Timer>,
+    /// The system refuses the clock's thread real-time priority.
+    pub realtime_refused: bool,
+    /// How often the clock was started again after an error, and how long the last one
+    /// stays a problem.
+    pub clock_restarts: u32,
+    pub clock_restarted_keep: Duration,
+    /// Each source's sound that was missing, by source; and how long that stays a problem.
+    pub missing: BTreeMap<String, MissingLook>,
+    pub sound_missing_clear: Duration,
+}
+
+/// A strip's plugins.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(in crate::engine) struct StripLook {
+    /// The blocks they weren't done with in time, since the desk started.
+    pub late: u64,
+    /// The one with the largest mean time (`None`: not told).
+    pub costliest: Option<plugins::PluginTime>,
+}
+
+/// A strip's late plugins as the watch keeps them.
+#[derive(Debug, Default)]
+struct StripSeen {
+    /// The late blocks counted at the last look.
+    count: u64,
+    /// Those one after another, no calm between them, and when the last came.
+    new: u64,
+    last_rise: Option<Instant>,
+    /// The looks one after another at which the whole strip was out (`plugin_failed`).
+    outs: u32,
+    problem: Option<Value>,
+}
+
+/// Why the desk's own blocks were late: what most of them had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LateBy {
+    /// The clock's thread used more processor time than a block has.
+    Work,
+    /// It wasn't given the processor, or waited for something else: up to a quarter of a
+    /// block for the plugins' last results.
+    NotRun,
+    /// It waited for the desk's lock.
+    Waited,
+    /// No block took too long: they started too late, and were left out.
+    Skipped,
+}
+
+impl LateBy {
+    /// By the blocks over their time since the look before.
+    fn of(slow: SlowCounts) -> LateBy {
+        let all = [
+            (slow.not_run + slow.plugins, LateBy::NotRun),
+            (slow.waited, LateBy::Waited),
+            (slow.work, LateBy::Work),
+        ];
+        // (Of as many the last: the desk's own work before the others.)
+        match all.into_iter().max_by_key(|(n, _)| *n) {
+            Some((n, by)) if n > 0 => by,
+            _ => LateBy::Skipped,
+        }
+    }
+
+    /// As the event gives it, the first three as the state's `slow_blocks_by`.
+    fn as_str(self) -> &'static str {
+        match self {
+            LateBy::Work => "work",
+            LateBy::NotRun => "not_run",
+            LateBy::Waited => "waited",
+            LateBy::Skipped => "skipped",
+        }
+    }
+
+    fn words(self) -> &'static str {
+        match self {
+            LateBy::Work => "the desk's own work takes more processor time than a block has",
+            LateBy::NotRun => {
+                "its clock didn't run all through a block (something else had the processor, \
+                 or it waited for plugins, which it does for a quarter of a block at most)"
+            }
+            LateBy::Waited => "its clock waited while another part of the program had the desk",
+            LateBy::Skipped => "its clock was run too late, and blocks were left out",
+        }
+    }
+}
+
+/// The sound of one source that was missing so far.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MissingLook {
+    /// How many samples, all counted since the source is here.
+    pub count: u64,
+    /// The source sends nothing now: what is counted meanwhile is its silence.
+    pub away: bool,
+    /// The desk's rate, Hz.
+    pub rate: u32,
+    /// Where the desk's `net_wait` is set to less than the source's network needs: what is
+    /// waited and what it needs, ms.
+    pub wait_too_short: Option<(f64, f64)>,
+}
+
+/// A source's missing sound as the watch keeps it.
+#[derive(Debug, Default)]
+struct MissingSeen {
+    /// As it was at the last look.
+    last: MissingLook,
+    /// Counted at the last look, told at this one if the source is still sending.
+    pending: u64,
+    /// While it is a problem: how much since that began, when it last grew, and the
+    /// problem.
+    now: Option<(u64, Instant, Value)>,
 }
 
 /// The desk's time behind real time that was told, going on.
 #[derive(Debug)]
 struct BehindEpisode {
-    since: Instant,
     /// The times behind counted before it began.
     count0: u64,
     /// The latest block start behind in it, ms.
     worst_ms: f64,
+    /// Its blocks behind, and the latest start of each time behind in it, ms, added up.
+    blocks: u64,
+    fell_ms: f64,
     /// Since when the desk has been within its threshold.
     quiet_since: Option<Instant>,
 }
@@ -190,6 +379,16 @@ struct SoundcheckLate {
     /// The silent blocks counted before it began.
     count0: u64,
     last_rise: Instant,
+    problem: Value,
+}
+
+/// A recording's disk that can't keep up, going on.
+#[derive(Debug)]
+struct RecorderLate {
+    /// The blocks lost before it began.
+    count0: u64,
+    /// When a block was last lost, or too much last waited.
+    last_bad: Instant,
     problem: Value,
 }
 
@@ -210,7 +409,12 @@ pub struct Watcher {
     failover: BTreeMap<usize, Value>,
     restarts: Option<u64>,
     plugin_errors: BTreeMap<(String, Option<u64>), Value>,
+    /// Each strip's late plugins.
+    late_strips: BTreeMap<String, StripSeen>,
     record_error: Option<Value>,
+    /// The recording at the last look, and its disk that can't keep up.
+    record: Option<RecordLook>,
+    recorder_late: Option<RecorderLate>,
     /// The recordings' disk: its level, the folder of recordings it was looked at for, and
     /// its problem.
     disk: &'static str,
@@ -222,13 +426,14 @@ pub struct Watcher {
     x32_since: Option<Instant>,
     x32_problem: Option<Value>,
     cards: BTreeMap<&'static str, CardSeen>,
-    /// The transmitter chosen as the clock, not followed since.
-    clock_since: Option<(String, Instant)>,
-    /// The transmitter missing, and its problem.
-    clock_problem: Option<(String, Value)>,
-    late: Option<(u64, u64)>,
+    /// The sources whose clock is wrong, and this machine's clock wrong.
+    source_clocks: BTreeMap<String, Value>,
+    clock_here: Option<Value>,
+    late: Option<(u64, u64, SlowCounts)>,
     overloaded: Option<(Instant, Value)>,
     calm_since: Option<Instant>,
+    /// Nothing went through the desk at the last look.
+    nothing_before: bool,
     /// The times behind counted at the last look, and the time behind told as going on.
     behind_seen: Option<u64>,
     behind_episode: Option<BehindEpisode>,
@@ -240,41 +445,180 @@ pub struct Watcher {
     /// Those not in the log yet, the latest of them, and the last line's time.
     held_unsaid: u64,
     held_unsaid_worst: HeldAt,
+    /// How fine the clock's timed wait was at the last look.
+    held_timer: Option<Timer>,
     held_said: Option<Instant>,
+    /// The problem of real-time priority refused.
+    refused_problem: Option<Value>,
+    /// The clock's restarts at the last look; while they are a problem: how many since that
+    /// began, the last one's time, and the problem.
+    restarts_seen: u32,
+    clock_restarted: Option<(u32, Instant, Value)>,
+    /// Each source's missing sound.
+    missing: BTreeMap<String, MissingSeen>,
 }
 
 impl Watcher {
     /// One round: the events since the last.
     pub fn round(&mut self, l: &Look, now: Instant) -> Vec<Ev> {
         let mut out = Vec::new();
+        // (At this look and the one before: between them something may have.)
+        let nothing = l.through.nothing();
+        let idle = std::mem::replace(&mut self.nothing_before, nothing) && nothing;
         self.sources(l, now, &mut out);
         self.failovers(l, &mut out);
         self.plugins(l, &mut out);
         self.recorder(l, &mut out);
+        self.recorder_late(l, now, &mut out);
         self.disk(l, &mut out);
         self.soundcheck(l, now, &mut out);
         self.x32(l, now, &mut out);
         self.cards(l, now, &mut out);
-        self.clock(l, now, &mut out);
+        self.source_clocks(l, &mut out);
         // (Before the load: an overload found in the same round is the newer event.)
-        self.behind(l, now, &mut out);
-        self.held(l, now, &mut out);
-        self.load(l, now, &mut out);
+        self.behind(l, idle, now, &mut out);
+        self.held(l, idle, now, &mut out);
+        self.load(l, idle, now, &mut out);
+        self.late_plugins(l, idle, now, &mut out);
+        self.realtime(l, &mut out);
+        self.clock_restarts(l, now, &mut out);
+        self.missing(l, now, &mut out);
         out
+    }
+
+    /// Real-time priority refused to the clock's thread: a problem for as long as it is.
+    fn realtime(&mut self, l: &Look, out: &mut Vec<Ev>) {
+        const NAME: &str = "realtime_refused";
+        if l.realtime_refused == self.refused_problem.is_some() {
+            return;
+        }
+        if !l.realtime_refused {
+            self.refused_problem = None;
+            let text = "the desk's clock has real-time priority now".to_owned();
+            out.push((NAME, "ok", text, json!({"over": true})));
+            return;
+        }
+        let text = format!(
+            "the system refused the desk's clock real-time priority: the desk runs, but its \
+             sound can break up while this computer is busy. {REFUSED_REMEDY}"
+        );
+        self.refused_problem = Some(problem(NAME, "warning", &text, json!({})));
+        out.push((NAME, "warning", text, json!({})));
+    }
+
+    /// The clock started again after an error: told each time, and a problem until
+    /// `clock_restarted_keep` after the last.
+    fn clock_restarts(&mut self, l: &Look, now: Instant, out: &mut Vec<Ev>) {
+        const NAME: &str = "clock_restarted";
+        let times = l.clock_restarts.saturating_sub(self.restarts_seen);
+        self.restarts_seen = l.clock_restarts;
+        if times > 0 {
+            let recent = self.clock_restarted.as_ref().map_or(0, |c| c.0) + times;
+            let often = match recent {
+                1 => String::new(),
+                n => format!(", {n} times lately"),
+            };
+            let text = format!(
+                "the desk's clock stopped on an error and was started again{often}: there was \
+                 no sound for a moment (the crash report says why)"
+            );
+            let f = json!({"times": times, "recent": recent, "count": l.clock_restarts});
+            let p = problem(NAME, "error", &text, f.clone());
+            self.clock_restarted = Some((recent, now, p));
+            out.push((NAME, "error", text, f));
+            return;
+        }
+        let calm = |c: &(u32, Instant, Value)| now.duration_since(c.1) >= l.clock_restarted_keep;
+        if self.clock_restarted.as_ref().is_some_and(calm) {
+            self.clock_restarted = None;
+            let text = "the desk's clock has run on since it was last started again".to_owned();
+            let f = json!({"count": l.clock_restarts, "over": true});
+            out.push((NAME, "ok", text, f));
+        }
+    }
+
+    /// Sources' sound missing: a problem from the first, its numbers following with no
+    /// event, until `sound_missing_clear` without more.
+    ///
+    /// What was missing in the first look at a source is its start. What is counted next to
+    /// a time the source sends nothing is that silence, so growth counts only between two
+    /// looks at which it sends, and is told one look later, if it still does.
+    fn missing(&mut self, l: &Look, now: Instant, out: &mut Vec<Ev>) {
+        const NAME: &str = "sound_missing";
+        for (source, m) in &l.missing {
+            let seen = self
+                .missing
+                .entry(source.clone())
+                .or_insert_with(|| MissingSeen {
+                    last: m.clone(),
+                    ..Default::default()
+                });
+            // (Fewer than before: the source is here anew, counted from 0.)
+            let grew = m.count.saturating_sub(seen.last.count);
+            let sends = !m.away;
+            let new = if sends { seen.pending } else { 0 };
+            seen.pending = if sends && !seen.last.away { grew } else { 0 };
+            seen.last = m.clone();
+            if new == 0 {
+                continue;
+            }
+            let first = seen.now.is_none();
+            let all = seen.now.as_ref().map_or(0, |n| n.0) + new;
+            let (text, f) = missing_words(source, m, all, false);
+            seen.now = Some((all, now, problem(NAME, "warning", &text, f.clone())));
+            if first {
+                out.push((NAME, "warning", text, f));
+            }
+        }
+        for (source, seen) in &mut self.missing {
+            if !l.missing.contains_key(source) {
+                seen.pending = 0;
+            }
+            let calm = |n: &(u64, Instant, Value)| {
+                now.duration_since(n.1) >= l.sound_missing_clear && seen.pending == 0
+            };
+            if seen.now.as_ref().is_some_and(calm)
+                && let Some((all, ..)) = seen.now.take()
+            {
+                let (_, f) = missing_words(source, &seen.last, all, true);
+                let text = format!("no more of the sound from {source} is missing");
+                out.push((NAME, "ok", text, f));
+            }
+        }
+        self.missing
+            .retain(|source, seen| seen.now.is_some() || l.missing.contains_key(source));
     }
 
     /// The clock's thread woken late: more than `held_max` times in [`HELD_WINDOW`] is a
     /// problem, its numbers brought up to date at every look, until that long without one.
-    fn held(&mut self, l: &Look, now: Instant, out: &mut Vec<Ev>) {
+    /// `idle`: nothing goes through the desk. They are counted and logged then, but are no
+    /// problem, nor part of one later; one there is over.
+    fn held(&mut self, l: &Look, idle: bool, now: Instant, out: &mut Vec<Ev>) {
         const NAME: &str = "clock_held";
         let new = l.held.count.saturating_sub(self.held_seen);
         self.held_seen = l.held.count;
+        self.held_timer = l.timer;
         if new > 0 {
             self.held_recent.push_back((now, new));
             self.held_unsaid += new;
             if l.held_round_worst.ms > self.held_unsaid_worst.ms {
                 self.held_unsaid_worst = l.held_round_worst;
             }
+        }
+        if idle {
+            self.held_recent.clear();
+            if self.held_problem.take().is_some() {
+                let text = format!(
+                    "{NOTHING_ANY_MORE}: how often its clock is not run in time is only counted"
+                );
+                out.push((
+                    NAME,
+                    "ok",
+                    text,
+                    json!({"count": l.held.count, "over": true}),
+                ));
+            }
+            return;
         }
         while self
             .held_recent
@@ -304,13 +648,15 @@ impl Watcher {
             n => format!("{n} times"),
         };
         let text = format!(
-            "the desk's clock was not run in time {often} in the last minute, the last {}: \
-             {HELD_BY}",
-            held_words(at)
+            "this machine did not run the desk's clock in time {often} in the last minute, \
+             the last {}: {}",
+            held_words(at),
+            held_by(l.timer)
         );
         let f = json!({"times": times, "last_ms": l.held.last_ms, "last_cpu": l.held.last_cpu,
                        "worst_ms": l.held.worst_ms, "worst_cpu": l.held.worst_cpu,
-                       "count": l.held.count, "max_per_minute": l.held_max});
+                       "count": l.held.count, "max_per_minute": l.held_max,
+                       "timer": l.timer.map(Timer::name)});
         self.held_problem = Some(problem(NAME, "warning", &text, f.clone()));
         if first {
             out.push((NAME, "warning", text, f));
@@ -332,8 +678,9 @@ impl Watcher {
             n => format!(" ({n} times since the last such line, this the latest)"),
         };
         Some(format!(
-            "the desk's clock was not run in time: {}{often}: {HELD_BY}",
-            held_words(at)
+            "this machine did not run the desk's clock in time: {}{often}: {}",
+            held_words(at),
+            held_by(self.held_timer)
         ))
     }
 
@@ -342,19 +689,26 @@ impl Watcher {
     /// with `now` false once it has stayed within the threshold for [`BEHIND_SETTLE`]
     /// (a return shorter than that, and a time behind again meanwhile, belong to the one
     /// going on). Nothing between. Not a problem: nothing to be over.
-    fn behind(&mut self, l: &Look, now: Instant, out: &mut Vec<Ev>) {
+    ///
+    /// `idle`: nothing goes through the desk. No start is told then, and one told before is
+    /// ended at once, however late the desk still is; what still is once something goes
+    /// through it again is a new start.
+    fn behind(&mut self, l: &Look, idle: bool, now: Instant, out: &mut Vec<Ev>) {
         let b = &l.behind;
         // (The first look: only what is going on then.)
         let seen = self.behind_seen.replace(b.count).unwrap_or(b.count);
         let active = b.now || b.count > seen;
+        let (blocks, fell_ms) = l.behind_round_fell;
         let Some(ep) = &mut self.behind_episode else {
-            if !active {
+            if !active || idle {
                 return;
             }
             self.behind_episode = Some(BehindEpisode {
-                since: now,
                 count0: seen.min(b.count.saturating_sub(1)),
                 worst_ms: l.behind_round_worst_ms.max(b.last_ms),
+                blocks,
+                // (One going on from before is as far behind as it got, not as it grew.)
+                fell_ms: if b.count > seen { fell_ms } else { b.last_ms },
                 quiet_since: None,
             });
             let text = format!(
@@ -372,89 +726,145 @@ impl Watcher {
             return;
         };
         ep.worst_ms = ep.worst_ms.max(l.behind_round_worst_ms);
-        if active {
-            ep.quiet_since = None;
-            return;
+        ep.blocks += blocks;
+        ep.fell_ms += fell_ms;
+        if !idle {
+            if active {
+                ep.quiet_since = None;
+                return;
+            }
+            let quiet = *ep.quiet_since.get_or_insert(now);
+            if now.duration_since(quiet) < BEHIND_SETTLE {
+                return;
+            }
         }
-        let quiet = *ep.quiet_since.get_or_insert(now);
-        if now.duration_since(quiet) < BEHIND_SETTLE {
-            return;
-        }
-        let lasted_ms = quiet.duration_since(ep.since).as_secs_f64() * 1000.0;
-        let (times, worst) = (b.count - ep.count0, ep.worst_ms);
+        let (times, worst, lasted_ms) = (b.count - ep.count0, ep.worst_ms, ep.fell_ms);
+        let blocks = ep.blocks;
         self.behind_episode = None;
-        let text = format!(
-            "the desk is on time again: it was behind real time for {lasted_ms:.0} ms, up to {worst:.1} ms late"
-        );
+        let why = if idle {
+            NOTHING_ANY_MORE
+        } else {
+            "the desk is on time again"
+        };
+        let mut late = match blocks {
+            1 => format!("1 block late in the last episode, by {worst:.1} ms"),
+            n => format!("{n} blocks late in the last episode, the worst {worst:.1} ms"),
+        };
+        if times > 1 {
+            late += &format!(", {lasted_ms:.1} ms behind in all");
+        }
         out.push((
             "behind",
             "ok",
-            text,
-            json!({"now": false, "count": b.count, "times": times, "lasted_ms": lasted_ms,
-                   "episode_worst_ms": worst, "worst_ms": b.worst_ms,
-                   "total_ms": b.total_ms, "threshold_ms": b.threshold_ms,
-                   "samples_run": l.samples_run}),
+            format!("{why}: {late}"),
+            json!({"now": false, "count": b.count, "times": times, "blocks": blocks,
+                   "lasted_ms": lasted_ms, "episode_worst_ms": worst,
+                   "worst_ms": b.worst_ms, "total_ms": b.total_ms,
+                   "threshold_ms": b.threshold_ms, "samples_run": l.samples_run}),
         ));
     }
 
-    /// The transmitter chosen as the desk's clock: missing once not followed for
-    /// [`CLOCK_GRACE`], over when followed (or no longer chosen: another clock, or another
-    /// transmitter, which has its own grace).
-    fn clock(&mut self, l: &Look, now: Instant, out: &mut Vec<Ev>) {
-        let chosen = l.clock_device.as_ref().map(|(name, _)| name);
-        // The one missing no longer chosen: over for it.
-        if self
-            .clock_problem
-            .as_ref()
-            .is_some_and(|(was, _)| chosen != Some(was))
-            && let Some((was, _)) = self.clock_problem.take()
-        {
+    /// The clocks of the sources that say they are on this machine's: each that isn't
+    /// believed is a problem until it is again; or, while all that are heard are off by the
+    /// same, this machine's clock alone is one. Their numbers are brought up to date once
+    /// they have moved by enough to matter ([`told_off`]).
+    fn source_clocks(&mut self, l: &Look, out: &mut Vec<Ev>) {
+        const SOURCE: &str = "source_clock_wrong";
+        const HERE: &str = "clock_here_wrong";
+        let here = here_is_off(&l.by_time);
+        if here {
+            // (Those heard: what one that is gone was off by says nothing of now.)
+            let mut off: Vec<f64> = l
+                .by_time
+                .iter()
+                .filter(|s| !s.away)
+                .filter_map(|s| s.clock_off_ms)
+                .collect();
+            off.sort_by(f64::total_cmp);
+            // (Their numbers old: it is this machine's clock that is ahead.)
+            let ahead = off.get(off.len() / 2).copied().unwrap_or(0.0);
+            let (off_ms, way) = off_by(told_off(ahead, self.clock_here.as_ref()));
+            let than = than(way);
+            let mut f = json!({"off_ms": off_ms, "way": way, "sources": off.len()});
+            let mut told = l
+                .by_time
+                .iter()
+                .filter(|s| !s.away && s.clock_off_ms.is_some());
+            let text = if told.all(|s| s.clock_looks_right) {
+                f["looks_right"] = json!(true);
+                format!(
+                    "this machine's clock looks right again to all {} sources that say they \
+                     share it; it is watched for a while before they are believed, and they \
+                     are played by when their sound arrives until then",
+                    off.len()
+                )
+            } else {
+                format!(
+                    "this machine's clock is wrong: {off_ms:.0} ms {than} all {} sources that \
+                     say they share it; they are played by when their sound arrives",
+                    off.len()
+                )
+            };
+            let p = problem(HERE, "warning", &text, f.clone());
+            if self.clock_here.replace(p).is_none() {
+                out.push((HERE, "warning", text, f));
+            }
+        } else if self.clock_here.take().is_some() {
             out.push((
-                "clock_device_missing",
+                HERE,
                 "ok",
-                format!("the desk's clock no longer waits for {was}: another clock chosen"),
-                json!({"device": was, "over": true}),
+                "this machine's clock no longer differs from all its sources'".to_owned(),
+                json!({"over": true}),
             ));
         }
-        if self
-            .clock_since
-            .as_ref()
-            .is_some_and(|(n, _)| chosen != Some(n))
-        {
-            self.clock_since = None;
-        }
-        let Some((name, followed)) = &l.clock_device else {
-            return;
-        };
-        if *followed {
-            self.clock_since = None;
-            if self.clock_problem.take().is_some() {
-                out.push((
-                    "clock_device_missing",
-                    "ok",
-                    format!("the desk's clock follows {name} again"),
-                    json!({"device": name, "over": true}),
-                ));
+        // A source no longer routed: not right again, only forgotten.
+        self.source_clocks
+            .retain(|tx, _| l.by_time.iter().any(|s| s.source == *tx));
+        for s in &l.by_time {
+            let short = crate::switchers::short_name(&s.source);
+            let Some(off) = s.clock_off_ms.filter(|_| !here) else {
+                if self.source_clocks.remove(&s.source).is_some() {
+                    let text = if here {
+                        format!("{short}: it is this machine's clock that is wrong, not its own")
+                    } else {
+                        format!("{short}: its clock is right again")
+                    };
+                    let f = json!({"source": s.source, "label": short, "over": true});
+                    out.push((SOURCE, "ok", text, f));
+                }
+                continue;
+            };
+            let was = self.source_clocks.get(&s.source);
+            let (off_ms, way) = off_by(told_off(-off, was));
+            let than = than(way);
+            let mut f = json!({"source": s.source, "label": short, "off_ms": off_ms, "way": way});
+            let text = match s.way_or_clock_ms.filter(|_| off > 0.0) {
+                _ if s.clock_looks_right => {
+                    f["looks_right"] = json!(true);
+                    format!(
+                        "{short}: its clock looks right again; it is watched for a while before \
+                         it is believed, and played by when its sound arrives until then"
+                    )
+                }
+                // (Not known how long the way here takes: it may be that.)
+                Some(allowed_ms) => {
+                    f["allowed_ms"] = json!(allowed_ms);
+                    format!(
+                        "{short}: its sound arrives {off_ms:.0} ms after its time: its clock is \
+                         wrong, or its way here takes too long for the {allowed_ms:.0} ms allowed \
+                         for; it is played by when it arrives"
+                    )
+                }
+                None => format!(
+                    "{short}: its clock is wrong, {off_ms:.0} ms {than} this machine's; it is \
+                     played by when its sound arrives"
+                ),
+            };
+            let p = problem(SOURCE, "warning", &text, f.clone());
+            if self.source_clocks.insert(s.source.clone(), p).is_none() {
+                out.push((SOURCE, "warning", text, f));
             }
-            return;
         }
-        let since = self
-            .clock_since
-            .get_or_insert_with(|| (name.clone(), now))
-            .1;
-        if self.clock_problem.is_some() || now.duration_since(since) < CLOCK_GRACE {
-            return;
-        }
-        let text = format!(
-            "the desk's clock can't follow {name}: the desk doesn't receive it (route it to \
-             the desk) or it stopped; on its automatic choice meanwhile"
-        );
-        let f = json!({"device": name});
-        self.clock_problem = Some((
-            name.clone(),
-            problem("clock_device_missing", "warning", &text, f.clone()),
-        ));
-        out.push(("clock_device_missing", "warning", text, f));
     }
 
     fn sources(&mut self, l: &Look, now: Instant, out: &mut Vec<Ev>) {
@@ -629,6 +1039,77 @@ impl Watcher {
                 }
             }
             None => self.record_error = None,
+        }
+    }
+
+    /// The recording's disk too slow for it: a problem from the first block lost, or once it
+    /// is more than [`Look::record_late_s`] behind, its numbers brought up to date at every
+    /// look, until [`Look::record_late_clear`] without either or the recording's end. (The
+    /// blocks were only counted: a recording with holes in it showed no problem.)
+    fn recorder_late(&mut self, l: &Look, now: Instant, out: &mut Vec<Ev>) {
+        const NAME: &str = "recorder_late";
+        let was = std::mem::replace(&mut self.record, l.record.clone());
+        let same = match (&was, &l.record) {
+            (Some(a), Some(b)) => a.path == b.path && b.dropped >= a.dropped,
+            _ => false,
+        };
+        // (One that ended at an error is over too: that is `recorder_failed`.)
+        let going_on = l.record.as_ref().filter(|r| !r.ended);
+        if (!same || going_on.is_none())
+            && let Some(late) = self.recorder_late.take()
+            && let Some(w) = l.record.as_ref().filter(|_| same).or(was.as_ref())
+        {
+            let text = format!(
+                "the recording {} ended: {} in all",
+                w.folder,
+                lost_blocks(w.dropped)
+            );
+            out.push((NAME, "ok", text, recorder_fields(w, late.count0, true)));
+        }
+        let Some(r) = going_on else {
+            return;
+        };
+        let before = was.filter(|_| same).map_or(0, |w| w.dropped);
+        let behind = r.lag_s > l.record_late_s;
+        let bad = behind || r.dropped > before;
+        let (count0, last_bad) = match &self.recorder_late {
+            Some(late) => (late.count0, if bad { now } else { late.last_bad }),
+            None if bad => (before, now),
+            None => return,
+        };
+        if now.duration_since(last_bad) >= l.record_late_clear {
+            self.recorder_late = None;
+            let text = format!(
+                "the disk keeps up with the recording {} again: {} in all",
+                r.folder,
+                lost_blocks(r.dropped)
+            );
+            out.push((NAME, "ok", text, recorder_fields(r, count0, true)));
+            return;
+        }
+        let f = recorder_fields(r, count0, false);
+        let mut text = format!("the disk can't keep up with the recording {}", r.folder);
+        let new = r.dropped - count0;
+        if new > 0 {
+            text.push_str(&format!(": {}, silence in their place", lost_blocks(new)));
+        }
+        if behind {
+            text.push_str(&format!("; it is {:.1} s behind", r.lag_s));
+        }
+        if new == 0 {
+            text.push_str(&format!(
+                "; sound is lost once more than {} s wait for it",
+                r.buffer_s
+            ));
+        }
+        let first = self.recorder_late.is_none();
+        self.recorder_late = Some(RecorderLate {
+            count0,
+            last_bad,
+            problem: problem(NAME, "warning", &text, f.clone()),
+        });
+        if first {
+            out.push((NAME, "warning", text, f));
         }
     }
 
@@ -829,32 +1310,41 @@ impl Watcher {
     }
 
     /// Blocks skipped (the clock fell behind) or [`SLOW_PER_ROUND`] taking longer than
-    /// their time start an overload; [`CALM_AFTER`] without either ends it.
-    fn load(&mut self, l: &Look, now: Instant, out: &mut Vec<Ev>) {
-        let grew = self.late.is_some_and(|(late, slow)| {
+    /// their time start an overload; [`CALM_AFTER`] without either ends it. `idle`: nothing
+    /// goes through the desk. None starts then, and one there is over.
+    fn load(&mut self, l: &Look, idle: bool, now: Instant, out: &mut Vec<Ev>) {
+        let before = (self.late).replace((l.late_blocks, l.slow_blocks, l.slow_by));
+        let grew = before.is_some_and(|(late, slow, _)| {
             l.late_blocks > late || l.slow_blocks.saturating_sub(slow) >= SLOW_PER_ROUND
         });
-        self.late = Some((l.late_blocks, l.slow_blocks));
-        let load_pct = if l.period_ms > 0.0 {
-            (l.block_ms / l.period_ms * 100.0).round()
-        } else {
-            0.0
-        };
-        let f = json!({"part": "dsp", "block_ms": l.block_ms, "period_ms": l.period_ms,
-                       "dsp_load_pct": load_pct, "late_blocks": l.late_blocks,
-                       "slow_blocks": l.slow_blocks});
-        match (grew, self.overloaded.is_some()) {
-            (true, false) => {
-                let text = format!(
-                    "the desk can't keep up: blocks late (one takes {:.2} ms of its {:.2})",
-                    l.block_ms, l.period_ms
-                );
+        let by = LateBy::of(before.map_or(l.slow_by, |(_, _, by)| l.slow_by.since(&by)));
+        if idle {
+            self.calm_since = None;
+            if self.overloaded.take().is_some() {
+                let text = format!("{NOTHING_ANY_MORE}: its late blocks are only counted");
+                out.push((
+                    "overloaded",
+                    "ok",
+                    text,
+                    json!({"part": "dsp", "over": true}),
+                ));
+            }
+            return;
+        }
+        match (grew, &mut self.overloaded) {
+            (true, None) => {
+                let (text, f) = overloaded(l, by);
                 self.overloaded = Some((now, problem("overloaded", "warning", &text, f.clone())));
                 self.calm_since = None;
                 out.push(("overloaded", "warning", text, f));
             }
-            (true, true) => self.calm_since = None,
-            (false, true) => {
+            // (The problem's reason and numbers, and its plugins, follow.)
+            (true, Some((_, p))) => {
+                let (text, f) = overloaded(l, by);
+                *p = problem("overloaded", "warning", &text, f);
+                self.calm_since = None;
+            }
+            (false, Some(_)) => {
                 let calm = *self.calm_since.get_or_insert(now);
                 if now.duration_since(calm) >= CALM_AFTER {
                     self.overloaded = None;
@@ -867,7 +1357,90 @@ impl Watcher {
                     ));
                 }
             }
-            (false, false) => {}
+            (false, None) => {}
+        }
+    }
+
+    /// A strip whose plugins weren't done in time for [`STRIP_LATE_BLOCKS`]: a problem, with
+    /// the one that takes the most time, until [`CALM_AFTER`] without another such block.
+    /// `idle`: nothing goes through the desk. None starts then, and one there is over. The
+    /// blocks of a strip that is out whole are not told here: `plugin_failed` says it.
+    fn late_plugins(&mut self, l: &Look, idle: bool, now: Instant, out: &mut Vec<Ev>) {
+        const NAME: &str = "plugins_late";
+        let over = |strip: &str, late: u64, why: &str| -> Ev {
+            let f = json!({"strip": strip, "late_blocks": late, "over": true});
+            (NAME, "ok", format!("{strip}: {why}"), f)
+        };
+        self.late_strips.retain(|strip, seen| {
+            let there = l.strips.contains_key(strip);
+            if !there && seen.problem.is_some() {
+                out.push(over(strip, seen.count, "it has no plugins any more"));
+            }
+            there
+        });
+        for (strip, at) in &l.strips {
+            let Some(seen) = self.late_strips.get_mut(strip) else {
+                // (What was late before the first look is none of now's.)
+                let seen = StripSeen {
+                    count: at.late,
+                    ..Default::default()
+                };
+                self.late_strips.insert(strip.clone(), seen);
+                continue;
+            };
+            let is_out = l
+                .plugin_errors
+                .iter()
+                .any(|((s, _), e)| (s == strip || s == "host") && e["scope"] == "strip");
+            if is_out {
+                seen.outs += 1;
+                // (One that is only late is out for a moment too: known at the next look.)
+                if seen.outs == 1 {
+                    continue;
+                }
+            }
+            // (The look it is back at too: until then it was out.)
+            let whole = seen.outs > 1;
+            if !is_out {
+                seen.outs = 0;
+            }
+            let more = at.late.saturating_sub(seen.count);
+            seen.count = at.late;
+            if idle || whole {
+                seen.new = 0;
+                seen.last_rise = None;
+                if seen.problem.take().is_some() {
+                    let why = if whole {
+                        "all its plugins are out now"
+                    } else {
+                        "nothing goes through the desk any more: its late blocks are only counted"
+                    };
+                    out.push(over(strip, at.late, why));
+                }
+                continue;
+            }
+            if more == 0 {
+                let calm = |t: Instant| now.duration_since(t) >= CALM_AFTER;
+                if seen.last_rise.is_some_and(calm) {
+                    seen.new = 0;
+                    seen.last_rise = None;
+                    if seen.problem.take().is_some() {
+                        out.push(over(strip, at.late, "its plugins are done in time again"));
+                    }
+                }
+                continue;
+            }
+            seen.new += more;
+            seen.last_rise = Some(now);
+            if seen.new < STRIP_LATE_BLOCKS {
+                continue;
+            }
+            let (text, f) = late_words(strip, at, seen.new, l.period_ms);
+            let first = seen.problem.is_none();
+            seen.problem = Some(problem(NAME, "warning", &text, f.clone()));
+            if first {
+                out.push((NAME, "warning", text, f));
+            }
         }
     }
 
@@ -879,28 +1452,143 @@ impl Watcher {
             let text = format!("{strip}: {}", s(e, "error"));
             problem("plugin_failed", "warning", &text, e.clone())
         }));
+        out.extend(self.late_strips.values().filter_map(|s| s.problem.clone()));
         out.extend(self.record_error.iter().cloned());
+        out.extend(self.recorder_late.iter().map(|r| r.problem.clone()));
         out.extend(self.disk_problem.iter().cloned());
         out.extend(self.soundcheck_late.iter().map(|s| s.problem.clone()));
         out.extend(self.x32_problem.iter().cloned());
         out.extend(self.cards.values().filter_map(|c| c.down.clone()));
-        out.extend(self.clock_problem.iter().map(|(_, p)| p.clone()));
+        out.extend(self.clock_here.iter().cloned());
+        out.extend(self.source_clocks.values().cloned());
         out.extend(self.held_problem.iter().cloned());
         if let Some((since, p)) = &self.overloaded {
             let mut p = p.clone();
             p["for_s"] = json!(since.elapsed().as_secs());
             out.push(p);
         }
+        out.extend(self.refused_problem.iter().cloned());
+        out.extend(self.clock_restarted.iter().map(|(_, _, p)| p.clone()));
+        let missing = self.missing.values().filter_map(|m| m.now.as_ref());
+        out.extend(missing.map(|(_, _, p)| p.clone()));
         out
     }
+}
+
+/// A plugin's mean time a block, µs, and that as a share of a block of `period_ms`, percent.
+fn cost_of(p: &plugins::PluginTime, period_ms: f64) -> (f64, f64) {
+    let us = p.cost.map_or(0.0, |c| c.mean_us);
+    (us, plugins::share_pct(us, period_ms * 1000.0))
+}
+
+/// The text and the fields of `plugins_late`: `new` blocks of `strip` that its plugins
+/// weren't done with, since the problem began.
+fn late_words(strip: &str, at: &StripLook, new: u64, period_ms: f64) -> (String, Value) {
+    let mut text = format!(
+        "{strip}: its plugins were not done in time for {new} blocks, which played without them"
+    );
+    let mut f = json!({"strip": strip, "new": new, "late_blocks": at.late, "plugin": null});
+    if let Some(p) = &at.costliest {
+        let (us, pct) = cost_of(p, period_ms);
+        text.push_str(&format!(
+            "; the one that takes the most time: {} {us:.0} µs ({pct:.0}% of a block)",
+            p.name
+        ));
+        f["plugin"] = json!({"index": p.index, "name": p.name, "key": p.key,
+                             "block_us": us, "load_pct": pct});
+    }
+    (text, f)
+}
+
+/// The text and the fields of `overloaded`: the desk's own reason, `by`, and beside it the
+/// plugins that take the most time.
+fn overloaded(l: &Look, by: LateBy) -> (String, Value) {
+    let load_pct = if l.period_ms > 0.0 {
+        (l.block_ms / l.period_ms * 100.0).round()
+    } else {
+        0.0
+    };
+    let mut text = format!(
+        "the desk can't keep up: blocks late (one takes {:.2} ms of its {:.2}); {}",
+        l.block_ms,
+        l.period_ms,
+        by.words()
+    );
+    let mut listed = Vec::new();
+    for (i, p) in l.costliest.iter().enumerate() {
+        let (us, pct) = cost_of(p, l.period_ms);
+        text.push_str(if i == 0 {
+            "; plugins also use processor time: "
+        } else {
+            ", "
+        });
+        text.push_str(&format!(
+            "{} on {} {us:.0} µs ({pct:.0}% of a block)",
+            p.name, p.strip
+        ));
+        listed.push(
+            json!({"strip": p.strip, "index": p.index, "name": p.name, "key": p.key,
+                           "block_us": us, "load_pct": pct}),
+        );
+    }
+    let f = json!({"part": "dsp", "why": by.as_str(), "block_ms": l.block_ms, "period_ms": l.period_ms,
+                   "dsp_load_pct": load_pct, "late_blocks": l.late_blocks,
+                   "slow_blocks": l.slow_blocks, "slow_blocks_by": l.slow_by.json(),
+                   "plugins": listed});
+    (text, f)
 }
 
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
-/// What holds a clock's CPU, for the person who looks for it.
-const HELD_BY: &str = "another program's real-time thread, or the machine itself, had its CPU";
+/// How far a clock is ahead of another by `ahead_ms` (less than 0: behind), as a whole
+/// number of ms, and which way.
+fn off_by(ahead_ms: f64) -> (f64, &'static str) {
+    let way = if ahead_ms < 0.0 { "behind" } else { "ahead" };
+    (ahead_ms.abs().round(), way)
+}
+
+/// Which way a clock is off ([`off_by`]), as it stands before the other's name.
+fn than(way: &str) -> &'static str {
+    if way == "behind" {
+        "behind"
+    } else {
+        "ahead of"
+    }
+}
+
+/// How far a clock is ahead (less than 0: behind), in ms, as it is told: a round figure (to
+/// 10 ms above 100, to 1 below), and the same as in the problem that stands (`was`) until it
+/// has moved by more than a tenth of itself, and by more than 5 ms. A network's jitter is in
+/// it, and a text that changes at each look can't be read.
+fn told_off(ahead_ms: f64, was: Option<&Value>) -> f64 {
+    let told = was.and_then(|p| {
+        let ms = p["off_ms"].as_f64()?;
+        Some(if s(p, "way") == "behind" { -ms } else { ms })
+    });
+    if let Some(told) = told
+        && (ahead_ms - told).abs() <= (told.abs() / 10.0).max(5.0)
+    {
+        return told;
+    }
+    let step = if ahead_ms.abs() > 100.0 { 10.0 } else { 1.0 };
+    (ahead_ms / step).round() * step
+}
+
+/// Why what was told of the clock or the load is over, on a desk that became idle.
+const NOTHING_ANY_MORE: &str = "nothing goes through the desk any more";
+
+/// Why a clock's thread is run late, for the person who looks for it.
+fn held_by(timer: Option<Timer>) -> &'static str {
+    match timer {
+        Some(t) if t.is_coarse() => "the system gives it no finer timer",
+        _ => {
+            "something else may have had its CPU (a driver, another program's real-time \
+             thread, the machine itself)"
+        }
+    }
+}
 
 /// A late wake, in words.
 fn held_words(at: HeldAt) -> String {
@@ -910,12 +1598,75 @@ fn held_words(at: HeldAt) -> String {
     }
 }
 
+/// What to do where real-time priority is refused.
+#[cfg(target_os = "linux")]
+const REFUSED_REMEDY: &str = "Give the account it runs as an rtprio limit of 61 or more \
+     (/etc/security/limits.d, or LimitRTPRIO= in its service), or install RealtimeKit \
+     (rtkit), then start the desk again";
+#[cfg(not(target_os = "linux"))]
+const REFUSED_REMEDY: &str = "Let the account it runs as raise a program's priority (on \
+     Windows, start the service \"Multimedia Class Scheduler\"), then start the desk again";
+
+/// The text and the fields of `sound_missing`: `all` of `source`'s sound missing since the
+/// problem began, in what `m` counts.
+fn missing_words(source: &str, m: &MissingLook, all: u64, over: bool) -> (String, Value) {
+    let ms = all as f64 * 1000.0 / f64::from(m.rate.max(1));
+    let ms = (ms * 10.0).round() / 10.0;
+    let mut f = json!({"source": source, "count": m.count, "new": all, "counts": "samples",
+                       "missing_ms": ms});
+    if over {
+        f["over"] = json!(true);
+    }
+    let mut text = format!("sound from {source} was missing: {all} samples ({ms:.1} ms)");
+    // (Why, where that is known.)
+    if let Some((set, needs)) = m.wait_too_short.filter(|_| !over) {
+        text.push_str(&format!(
+            ". The wait for the network (net_wait) is set to {set} ms, this source needs {needs} ms"
+        ));
+        f["wait_set_ms"] = json!(set);
+        f["wait_needs_ms"] = json!(needs);
+    }
+    (text, f)
+}
+
+/// The sound of each of `sources` that was missing so far, at the desk's `rate` (a program's
+/// own feed as `feed NAME`), the network waited for as `wait` says.
+fn missing_in(sources: &[NetState], rate: u32, wait: NetWait) -> BTreeMap<String, MissingLook> {
+    let one = |s: &NetState| {
+        let look = MissingLook {
+            count: s.missing_samples,
+            away: s.away,
+            rate,
+            wait_too_short: s.wait_too_short(wait),
+        };
+        (s.source.clone(), look)
+    };
+    sources.iter().map(one).collect()
+}
+
 /// So many blocks silent, in words.
 fn silent(blocks: u64) -> String {
     match blocks {
         1 => "1 block was silent".to_owned(),
         n => format!("{n} blocks were silent"),
     }
+}
+
+fn lost_blocks(n: u64) -> String {
+    match n {
+        1 => "1 block was lost".to_owned(),
+        n => format!("{n} blocks were lost"),
+    }
+}
+
+/// The fields of `recorder_late`: `count0` blocks were lost before it began.
+fn recorder_fields(r: &RecordLook, count0: u64, over: bool) -> Value {
+    let mut f = json!({"folder": r.folder, "path": r.path, "dropped_blocks": r.dropped,
+                       "new": r.dropped - count0, "lag_s": (r.lag_s * 10.0).round() / 10.0});
+    if over {
+        f["over"] = json!(true);
+    }
+    f
 }
 
 /// The fields of `soundcheck_late`: `count0` blocks were silent before it began.
@@ -950,17 +1701,14 @@ pub(super) fn look(sh: &Shared) -> Look {
     }
     l.listed = sh.listed.lock_ok().clone();
     let x32_address = {
-        // (Only which inputs play is asked of the desk, into a list made before; the rest
-        // with it let go.)
-        let n = sh.said.shape().0;
-        let mut on_b: Vec<bool> = Vec::with_capacity(n);
-        let s = {
-            let d = sh.desk.lock_ok();
-            on_b.extend((0..n).map(|i| d.uses_b(i)));
-            d.settings_arc()
-        };
+        // (Which inputs play and what is silent: as the desk last showed it.)
+        let seen = asks::seen(sh);
+        l.through.silent_inputs = seen.inputs_silent;
+        l.through.silent_outputs = seen.outputs_silent;
+        let on_b = seen.on_b;
+        let s = sh.said.settings();
         for (i, c) in s.channels.iter().enumerate() {
-            if on_b[i] && !c.use_b {
+            if on_b.get(i) == Some(&true) && !c.use_b {
                 l.failover.insert(
                     i + 1,
                     FailoverLook {
@@ -991,8 +1739,8 @@ pub(super) fn look(sh: &Shared) -> Look {
         l.plugin_errors
             .insert((s(&e, "strip").to_owned(), e["index"].as_u64()), e);
     }
-    // (Its two names and its error alone: its whole status copies every marker with the
-    // recorder held, which the clock takes every block.)
+    // (Its two names, its error and three numbers alone: its whole status copies every marker
+    // with the recorder held, which the clock takes every block.)
     l.record = sh.recorder.lock_ok().as_ref().map(|r| {
         // (Before the error: ended is never said of an error not read yet.)
         let ended = !r.writing();
@@ -1008,6 +1756,9 @@ pub(super) fn look(sh: &Shared) -> Look {
             code: failure.as_ref().map(|f| f.code.as_str()),
             error: failure.map(|f| f.text),
             free: None,
+            dropped: r.dropped_blocks(),
+            lag_s: r.lag_s(),
+            buffer_s: r.buffer_s(),
         }
     });
     // (The disk asked with the recorder let go.)
@@ -1057,31 +1808,57 @@ pub(super) fn look(sh: &Shared) -> Look {
             errors: 0,
         });
     }
-    // The transmitter chosen as the clock, and whether the clock follows it.
     let st = sh.said.settings();
     l.held_max = st.clock_held_max;
-    if st.clock == "device" && !st.clock_device.is_empty() {
-        // A clock that isn't running (stuck, or waiting to be started again after a
-        // panic) follows nothing, whatever it said last.
-        let followed =
-            sh.clock_source.lock_ok().0 == "device" && sh.clock_beat.alive(Duration::from_secs(1));
-        l.clock_device = Some((st.clock_device.clone(), followed));
-    }
+    l.timer = sh.card_engine.timer();
+    l.by_time = sh.card_engine.net_state();
     l.late_blocks = sh.late.load(Ordering::Relaxed);
     l.slow_blocks = sh.slow_blocks.load(Ordering::Relaxed);
+    l.slow_by = sh.slow_by.counts();
     l.block_ms = sh.block_us.load(Ordering::Relaxed) as f64 / 1000.0;
     l.period_ms = sh.said.block() as f64 * 1000.0 / f64::from(sh.rate);
+    let times = sh.plugins.times();
+    if !times.is_empty() {
+        let m = sh.said.meters();
+        for t in &times {
+            let at = StripLook {
+                late: state::chain_late(&m, t.chain),
+                costliest: plugins::costliest(vec![t.clone()], 1).pop(),
+            };
+            l.strips.insert(plugins::strip_name(t.chain), at);
+        }
+    }
+    l.costliest = plugins::costliest(times, COSTLIEST);
+    // (Before the count: a time behind these are of is in it.)
+    l.behind_round_fell = sh.behind.take_round_fell();
     l.behind = sh.behind.state(sh.rate);
     l.behind_round_worst_ms = sh.behind.take_round_worst_ms();
     l.samples_run = sh.behind.samples_run();
     l.held = sh.held.state();
     l.held_round_worst = sh.held.take_round_worst();
+    l.through.recording = l.record.is_some() || sh.recording_busy.load(Ordering::SeqCst) > 0;
+    l.through.export = sh.render.running();
+    // (Given since: one given up later, by a desk that can't keep up, isn't refused. An
+    // offline desk plays to nobody.)
+    if sh.realtime.load(Ordering::Relaxed) {
+        sh.realtime_refused.store(false, Ordering::Relaxed);
+    }
+    l.realtime_refused = sh.realtime_refused.load(Ordering::Relaxed) && !sh.cfg.offline;
+    l.record_late_s = f64::from(st.record_late_s);
+    l.record_late_clear = Duration::from_secs(st.record_late_clear_s);
+    l.clock_restarts = sh.clock_beat.restarts();
+    l.clock_restarted_keep = Duration::from_secs(st.clock_restarted_keep_s);
+    l.missing = missing_in(&l.by_time, sh.rate, st.network_wait());
+    l.sound_missing_clear = Duration::from_secs(st.sound_missing_clear_s);
     l
 }
 
 /// One round of the watch: the desk looked at, each change an event (to the push
 /// channels and the site's log); the outputs' origin brought up to date.
 pub(super) fn watch(sh: &Shared) {
+    // (Said here, each second: nothing to do while it is as it was.)
+    sh.plugins
+        .set_over_share(sh.said.settings().plugins_over_share);
     let l = look(sh);
     let now = Instant::now();
     let (evs, held) = {
@@ -1095,15 +1872,58 @@ pub(super) fn watch(sh: &Shared) {
     // (No `desk` field: it would be every event's subject in the log's deduplication;
     // the Node says which program.)
     for (name, level, text, f) in evs {
-        // (In the desk's own log too: holes in a playback are looked into there. The clock,
-        // which counts them, says nothing.)
-        if name == "soundcheck_late" {
+        // (In the desk's own log too: holes in a playback or a recording are looked into
+        // there. The clock, which counts them, says nothing.)
+        if matches!(name, "soundcheck_late" | "recorder_late") {
             idn_open_protocol::log::log(&format!("mixer: {text}"));
         }
         sh.events.emit(name, level, &text, f);
     }
+    // (To the machine's one list, at its Node.)
+    let program = if sh.cfg.offline {
+        "offline_desk"
+    } else {
+        "desk"
+    };
+    sh.events.log.problems_now(program, &problems_now(sh));
     tell_origin(sh);
     super::endpoints::reconcile(sh);
+}
+
+/// What is wrong with the desk now (§M.27).
+fn problems_now(sh: &Shared) -> Vec<Value> {
+    let mut out = sh.watcher.lock_ok().problems();
+    // (One that couldn't be read isn't saved over: the same problem, told as that.)
+    let unread = sh.unread.lock_ok().clone();
+    let mut files = unread.clone();
+    files.extend(sh.unsaved.lock_ok().clone());
+    out.extend(files.iter().map(|(file, e)| {
+        // (`e` of an unread one says when it comes back.)
+        let text = match unread.get(file) {
+            Some(why) => format!("{file} couldn't be read, so it isn't written: {why}"),
+            None => format!("{file} couldn't be saved: {e}"),
+        };
+        let f = json!({"file": file, "error": e});
+        problem("state_not_saved", "error", &text, f)
+    }));
+    out.extend(sh.files.aside().iter().map(|(file, kept)| {
+        let text = format!(
+            "{file} was damaged, or has a part this version can't read: that was left out \
+             as the desk started, and the file kept as {kept}"
+        );
+        problem(
+            "state_set_aside",
+            "warning",
+            &text,
+            json!({"file": file, "kept": kept}),
+        )
+    }));
+    out.extend(moves::unwritten(sh).into_iter().map(|(name, e)| {
+        let text = format!("the mix moves made by hand on {name} aren't written yet: {e}");
+        let f = json!({"recording": name, "error": e});
+        problem("moves_failed", "warning", &text, f)
+    }));
+    out
 }
 
 /// The desk's outputs' origin (idn-routing.md §A.16): a desk, its name, each output's
@@ -1132,38 +1952,7 @@ impl Console {
 
     /// What is wrong now (§M.27): the state's `problems`.
     pub fn problems(&self) -> Vec<Value> {
-        let mut out = self.shared.watcher.lock_ok().problems();
-        // (One that couldn't be read isn't saved over: the same problem, told as that.)
-        let unread = self.shared.unread.lock_ok().clone();
-        let mut files = unread.clone();
-        files.extend(self.shared.unsaved.lock_ok().clone());
-        out.extend(files.iter().map(|(file, e)| {
-            // (`e` of an unread one says when it comes back.)
-            let text = match unread.get(file) {
-                Some(why) => format!("{file} couldn't be read, so it isn't written: {why}"),
-                None => format!("{file} couldn't be saved: {e}"),
-            };
-            let f = json!({"file": file, "error": e});
-            problem("state_not_saved", "error", &text, f)
-        }));
-        out.extend(self.shared.files.aside().iter().map(|(file, kept)| {
-            let text = format!(
-                "{file} was damaged, or has a part this version can't read: that was left out \
-                 as the desk started, and the file kept as {kept}"
-            );
-            problem(
-                "state_set_aside",
-                "warning",
-                &text,
-                json!({"file": file, "kept": kept}),
-            )
-        }));
-        out.extend(moves::unwritten(&self.shared).into_iter().map(|(name, e)| {
-            let text = format!("the mix moves made by hand on {name} aren't written yet: {e}");
-            let f = json!({"recording": name, "error": e});
-            problem("moves_failed", "warning", &text, f)
-        }));
-        out
+        problems_now(&self.shared)
     }
 
     /// One round of the failure watch now (it runs each second by itself).

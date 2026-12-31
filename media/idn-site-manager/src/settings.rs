@@ -590,6 +590,13 @@ const GROUPS: &[G] = &[
                 Check,
                 "Linux: run it from boot, with no desktop",
             ),
+            nr(
+                "apps.restart_window",
+                "Restarts and crashes counted over the last, seconds",
+                "3600",
+                60,
+                86400,
+            ),
         ],
     },
     G {

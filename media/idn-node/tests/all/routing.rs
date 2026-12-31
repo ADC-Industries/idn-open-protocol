@@ -5,6 +5,7 @@
 
 use crate::common;
 use common::start;
+use idn_audio::timed_pull::{self, PullSettings, PulledOut};
 use idn_common::sync::LockOk as _;
 
 use idn_common::testing::{TempDir, wait_for};
@@ -12,7 +13,10 @@ use idn_open_protocol::api::{
     AudioBlock, AudioOptions, Output, OutputConfig, Publisher, PublisherConfig,
 };
 use idn_open_protocol::node::Node;
-use idn_open_protocol::node::routing::{AudioReceiver, Router, RouterConfig, RouterEvent};
+use idn_open_protocol::node::routing::{
+    AudioReceiver, DelayMode, Router, RouterConfig, RouterEvent,
+};
+use idn_open_protocol::ptp::mono_ns;
 use idn_open_protocol::xml::Element;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -28,6 +32,43 @@ fn sock(name: &str) -> String {
 
 fn level(c: usize) -> f32 {
     (c as f32 + 1.0) / 10.0
+}
+
+/// A program that takes routed sound by a clock of its own, two channels at 48 kHz: its
+/// blocks in real time, each asked for by the moment it was due.
+struct Taker {
+    out: PulledOut,
+    frames: usize,
+    first: i64,
+    taken: i64,
+}
+
+impl Taker {
+    fn new(out: PulledOut, frames: usize) -> Taker {
+        Taker {
+            out,
+            frames,
+            first: mono_ns(),
+            taken: 0,
+        }
+    }
+
+    /// The sound of every block due by now, its two channels side by side; a short sleep
+    /// first.
+    fn take(&mut self) -> Vec<f32> {
+        std::thread::sleep(Duration::from_micros(500));
+        let mut heard = Vec::new();
+        loop {
+            let due = self.first + self.taken * self.frames as i64 * 1_000_000_000 / 48_000;
+            if due > mono_ns() {
+                return heard;
+            }
+            let mut block = vec![0f32; self.frames * 2];
+            self.out.add_due(&mut block, due, 0);
+            self.taken += 1;
+            heard.append(&mut block);
+        }
+    }
 }
 
 /// Waits up to `secs` for the Node's status to satisfy `pred`.
@@ -134,8 +175,8 @@ fn routed_channels_reach_the_receiving_program() {
     let (btx, brx) = mpsc::channel::<(Vec<(usize, u16)>, Vec<f32>)>();
     // The latency the blocks carry (§A.12): 0 for none.
     let block_latency = Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
-    // The path the blocks say (R.30): a transmitter on this machine is local.
-    let block_path = Arc::new(Mutex::new(None));
+    // What plays the blocks further down, once it is there.
+    let playing = Arc::new(Mutex::new(None::<timed_pull::PulledIn>));
     let router = Router::start(
         rx_node.clone(),
         rx.clone(),
@@ -144,11 +185,13 @@ fn routed_channels_reach_the_receiving_program() {
             ..Default::default()
         },
         {
-            let (block_latency, block_path) = (block_latency.clone(), block_path.clone());
+            let (block_latency, playing) = (block_latency.clone(), playing.clone());
             move |ev| {
                 if let RouterEvent::Block(b) = ev {
                     block_latency.store(b.latency_ms.unwrap_or(0), Ordering::Relaxed);
-                    *block_path.lock_ok() = Some(b.path);
+                    if let Some(sound) = &*playing.lock_ok() {
+                        sound.arrived(&b, DelayMode::Auto);
+                    }
                     let levels = b.audio.channels.iter().map(|c| c[0]).collect();
                     let _ = btx.send((b.map.to_vec(), levels));
                 }
@@ -259,11 +302,6 @@ fn routed_channels_reach_the_receiving_program() {
                 .with_attr("ms", ms),
         )
     };
-    assert_eq!(
-        *block_path.lock_ok(),
-        Some(idn_common::net::Path::Local),
-        "a transmitter on this machine: the local path"
-    );
     assert_eq!(latency("2").unwrap().name, "ok");
     assert!(format!("{:?}", latency("0")).contains("1 to 500"));
     wait_for("the latency", Duration::from_secs(5), || {
@@ -290,41 +328,32 @@ fn routed_channels_reach_the_receiving_program() {
         s.children_named("audio_rx")
             .any(|r| r.attr("name") == Some("Stage") && r.attr("floor_ms") == Some("25"))
     });
-    // An attached mixer with an adapting lane: the floor held, its need told.
-    let mixer = idn_open_protocol::audio::Mixer::new(48000, 2, "sync test");
-    rx.attach_mixer(&mixer);
-    let lane = mixer.lane(&idn_open_protocol::audio::LaneConfig {
-        latency_ms: 10,
-        adaptive: true,
-        ..Default::default()
-    });
-    let feed_until = Instant::now() + Duration::from_secs(5);
-    let mut fed_need = false;
-    while Instant::now() < feed_until && !fed_need {
-        lane.push(48000, &[vec![0.1; 96], vec![0.1; 96]], &[(0, 0), (1, 1)]);
-        let mut buf = vec![0f32; 96 * 2];
-        mixer.fill(&mut buf);
-        fed_need = mixer.need_ms().is_some();
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert!(fed_need, "the adapting lane says its need");
-    status_until(&rx_node, 6, "the need reported", |s| {
-        s.children_named("audio_rx")
-            .any(|r| r.attr("name") == Some("Stage") && r.attr("need_ms").is_some())
-    });
-    // (Its target is taken as blocks arrive.)
-    for _ in 0..5 {
-        lane.push(48000, &[vec![0.1; 96], vec![0.1; 96]], &[(0, 0), (1, 1)]);
-        mixer.fill(&mut [0f32; 96 * 2]);
-        std::thread::sleep(Duration::from_millis(2));
+    // Played by its samples' numbers: its need told and the floor held, and how the route is
+    // played said with its state.
+    let (sound, out) = timed_pull::ends(48_000, 2, PullSettings::by_due_times());
+    sound.report_to(&rx);
+    *playing.lock_ok() = Some(sound.clone());
+    let mut taker = Taker::new(out, 96);
+    let until = Instant::now() + Duration::from_secs(5);
+    let held = || sound.playout(&tx).map(|p| p.delay_ms);
+    while Instant::now() < until && held().is_none_or(|ms| ms < 24.9) {
+        taker.take();
     }
     assert!(
-        lane.stats().target_ms >= 25,
-        "held at the floor: {}",
-        lane.stats().target_ms
+        held().is_some_and(|ms| ms >= 24.9),
+        "held at the floor: {:?}",
+        sound.playout(&tx)
     );
+    status_until(&rx_node, 6, "the need and the playout reported", |s| {
+        s.children_named("audio_rx").any(|r| {
+            r.attr("name") == Some("Stage")
+                && r.attr("need_ms").is_some()
+                && r.children_named("route")
+                    .any(|x| x.attr("playout").is_some())
+        })
+    });
     assert_eq!(floor("").unwrap().name, "ok");
-    drop(lane);
+    *playing.lock_ok() = None;
 
     // The Node restarts: the routes stay, and the programs register again by themselves.
     drop(child);
@@ -357,11 +386,10 @@ fn routed_channels_reach_the_receiving_program() {
     drop(child);
 }
 
-/// The OBS plugin's way: routed blocks through a [`Mixer`] lane, lossless,
-/// from an 8-channel transmitter's channels 3 and 8 onto a 2-channel consumer.
+/// The OBS plugin's way: routed blocks played by their samples' numbers, lossless, from an
+/// 8-channel transmitter's channels 3 and 8 onto a 2-channel consumer.
 #[test]
-fn routed_high_channels_play_through_a_mixer() {
-    use idn_open_protocol::audio::{LaneConfig, Mixer};
+fn routed_high_channels_play_by_their_numbers() {
     let (endpoint, state) = (sock("m"), TempDir::new("mstate"));
     let _child = start(&endpoint, &state);
     let tx_node = Node::connect_to(&endpoint, "transmitter").unwrap();
@@ -376,31 +404,30 @@ fn routed_high_channels_play_through_a_mixer() {
     let feeder = {
         let (out, stop) = (out.clone(), stop.clone());
         std::thread::spawn(move || {
-            let mut t = 0usize;
+            let (t0, mut sent) = (Instant::now(), 0usize);
             while !stop.load(Ordering::Relaxed) {
-                // A tone per channel, louder up the channels.
-                let channels = (0..8)
-                    .map(|c| {
-                        (0..480)
-                            .map(|i| 0.05 * (c + 1) as f32 * ((t + i) as f32 * 0.05).sin())
-                            .collect()
-                    })
-                    .collect();
-                t += 480;
-                let _ = out.send_audio(AudioBlock::new(48000, channels), AudioOptions::default());
-                std::thread::sleep(Duration::from_millis(10));
+                // A tone per channel, louder up the channels, kept to real time.
+                while sent < t0.elapsed().as_millis() as usize / 10 {
+                    let t = sent * 480;
+                    let channels = (0..8)
+                        .map(|c| {
+                            (0..480)
+                                .map(|i| 0.05 * (c + 1) as f32 * ((t + i) as f32 * 0.05).sin())
+                                .collect()
+                        })
+                        .collect();
+                    sent += 1;
+                    let _ =
+                        out.send_audio(AudioBlock::new(48000, channels), AudioOptions::default());
+                }
+                std::thread::sleep(Duration::from_millis(1));
             }
         })
     };
     let tx = format!("127.0.0.1:{}", out.port());
     let rx_node = Arc::new(Node::connect_to(&endpoint, "OBS-like").unwrap());
     let rx = Arc::new(AudioReceiver::register(&rx_node, "OBS", 2, &[]).unwrap());
-    let mixer = Mixer::new(48000, 2, "test");
-    let lane = std::sync::Mutex::new(mixer.lane(&LaneConfig {
-        latency_ms: 60,
-        max_correction_ppm: 1000.0,
-        ..Default::default()
-    }));
+    let (sound, played) = timed_pull::ends(48_000, 2, PullSettings::by_due_times());
     let _router = Router::start(
         rx_node.clone(),
         rx.clone(),
@@ -410,9 +437,7 @@ fn routed_high_channels_play_through_a_mixer() {
         },
         move |ev| {
             if let RouterEvent::Block(b) = ev {
-                lane.lock()
-                    .unwrap()
-                    .push(b.audio.header.sample_rate, &b.audio.channels, b.map);
+                sound.arrived(&b, DelayMode::Auto);
             }
         },
     )
@@ -431,15 +456,10 @@ fn routed_high_channels_play_through_a_mixer() {
     // Pull like a consumer until both routed channels sound (a loaded machine may take a
     // while to set the routes up), then the RMS of each output channel over a second of
     // what was pulled.
-    let pull = || {
-        let mut buf = vec![0f32; 480 * 2];
-        mixer.fill(&mut buf);
-        std::thread::sleep(Duration::from_millis(10));
-        buf
-    };
+    let mut taker = Taker::new(played, 480);
     let until = Instant::now() + Duration::from_secs(15);
     loop {
-        let buf = pull();
+        let buf = taker.take();
         let peak = |c: usize| {
             buf.iter()
                 .skip(c)
@@ -454,7 +474,7 @@ fn routed_high_channels_play_through_a_mixer() {
     let (mut sum, mut frames) = ([0f64; 2], 0usize);
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(1) {
-        for f in pull().chunks(2) {
+        for f in taker.take().chunks(2) {
             sum[0] += (f[0] * f[0]) as f64;
             sum[1] += (f[1] * f[1]) as f64;
             frames += 1;
@@ -717,6 +737,7 @@ fn routed_channels_reach_an_asio_program() {
         inputs: 2,
         outputs: 0,
         latency_ms: 20,
+        latency_by_hand: false,
     });
     d.init(Some(node.clone()), Some(false)).unwrap();
     d.create_buffers(128).unwrap();
@@ -842,13 +863,12 @@ fn an_editor_send_reaches_an_editor_return() {
     ret.deactivate();
 }
 
-/// A desk's lane (10 ms, 2 ms blocks) on a routed tone: the route taken away and put
-/// back, then the sender paused and resumed. Each stop fades out and each start fades in,
-/// with no step either way (the sound stopped dead, and came back with a
-/// fade cut short, then a jump to full level).
+/// A routed tone as a desk takes it (2 ms blocks, its delay set by hand): the route taken
+/// away and put back, then the sender paused and resumed. Each stop fades out and each start
+/// fades in, with no step either way (the sound stopped dead, and came back with a fade cut
+/// short, then a jump to full level).
 #[test]
 fn a_routed_lane_starts_and_stops_without_a_step() {
-    use idn_open_protocol::audio::{LaneConfig, Mixer};
     let (endpoint, state) = (sock("steps"), TempDir::new("stepsstate"));
     let _child = start(&endpoint, &state);
     let tx_node = Node::connect_to(&endpoint, "transmitter").unwrap();
@@ -892,13 +912,7 @@ fn a_routed_lane_starts_and_stops_without_a_step() {
     let tx = format!("127.0.0.1:{}", out.port());
     let rx_node = Arc::new(Node::connect_to(&endpoint, "Desk-like").unwrap());
     let rx = Arc::new(AudioReceiver::register(&rx_node, "Desk", 2, &[]).unwrap());
-    // As the desk takes them: a lane per transmitter, made at its first block and
-    // dropped when its routes are all gone, each played by site time where it has it.
-    let mixer = Arc::new(Mixer::new(48000, 2, "test"));
-    let lanes: std::sync::Mutex<
-        std::collections::BTreeMap<String, idn_open_protocol::audio::Lane>,
-    > = Default::default();
-    let m2 = mixer.clone();
+    let (sound, played) = timed_pull::ends(48_000, 2, PullSettings::by_due_times());
     let _router = Router::start(
         rx_node.clone(),
         rx.clone(),
@@ -907,29 +921,8 @@ fn a_routed_lane_starts_and_stops_without_a_step() {
             ..Default::default()
         },
         move |ev| match ev {
-            RouterEvent::Block(b) => {
-                let mut l = lanes.lock_ok();
-                let lane = l.entry(b.tx.to_owned()).or_insert_with(|| {
-                    m2.lane(&LaneConfig {
-                        latency_ms: 10,
-                        max_correction_ppm: 1000.0,
-                        ..Default::default()
-                    })
-                });
-                let at = idn_open_protocol::audio::site_time(
-                    b.audio.header.timestamp,
-                    b.audio.header.metadata.as_deref(),
-                );
-                lane.push_timed(
-                    b.audio.header.sample_rate,
-                    &b.audio.channels,
-                    Some(b.map),
-                    at,
-                );
-            }
-            RouterEvent::Gone(tx) => {
-                lanes.lock_ok().remove(tx);
-            }
+            RouterEvent::Block(b) => sound.arrived(&b, DelayMode::Set(20)),
+            RouterEvent::Gone(tx) => sound.gone(tx),
             _ => {}
         },
     )
@@ -950,15 +943,10 @@ fn a_routed_lane_starts_and_stops_without_a_step() {
     // The device: 2 ms blocks in real time; channel 0 kept.
     let mut heard: Vec<f32> = Vec::new();
     let t0 = Instant::now();
-    let play = |until_s: f64, heard: &mut Vec<f32>| {
+    let mut taker = Taker::new(played, 96);
+    let mut play = |until_s: f64, heard: &mut Vec<f32>| {
         while t0.elapsed().as_secs_f64() < until_s {
-            let due = (t0.elapsed().as_secs_f64() * 500.0) as usize;
-            while heard.len() / 96 < due {
-                let mut buf = vec![0f32; 96 * 2];
-                mixer.fill(&mut buf);
-                heard.extend(buf.iter().step_by(2));
-            }
-            std::thread::sleep(Duration::from_micros(500));
+            heard.extend(taker.take().iter().step_by(2));
         }
     };
     route(true);
@@ -985,9 +973,8 @@ fn a_routed_lane_starts_and_stops_without_a_step() {
         if a < 0.02 && b >= 0.02 {
             starts += 1;
         }
-        // Up, more than a 5 ms fade's step (0.2 a ms); down, from full to nothing at
-        // once (a source that stops fades out over what its last block left, a ms or two).
-        if b - a > 0.3 || a - b > 0.7 {
+        // More than a 2.5 ms fade's largest step (0.6 a ms), either way.
+        if (b - a).abs() > 0.7 {
             steps.push((k, a, b));
         }
     }

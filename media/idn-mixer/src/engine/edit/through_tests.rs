@@ -224,7 +224,7 @@ fn an_export_takes_the_list_as_it_was_asked_for() {
     c.edit_ops(&cut(SECOND, 2 * SECOND), None, None, None)
         .unwrap();
     // (An export begins once the change of the desk under way is done.)
-    let turn = c.shared.editing.lock_ok();
+    let turn = c.shared.editing.alone();
     let id = c.render(&json!({"what": "tracks"})).unwrap();
     c.edit_undo(1).unwrap();
     drop(turn);

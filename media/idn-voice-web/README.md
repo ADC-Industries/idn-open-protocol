@@ -692,9 +692,10 @@ link noticed, reconnect and joining again, commands kept until confirmed, a seco
 `busy`, `taken`, a talk held through a drop, the default talk channel, a refused
 microphone, voice and messaging switched on and off, refusals by `ref` and `code`, waking
 after a sleep; app data (answers, refusals, time-out, a dropped link, pushes, pieces both
-ways). The back-off, the `bye` and `talking` reasons, the jitter buffer and the answers to
-joins are also checked against `core/idn-voice-client/tests/client-rules.json`, the same
-cases as the native client library's tests.
+ways). The back-off, the `bye` and `talking` reasons and the answers to joins are also
+checked against `core/idn-voice-client/tests/client-rules.json`, the same cases as the
+native client library's tests; the jitter buffer against its own cases there (the native
+library plays each talker by time instead).
 
 **Not covered: real microphones and speakers.** The browser's sound (getUserMedia,
 WebCodecs, the AudioWorklet) has no stand-in in these tests and needs a person at a

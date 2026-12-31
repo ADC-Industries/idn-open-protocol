@@ -349,7 +349,7 @@ pub async fn connect_quic(
     tls: rustls::ClientConfig,
     name: &str,
 ) -> io::Result<Link> {
-    let addrs = by_route(tokio::net::lookup_host(hostport).await?.collect(), |a| {
+    let addrs = by_route(crate::blocking::addresses_of(hostport).await?, |a| {
         idn_common::net::local_addr_towards(a.ip()).is_some()
     });
     if addrs.is_empty() {
@@ -854,7 +854,8 @@ pub async fn connect_ws(url: &str, tls: rustls::ClientConfig) -> io::Result<Link
     };
     let (host, port) = ws_host_port(rest, secure);
     let work = async {
-        let tcp = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
+        let addrs = crate::blocking::addresses(&host, port).await?;
+        let tcp = tokio::net::TcpStream::connect(addrs.as_slice()).await?;
         let _ = tcp.set_nodelay(true);
         idn_open_protocol::mux::limit_unsent(&tcp);
         let mut req =

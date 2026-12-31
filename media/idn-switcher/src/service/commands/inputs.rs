@@ -155,7 +155,7 @@ impl Service {
             return self.add_listening_input(c);
         }
         let name = c.v["file"].as_str().unwrap_or_default();
-        let file = self.media.files.open_file(name, &|| false)?;
+        let file = self.media.files.open_file(name, true, &|| false)?;
         self.add_open_file(c, file)
     }
 
@@ -225,7 +225,8 @@ impl Service {
                 .file_name()
                 .map_or(path.into(), |n| n.to_string_lossy().into_owned())
         });
-        let file = match file {
+        let looped = v["loop"].as_bool().unwrap_or(false);
+        let (addr, player) = match file {
             // A picture: decoded once and held (not played as a one-frame video).
             OpenFile::Picture(frame) => {
                 let source = Source::Still {
@@ -237,11 +238,9 @@ impl Service {
                     .map_err(|e| e.to_string())?;
                 return Ok(json!({"id": i}));
             }
-            OpenFile::Played(file) => *file,
+            OpenFile::Played(file) => self.media.play(*file, looped)?,
+            OpenFile::Own(clip) => self.media.play_own(clip, looped),
         };
-        let (addr, player) = self
-            .media
-            .play(file, v["loop"].as_bool().unwrap_or(false))?;
         let i = sw
             .add_input_as(&label, Source::Network(addr), &c.uid())
             .map_err(|e| e.to_string())?;
@@ -263,7 +262,11 @@ impl Service {
         let players = self.media.players.lock_ok();
         let (_, p) = players.get(&i).ok_or("not a media input")?;
         match v["action"].as_str().unwrap_or("") {
-            "play" => p.resume(),
+            // (Asked for by hand: also a file marked bad.)
+            "play" => {
+                p.asked();
+                p.resume();
+            }
             "pause" => p.pause(),
             // Not past what a Duration holds (1e300 panicked with the lock held).
             "seek" => p.seek(
@@ -271,6 +274,7 @@ impl Service {
                     .map_err(|_| "position: seconds")?,
             ),
             "restart" => {
+                p.asked();
                 p.seek(Duration::ZERO);
                 p.resume();
             }
@@ -342,6 +346,12 @@ impl Service {
         if let Some(d) = title.as_ref().and_then(|t| t.data.as_ref()) {
             sw.title_data_allowed(d)?;
         }
+        if let Some(t) = &title {
+            self.media.files.ask_again(t.pictures());
+        } else if let Source::Slideshow(show) = &source {
+            let pictures = show.pictures.iter().map(String::as_str);
+            self.media.files.ask_again(pictures);
+        }
         let label = v["label"]
             .as_str()
             .map(str::to_owned)
@@ -400,6 +410,11 @@ impl Service {
         let mut v = c.v["filters"].clone();
         whole_addresses(&mut v, &Value::Array(sw.filters_to_keep(id)))?;
         let f = crate::filter::items_from_json(&v)?;
+        let masks = f.iter().filter_map(|i| match &i.filter {
+            crate::filter::Filter::Mask { file, .. } => Some(file.as_str()),
+            _ => None,
+        });
+        self.media.files.ask_again(masks);
         self.set_kept("filters", id, || sw.set_filters(id, f))
             .map_err(|e| hide_in_text(&e, &v))
     }
@@ -443,7 +458,20 @@ impl Service {
             }
             _ => return Err("action: next, previous, play, pause or goto".into()),
         };
-        done(sw.slideshow(c.id("id")?, action))
+        let id = c.id("id")?;
+        // By hand: its pictures marked bad are tried anew.
+        #[cfg(feature = "ffmpeg")]
+        if matches!(action, SlideAction::Play | SlideAction::Goto(_))
+            && self.media.files.clips.any_bad()
+        {
+            let st = sw.state_to_keep();
+            let mut inputs = st["inputs"].as_array().into_iter().flatten();
+            if let Some(i) = inputs.find(|i| i["id"] == id) {
+                let (_, pictures) = MediaFiles::names_in(&i["source"]);
+                self.media.files.ask_again(pictures);
+            }
+        }
+        done(sw.slideshow(id, action))
     }
 
     /// The slideshow or list on program, else on preview, else the first, moved on:

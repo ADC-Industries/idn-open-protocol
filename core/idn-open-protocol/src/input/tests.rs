@@ -169,6 +169,7 @@ fn a_queue_kept_for_a_file_drops_no_sound() {
                 timecode: n * 10_000,
                 timestamp: 0,
                 metadata: None,
+                account: None,
             },
             vec![vec![0.0; 48]],
             "test",
@@ -304,6 +305,7 @@ fn a_burst_of_small_blocks_comes_whole_and_in_order() {
                 timecode: n,
                 timestamp: 0,
                 metadata: None,
+                account: None,
             },
             vec![vec![0.0; 32]],
             "test",
@@ -929,31 +931,561 @@ fn a_link_probe_never_moves_the_routing_sources_session() {
     assert!(w.linking.suspect.contains_key(&target));
 }
 
-/// A silent link's source is asked after [`LINK_QUIET`], then every [`LINK_ASK`], once at a
-/// time; anything heard starts the silence afresh.
+/// A silent link's source is sent something first: one that answers, however seldom it sends,
+/// is never asked at its port nor lost. One that doesn't is asked there, once at a time, and
+/// lost in the end.
 #[test]
-fn a_silent_links_source_is_asked_now_and_then() {
+fn a_silent_source_is_spoken_to_then_asked_then_lost() {
+    use super::session::{Patience, Quiet, Turn};
     let t0 = Instant::now();
     let at = |ms: u64| t0 + Duration::from_millis(ms);
-    let mut q = super::session::Quiet::new(t0);
-    assert!(!q.due(at(0), || 5));
-    assert!(!q.due(at(1000), || 6), "a keep-alive a second");
-    assert!(!q.due(at(1100), || panic!("no look is due yet")));
-    assert!(!q.due(at(2400), || 6));
-    assert!(q.due(at(2700), || 6));
-    assert!(!q.due(at(3000), || 6), "asked a moment ago");
+    let trip = Duration::from_millis(1);
+    let mut q = Quiet::new(t0, Patience::from(None, None));
+    assert_eq!(q.turn(at(0), false, || (5, trip)), Turn::Wait);
+    assert_eq!(
+        q.turn(at(50), false, || panic!("no look is due yet")),
+        Turn::Wait
+    );
+    // A keep-alive a second, and an answer each time: also with a word of another run.
+    for n in 0..5 {
+        let since = n * 1000;
+        assert_eq!(
+            q.turn(at(since + 400), true, || (5 + 2 * n, trip)),
+            Turn::Wait
+        );
+        assert_eq!(
+            q.turn(at(since + 500), true, || (5 + 2 * n, trip)),
+            Turn::Say
+        );
+        assert_eq!(
+            q.turn(at(since + 600), true, || (6 + 2 * n, trip)),
+            Turn::Heard
+        );
+        assert_eq!(
+            q.turn(at(since + 1000), true, || (7 + 2 * n, trip)),
+            Turn::Wait
+        );
+    }
+    // Nothing more after 5 s.
+    let mut turn = |ms: u64| q.turn(at(5000 + ms), false, || (15, trip));
+    assert_eq!(turn(400), Turn::Wait);
+    assert_eq!(turn(500), Turn::Say);
+    assert_eq!(turn(700), Turn::Wait, "time to answer");
+    assert_eq!(turn(800), Turn::Ask);
+    assert_eq!(turn(900), Turn::Wait);
+    assert_eq!(turn(1000), Turn::Say, "again");
     q.asking.store(true, Ordering::Relaxed);
-    assert!(!q.due(at(3800), || 6), "being asked");
+    let mut turn = |ms: u64| q.turn(at(5000 + ms), false, || (15, trip));
+    assert_eq!(turn(1500), Turn::Say);
+    assert_eq!(turn(1800), Turn::Wait, "its port is being asked");
     q.asking.store(false, Ordering::Relaxed);
-    assert!(q.due(at(4100), || 6));
-    assert!(!q.due(at(5200), || 7), "heard again");
-    assert!(!q.due(at(6600), || 7));
-    assert!(q.due(at(6900), || 7));
+    let mut turn = |ms: u64| q.turn(at(5000 + ms), false, || (15, trip));
+    assert_eq!(turn(1900), Turn::Ask);
+    assert_eq!(turn(2900), Turn::Ask);
+    assert_eq!(turn(3000), Turn::Gone);
 }
 
-/// A source whose program is gone without a goodbye (its link silent, its port refusing) is
-/// lost well before the link's idle timeout of 6 s; one that is heard is left alone, its
-/// port refusing or not.
+/// Another run of the source's program ends the session as soon as this one had the time to
+/// answer after it was announced and didn't. (The announcement may be the first thing to come
+/// through after a stall of the network.)
+#[test]
+fn a_silent_source_announced_by_another_run_is_lost_at_once() {
+    use super::session::{Patience, Quiet, Turn};
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    let trip = Duration::from_millis(1);
+    let mut q = Quiet::new(t0, Patience::from(None, None));
+    assert_eq!(q.turn(at(0), true, || (1, trip)), Turn::Wait);
+    assert_eq!(q.turn(at(500), true, || (1, trip)), Turn::Say);
+    assert_eq!(q.turn(at(600), true, || (1, trip)), Turn::Say, "once more");
+    assert_eq!(q.turn(at(800), true, || (1, trip)), Turn::Ask);
+    assert_eq!(q.turn(at(900), true, || (1, trip)), Turn::Restarted);
+}
+
+/// While the port still answers for the run the session is with, another run's announcement
+/// ends nothing: it is another sender of the same name. Heard again, that is forgotten.
+#[test]
+fn a_silent_source_that_answers_at_its_port_is_not_lost_to_an_announcement() {
+    use super::session::{Patience, Quiet, Turn};
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    let trip = Duration::from_millis(1);
+    let mut q = Quiet::new(t0, Patience::from(None, None));
+    assert_eq!(q.turn(at(0), false, || (1, trip)), Turn::Wait);
+    q.answered(); // not silent yet: says nothing about a later silence
+    assert_eq!(q.turn(at(500), false, || (1, trip)), Turn::Say);
+    assert_eq!(q.turn(at(800), false, || (1, trip)), Turn::Ask);
+    q.answered();
+    assert_eq!(q.turn(at(900), true, || (1, trip)), Turn::Wait);
+    assert_eq!(q.turn(at(1000), true, || (1, trip)), Turn::Say);
+    assert_eq!(q.turn(at(1100), true, || (2, trip)), Turn::Heard);
+    assert_eq!(q.turn(at(1600), true, || (2, trip)), Turn::Say);
+    assert_eq!(q.turn(at(1700), true, || (2, trip)), Turn::Say);
+    assert_eq!(q.turn(at(2000), true, || (2, trip)), Turn::Restarted);
+}
+
+/// A link with a round trip of 400 ms and a source with a still picture every 10 s: a
+/// keep-alive a second, and its answer 400 ms after it was spoken to. It is never asked at
+/// its port, never lost, also with a new word of another run. Gone, it is still lost.
+#[test]
+fn a_seldom_sending_source_far_away_has_the_time_to_answer() {
+    use super::session::{Patience, Quiet, Turn};
+    let t0 = Instant::now();
+    let trip = Duration::from_millis(400);
+    let mut q = Quiet::new(t0, Patience::from(None, None));
+    let mut heard = 1;
+    let mut answer = None;
+    let mut heard_again = 0;
+    for ms in (0..30_000_u64).step_by(50) {
+        if ms.is_multiple_of(1000) || answer == Some(ms) {
+            heard += 1;
+        }
+        match q.turn(t0 + Duration::from_millis(ms), true, || (heard, trip)) {
+            Turn::Say if answer.is_none_or(|a| a < ms) => answer = Some(ms + 400),
+            Turn::Say => {} // the answer to the first is on its way
+            Turn::Heard => heard_again += 1,
+            Turn::Wait => {}
+            turn => panic!("{turn:?} at {ms} ms"),
+        }
+    }
+    assert!(heard_again >= 25, "{heard_again}");
+    let mut asked = None;
+    for ms in (30_000..40_000).step_by(50) {
+        match q.turn(t0 + Duration::from_millis(ms), false, || (heard, trip)) {
+            Turn::Ask => asked = asked.or(Some(ms)),
+            Turn::Gone => {
+                assert!(asked.is_some_and(|a| a < ms), "asked before it is lost");
+                assert!(ms <= 33_500, "lost at {ms} ms");
+                return;
+            }
+            _ => {}
+        }
+    }
+    panic!("never lost");
+}
+
+/// The two settings are held to their ranges, and leave time for an answer.
+#[test]
+fn the_patience_with_a_silent_source_is_a_setting() {
+    use super::session::Patience;
+    let ms = |ask, gone| {
+        let p = Patience::from(ask, gone);
+        (p.ask.as_millis(), p.gone.as_millis())
+    };
+    assert_eq!(ms(None, None), (500, 3000));
+    assert_eq!(ms(Some("x"), Some("")), (500, 3000));
+    assert_eq!(ms(Some(" 250 "), Some("4000")), (250, 4000));
+    assert_eq!(ms(Some("1"), Some("1")), (100, 1000));
+    assert_eq!(ms(Some("99999"), Some("99999")), (2000, 6000));
+    assert_eq!(ms(Some("2000"), Some("1000")), (2000, 2600));
+}
+
+/// Two runs of a source's program, by their `x_idn_instance`.
+const FIRST: &str = "aaaaaaaaaaaaaaaa";
+const SECOND: &str = "bbbbbbbbbbbbbbbb";
+
+/// What the run `instance` of a source's program says first.
+fn hello(instance: &str) -> Vec<u8> {
+    let version = format!(
+        r#"<ndi_version text="3" video="7" audio="5" sdk="6.3.2.0" platform="OPENSRC" x_idn_ext="resume/1 stats/1 link/1" x_idn_instance="{instance}"/>"#
+    );
+    Frame::text(kind::CONTROL, 0, &version).encode()
+}
+
+/// The links of the run `instance` of a source's program, on UDP `port` (0: any): each is
+/// greeted, then sent nothing more (a source with nothing to show).
+fn quiet_source(port: u16, instance: &'static str) -> crate::link::LinkServer {
+    let held: Mutex<Vec<crate::link::Accepted>> = Mutex::default();
+    crate::link::LinkServer::bind(
+        port,
+        crate::link::LinkConfig::ephemeral(),
+        None,
+        move |mut a| {
+            let _ = a.control.write_all(&hello(instance));
+            held.lock_ok().push(a);
+        },
+    )
+    .unwrap()
+}
+
+/// What a [`Way`] does with the datagrams.
+const PASSES: usize = 0;
+const CUT: usize = 1;
+const LOSES_A_THIRD: usize = 2;
+
+/// A source's port as its receivers know it: UDP on the way to its link server, and on TCP
+/// what `says` holds, said to each that connects (`None`: the connection is taken, nothing
+/// is said). [`Way::kill`]: the UDP port is free and the link server no longer reached, as if
+/// its program had been killed.
+struct Way {
+    port: u16,
+    does: Arc<AtomicUsize>,
+    says: Arc<Mutex<Option<&'static str>>>,
+    /// How many connections its TCP port has taken.
+    taken: Arc<AtomicUsize>,
+    stop: [Arc<AtomicBool>; 2],
+    threads: [Option<JoinHandle<()>>; 2],
+}
+
+impl Way {
+    fn to(server: &crate::link::LinkServer) -> Way {
+        let port = idn_common::testing::test_port();
+        let source = SocketAddr::from(([127, 0, 0, 1], server.port()));
+        let does = Arc::new(AtomicUsize::new(PASSES));
+        let says = Arc::new(Mutex::new(Some(FIRST)));
+        let stop: [Arc<AtomicBool>; 2] = Default::default();
+        let udp = std::net::UdpSocket::bind(("127.0.0.1", port)).unwrap();
+        udp.set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let (how, stopped) = (does.clone(), stop[0].clone());
+        let relaying = std::thread::spawn(move || {
+            let (mut input, mut buf, mut n) = (None, vec![0u8; 65_536], 0u64);
+            while !stopped.load(Ordering::Relaxed) {
+                let Ok((len, from)) = udp.recv_from(&mut buf) else {
+                    continue;
+                };
+                let to = if from == source {
+                    input
+                } else {
+                    input = Some(from);
+                    Some(source)
+                };
+                n += 1;
+                let lost = match how.load(Ordering::Relaxed) {
+                    CUT => true,
+                    LOSES_A_THIRD => n.is_multiple_of(3),
+                    _ => false,
+                };
+                if let (Some(to), false) = (to, lost) {
+                    let _ = udp.send_to(&buf[..len], to);
+                }
+            }
+        });
+        let tcp = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        tcp.set_nonblocking(true).unwrap();
+        let taken = Arc::new(AtomicUsize::new(0));
+        let (word, count, stopped) = (says.clone(), taken.clone(), stop[1].clone());
+        let saying = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while !stopped.load(Ordering::Relaxed) {
+                if let Ok((mut s, _)) = tcp.accept() {
+                    if let Some(instance) = *word.lock_ok() {
+                        let _ = s.write_all(&hello(instance));
+                    }
+                    held.push(s);
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        Way {
+            port,
+            does,
+            says,
+            taken,
+            stop,
+            threads: [Some(relaying), Some(saying)],
+        }
+    }
+
+    /// Waits until the input has asked the TCP port of the source it is connected to, and knows
+    /// its answer.
+    fn known_to_answer(&self) {
+        idn_common::testing::wait_for("the port asked", Duration::from_secs(10), || {
+            self.taken.load(Ordering::Relaxed) > 0
+        });
+        // (One it took as the input connected says nothing yet: the input asks a second into
+        // the session.)
+        std::thread::sleep(Duration::from_millis(1500));
+    }
+
+    /// No TCP connection is taken from now on: refused.
+    fn refuse_tcp(&mut self) {
+        self.end(1);
+    }
+
+    /// The program is killed; what answers at its TCP port from now on says `then`.
+    fn kill(&mut self, then: Option<&'static str>) {
+        *self.says.lock_ok() = then;
+        self.end(0);
+    }
+
+    fn end(&mut self, n: usize) {
+        self.stop[n].store(true, Ordering::Relaxed);
+        if let Some(t) = self.threads[n].take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for Way {
+    fn drop(&mut self) {
+        self.end(0);
+        self.end(1);
+    }
+}
+
+/// An input of `source` over the link, connected, the source's `ndi_version` heard.
+fn linked_input(source: &str, discovery_server: Option<String>) -> Input {
+    let input = Input::open(InputConfig {
+        transports: vec![Transport::Link],
+        link: Some(crate::link::LinkConfig::ephemeral()),
+        discovery_server,
+        monitoring: false,
+        ..InputConfig::new(source)
+    })
+    .unwrap();
+    let within = Duration::from_secs(10);
+    assert!(
+        next_state(&input, within, |s| matches!(
+            s,
+            ConnectionState::Connected(_)
+        ))
+        .is_some()
+    );
+    idn_common::testing::wait_for("the source's version", within, || {
+        let s = input.stats();
+        s.link_mode.is_some() && s.extensions.iter().any(|e| e == "resume/1")
+    });
+    input
+}
+
+/// The next state of `input` that `wanted` takes, within `wait`.
+fn next_state(
+    input: &Input,
+    wait: Duration,
+    wanted: impl Fn(&ConnectionState) -> bool,
+) -> Option<ConnectionState> {
+    let end = Instant::now() + wait;
+    while Instant::now() < end {
+        if let Some(InputEvent::State(s)) = input.recv(Duration::from_millis(50))
+            && wanted(&s)
+        {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// A source killed and started again on the same port, before anybody could find the port
+/// closed: the new run says so there, and the input is with it well before the dead link's
+/// idle timeout of 6 s. (The source is given by its address: nothing is announced.)
+#[test]
+fn a_source_started_again_on_its_port_is_back_soon() {
+    let first = quiet_source(0, FIRST);
+    let mut way = Way::to(&first);
+    let input = linked_input(&format!("127.0.0.1:{}", way.port), None);
+    way.known_to_answer();
+    let killed = Instant::now();
+    way.kill(Some(SECOND));
+    let _second = quiet_source(way.port, SECOND);
+    let within = Duration::from_secs(4);
+    match next_state(&input, within, |s| matches!(s, ConnectionState::Lost(_))) {
+        Some(ConnectionState::Lost(why)) => assert!(why.contains("started again"), "{why}"),
+        _ => panic!("not lost within {within:?}"),
+    }
+    let left = within.saturating_sub(killed.elapsed());
+    let back = next_state(&input, left, |s| matches!(s, ConnectionState::Connected(_)));
+    assert!(back.is_some(), "not back within {within:?}");
+}
+
+/// A source that is announced nowhere (it is given by its address) and gone for good: its
+/// port, known to answer, refuses, and that alone ends the session well before the 3 s of a
+/// silent link.
+#[test]
+fn a_source_never_announced_is_lost_by_its_port() {
+    let source = quiet_source(0, FIRST);
+    let mut way = Way::to(&source);
+    let input = linked_input(&format!("127.0.0.1:{}", way.port), None);
+    way.known_to_answer();
+    way.refuse_tcp();
+    way.kill(None);
+    match next_state(&input, Duration::from_secs(5), |s| {
+        matches!(s, ConnectionState::Lost(_))
+    }) {
+        Some(ConnectionState::Lost(why)) => assert!(why.contains("nothing listens"), "{why}"),
+        _ => panic!("not lost within 5 s"),
+    }
+}
+
+/// The name of the sources the tests below announce.
+const NAMED: &str = "ANOTHERRUN (Cam)";
+
+/// Announces [`NAMED`] at `port`, as the run `instance` of its program, to the list at `list`.
+fn announce(
+    list: SocketAddr,
+    port: u16,
+    instance: &str,
+) -> crate::discovery::ds::SourceRegistration {
+    let source = crate::discovery::responder::Published {
+        name: NAMED.into(),
+        port,
+        groups: vec!["public".into()],
+        routing: false,
+        idn_ext: Some(format!("resume/1 link/1 idnrun/{}", &instance[..8])),
+    };
+    crate::discovery::ds::SourceRegistration::start(list, &source)
+}
+
+/// A source killed and started again on another port at once. Its old port, known to answer,
+/// refuses: the dead session ends then, and the announcement is followed at once. Where
+/// something that says nothing takes the connections there, that takes the 3 s of a silent
+/// link: the announcement may have been there all along.
+#[test]
+fn a_source_announced_by_another_run_is_followed_to_its_new_port() {
+    for (refuses, within) in [(true, 4), (false, 5)] {
+        let list = crate::discovery::DiscoveryServer::start(0).unwrap();
+        let at = SocketAddr::from(([127, 0, 0, 1], list.port()));
+        let first = quiet_source(0, FIRST);
+        let mut way = Way::to(&first);
+        let signed_up = announce(at, way.port, FIRST);
+        let input = linked_input(NAMED, Some(at.to_string()));
+        way.known_to_answer();
+        way.kill(None);
+        if refuses {
+            way.refuse_tcp();
+        }
+        drop(signed_up);
+        let second = quiet_source(0, SECOND);
+        let _signed_up = announce(at, second.port(), SECOND);
+        let within = Duration::from_secs(within);
+        let back = next_state(
+            &input,
+            within,
+            |s| matches!(s, ConnectionState::Connected(a) if a.port() == second.port()),
+        );
+        assert!(back.is_some(), "not back within {within:?}");
+    }
+}
+
+/// A stall of the network ends no session because another run is announced under the source's
+/// name: neither one left over from before the session, nor another sender's that came during
+/// it.
+#[test]
+fn a_stalled_source_is_not_left_for_another_of_its_name() {
+    let list = crate::discovery::DiscoveryServer::start(0).unwrap();
+    let at = SocketAddr::from(([127, 0, 0, 1], list.port()));
+    let source = quiet_source(0, FIRST);
+    let way = Way::to(&source);
+    let stalls = |input: &Input| {
+        for ms in [900, 1500] {
+            way.does.store(CUT, Ordering::Relaxed);
+            let lost = |s: &ConnectionState| !matches!(s, ConnectionState::Connected(_));
+            let first = next_state(input, Duration::from_millis(ms), lost);
+            way.does.store(PASSES, Ordering::Relaxed);
+            let then = next_state(input, Duration::from_millis(1500), lost);
+            assert!(first.is_none() && then.is_none(), "{first:?} {then:?}");
+        }
+    };
+    // Left over: the run before this one, on the same port.
+    let left_over = announce(at, way.port, "cccccccccccccccc");
+    let input = linked_input(NAMED, Some(at.to_string()));
+    way.known_to_answer();
+    stalls(&input);
+    drop(left_over);
+    // Another sender of that name.
+    let other = quiet_source(0, SECOND);
+    let _other = announce(at, other.port(), SECOND);
+    std::thread::sleep(Duration::from_millis(500));
+    stalls(&input);
+}
+
+/// Where TCP never answered at the source's port (a firewall that passes the link's UDP and
+/// refuses TCP), a refusal says nothing: a stall is ridden out as anywhere else. Gone for
+/// good, the source is lost by its silence.
+#[test]
+fn a_refusal_where_tcp_never_answered_ends_nothing() {
+    let source = quiet_source(0, FIRST);
+    let mut way = Way::to(&source);
+    way.refuse_tcp();
+    let input = linked_input(&format!("127.0.0.1:{}", way.port), None);
+    let lost = |s: &ConnectionState| matches!(s, ConnectionState::Lost(_));
+    // (Its port is asked once by then, the source heard.)
+    assert!(next_state(&input, Duration::from_millis(1500), lost).is_none());
+    way.does.store(CUT, Ordering::Relaxed);
+    assert!(next_state(&input, Duration::from_millis(1500), lost).is_none());
+    way.does.store(PASSES, Ordering::Relaxed);
+    assert!(next_state(&input, Duration::from_millis(1500), lost).is_none());
+    way.kill(None);
+    match next_state(&input, Duration::from_secs(5), lost) {
+        Some(ConnectionState::Lost(why)) => assert!(why.contains("no answer"), "{why}"),
+        _ => panic!("not lost within 5 s"),
+    }
+}
+
+/// A link cut for a moment, or losing a third of its datagrams both ways, keeps its session,
+/// also with a source that has nothing to send.
+#[test]
+fn a_link_that_stalls_or_loses_datagrams_is_kept() {
+    let source = quiet_source(0, FIRST);
+    let way = Way::to(&source);
+    let input = linked_input(&format!("127.0.0.1:{}", way.port), None);
+    for (does, ms) in [(CUT, 1500), (PASSES, 700), (LOSES_A_THIRD, 2000)] {
+        way.does.store(does, Ordering::Relaxed);
+        let lost = next_state(&input, Duration::from_millis(ms), |s| {
+            matches!(s, ConnectionState::Lost(_))
+        });
+        assert!(lost.is_none(), "{lost:?}");
+    }
+}
+
+/// A lost source announced by another run is connected to at once, with none of the waits
+/// left from before. The announcement left over from the lost one isn't followed, nor a
+/// second time the one of a source that closes our connections.
+#[test]
+fn a_new_announcement_is_followed_at_once_and_an_old_one_is_not() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let says = |instance: &str, fresh| announced::Announced {
+        addr,
+        run: Some(instance[..8].to_owned()),
+        link: false,
+        fresh,
+        new: fresh,
+    };
+    let lost = || {
+        let mut w = worker();
+        w.finding.ever_connected = true;
+        w.finding.last_addr = Some(addr);
+        w.finding.resume_from = Some(FIRST.into());
+        w.finding.quick_drops = 4;
+        w
+    };
+    let later = Some(Instant::now() + Duration::from_secs(30));
+
+    let (mut w, mut retry_at) = (lost(), later);
+    w.finding.news = Some(says(SECOND, false));
+    w.tick(&mut retry_at);
+    assert_eq!(w.conns.len(), 1);
+    assert_eq!((retry_at, w.finding.quick_drops), (None, 0));
+    // It closes the connection before any media.
+    w.end_session();
+    w.finding.quick_drops = 1;
+    w.finding.news = Some(says(SECOND, true));
+    w.tick(&mut retry_at);
+    assert!(w.conns.is_empty(), "the usual looks, with their waits");
+
+    let (mut w, mut retry_at) = (lost(), later);
+    w.finding.news = Some(says(FIRST, false));
+    w.tick(&mut retry_at);
+    assert!(w.conns.is_empty(), "left over from the lost one");
+    assert_eq!(retry_at, later);
+
+    // Nor one left over from a run before that, unless it has just been announced.
+    let (mut w, mut retry_at) = (lost(), later);
+    w.finding.quick_drops = 0;
+    w.finding.met(SECOND);
+    w.finding.met(FIRST);
+    w.finding.news = Some(says(SECOND, false));
+    w.tick(&mut retry_at);
+    assert!(w.conns.is_empty(), "left over from an older one");
+    w.finding.news = Some(says(SECOND, true));
+    w.tick(&mut retry_at);
+    assert_eq!(w.conns.len(), 1);
+}
+
+/// A source whose program is gone without a goodbye (its link silent) is lost well before the
+/// link's idle timeout of 6 s; one that is heard is left alone, its port refusing or not.
 #[test]
 fn a_source_gone_without_a_goodbye_is_lost_soon() {
     use std::net::UdpSocket;
@@ -1021,9 +1553,24 @@ fn a_source_gone_without_a_goodbye_is_lost_soon() {
     stop.store(true, Ordering::Relaxed);
     relaying.join().unwrap();
     match state(Duration::from_secs(5), lost) {
-        Some(ConnectionState::Lost(why)) => assert!(why.contains("gone"), "{why}"),
+        Some(ConnectionState::Lost(why)) => assert!(why.contains("no answer"), "{why}"),
         _ => panic!("not lost within 5 s"),
     }
+}
+
+/// Told that the program sending the source ended, the input gives its session up at once;
+/// without a session there is nothing to lose.
+#[test]
+fn a_source_said_to_have_ended_is_lost_at_once() {
+    let mut w = worker();
+    let mut retry_at = None;
+    w.on_command(Command::SourceEnded, &mut retry_at);
+    assert!(w.pending_lost.is_none());
+    let (c, _peer) = tcp_pair();
+    w.conns.insert(1, c);
+    w.active = 1;
+    w.on_command(Command::SourceEnded, &mut retry_at);
+    assert!(w.pending_lost.is_some() && w.conns.is_empty());
 }
 
 /// The control connection gives up on data left unacknowledged: the
@@ -1290,6 +1837,7 @@ fn ring_sound_waits_for_the_connections_last_block() {
                 tc,
                 tc,
                 &[vec![0.5f32; 32]],
+                None,
                 None
             ));
         }
@@ -1342,6 +1890,7 @@ fn ring_sound_waits_for_the_connections_last_block() {
         timecode: 100,
         timestamp: 100,
         metadata: None,
+        account: None,
     });
     w.release_ring_sound(false);
     assert_eq!(heard(&w), [200, 300]);
@@ -1930,6 +2479,7 @@ fn worker_in_a_used_session() -> Worker {
     s.channels_requested = Some(vec![0]);
     (s.size_requested, s.every_requested) = (Some((640, 360)), Some(2));
     s.delivered = Some((1, "quic"));
+    s.trip = Some(Trip::measured(1_000));
     s.first_field = Some(FirstField {
         vh: header(1),
         picture: picture(),
@@ -1969,6 +2519,7 @@ fn worker_in_a_used_session() -> Worker {
         timecode: 0,
         timestamp: 0,
         metadata: None,
+        account: None,
     });
     s.last_via = "quic";
     w
@@ -2039,6 +2590,7 @@ fn assert_nothing_of_a_session(s: &Session) {
         link_late_seen,
         link_peer_key,
         machine,
+        trip,
         report_base,
         channels_requested,
         size_requested,
@@ -2054,7 +2606,7 @@ fn assert_nothing_of_a_session(s: &Session) {
     assert!(mc_keys.is_none() && mc_seq.iter().all(|q| q.next_deadline().is_none()));
     assert!(quiet.heard == 0 && !quiet.asking.load(Ordering::Relaxed));
     assert!(link.is_none() && *link_late_seen == 0 && link_peer_key.is_none());
-    assert!(machine.is_none());
+    assert!(machine.is_none() && trip.is_none());
     assert_eq!(*report_base, [0; 7]);
     assert_eq!(*channels_requested, None);
     assert_eq!((*size_requested, *every_requested), (None, None));
@@ -2168,6 +2720,7 @@ fn sound_at_an_impossible_rate_is_refused() {
             timecode: 0,
             timestamp: 0,
             metadata: None,
+            account: None,
         }
         .encode(),
         // One channel of scale 1.0, two samples.
@@ -2184,6 +2737,61 @@ fn sound_at_an_impossible_rate_is_refused() {
     }
     let s = w.queue.stats.lock_ok();
     assert_eq!((s.audio, s.audio_errors), (2, 5));
+}
+
+/// A block's account is handed over with it, over the connection and from this machine's
+/// ring; a block without one says none.
+#[test]
+fn a_blocks_account_is_handed_over() {
+    use idn_sound::time::{Account, Clock};
+    let account = Account::taken(96_000, 48_000, Clock::Site(7)).after(1_000);
+    let mut w = worker();
+    for account in [Some(account), None] {
+        let f = Frame {
+            kind: kind::AUDIO,
+            scrambled: true,
+            version: 1,
+            ext: AudioHeader {
+                fourcc: AudioHeader::FOWT,
+                samples: 2,
+                channels: 1,
+                sample_rate: 48_000,
+                timecode: 0,
+                timestamp: 0,
+                metadata: None,
+                account,
+            }
+            .encode(),
+            // One channel of scale 1.0, two samples.
+            payload: vec![0, 0, 0x80, 0x3f, 0xff, 0x7f, 0, 0],
+        };
+        w.on_audio(f, "quic", Instant::now());
+        w.machine_sound(crate::machine::Sound {
+            sample_rate: 48_000,
+            timecode: 0,
+            timestamp: 0,
+            channels: vec![vec![0.5; 2]],
+            metadata: None,
+            account,
+        });
+    }
+    let q = w.queue.q.lock_ok();
+    let got: Vec<_> = q
+        .iter()
+        .filter_map(|e| match e {
+            InputEvent::Audio(a) => Some((a.via, a.account)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("quic", Some(account)),
+            ("machine", Some(account)),
+            ("quic", None),
+            ("machine", None)
+        ]
+    );
 }
 
 /// An input that looks its source up in a list says whether the list answers; one given an

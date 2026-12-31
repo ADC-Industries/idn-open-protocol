@@ -571,3 +571,53 @@ fn a_plugin_left_out_is_said_and_asked_nothing() {
     p.built.lock_ok().insert(3, live);
     assert!(p.errors().is_empty() && p.load_errors().is_empty());
 }
+
+/// What the host tells of its plugins' cost is listed by strip, each with its name, a strip's
+/// time their sum, its late blocks beside it; figures of a chain with other plugins before
+/// aren't taken for these, and a plugin left out isn't listed. All of it goes with the host.
+#[test]
+fn the_plugins_cost_is_listed_by_strip() {
+    let p = Plugins::new(idn_plugin_host::host_program_at(PathBuf::from(
+        "/nonexistent/idn-plugin-host",
+    )));
+    let three = vec![
+        insert("clap:/a#x", "", false),
+        insert("clap:/b#y", "", false),
+        insert("clap:/c#z", "", false),
+    ];
+    let mut b = chain(three);
+    b.empty.insert(1);
+    p.built.lock_ok().insert(3, b);
+    p.built
+        .lock_ok()
+        .insert(MAIN_CHAIN, chain(vec![insert("clap:/a#x", "", false)]));
+    let listed = || listed_times(&p.times(), 2000.0, |chain| u64::from(chain) + 4);
+    // Not told yet: the plugins, without figures.
+    assert!(listed()[0]["block_us"].is_null());
+    assert!(listed()[0]["plugins"][0]["block_us"].is_null());
+    p.heard().event(&json!({"event": "cost", "chains": [
+        {"chain": 3, "plugins": [
+            {"last_us": 1.0, "mean_us": 300.0, "worst_us": 1200.0, "over": 2},
+            {},
+            {"last_us": 1.0, "mean_us": 100.5, "worst_us": 150.0, "over": 0}]},
+        {"chain": MAIN_CHAIN, "plugins": []}]}));
+    assert_eq!(
+        listed(),
+        [
+            json!({"strip": strip_name(3), "block_us": 400.5, "load_pct": 20.0, "late_blocks": 7,
+            "plugins": [
+                {"index": 0, "name": "clap:/a#x", "key": "clap:/a#x", "block_us": 300.0,
+                 "block_worst_us": 1200.0, "over_share": 2},
+                {"index": 2, "name": "clap:/c#z", "key": "clap:/c#z", "block_us": 100.5,
+                 "block_worst_us": 150.0, "over_share": 0}]}),
+            json!({"strip": strip_name(MAIN_CHAIN), "block_us": null, "load_pct": null,
+            "late_blocks": 1004, "plugins": [
+                {"index": 0, "name": "clap:/a#x", "key": "clap:/a#x", "block_us": null,
+                 "block_worst_us": null, "over_share": null}]}),
+        ]
+    );
+    p.chain_gone(3);
+    assert!(listed()[0]["block_us"].is_null());
+    p.host_gone();
+    assert!(p.costs.lock_ok().is_empty());
+}

@@ -9,10 +9,13 @@
 //!                [--port N] [--preview] [--multiview] [--input SOURCE]... [--no-node] [--cpu]
 //!                [--lan-password - | --lan-password-env VAR] [--lan-port N] [--no-lan]
 //!                [--local-feeds] [--local-cue-web] [--recordings DIR]
+//!                [--clips-in-process] [--bad-clip N] [--bad-clip-within S]
+//!                [--bad-clip-together S] [--clip-silent S]
+//!                [--picture-megapixels N] [--picture-mb N] [--picture-wait S]
 //!   idn-switcher prepare
 
 use crate::SwitcherConfig;
-use crate::service::{Service, ServiceConfig, parse_format};
+use crate::service::{BadClip, PictureBounds, Service, ServiceConfig, parse_format};
 use idn_web::{self as web, Handler, Request, Response, guard::SWITCHER as SW, serve};
 use std::net::TcpListener;
 use std::process::ExitCode;
@@ -115,6 +118,9 @@ usage: idn-switcher [--rate 44100|48000|96000] [--name NAME] [--format 1080p30|1
                     [--port N] [--preview] [--multiview] [--input SOURCE]... [--no-node] [--cpu]
                     [--lan-password - | --lan-password-env VAR] [--lan-port N] [--no-lan]
                     [--local-feeds] [--local-cue-web] [--recordings DIR]
+                    [--clips-in-process] [--bad-clip N] [--bad-clip-within S]
+                    [--bad-clip-together S] [--clip-silent S]
+                    [--picture-megapixels N] [--picture-mb N] [--picture-wait S]
        idn-switcher prepare
 
   A video switcher for livestreaming: IDN and NDI-Compatible inputs (no fixed limit; each
@@ -155,6 +161,19 @@ usage: idn-switcher [--rate 44100|48000|96000] [--name NAME] [--format 1080p30|1
   --recordings: the switcher's own folder for recordings (default: Videos/IDN Recordings
   in the user's home), on this machine; the machine's cloud backup copies it. Used when
   there is no media library on this machine, or recordings_place is set to folder.
+  Each file or list input is played by a program of its own, idn-codec next to this one: a
+  file whose decoding crashes ends that program alone, which is started again. One that
+  ended it --bad-clip times (3; 0: never given up) within --bad-clip-within seconds (60)
+  isn't played until it changes or is started by hand; players of several inputs ended
+  within --bad-clip-together seconds (2) count once, and the last try is decoded in
+  software. A player silent for --clip-silent seconds (5; 0: never) hangs, and is ended and
+  counted. --clips-in-process: files are
+  decoded in the switcher itself: one copy less of each picture, and those decoded on the
+  GPU stay there; a file whose decoding crashes then ends the switcher.
+  Picture files (stills, slides, titles' pictures, masks) are each read by idn-codec too,
+  by the same rules. One of more than --picture-megapixels (120) or --picture-mb (512)
+  isn't read; one that takes longer than --picture-wait seconds (20) counts as one that
+  crashed, unless its disk or server is what is slow.
   On this machine a request carrying a site token runs as its holder, with its scope;
   the saved-destination and Planning Center settings, and address_whole (an address with
   its stream key or password), need this machine (no token) or the network password, not
@@ -333,6 +352,8 @@ fn run(args: Vec<String>) {
     let (mut lan_password, mut lan_port) = (None::<String>, idn_common::ports::SWITCHER_LAN);
     let mut no_lan = false;
     let mut recordings = None::<std::path::PathBuf>;
+    let (mut clips_in_process, mut bad_clip) = (false, BadClip::default());
+    let mut pictures = PictureBounds::default();
     // Its sound's rate (§N.40): its own (`--rate`), else the machine's (`--machine-rate`
     // from its Node service, else asked of the Node), else 48 kHz.
     let (mut own_rate, mut machine_rate) = (None::<u32>, None::<u32>);
@@ -382,6 +403,20 @@ fn run(args: Vec<String>) {
             "--local-feeds" => cfg.data_access.local = true,
             "--local-cue-web" => cfg.local_cue_web = true,
             "--recordings" => recordings = Some(it.value::<String>(&a).into()),
+            "--clips-in-process" => clips_in_process = true,
+            "--bad-clip" => bad_clip.deaths = it.value(&a),
+            "--bad-clip-within" => {
+                bad_clip.within = Duration::from_secs(it.value::<u64>(&a).max(1));
+            }
+            "--bad-clip-together" => bad_clip.together = Duration::from_secs(it.value(&a)),
+            "--clip-silent" => bad_clip.silent = Duration::from_secs(it.value(&a)),
+            "--picture-megapixels" => {
+                pictures.pixels = it.value::<u64>(&a).max(1).saturating_mul(1_000_000);
+            }
+            "--picture-mb" => pictures.bytes = it.value::<u64>(&a).max(1).saturating_mul(1 << 20),
+            "--picture-wait" => {
+                pictures.within = Duration::from_secs(it.value::<u64>(&a).max(1));
+            }
             "--lan-port" => lan_port = it.value(&a),
             "--no-lan" => no_lan = true,
             // Never on the command line itself: process listings show it.
@@ -466,6 +501,9 @@ fn run(args: Vec<String>) {
         rate: own_rate,
         machine_rate,
         recordings,
+        clips_in_process,
+        bad_clip,
+        pictures,
     })
     .unwrap_or_else(|e| {
         eprintln!("idn-switcher: {e}");

@@ -70,6 +70,7 @@ fn receiver_decodes_inline_media() {
             timecode: 0,
             timestamp: 0,
             metadata: None,
+            account: None,
         };
         let audio = fowt_encode(&[vec![0.1, -0.2, 0.3, 0.0], vec![0.0; 4]]);
         for _ in 0..3 {
@@ -192,6 +193,7 @@ fn receiver_decodes_quic_media() {
         timecode: 0,
         timestamp: 0,
         metadata: None,
+        account: None,
     };
     for _ in 0..5 {
         c.send_message(
@@ -393,6 +395,7 @@ fn receiver_decodes_udp_and_multitcp_media() {
         timecode: 0,
         timestamp: 0,
         metadata: None,
+        account: None,
     };
     let af = Frame {
         kind: kind::AUDIO,

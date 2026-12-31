@@ -173,6 +173,10 @@ fn samples() -> Vec<(&'static str, Value)> {
             "audio",
             json!({"source": {"card": null, "first": 3}, "gain_db": -3.0}),
         ),
+        (
+            "last_stage",
+            json!({"on": true, "ceiling": -3.0, "look_ahead_ms": 2.0, "release": 200.0}),
+        ),
         ("monitor", json!({"solo": [1, 2], "card": null})),
         ("monitor_solo", json!({"input": 2, "on": true})),
         ("screen", json!({"screen": "1", "output": "program"})),
@@ -218,7 +222,8 @@ fn samples() -> Vec<(&'static str, Value)> {
         (
             "recordings",
             json!({"recordings_place": "folder", "timecode": "utc", "iso_gives_way": true,
-                "iso_gives_way_after_s": 1.5, "iso_back_after_s": 30.0}),
+                "iso_gives_way_after_s": 1.5, "iso_back_after_s": 30.0, "start_again": false,
+                "back_on_air": false}),
         ),
         (
             "address_whole",
@@ -239,6 +244,9 @@ fn samples() -> Vec<(&'static str, Value)> {
         ),
         ("stream_pause", json!({"id": 7, "paused": false})),
         ("stream_remove", json!({"id": 7})),
+        ("start_again_cancel", json!({"waiting": 2})),
+        ("put_back", json!({"on_air": false, "runs": [2, 3]})),
+        ("put_back_cancel", json!({"runs": [4]})),
     ]
 }
 
@@ -297,6 +305,8 @@ fn typed_values_give_the_dispatchers_json() {
         delay_ms: None,
         take_feed: None,
         denoise: None,
+        net_wait: None,
+        net_wait_ms: None,
     };
     assert_eq!(c.body(), json!({"source": "program"}));
     // An input's own sound and a card are told apart by their keys.
@@ -308,6 +318,8 @@ fn typed_values_give_the_dispatchers_json() {
             delay_ms: None,
             take_feed: None,
             denoise: None,
+            net_wait: None,
+            net_wait_ms: None,
         }
     );
     assert!(Command::parse("no_such", &json!({})).is_err());

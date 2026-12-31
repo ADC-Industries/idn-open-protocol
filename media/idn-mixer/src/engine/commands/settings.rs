@@ -1,34 +1,23 @@
 //! `desk`: the desk-wide settings changed.
 
 use super::*;
+use idn_sound::delay::NetWait;
 
 impl Console {
     /// Desk-wide settings: `solo_afl`, `auto_park`, `automix`, `duckers`, `afv`, `block`,
-    /// `rate`, `output_delay`, `x32`, `clock`, `clock_device`, `iem_control`, `iem_meter_hz`,
+    /// `rate`, `output_delay`, `x32`, `iem_control`, `iem_meter_hz`, `iem_frame_ms`,
     /// `feedback`, `record_format`, `recordings_place`, `edit_history_max`,
-    /// `edit_cut_fade_ms`, `osc_client_keep_s`, `behind_ms`, `clock_held_max`,
-    /// `record_gap_max_s`, `plugins_run_without_failed`, `plugins_sleep`, `plugins_sleep_after_s`.
-    /// A key given as null is unchanged (as the typed `desk` takes it), but for `rate` and
-    /// `clock_device`, where null is the machine's rate and no transmitter.
+    /// `edit_cut_fade_ms`, `osc_client_keep_s`, `behind_ms`, `level_ramp_ms`, `last_stage`, `net_wait`,
+    /// `net_wait_ms`,
+    /// `net_kept_days`,
+    /// `clock_held_max`, `clock_restarted_keep_s`, `sound_missing_clear_s`,
+    /// `record_gap_max_s`, `record_buffer_s`, `record_late_s`, `record_late_clear_s`,
+    /// `plugins_run_without_failed`, `plugins_sleep`, `plugins_sleep_after_s`,
+    /// `plugins_over_share`.
+    /// A key given as null is unchanged (as the typed `desk` takes it), but for `rate`,
+    /// where null is the machine's.
     pub fn desk(&self, patch: &Value) -> Result<(), String> {
         let patch = &desk_without_nulls(patch);
-        // The desk's own output, its IEM flow's and its endpoints' (the full names
-        // receivers see, published or not): following them would be the desk following
-        // itself (the IEM flow's was missing).
-        let own: Vec<String> = if patch.get("clock_device").is_some() {
-            let desk = &self.shared.cfg.name;
-            std::iter::once(self.shared.out.name().to_string())
-                .chain(std::iter::once(self.shared.iem.full_name(desk)))
-                .chain(
-                    self.settings()
-                        .endpoints
-                        .iter()
-                        .map(|e| self.shared.endpoints.full_name(desk, &e.name)),
-                )
-                .collect()
-        } else {
-            Vec::new()
-        };
         self.edit(false, |s| {
             if let Some(v) = patch.get("solo_afl") {
                 s.solo_afl = v.as_bool().ok_or("solo_afl: true or false")?;
@@ -81,42 +70,6 @@ impl Console {
                     ),
                 };
             }
-            // The clock it follows: automatic, or chosen by hand; "device" follows the
-            // IDN audio transmitter `clock_device` (its full name, `HOST (name)`).
-            if let Some(v) = patch.get("clock_device") {
-                s.clock_device = match v {
-                    Value::Null => String::new(),
-                    _ => v
-                        .as_str()
-                        .ok_or("clock_device: a transmitter's name (HOST (name)) or \"\"")?
-                        .trim()
-                        .to_owned(),
-                };
-                if s.clock_device.chars().count() > crate::desk::MAX_CLOCK_DEVICE
-                    || s.clock_device.chars().any(char::is_control)
-                {
-                    return Err(format!(
-                        "clock_device: a transmitter's name, at most {} characters",
-                        crate::desk::MAX_CLOCK_DEVICE
-                    ));
-                }
-                if own.iter().any(|o| o.eq_ignore_ascii_case(&s.clock_device)) {
-                    return Err("clock_device: the desk can't follow its own output".into());
-                }
-            }
-            if let Some(v) = patch.get("clock") {
-                let c = v.as_str().unwrap_or("");
-                if !crate::desk::CLOCKS.contains(&c) {
-                    return Err("clock: \"auto\", \"card\", \"site\", \"own\" or \"device\"".into());
-                }
-                s.clock = c.to_owned();
-            }
-            if (patch.get("clock").is_some() || patch.get("clock_device").is_some())
-                && s.clock == "device"
-                && s.clock_device.is_empty()
-            {
-                return Err("clock: \"device\" needs clock_device (a transmitter's name)".into());
-            }
             // Whether phones may use a `control` token on the IEM flow.
             if let Some(v) = patch.get("iem_control") {
                 s.iem_control = v.as_bool().ok_or("iem_control: true or false")?;
@@ -129,9 +82,21 @@ impl Console {
                     .filter(|h| crate::iem::METER_HZ_ALLOWED.contains(h))
                     .ok_or("iem_meter_hz: 0, 1, 2, 4, 5, 10 or 20")?;
             }
+            // The length of the phones' frames, ms.
+            if let Some(v) = patch.get("iem_frame_ms") {
+                let ms = v.as_f64().unwrap_or(f64::NAN);
+                // (Its refusals name `frame_ms`: the desk's key is said.)
+                crate::engine::iem_link::frame_samples(ms).map_err(|e| format!("iem_{e}"))?;
+                s.iem_frame_ms = Some(ms);
+            }
             // Each desk output's delay, ms (§M.15).
             if let Some(v) = patch.get("output_delay") {
                 s.output_delay = patched(&s.output_delay, v)?;
+            }
+            // The last stage of every desk output (held to its ranges with the rest of
+            // the settings).
+            if let Some(v) = patch.get("last_stage") {
+                s.last_stage = patched(&s.last_stage, v)?;
             }
             // Feedback detection's thresholds and notches (§M.31; held to their ranges
             // with the rest of the settings).
@@ -195,6 +160,41 @@ impl Console {
                         format!("behind_ms: {BEHIND_MS_MIN} to {BEHIND_MS_MAX} ms")
                     })?;
             }
+            // How long a level takes to a new value, ms.
+            if let Some(v) = patch.get("level_ramp_ms") {
+                use crate::desk::{LEVEL_RAMP_MS_MAX, LEVEL_RAMP_MS_MIN};
+                s.level_ramp_ms = v
+                    .as_f64()
+                    .map(|ms| ms as f32)
+                    .filter(|ms| (LEVEL_RAMP_MS_MIN..=LEVEL_RAMP_MS_MAX).contains(ms))
+                    .ok_or_else(|| {
+                        format!("level_ramp_ms: {LEVEL_RAMP_MS_MIN} to {LEVEL_RAMP_MS_MAX} ms")
+                    })?;
+            }
+            // How long a network source's sound is waited for: the mode and its figure, ms.
+            if patch.get("net_wait").is_some() || patch.get("net_wait_ms").is_some() {
+                let mode = match patch.get("net_wait") {
+                    Some(v) => v.as_str().unwrap_or(""),
+                    None => s.net_wait.as_str(),
+                };
+                // (What is no such number is past every limit.)
+                let ms = patch.get("net_wait_ms").map_or(s.net_wait_ms, |v| {
+                    v.as_u64()
+                        .and_then(|ms| u32::try_from(ms).ok())
+                        .unwrap_or(u32::MAX)
+                });
+                let mode = NetWait::of(mode, ms)?.name();
+                (s.net_wait, s.net_wait_ms) = (mode.to_owned(), ms);
+            }
+            // For how many days a network source's delay is remembered (0: not at all).
+            if let Some(v) = patch.get("net_kept_days") {
+                use crate::desk::NET_KEPT_DAYS_MAX;
+                s.net_kept_days = v
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|n| *n <= NET_KEPT_DAYS_MAX)
+                    .ok_or_else(|| format!("net_kept_days: 0 to {NET_KEPT_DAYS_MAX} days"))?;
+            }
             // How often a minute its clock may be woken late before that is a problem.
             if let Some(v) = patch.get("clock_held_max") {
                 use crate::desk::CLOCK_HELD_LIMIT;
@@ -204,6 +204,26 @@ impl Console {
                     .filter(|n| *n <= CLOCK_HELD_LIMIT)
                     .ok_or_else(|| format!("clock_held_max: 0 to {CLOCK_HELD_LIMIT} a minute"))?;
             }
+            // How long its clock started again stays a problem.
+            if let Some(v) = patch.get("clock_restarted_keep_s") {
+                use crate::desk::{
+                    CLOCK_RESTARTED_KEEP_MAX_S as MAX, CLOCK_RESTARTED_KEEP_MIN_S as MIN,
+                };
+                s.clock_restarted_keep_s = v
+                    .as_u64()
+                    .filter(|n| (MIN..=MAX).contains(n))
+                    .ok_or_else(|| format!("clock_restarted_keep_s: {MIN} to {MAX} seconds"))?;
+            }
+            // How long a source's missing sound stays a problem.
+            if let Some(v) = patch.get("sound_missing_clear_s") {
+                use crate::desk::{
+                    SOUND_MISSING_CLEAR_MAX_S as MAX, SOUND_MISSING_CLEAR_MIN_S as MIN,
+                };
+                s.sound_missing_clear_s = v
+                    .as_u64()
+                    .filter(|n| (MIN..=MAX).contains(n))
+                    .ok_or_else(|| format!("sound_missing_clear_s: {MIN} to {MAX} seconds"))?;
+            }
             // The most silence a recording has written for one gap, from the next one.
             if let Some(v) = patch.get("record_gap_max_s") {
                 use crate::desk::RECORD_GAP_LIMIT_S;
@@ -211,6 +231,33 @@ impl Console {
                     .as_u64()
                     .filter(|n| (1..=RECORD_GAP_LIMIT_S).contains(n))
                     .ok_or_else(|| format!("record_gap_max_s: 1 to {RECORD_GAP_LIMIT_S} seconds"))?;
+            }
+            // How much of a recording can wait for its disk, from the next one.
+            if let Some(v) = patch.get("record_buffer_s") {
+                use crate::desk::RECORD_BUFFER_MAX_S as MAX;
+                s.record_buffer_s = v
+                    .as_u64()
+                    .filter(|n| (1..=MAX).contains(n))
+                    .ok_or_else(|| format!("record_buffer_s: 1 to {MAX} seconds"))?;
+            }
+            // How far a recording may be behind before that is a problem, and how long its
+            // disk must keep up before it is over.
+            if let Some(v) = patch.get("record_late_s") {
+                use crate::desk::{RECORD_LATE_MAX_S as MAX, RECORD_LATE_MIN_S as MIN};
+                s.record_late_s = v
+                    .as_f64()
+                    .map(|n| n as f32)
+                    .filter(|n| (MIN..=MAX).contains(n))
+                    .ok_or_else(|| format!("record_late_s: {MIN} to {MAX} seconds"))?;
+            }
+            if let Some(v) = patch.get("record_late_clear_s") {
+                use crate::desk::{
+                    RECORD_LATE_CLEAR_MAX_S as MAX, RECORD_LATE_CLEAR_MIN_S as MIN,
+                };
+                s.record_late_clear_s = v
+                    .as_u64()
+                    .filter(|n| (MIN..=MAX).contains(n))
+                    .ok_or_else(|| format!("record_late_clear_s: {MIN} to {MAX} seconds"))?;
             }
             // Whether a strip plays without a plugin that can't be loaded.
             if let Some(v) = patch.get("plugins_run_without_failed") {
@@ -233,6 +280,15 @@ impl Console {
                             "plugins_sleep_after_s: {PLUGINS_SLEEP_MIN_S} to {PLUGINS_SLEEP_MAX_S} seconds"
                         )
                     })?;
+            }
+            // The share of a block's time past which a block of one plugin is counted.
+            if let Some(v) = patch.get("plugins_over_share") {
+                use crate::desk::PLUGINS_OVER_SHARE_MIN;
+                s.plugins_over_share = v
+                    .as_f64()
+                    .map(|n| n as f32)
+                    .filter(|n| (PLUGINS_OVER_SHARE_MIN..=1.0).contains(n))
+                    .ok_or_else(|| format!("plugins_over_share: {PLUGINS_OVER_SHARE_MIN} to 1"))?;
             }
             // The X32 whose preamps the desk controls (§M.23.1): "", "auto", an address.
             if let Some(a) = patch.get("x32").and_then(|x| x.get("address")) {
@@ -261,10 +317,11 @@ const DESK_NULL_UNCHANGED: &[&str] = &[
     "afv",
     "block",
     "output_delay",
+    "last_stage",
     "x32",
-    "clock",
     "iem_control",
     "iem_meter_hz",
+    "iem_frame_ms",
     "feedback",
     "record_format",
     "recordings_place",
@@ -272,11 +329,21 @@ const DESK_NULL_UNCHANGED: &[&str] = &[
     "edit_cut_fade_ms",
     "osc_client_keep_s",
     "behind_ms",
+    "level_ramp_ms",
+    "net_wait",
+    "net_wait_ms",
+    "net_kept_days",
     "clock_held_max",
+    "clock_restarted_keep_s",
+    "sound_missing_clear_s",
     "record_gap_max_s",
+    "record_buffer_s",
+    "record_late_s",
+    "record_late_clear_s",
     "plugins_run_without_failed",
     "plugins_sleep",
     "plugins_sleep_after_s",
+    "plugins_over_share",
 ];
 
 /// A `desk` patch without those keys given as null.

@@ -4,26 +4,17 @@
 use super::*;
 
 impl Clock {
-    /// The preview output's frame (§S.25), when there is one: its picture handed to its
-    /// thread, `n` samples of sound sent, both stamped `stamps`.
-    #[allow(clippy::too_many_arguments)]
+    /// The preview output's frame (§S.25), when there is one: its picture, stamped `stamps`,
+    /// handed to its thread.
     pub(super) fn send_preview(
         &mut self,
         sh: &Shared,
-        s: &State,
         rs: &State,
         inputs: &BTreeMap<u32, Arc<Slot>>,
-        scene_defs: &BTreeMap<u32, Vec<crate::scene::Item>>,
-        span: &Span,
         stamps: (i64, i64),
     ) {
         if let Some(po) = &sh.outs.preview_out {
-            // Its sound: the preview scene's loudest input's (§S.25).
-            let sound = s
-                .preview
-                .and_then(|p| sound_of(p, scene_defs, inputs).first().map(|h| h.0));
-            self.preview
-                .frame(po, sh, rs, inputs, &self.black, span, sound, stamps);
+            self.preview.frame(po, sh, rs, inputs, &self.black, stamps);
         }
     }
 
@@ -260,57 +251,89 @@ fn send_program_picture(
     }
 }
 
-/// ISO recording: each tapped input's newest picture, stamped as this program frame
-/// (`stamps`: its files line up with the program's), with its own sound since the last
-/// frame (at its own rate, else the program's), held back as its pictures are. After a stall
-/// of the frame clock (`span`) that sound begins as long before the frame.
+/// Into `into` (emptied first), by input, the newest picture of each input recorded on its
+/// own: shared, not copied, for [`iso_frame`].
+pub(in crate::engine) fn tapped_pictures(
+    inputs: &BTreeMap<u32, Arc<Slot>>,
+    into: &mut Vec<(u32, Arc<Frame>)>,
+) {
+    into.clear();
+    for (&id, slot) in inputs {
+        if slot.rec.iso.lock_ok().is_empty() {
+            continue;
+        }
+        if let Some(pic) = slot.pics.latest.lock_ok().clone() {
+            into.push((id, pic));
+        }
+    }
+}
+
+/// ISO recording: each tapped input's picture in `pictures`, stamped as this program frame
+/// (`stamps`: its files line up with the program's). Its sound goes by itself
+/// ([`iso_stretch`]).
 pub(in crate::engine) fn iso_frame(
     inputs: &BTreeMap<u32, Arc<Slot>>,
+    pictures: &[(u32, Arc<Frame>)],
     stamps: (i64, i64),
-    span: &Span,
 ) {
-    for slot in inputs.values() {
+    for (&id, slot) in inputs {
         let mut iso = slot.rec.iso.lock_ok();
         if iso.is_empty() {
             continue;
         }
-        let (rate, audio) = slot
-            .rec
-            .sound
-            .lock_ok()
-            .due(sound_hold(slot), Instant::now());
-        // No picture yet: the recording starts with the first one, and so does its sound
-        // (kept until then, up to a second of older sound went with the first picture).
-        let Some(pic) = slot.pics.latest.lock_ok().clone() else {
-            continue;
-        };
-        let rate = rate.unwrap_or(span.rate).max(1);
-        let early = stalled_for(audio.first().map_or(0, Vec::len), rate, span);
-        let at = (stamps.0 - early, stamps.1 - early);
-        // A tap that is behind skips the picture but not the sound: kept, it goes with
-        // the next one (it went with the picture: gaps in the ISO's sound and drift), with the
-        // time it was taken at.
-        iso.retain_mut(|(_, tx, owed, state)| {
-            state.picture();
-            let (sound, at) = owed.with(audio.clone(), rate, at);
-            match tx.try_send((pic.clone(), sound, rate, stamps, at)) {
-                Ok(()) => true,
-                Err(std::sync::mpsc::TrySendError::Full((_, sound, _, _, at))) => {
-                    owed.keep(sound, at);
-                    state.skip();
-                    true
-                }
-                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
-            }
-        });
+        if let Some((_, pic)) = pictures.iter().find(|p| p.0 == id) {
+            iso.retain(|(_, tx, _, state)| iso_picture(tx, state, pic, stamps));
+        }
     }
 }
 
-/// How much earlier than the frame `span` is of the `n` samples at `rate` begin that came for
-/// it, 100 ns: by what they are longer than a frame, after a stall of the frame clock.
-fn stalled_for(n: usize, rate: u32, span: &Span) -> i64 {
-    let long = n as i64 * 10_000_000 / i64::from(rate) - span.time(span.own());
-    long.clamp(0, span.early())
+/// A picture on its own to a recording's worker; none more while [`ISO_PICTURES`] wait there.
+/// False when the worker is gone.
+fn iso_picture(
+    tx: &std::sync::mpsc::SyncSender<IsoItem>,
+    state: &TapState,
+    pic: &Arc<Frame>,
+    stamps: (i64, i64),
+) -> bool {
+    use std::sync::mpsc::TrySendError;
+    state.picture();
+    if state.waiting() >= ISO_PICTURES {
+        state.skip();
+        return true;
+    }
+    state.hand();
+    match tx.try_send(IsoItem::Picture(pic.clone(), stamps)) {
+        Ok(()) => true,
+        Err(TrySendError::Full(_)) => {
+            state.taken();
+            state.skip();
+            true
+        }
+        Err(TrySendError::Disconnected(_)) => false,
+    }
+}
+
+/// A stretch of an input's own sound to its recordings, its first sample the one `account`
+/// says and stamped `at`. A worker that is behind misses none ([`Owed`]).
+pub(in crate::engine) fn iso_stretch(
+    slot: &Slot,
+    sound: &[Vec<f32>],
+    account: idn_sound::time::Account,
+    at: (i64, i64),
+) {
+    use std::sync::mpsc::TrySendError;
+    slot.rec.iso.lock_ok().retain_mut(|(_, tx, owed, _)| {
+        let all = owed.with(sound.to_vec(), at, account);
+        match tx.try_send(IsoItem::Sound(all)) {
+            Ok(()) => true,
+            Err(TrySendError::Full(IsoItem::Sound(all))) => {
+                owed.keep(all);
+                true
+            }
+            Err(TrySendError::Full(_)) => true,
+            Err(TrySendError::Disconnected(_)) => false,
+        }
+    });
 }
 
 pub(in crate::engine) fn planar(planes: Arc<Vec<Plane>>, w: usize, h: usize) -> PlanarFrame {

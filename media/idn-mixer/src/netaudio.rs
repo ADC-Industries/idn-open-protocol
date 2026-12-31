@@ -1,7 +1,7 @@
 //! A network-audio device on this machine as the desk's sound card (roadmap R.33): the
 //! desk works in the device's rings directly (`idn_common::netrings`, made by `idn-aoip`),
 //! one block a tick of the site clock. The network's channels arrive on the desk's
-//! channels with no lane between (nothing to buffer or resample: the device and the desk
+//! channels with nothing between (nothing to buffer or resample: the device and the desk
 //! count the same clock), and the desk's outputs go out a lead ahead of the clock.
 //!
 //! What it costs in time, mic to speaker: the device's receive latency, a millisecond and
@@ -170,8 +170,7 @@ pub struct NetAudio {
     finder: Option<Finder>,
 }
 
-/// How long without a late block before the added lead comes down a step (as a lane's
-/// margin, 600 s).
+/// How long without a late block before the added lead comes down a step.
 const EXTRA_DECAY: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl NetAudio {

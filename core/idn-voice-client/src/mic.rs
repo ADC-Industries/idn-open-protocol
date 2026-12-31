@@ -4,13 +4,14 @@
 //! kept while not talking. A rate Opus codes ([`crate::MIC_RATES`]) is coded as it comes;
 //! any other (a 44.1 kHz phone) is converted to 48 kHz first.
 
-use idn_voice_audio::{Encoder, EncoderConfig, Resampler};
+use idn_voice_audio::timed::mic::ToRate;
+use idn_voice_audio::{Encoder, EncoderConfig};
 use std::io;
 
 pub(crate) struct Mic {
     enc: Option<Encoder>,
     /// A rate Opus doesn't code: the rate and its converter to 48 kHz.
-    conv: Option<(u32, Resampler)>,
+    conv: Option<(u32, ToRate)>,
     /// Samples at the encoder's rate not yet a whole frame.
     buf: Vec<f32>,
     /// `Config::fec_loss_pct`.
@@ -59,7 +60,13 @@ impl Mic {
             self.buf.extend_from_slice(pcm);
         } else {
             if self.conv.as_ref().is_none_or(|(r, _)| *r != rate) {
-                self.conv = Some((rate, Resampler::new(rate, crate::SPEAKER_RATE)));
+                let conv = ToRate::new(rate, crate::SPEAKER_RATE).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("a microphone at {rate} Hz can't be converted"),
+                    )
+                })?;
+                self.conv = Some((rate, conv));
             }
             if let Some((_, c)) = self.conv.as_mut() {
                 c.process(pcm, &mut self.buf);
@@ -144,7 +151,9 @@ mod tests {
             .unwrap();
         }
         assert!((49..=50).contains(&at44), "{at44} frames");
+        // No microphone's rate, and one too far off to be converted: refused, not played wrong.
         assert!(m.push(&[0.0; 10], 0, |_| {}).is_err());
+        assert!(m.push(&[0.0; 10], 100, |_| {}).is_err());
         let mut f = [9.0; 3];
         to_f32(&[i16::MIN, 0, 16_384], &mut f);
         assert_eq!(f, [-1.0, 0.0, 0.5]);

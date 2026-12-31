@@ -51,10 +51,10 @@ mod config;
 mod negotiate;
 mod tls;
 pub use config::{Creds, SecureConfig, StickyStore, trusted_files, trusted_names};
-pub(crate) use negotiate::tell_refused;
 pub use negotiate::{
     Negotiated, REFUSAL_HOLD, REQUIRES, WAITS, negotiate_receiver, negotiate_sender, remember_peer,
 };
+pub(crate) use negotiate::{instance_at, tell_refused};
 use tls::SiteVerifier;
 pub(crate) use tls::loopback_pair;
 pub use tls::{accept_tls, connect_tls, wrap, wrap_with_peer};

@@ -839,6 +839,12 @@ impl Worker {
         if !self.conns.is_empty() {
             return true; // a fast reconnect already won
         }
+        self.connect_found(r, retry_at)
+    }
+
+    /// Connects to the source where it was found, or schedules the next look. Returns `false`
+    /// if the input should stop, as [`on_resolved`](Self::on_resolved) does.
+    fn connect_found(&mut self, r: Result<Found, String>, retry_at: &mut Option<Instant>) -> bool {
         let r = r.and_then(|f| {
             if !f.how.is_empty() {
                 self.log(f.how.as_str());
@@ -892,13 +898,87 @@ impl Worker {
                     .lost_at
                     .is_some_and(|t| t.elapsed() < Duration::from_secs(30));
                 *retry_at = Some(Instant::now() + Duration::from_secs(if soon { 1 } else { 2 }));
+                self.watch_announcements();
                 true
             }
         }
     }
 
+    /// Listens for the source being announced, until it is heard or connected again.
+    pub(super) fn watch_announcements(&mut self) {
+        if self.finding.watch.is_none() && self.cfg.reconnect && !by_address(&self.cfg.source) {
+            self.finding.watch = Some(announced::Watch::start(&self.cfg, self.tx.clone()));
+        }
+    }
+
+    fn stop_watching(&mut self) {
+        (self.finding.watch, self.finding.news) = (None, None);
+    }
+
+    /// Notes how the source is announced now; [`tick`](Self::tick) acts on it.
+    pub(super) fn on_announced(&mut self, a: announced::Announced) {
+        // (One still on its way as the listening ended is of no use.)
+        if self.finding.watch.is_some() {
+            self.finding.news = Some(a);
+        }
+    }
+
+    /// Whether another run of the source's program than the one this session is with has
+    /// just announced it. One that was announced all along proves nothing: two senders may
+    /// have one name. (A routed session's source isn't the one announced.)
+    fn restarted(&self) -> bool {
+        let news = self.finding.news.as_ref().filter(|a| a.new);
+        let run = news.and_then(|a| a.run.as_deref());
+        let with = self.session.peer_instance.as_deref();
+        self.router.routed_at.is_none()
+            && run
+                .zip(with)
+                .is_some_and(|(run, with)| crate::ext::another_run(run, with))
+    }
+
+    /// With the source lost and announced again: connects at once, with none of the waits
+    /// left from the source that is gone.
+    fn follow_announcement(&mut self, retry_at: &mut Option<Instant>) {
+        if !self.conns.is_empty() {
+            return;
+        }
+        let Some(a) = self.finding.news.take() else {
+            return;
+        };
+        let moved = Some(a.addr) != self.finding.last_addr;
+        // (The last session's source said its instance, kept for the resume.)
+        let other = match (a.run.as_deref(), self.finding.resume_from.as_deref()) {
+            (Some(run), Some(last)) => moved || crate::ext::another_run(run, last),
+            _ => moved,
+        };
+        // Left over from a run before that one: its program is long gone.
+        let older = a.run.as_deref().is_some_and(|run| {
+            let is = |i: &String| !crate::ext::another_run(run, i);
+            !self.finding.resume_from.as_ref().is_some_and(is) && self.finding.runs.iter().any(is)
+        });
+        let at = (a.addr, a.run);
+        if other && !older && self.finding.followed.as_ref() != Some(&at) {
+            self.finding.quick_drops = 0;
+            self.finding.refused_backoff.reset();
+        } else if !a.fresh || self.finding.quick_drops > 0 {
+            // Left over from the one lost, or it closes our connections: the usual looks.
+            return;
+        }
+        // (Not reached there, the tries at the last address go on.)
+        self.finding.followed = Some(at);
+        let found = Found {
+            addr: a.addr,
+            how: format!("\"{}\" is announced at {}", self.cfg.source, a.addr),
+            link: Some(a.link),
+            list: self.cfg.list_now(),
+            expect: None,
+        };
+        self.connect_found(Ok(found), retry_at);
+    }
+
     pub(super) fn connected_ok(&mut self, a: SocketAddr) {
         self.finding.lost_at = None;
+        self.stop_watching();
         self.stat(|s| s.retries = 0);
         if self.finding.ever_connected {
             self.stat(|s| s.reconnects += 1);
@@ -908,39 +988,128 @@ impl Worker {
         self.emit(InputEvent::State(ConnectionState::Connected(a)));
     }
 
-    /// On a link gone silent, asks the source's port in the background whether anything
-    /// still listens there ([`Quiet`]); a refusal comes back as `Incoming::Gone`.
+    /// On a link gone silent, does what [`Quiet`] says: speaks to the source, asks its port,
+    /// or ends the session (`pending_lost`).
     ///
     /// [`Quiet`]: super::session::Quiet
-    fn ask_a_silent_source(&mut self, now: Instant) {
-        let (Some(l), Some(addr)) = (&self.session.link, self.finding.last_addr) else {
+    fn mind_a_silent_source(&mut self, now: Instant) {
+        use super::session::Turn;
+        let restarted = self.restarted();
+        let Some(l) = &self.session.link else {
             return;
         };
-        let quiet = &mut self.session.quiet;
-        if !quiet.due(now, || l.heard()) {
-            return;
+        let heard = || (l.heard(), l.round_trip());
+        let lost = match self.session.quiet.turn(now, restarted, heard) {
+            Turn::Wait => return self.check_its_port(),
+            Turn::Heard => return self.stop_watching(),
+            Turn::Say => {
+                if self.session.ext.has("stats") {
+                    self.report.next_ping = now; // sent below, in this same tick
+                } else {
+                    let xml = control::ndi_tally(self.tally.0, self.tally.1);
+                    self.send_active(kind::CONTROL, &xml);
+                }
+                return;
+            }
+            Turn::Ask => {
+                self.watch_announcements();
+                return self.ask_at_its_port();
+            }
+            Turn::Restarted => "the source's program has started again (it announced itself)",
+            Turn::Gone => "no answer from the sender on the IDN link",
+        };
+        self.end_session();
+        self.pending_lost = Some(lost.into());
+    }
+
+    /// Once in a link session, asks the source's port while the source lives, unless it is
+    /// known to answer ([`Finding::answers`]).
+    fn check_its_port(&mut self) {
+        if !self.session.quiet.checked
+            && self.finding.answers != self.finding.last_addr
+            && self.session.peer_instance.is_some()
+            && self.session.started.elapsed() >= LINK_PORT_CHECK
+        {
+            self.ask_at_its_port();
         }
+    }
+
+    /// What the source's port said. Returns `Some(reason)` when the source is gone: nothing
+    /// was heard on the link since it was asked, and the port has answered for it before.
+    pub(super) fn port_said(
+        &mut self,
+        c: u32,
+        heard: u64,
+        said: super::session::AtPort,
+    ) -> Option<String> {
+        use super::session::AtPort;
+        if c != self.active {
+            return None;
+        }
+        let silent = self.session.link.as_ref().map(|l| l.heard()) == Some(heard);
+        let why = match said {
+            AtPort::Same => {
+                self.finding.answers = self.finding.last_addr;
+                if silent {
+                    self.session.quiet.answered();
+                }
+                return None;
+            }
+            AtPort::Another => "the source's program has started again (it answers at its port)",
+            AtPort::Refused => "the source's program is gone (nothing listens on its port)",
+        };
+        let trusted = self
+            .finding
+            .answers
+            .is_some_and(|a| Some(a) == self.finding.last_addr);
+        if !silent || !trusted {
+            return None;
+        }
+        self.end_session();
+        Some(why.into())
+    }
+
+    /// Asks the source's port in the background which run of its program answers there; the
+    /// answer, or a refusal, comes back as `Incoming::AtPort`. Anything else proves nothing.
+    fn ask_at_its_port(&mut self) {
+        use super::session::AtPort;
+        let Some(addr) = self.finding.last_addr else {
+            return;
+        };
+        self.session.quiet.checked = true;
+        let quiet = &self.session.quiet;
         let (conn, heard, tx) = (self.active, quiet.heard, self.tx.clone());
+        let with = self.session.peer_instance.clone();
         quiet.asking.store(true, Ordering::Release);
         let asking = quiet.asking.clone();
         let asked = std::thread::Builder::new()
             .name("idn-source-ask".into())
             .spawn(move || {
-                let refused = TcpStream::connect_timeout(&addr, LINK_ASK_TIMEOUT)
-                    .is_err_and(|e| e.kind() == io::ErrorKind::ConnectionRefused);
+                let said = match crate::secure::instance_at(addr, LINK_ASK_TIMEOUT) {
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => Some(AtPort::Refused),
+                    Ok(Some(there)) => with.map(|w| {
+                        if w == there {
+                            AtPort::Same
+                        } else {
+                            AtPort::Another
+                        }
+                    }),
+                    _ => None,
+                };
                 asking.store(false, Ordering::Release);
-                if refused {
-                    let _ = tx.send(Incoming::Gone(conn, heard));
+                if let Some(said) = said {
+                    let _ = tx.send(Incoming::AtPort(conn, heard, said));
                 }
             });
         if asked.is_err() {
-            quiet.asking.store(false, Ordering::Release);
+            self.session.quiet.asking.store(false, Ordering::Release);
         }
     }
 
     /// Periodic extension work: fast reconnect attempts (§E.4), health reports and pings
     /// (§E.5).
     pub(super) fn tick(&mut self, retry_at: &mut Option<Instant>) {
+        self.follow_announcement(retry_at);
         self.check_link_probe();
         // This runs for every message (each audio block too): the decoder is looked at as
         // the run loop's wait does, at once while access units given to it within the last
@@ -973,7 +1142,7 @@ impl Worker {
             self.retire_old_session();
         }
         let now = Instant::now();
-        self.ask_a_silent_source(now);
+        self.mind_a_silent_source(now);
         if self.report.monitor.is_some()
             && now.duration_since(self.report.monitor_at) >= Duration::from_secs(1)
         {
@@ -1083,10 +1252,13 @@ impl Worker {
             (self.session.source.dec_time, self.session.source.dec_n) = (0.0, 0);
             self.send_active(kind::CONTROL, &r.to_xml());
         }
-        if self.session.ext.has("stats") && now >= self.report.next_ping {
-            // Every second while synced: the clock offset needs samples (§E.14.3).
-            let every = if self.sync.is_some() { 1 } else { 2 };
-            self.report.next_ping = now + Duration::from_secs(every);
+        // Every second while synced: the clock offset needs samples (§E.14.3). Sooner once the
+        // source's stamps have jumped, until it is known what its clock is now.
+        let every = Duration::from_secs(if self.sync.is_some() { 1 } else { 2 });
+        let soon = self.sync.as_ref().is_some_and(|s| s.ping_soon());
+        let wait = if soon { crate::sync::PING_SOON } else { every };
+        if self.session.ext.has("stats") && now + every >= self.report.next_ping + wait {
+            self.report.next_ping = now + every;
             self.report.ping_id += 1;
             let t = self.report.started.elapsed().as_micros() as u64;
             if let Some(s) = &mut self.sync {

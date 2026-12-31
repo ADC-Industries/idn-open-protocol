@@ -310,6 +310,11 @@ impl Browser {
         self.list.lock_ok().values().cloned().collect()
     }
 
+    /// The source of that full name (in any case), if it is visible.
+    pub(crate) fn named(&self, full_name: &str) -> Option<Source> {
+        self.list.lock_ok().get(&full_name.to_lowercase()).cloned()
+    }
+
     /// The next change, waiting up to `timeout`; `None` if nothing changed meanwhile.
     /// Changes queue up until read, so a UI can poll this from its own loop; unread
     /// changes to the same source are merged into one.

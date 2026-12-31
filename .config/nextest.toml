@@ -9,8 +9,8 @@
 # Flaky tests show, never retried away.
 retries = 0
 fail-fast = false
-# The tests mostly wait (sockets, keyframes, timeouts); some load the CPU (encoders, 4K,
-# the mixer's real-time lanes) and others' timing suffers from that load.
+# The tests mostly wait (sockets, keyframes, timeouts); some load the CPU (encoders, 4K)
+# and others' timing suffers from that load.
 test-threads = 8
 # Named after 60 s, stopped after 5 min (a hung test doesn't hold the run).
 slow-timeout = { period = "60s", terminate-after = 5 }
@@ -26,8 +26,7 @@ path = "junit.xml"
 # Devices made and used at once crashed the test process now and then (RADV): idn-switcher's
 # GPU tests run one at a time (as its GPU_TESTS lock did within one process).
 gpu = { max-threads = 1 }
-# The mixer lanes' real-time tests load the CPU or are upset by that load (as the
-# REAL_TIME lock did within one process).
+# Tests that play in real time: they load the CPU or are upset by that load.
 real-time = { max-threads = 1 }
 # idn-ffmpeg's player and gateway tests record, encode and play in real time (a fixture is
 # a 4 s recording through the encoders): beside the rest in a debug build, they fell behind
@@ -42,10 +41,6 @@ net-timing = { max-threads = 1 }
 [[profile.default.overrides]]
 filter = 'package(idn-switcher) & test(/gpu/)'
 test-group = 'gpu'
-
-[[profile.default.overrides]]
-filter = 'package(idn-open-protocol) & kind(lib) & test(/^audio::mixer::tests::/)'
-test-group = 'real-time'
 
 [[profile.default.overrides]]
 filter = 'package(idn-ffmpeg) & binary(all) & test(/^(player|gateway)::/)'
@@ -68,14 +63,14 @@ test-group = 'net-timing'
 filter = 'package(idn-open-protocol) & binary(all) & test(/^channel::files_resume_after_an_interruption/)'
 test-group = 'net-timing'
 
-# The Node's routed-lane test plays 7 s in real time (2 ms blocks): beside a heavy build or
+# The Node's test of a routed sound's starts and stops plays 7 s in real time (2 ms blocks): beside a heavy build or
 # tests it heard a start missing (2026-11-19), passing alone. With the real-time ones.
 [[profile.default.overrides]]
 filter = 'package(idn-node) & binary(all) & test(/^routing::a_routed_lane_starts_and_stops/)'
 test-group = 'real-time'
 
 # Its first test feeds sound in real time and waits 5 s at most for each step (routes,
-# levels, an adapting lane's need): in a run beside other heavy test programs it timed out
+# levels, what the receiver needs): in a run beside other heavy test programs it timed out
 # (2026-12-08), passing alone and in test-all. One at a time with the other timing tests.
 [[profile.default.overrides]]
 filter = 'package(idn-node) & binary(all) & test(/^routing::routed_channels_reach_the_receiving_program$/)'

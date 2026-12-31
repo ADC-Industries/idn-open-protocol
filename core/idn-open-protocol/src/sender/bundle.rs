@@ -9,6 +9,7 @@
 
 use super::MediaFrame;
 use crate::frame::TIMECODE_SYNTHESIZE;
+use idn_sound::time::Account;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -69,6 +70,13 @@ fn ends_at(start: i64, n: usize, rate: u32, t: i64) -> bool {
     t.abs_diff(end) <= (2 * 10_000_000 / rate) as u64
 }
 
+/// Whether sound with the account `next` goes on exactly where `n` samples with the account
+/// `held` end: the same rate, clock and added time, and the next sample's number. Neither
+/// with one: nothing said against it. One with and one without: no.
+fn account_follows(held: Option<Account>, n: usize, next: Option<Account>) -> bool {
+    held.map(|a| a.skip(n)) == next
+}
+
 fn copy_of(f: &MediaFrame) -> MediaFrame {
     MediaFrame {
         fourcc: f.fourcc,
@@ -82,6 +90,7 @@ fn copy_of(f: &MediaFrame) -> MediaFrame {
         timestamp: f.timestamp,
         // (The site clock's tag, when it has one: the joined block's time is site time.)
         metadata: f.metadata.clone(),
+        account: f.account,
         interlaced: f.interlaced,
         // (Its coded sound, if any was made, is the first block's alone.)
         content_id: None,
@@ -122,12 +131,14 @@ impl Bundle {
         // paused, blocks dropped on a slow path) isn't closed up. The time is the
         // sample-counted timecode or the timestamp: one taken as each block was
         // sent is off by the sender's scheduling, far more than two samples, and nothing
-        // was joined.
+        // was joined. Accounts, where the blocks have them, must go on without a gap too;
+        // the joined block keeps the first one's.
         let follows = self.held.as_ref().is_some_and(|h| {
             let (n, rate) = (h.audio[0].len(), h.sample_rate);
             h.sample_rate == f.sample_rate
                 && h.audio.len() == f.audio.len()
                 && h.metadata == f.metadata
+                && account_follows(h.account, n, f.account)
                 && (ends_at(h.timecode, n, rate, f.timecode)
                     || ends_at(h.timestamp, n, rate, f.timestamp))
         });
@@ -225,6 +236,60 @@ mod tests {
         let out = b.take(block(1_000_000), SLOW_PATH_MS);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].audio[0].len(), 64);
+    }
+
+    /// Blocks with accounts are joined while each goes on exactly where the one before
+    /// ends, and the joined block has the first one's account.
+    #[test]
+    fn blocks_are_joined_only_when_their_accounts_go_on() {
+        use idn_sound::time::Clock;
+        let first = Account::taken(1_000, 48_000, Clock::Site(7)).after(500);
+        let block = |k: i64, account: Option<Account>| {
+            let mut f = copy_of(&sound(32, k * 6667));
+            f.account = account;
+            Arc::new(f)
+        };
+        let mut b = Bundle::default();
+        let mut sent = Vec::new();
+        for k in 0..8 {
+            let account = first.skip(32 * k as usize);
+            sent.extend(b.take(block(k, Some(account)), SLOW_PATH_MS));
+        }
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].audio[0].len(), 256);
+        assert_eq!(sent[0].account, Some(first), "the first block's");
+        // The times go on, the accounts don't: not joined.
+        let next = first.skip(32);
+        for other in [
+            Some(next.skip(1)),
+            Some(first),
+            Some(next.after(1)),
+            Some(Account {
+                rate: 44_100,
+                ..next
+            }),
+            Some(Account {
+                clock: Clock::Site(8),
+                ..next
+            }),
+            Some(Account {
+                clock: Clock::Own(7),
+                ..next
+            }),
+            None,
+        ] {
+            let mut b = Bundle::default();
+            assert!(b.take(block(0, Some(first)), SLOW_PATH_MS).is_empty());
+            let out = b.take(block(1, other), SLOW_PATH_MS);
+            assert_eq!(out.len(), 1, "{other:?}");
+            assert_eq!(out[0].audio[0].len(), 32);
+            assert_eq!(out[0].account, Some(first));
+            assert_eq!(b.flush().expect("held").account, other);
+        }
+        // One without, then one with.
+        let mut b = Bundle::default();
+        assert!(b.take(block(0, None), SLOW_PATH_MS).is_empty());
+        assert_eq!(b.take(block(1, Some(next)), SLOW_PATH_MS).len(), 1);
     }
 
     /// What is held waits about two blocks for the next, not a fifth of a second.

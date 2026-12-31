@@ -2,6 +2,8 @@
 
 use super::library::{Found, No, Own};
 use super::*;
+#[cfg(feature = "ffmpeg")]
+use crate::clips::{ClipPlayer, Failure, FilePlays, ListPlays};
 use crate::engine::{TitlePicture, TitlePictures};
 
 /// A file input's file, opened.
@@ -9,7 +11,10 @@ use crate::engine::{TitlePicture, TitlePictures};
 pub(super) enum OpenFile {
     /// A picture, decoded: held, not played.
     Picture(Arc<Frame>),
+    /// Played in this process.
     Played(Box<idn_ffmpeg::player::MediaFile>),
+    /// Open in a player of its own ([`crate::clips`]).
+    Own(ClipPlayer),
 }
 
 /// What a saved input is made from, its files fetched and its addresses answered
@@ -349,7 +354,7 @@ impl MediaFiles {
         #[cfg(feature = "ffmpeg")]
         if let Some(name) = x["file"].as_str() {
             go_on()?;
-            return self.open_file(name, gone).map(Ready::File);
+            return self.open_file(name, false, gone).map(Ready::File);
         }
         #[cfg(feature = "ffmpeg")]
         if x["list"].is_object() {
@@ -375,7 +380,7 @@ impl MediaFiles {
                 }
                 if !pictures.contains_key(file) {
                     go_on()?;
-                    if let Some(p) = self.title_picture(file)? {
+                    if let Some(p) = self.title_picture(file, gone)? {
                         pictures.insert(file.to_owned(), p);
                     }
                 }
@@ -389,18 +394,32 @@ impl MediaFiles {
     }
 
     /// Opens a file input's file `name`: a picture is decoded. At an address this side
-    /// listens at, its sender is waited for until `gone` says so.
+    /// listens at, its sender is waited for until `gone` says so. `asked`: someone asks for
+    /// it now, so a file marked bad is tried anew.
     #[cfg(feature = "ffmpeg")]
     pub(super) fn open_file(
         &self,
         name: &str,
+        asked: bool,
         gone: &(dyn Fn() -> bool + Sync),
     ) -> Result<OpenFile, String> {
-        use idn_ffmpeg::player::{MediaFile, PlayerConfig};
+        use idn_ffmpeg::player::{MediaFile, PictureForm, PlayerConfig};
         let file = self.resolve(name)?;
         if is_picture(&file) {
-            let frame = load_picture(&file).map_err(|e| format!("{name}: {e}"))?;
-            return Ok(OpenFile::Picture(Arc::new(frame)));
+            let read = self.clips.picture(&file, PictureForm::Planes, asked, gone);
+            let read = read.map_err(|e| format!("{name}: {e}"))?;
+            return Ok(OpenFile::Picture(Arc::new(frame_of(read))));
+        }
+        if !self.clips.in_process() {
+            let own = ClipPlayer::open(
+                self.clips.clone(),
+                player_name("media"),
+                self.node.get().is_some(),
+                &file,
+                asked,
+                gone,
+            );
+            return own.map(OpenFile::Own).map_err(|e| format!("{file}: {e}"));
         }
         let opened = if idn_ffmpeg::player::waits_for_caller(&file) {
             called_until(&file, gone)
@@ -414,17 +433,44 @@ impl MediaFiles {
     /// A title's picture `file` read, as the titles' own loader reads it (`None`: this
     /// build has none).
     #[cfg(feature = "ffmpeg")]
-    fn title_picture(&self, file: &str) -> Result<Option<TitlePicture>, String> {
+    fn title_picture(
+        &self,
+        file: &str,
+        gone: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<TitlePicture>, String> {
+        use idn_ffmpeg::player::PictureForm;
         // (Its stamp first: a change while it is read is then seen after.)
         let stamp = self.stamp(file);
-        let picture = load_title_picture(&self.resolve(file)?);
-        let picture = Arc::new(picture.map_err(|e| format!("{file}: {e}"))?);
+        let path = self.resolve(file)?;
+        let read = self.clips.picture(&path, PictureForm::Rgba, false, gone);
+        let picture = Arc::new(title_picture_of(read.map_err(|e| format!("{file}: {e}"))?));
         Ok(Some(TitlePicture { picture, stamp }))
     }
 
     #[cfg(not(feature = "ffmpeg"))]
-    fn title_picture(&self, _file: &str) -> Result<Option<TitlePicture>, String> {
+    fn title_picture(
+        &self,
+        _file: &str,
+        _gone: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<TitlePicture>, String> {
         Ok(None)
+    }
+
+    /// Someone asks for the pictures `names` by hand: those marked bad are tried anew.
+    pub(super) fn ask_again<'a>(&self, names: impl IntoIterator<Item = &'a str>) {
+        #[cfg(feature = "ffmpeg")]
+        // (Nothing is marked, mostly: no disk is asked.)
+        if self.clips.any_bad() {
+            for name in names {
+                if name.contains("://") {
+                    self.clips.ask_again(name);
+                } else if let Some(file) = self.file_here(name) {
+                    self.clips.ask_again(&file.to_string_lossy());
+                }
+            }
+        }
+        #[cfg(not(feature = "ffmpeg"))]
+        let _ = names;
     }
 
     /// A folder's entries (a list's or a slideshow's `folder`, §S.18): the folder named as
@@ -538,17 +584,27 @@ impl Media {
         all.last().expect("one from the start").clone()
     }
 
-    /// Starts `file` playing; the address the switcher takes it from.
+    /// Starts the file `clip`, open in a player of its own, playing; the address the
+    /// switcher takes it from.
+    #[cfg(feature = "ffmpeg")]
+    pub(super) fn play_own(&self, clip: ClipPlayer, looped: bool) -> (String, FilePlays) {
+        clip.play(idn_ffmpeg::player::FilePlay {
+            looped,
+            ten_bit: self.ten_bit,
+            picture_rate: Some(self.fps),
+            ..Default::default()
+        });
+        (clip.address(), FilePlays::Own(clip))
+    }
+
+    /// Starts `file` playing in this process; the address the switcher takes it from.
     #[cfg(feature = "ffmpeg")]
     pub(super) fn play(
         &self,
         file: idn_ffmpeg::player::MediaFile,
         looped: bool,
-    ) -> Result<(String, idn_ffmpeg::player::FilePlayer), String> {
+    ) -> Result<(String, FilePlays), String> {
         use idn_ffmpeg::player::{FilePlayer, IdleDecode, PlayerConfig};
-        use std::sync::atomic::{AtomicU32, Ordering};
-        // A short name (source names are at most 63 bytes); it isn't announced anyway.
-        static N: AtomicU32 = AtomicU32::new(1);
         // A picture is a one-frame file: looped, it is sent again and again, so the
         // switcher's input (connecting just after) gets it.
         let path = file.path().to_owned();
@@ -556,10 +612,7 @@ impl Media {
         // (Its pass-through as `open_file` looked at it: the default.)
         let p = FilePlayer::play(
             &self.publisher(),
-            idn_open_protocol::api::OutputConfig::new(&format!(
-                "switcher media {}",
-                N.fetch_add(1, Ordering::Relaxed)
-            )),
+            idn_open_protocol::api::OutputConfig::new(&player_name("media")),
             file,
             self.ff.clone(),
             PlayerConfig {
@@ -594,7 +647,8 @@ impl Media {
         if p.status().pass_through.is_ok() && !gpu {
             p.output().set_local_inputs(false);
         }
-        Ok((format!("127.0.0.1:{}", p.output().port()), p))
+        let addr = format!("127.0.0.1:{}", p.output().port());
+        Ok((addr, FilePlays::Here(p)))
     }
 
     /// Starts taking a stream in (§S.22) as the source `label`, by `idn-codec ingest`:
@@ -650,28 +704,30 @@ impl Media {
         v: &Value,
         mut made: Value,
         items: Vec<idn_ffmpeg::player::ListItem>,
-    ) -> Result<(String, Value, idn_ffmpeg::player::ListPlayer), String> {
+    ) -> Result<(String, Value, ListPlays), String> {
         use idn_ffmpeg::player::{ListConfig, ListPlayer};
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static N: AtomicU32 = AtomicU32::new(1);
-        let p = ListPlayer::open(
-            &self.publisher(),
-            idn_open_protocol::api::OutputConfig::new(&format!(
-                "switcher list {}",
-                N.fetch_add(1, Ordering::Relaxed)
-            )),
-            items,
-            self.ff.clone(),
-            ListConfig {
-                looped: v["loop"].as_bool().unwrap_or(true),
-                shuffle: v["shuffle"].as_bool().unwrap_or(false),
-                paused: v["paused"].as_bool().unwrap_or(false),
-                ten_bit: self.ten_bit,
-            },
-        )
-        .map_err(|e| e.to_string())?;
+        let cfg = ListConfig {
+            looped: v["loop"].as_bool().unwrap_or(true),
+            shuffle: v["shuffle"].as_bool().unwrap_or(false),
+            paused: v["paused"].as_bool().unwrap_or(false),
+            ten_bit: self.ten_bit,
+            ..Default::default()
+        };
+        let name = player_name("list");
+        let clips = &self.files.clips;
+        let (addr, p) = if clips.in_process() {
+            let out = idn_open_protocol::api::OutputConfig::new(&name);
+            let p = ListPlayer::open(&self.publisher(), out, items, self.ff.clone(), cfg)
+                .map_err(|e| e.to_string())?;
+            let addr = format!("127.0.0.1:{}", p.output().port());
+            (addr, ListPlays::Here(p))
+        } else {
+            let with_node = self.files.node.get().is_some();
+            let p = ClipPlayer::list(clips.clone(), name, with_node, items, cfg)?;
+            (p.address(), ListPlays::Own(p))
+        };
         number_items(&mut made, &p.items());
-        Ok((format!("127.0.0.1:{}", p.output().port()), made, p))
+        Ok((addr, made, p))
     }
 
     /// What plays into input `id`, as [`state`](Self::state) lays it out but only its
@@ -732,6 +788,10 @@ impl Media {
                            "shifted_ms": st.shifted.as_millis() as u64,
                            "late_pictures": st.late_pictures, "caught_up": st.caught_up,
                            "video_errors": st.video_errors});
+                // (Under the name it was given, which the input is known by.)
+                let mut failures = p.failures(Instant::now());
+                failures.iter_mut().for_each(|f| f.path.clone_from(path));
+                say_failures(&mut entry, &failures);
                 hide_addresses(&mut entry);
                 m.insert(id.to_string(), entry);
             }
@@ -757,11 +817,33 @@ impl Media {
                        "error": st.error.clone().unwrap_or_default(),
                        "position": item.map(|i| i.position.as_secs_f64()),
                        "duration": item.and_then(|i| i.duration).map(|d| d.as_secs_f64())});
+                say_failures(&mut entry, &p.failures(Instant::now()));
                 hide_addresses(&mut entry);
                 m.insert(id.to_string(), entry);
             }
         }
         Value::Object(m)
+    }
+}
+
+/// A player's name, `kind` and a number of its own: short (source names are at most 63
+/// bytes); it isn't announced anyway.
+#[cfg(feature = "ffmpeg")]
+fn player_name(kind: &str) -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(1);
+    format!("switcher {kind} {}", N.fetch_add(1, Ordering::Relaxed))
+}
+
+/// The files that ended an input's player, in its state (none: nothing).
+#[cfg(feature = "ffmpeg")]
+fn say_failures(entry: &mut Value, failures: &[Failure]) {
+    if !failures.is_empty() {
+        let one = |f: &Failure| {
+            json!({"path": f.path, "error": f.error, "deaths": f.deaths, "all": f.all,
+                "bad": f.bad})
+        };
+        entry["player_failed"] = failures.iter().map(one).collect();
     }
 }
 
@@ -862,6 +944,8 @@ mod tests {
             asking: Arc::default(),
             opening: Arc::default(),
             held: Default::default(),
+            #[cfg(feature = "ffmpeg")]
+            clips: Arc::default(),
         }
     }
 

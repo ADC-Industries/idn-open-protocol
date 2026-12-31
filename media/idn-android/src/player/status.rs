@@ -41,6 +41,13 @@ impl Run {
         self.stats.fps = self.window.len() as f64;
         self.stats.bitrate_kbps =
             (self.window.iter().map(|(_, n)| *n).sum::<usize>() as f64 * 8.0 / 1000.0).round();
+        self.stats.sound = self.engine.figures();
+        let clock = idn_open_protocol::node::clock::in_use();
+        self.stats.clock_in_use = clock.name().to_owned();
+        self.stats.clock_held_s = clock.held_s();
+        if let Some(line) = self.engine.missed(now) {
+            idn_open_protocol::log::log(&format!("player: {line}"));
+        }
         let st = self.rx.as_ref().map(|r| r.feed.stats());
         self.keep_up(now, shown, st.as_ref());
         self.stats.decode_limit = Some(self.limit_stats());
@@ -59,7 +66,11 @@ impl Run {
                 group: y.group.clone(),
                 mode: y.mode.to_owned(),
                 delay_ms: y.delay_ms,
+                need_ms: (y.need_ms.filter(|_| y.mode == "auto"))
+                    .map(|ms| (ms * 10.0).round() / 10.0),
                 late: y.late as u64,
+                source_clock_off_ms: y.source_clock_off_us.map(|us| (-us as f64 / 1e3).round()),
+                source_clock_looks_right: y.source_clock_looks_right,
                 ..Default::default()
             });
             let _ = &r.source;

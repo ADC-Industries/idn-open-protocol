@@ -28,6 +28,8 @@ fn start(dir: &Path, inputs: &[&str]) -> Arc<Service> {
         rate: Some(48_000),
         machine_rate: None,
         recordings: None,
+        clips_in_process: true,
+        ..Default::default()
     })
     .expect("it starts")
 }

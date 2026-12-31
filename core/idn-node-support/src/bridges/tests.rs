@@ -351,6 +351,64 @@ fn omt_bridges_round_trip_and_make_their_commands() {
     }
 }
 
+/// How far back restarts are counted: an hour unless set, within its limits.
+#[test]
+fn the_restart_window_is_an_hour_unless_set() {
+    let mut a = AppsSetting::default();
+    assert_eq!(a.window().as_secs(), 3600);
+    assert_eq!(a.to_element().attr("restart_window"), None);
+    a.set("restart_window", "600").unwrap();
+    assert_eq!(a.window().as_secs(), 600);
+    assert_eq!(AppsSetting::from_element(&a.to_element()), a);
+    for bad in ["59", "86401", "-1", "on"] {
+        assert!(a.set("restart_window", bad).is_err(), "{bad}");
+    }
+    a.set("restart_window", "").unwrap();
+    assert_eq!(a, AppsSetting::default());
+}
+
+/// A crash is an event of its own with how often it was lately; a restart asked for is
+/// only told.
+#[test]
+fn a_restart_as_an_event() {
+    use idn_common::supervisor::{Restart, Told, Why};
+    use std::time::{Duration, Instant};
+    let mut t = Told {
+        args: vec!["mixer".into()],
+        restart: Restart {
+            at: Instant::now(),
+            code: None,
+            signal: Some(11),
+            ran: Duration::from_secs(754),
+            why: Why::Crashed,
+        },
+        again_in: Duration::ZERO,
+        restarts_in_window: 4,
+        crashes_in_window: 3,
+        window: Duration::from_secs(3600),
+    };
+    let e = restart_event("mixer", "IDN Mixer", &t);
+    assert_eq!((e.name, e.level), ("service_crashed", "warning"));
+    assert_eq!(
+        e.text,
+        "IDN Mixer crashed (signal 11) after running 12 min: started again at once; \
+         3 crashes in the last 60 min"
+    );
+    assert_eq!(e.fields["service"], "mixer");
+    assert_eq!(e.fields["crashes_in_window"], 3);
+    assert_eq!(e.fields["ran_s"], 754);
+    t.restart.why = Why::Asked;
+    t.restart.signal = None;
+    t.restart.code = Some(75);
+    t.again_in = Duration::from_secs(5);
+    let e = restart_event("mixer", "IDN Mixer", &t);
+    assert_eq!((e.name, e.level), ("service_restarted", "info"));
+    assert_eq!(
+        e.text,
+        "IDN Mixer asked to be started again after running 12 min: started again in 5 s"
+    );
+}
+
 #[test]
 fn the_switcher_and_mixer_start_in_the_session_when_set() {
     let mut a = AppsSetting::default();
@@ -1008,6 +1066,7 @@ fn every_key_is_an_attribute_of_its_section() {
             ("mixer", "on"),
             ("display", "on"),
             ("display_boot", "on"),
+            ("restart_window", "600"),
         ],
     );
     assert_eq!(names(audio.to_element()), keys(&AUDIO_KEYS));

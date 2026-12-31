@@ -33,9 +33,19 @@ impl Service {
         Ok(json!({}))
     }
 
-    /// A stream added.
+    /// A stream added. (One to the address of one that runs is a second one, as asked; not
+    /// when that one was started while this waited for it.)
     pub(super) fn cmd_stream_add(&self, c: &Call<'_>) -> Result<Value, String> {
-        self.streams.add(c.sw, c.v)
+        let runs = || self.streams.is_running("", c.v["url"].as_str());
+        let before = runs();
+        let file = self.streams.file_for(c.sw, "stream_add", c.v)?;
+        let _starting = self.starting.lock_ok();
+        if !before && runs() {
+            return Err("already running".into());
+        }
+        let made = self.streams.add(c.sw, c.v, file)?;
+        self.note_started("stream_add", c.v, &made, None);
+        Ok(made)
     }
 
     /// The program format, from now (§S.38; not while live).
@@ -68,7 +78,11 @@ impl Service {
             v["file"] = json!(rules::iso_file_name(&label));
         }
         // Its answer names the file written (" (2)" after a name taken, its folder).
-        self.streams.iso_add(c.sw, &v)
+        let file = self.streams.file_for(c.sw, "iso_add", &v)?;
+        let _starting = self.starting.lock_ok();
+        let made = self.streams.iso_add(c.sw, &v, file)?;
+        self.note_started("iso_add", &v, &made, None);
+        Ok(made)
     }
 
     /// Where recordings go.
@@ -87,6 +101,7 @@ impl Service {
             return Err(format!("{id} is a stream: only a recording is paused"));
         }
         self.streams.pause(id, paused);
+        self.save_running();
         Ok(json!({}))
     }
 
@@ -94,7 +109,24 @@ impl Service {
     pub(super) fn cmd_stream_remove(&self, c: &Call<'_>) -> Result<Value, String> {
         let (id, _) = self.stream_in(c)?;
         self.streams.remove(id);
+        self.note_removed(id);
         Ok(json!({}))
+    }
+
+    /// One that waits to be started again after a crash let go: {"waiting"}.
+    pub(super) fn cmd_start_again_cancel(&self, c: &Call<'_>) -> Result<Value, String> {
+        self.cancel_start_again(c.v)
+    }
+
+    /// What isn't brought back by itself after a crash (the state's `was_running`) is:
+    /// {"on_air", "runs"}, each if given.
+    pub(super) fn cmd_put_back(&self, c: &Call<'_>) -> Result<Value, String> {
+        self.put_back(c.v)
+    }
+
+    /// It is let go: {"on_air", "runs"}, each if given.
+    pub(super) fn cmd_put_back_cancel(&self, c: &Call<'_>) -> Result<Value, String> {
+        self.put_back_cancel(c.v)
     }
 
     /// The stream or recording the body's `id` names, and its address or file. (One that

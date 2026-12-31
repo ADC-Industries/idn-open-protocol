@@ -82,7 +82,7 @@ fn a_lone_node_is_master_and_its_programs_get_site_time() {
         "the clock arrives with the connection"
     );
     // Master once the announce timeout has passed with nobody else.
-    wait_clock(20, "master", || clock::site_now().is_some());
+    wait_clock(20, "master", || clock::status().is_some_and(|c| c.usable()));
     let c = clock::status().unwrap();
     assert_eq!(c.state, "master");
     assert_eq!(

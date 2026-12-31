@@ -206,21 +206,22 @@ pub(super) fn status_now(
     let seen = newest
         .map(|r| r.link.seen.lock_ok().clone())
         .unwrap_or_default();
-    let pictures = newest
-        .filter(|r| r.with.2.is_some())
-        .map(|r| crate::proto::PictureStats {
-            by_time: r.by_time,
-            refresh_ms: paced
-                .as_ref()
-                .and_then(|c| c.period(now))
-                .map_or(0.0, |p| (p.as_secs_f64() * 1e6).round() / 1e3),
-            early: r.timing.early,
-            on_time: r.timing.on_time,
-            late: r.timing.late,
-            skipped: r.latest.skipped(),
-            mean_ms: (r.timing.mean_ms() * 10.0).round() / 10.0,
-            worst_ms: (r.timing.worst_ms * 10.0).round() / 10.0,
-        });
+    let pictures =
+        newest
+            .filter(|r| r.with.2.is_some() || r.by_time)
+            .map(|r| crate::proto::PictureStats {
+                by_time: r.by_time,
+                refresh_ms: paced
+                    .as_ref()
+                    .and_then(|c| c.period(now))
+                    .map_or(0.0, |p| (p.as_secs_f64() * 1e6).round() / 1e3),
+                early: r.timing.early,
+                on_time: r.timing.on_time,
+                late: r.timing.late,
+                skipped: r.latest.skipped(),
+                mean_ms: (r.timing.mean_ms() * 10.0).round() / 10.0,
+                worst_ms: (r.timing.worst_ms * 10.0).round() / 10.0,
+            });
     let dt = now.duration_since(ch.rate_at.0).as_secs_f64();
     if dt >= 1.0 {
         let bytes = st.as_ref().map_or(0, |s| s.video_bytes + s.audio_bytes);
@@ -275,8 +276,12 @@ fn status_stats(
     renderer: &Option<crate::render::Renderer>,
     pictures: Option<crate::proto::PictureStats>,
 ) -> crate::proto::Stats {
+    let tenth = |ms: f64| (ms * 10.0).round() / 10.0;
+    let clock = idn_open_protocol::node::clock::in_use();
     crate::proto::Stats {
         decode_limit: None,
+        clock_in_use: clock.name().to_owned(),
+        clock_held_s: clock.held_s(),
         bitrate_kbps: (ch.rates.0 * 10.0).round() / 10.0,
         received: seen.pictures,
         shown: ch.shown_count,
@@ -307,18 +312,24 @@ fn status_stats(
                 group: y.group.clone(),
                 mode: y.mode.to_owned(),
                 delay_ms: y.delay_ms,
+                need_ms: y.need_ms.filter(|_| y.mode == "auto").map(tenth),
                 late: y.late as u64,
                 hold_pictures: ch.settings.audio.hold_pictures,
-                sound_adds_ms: y.sound_adds_ms.map(|ms| (ms * 10.0).round() / 10.0),
+                sound_adds_ms: y.sound_adds_ms.map(tenth),
+                // (Told as the sound engine does: more than 0 is a clock that is behind.)
+                source_clock_off_ms: y.source_clock_off_us.map(|us| (-us as f64 / 1e3).round()),
+                source_clock_looks_right: y.source_clock_looks_right,
             }),
-        sound: seen.sound.as_ref().map(|l| crate::proto::SoundStats {
-            by_time: l.by_time,
-            latency_ms: l.target_ms,
-            late_ms: (l.late_ms * 10.0).round() / 10.0,
-            lock: l.lock_state().json(),
-            cost: l.cost.json(),
-        }),
+        sound: seen.sound.clone(),
         sound_card: seen.sound_card.clone(),
+        waits: seen.waits.map(|w| {
+            let ms = |ns: i64| (ns as f64 / 1e5).round() / 10.0;
+            crate::proto::WaitStats {
+                asked_ms: ms(w.asked_ns),
+                possible_ms: ms(w.possible_ns),
+                early: w.early,
+            }
+        }),
         // A wall's pictures: by time or as they come, and how they met their
         // moments (§D.8.7).
         pictures,

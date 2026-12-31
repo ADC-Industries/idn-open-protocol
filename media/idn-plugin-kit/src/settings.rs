@@ -286,7 +286,7 @@ pub struct RoutedSettings {
     pub name: String,
     /// 1–8.
     pub channels: u16,
-    /// A 30 ms buffer instead of 60 (wired networks).
+    /// The lowest delay the path allows, without the margin (wired networks).
     pub low_latency: bool,
     /// Lossless float sound from IDN sources.
     pub lossless: bool,

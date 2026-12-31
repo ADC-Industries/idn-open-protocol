@@ -28,15 +28,25 @@ pub(super) fn run(sh: &Arc<Shared>) {
 /// told.
 pub(super) fn round(sh: &Shared) {
     let (s, changes, moved) = {
-        let mut w = sh.feedback.lock_ok();
-        // (The desk taken a bus at a time: the clock may have it between two.)
-        for k in 0..crate::desk::BUS_STRIPS {
-            w.take_bus(&sh.desk.lock_ok(), k);
+        let mut slot = sh.feedback.lock_ok();
+        // (Nothing asked of the desk while no bus is watched.)
+        if (slot.as_ref()).is_some_and(|w| w.idle(&sh.said.settings())) {
+            return;
         }
+        // The watch lent to the desk for the frames (copied between two blocks), ...
+        asks::with_watch(sh, &mut slot, Ask::Buses);
         let s = sh.said.settings();
-        // (Analysed with the desk let go: the clock thread never waits for it.)
-        let changes = w.analyse(&s);
-        let moved = w.pending() && w.apply(&mut sh.desk.lock_ok());
+        // ... analysed here, where the clock's thread waits for nothing, ...
+        let (changes, pending) = match slot.as_mut() {
+            Some(w) => (w.analyse(&s), w.pending()),
+            None => (Vec::new(), false),
+        };
+        // ... and lent once more for the notches that changed.
+        let moved = pending
+            && asks::with_watch(sh, &mut slot, |watch| Ask::Notches {
+                watch,
+                moved: false,
+            });
         (s, changes, moved)
     };
     tell(sh, &s, &changes);
@@ -93,7 +103,8 @@ impl Console {
     /// `feedback` (and `GET /api/v1/feedback`), typed.
     pub fn feedback(&self) -> FeedbackView {
         let s = self.shared.said.settings();
-        self.shared.feedback.lock_ok().view(&s)
+        let slot = self.shared.feedback.lock_ok();
+        slot.as_ref().map(|w| w.view(&s)).unwrap_or_default()
     }
 
     /// Clears the feedback notches of bus strip `strip` (its place among the state's
@@ -106,9 +117,12 @@ impl Console {
         }
         let s = self.shared.said.settings();
         let changes = {
-            let mut w = self.shared.feedback.lock_ok();
-            let changes = w.clear(strip);
-            w.apply(&mut self.shared.desk.lock_ok());
+            let mut slot = self.shared.feedback.lock_ok();
+            let changes = slot.as_mut().map(|w| w.clear(strip)).unwrap_or_default();
+            asks::with_watch(&self.shared, &mut slot, |watch| Ask::Notches {
+                watch,
+                moved: false,
+            });
             changes
         };
         tell(&self.shared, &s, &changes);
@@ -175,6 +189,36 @@ mod tests {
         );
         let st = c.state();
         assert_eq!(st["feedback"]["buses"].as_array().map(Vec::len), Some(16));
+    }
+
+    /// Nothing is asked of the desk for feedback while no bus is watched, once those that were
+    /// are let go; and again as soon as one is.
+    #[test]
+    fn no_bus_watched_asks_nothing_of_the_desk() {
+        let c = pretend::desk("Feedback off", 2, 128);
+        let clock = pretend::Clock::begin(&c);
+        let watch = |mode| {
+            change_settings(&c.shared, false, |s| {
+                for k in 0..BUS_STRIPS {
+                    if let Some(b) = s.bus_mut(k) {
+                        b.feedback = mode;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        };
+        let asks_a_round = || {
+            let before = clock.asks();
+            c.feedback_round();
+            clock.asks() - before
+        };
+        assert_eq!(asks_a_round(), 1, "the aux buses are watched");
+        watch(crate::feedback::FeedbackMode::Off);
+        asks_a_round();
+        assert_eq!(asks_a_round(), 0);
+        watch(crate::feedback::FeedbackMode::Detect);
+        assert_eq!(asks_a_round(), 1);
     }
 
     /// The mode is a bus setting (`bus`, `group`, `matrix`, `fx`); the thresholds and

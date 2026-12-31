@@ -30,7 +30,7 @@ const STALE: Duration = Duration::from_millis(500);
 
 /// A picture handed over a refresh plus this early: its time from the input to the queue
 /// (the GPU's reconstruction, a tone map) with room to spare.
-const LEAD_SLACK: Duration = Duration::from_millis(5);
+pub(crate) const LEAD_SLACK: Duration = Duration::from_millis(5);
 
 /// A draw this close to the next refresh is not made for it (it would miss it and show
 /// a refresh later): the refresh's own wake draws for the one after. At most half the
@@ -118,7 +118,7 @@ impl<T> Queue<T> {
 }
 
 /// `b - a` in nanoseconds, signed.
-fn ns_between(a: Instant, b: Instant) -> i128 {
+pub(crate) fn ns_between(a: Instant, b: Instant) -> i128 {
     if b >= a {
         b.duration_since(a).as_nanos() as i128
     } else {
@@ -127,7 +127,7 @@ fn ns_between(a: Instant, b: Instant) -> i128 {
 }
 
 /// `t` moved by `ns` nanoseconds (either way).
-fn shifted(t: Instant, ns: i128) -> Instant {
+pub(crate) fn shifted(t: Instant, ns: i128) -> Instant {
     let d = Duration::from_nanos(ns.unsigned_abs().min(u64::MAX as u128) as u64);
     if ns >= 0 {
         t.checked_add(d).unwrap_or(t)

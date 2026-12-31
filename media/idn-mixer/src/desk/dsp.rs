@@ -2,6 +2,7 @@
 //! fader, a stage of plugins. The pan law is the phones' (idn_iem::levels::pan_law): a
 //! phone's IEM mix sounds as the desk's own.
 
+use super::events::Span;
 use super::*;
 
 pub(super) fn eq_filters(bands: &[Band; EQ_BANDS], rate: f32) -> [Filter; EQ_BANDS] {
@@ -162,33 +163,28 @@ pub(super) fn bus_dynamics(bus: &Bus, st: &mut BusState, l: usize, buses: &mut [
     }
 }
 
-/// A bus's mute and fader on its two channels, ramped straight to the target over the
-/// blocks the desk's ramp has left (`ramp`: about 2 ms for a change, 0.2 s for a snapshot;
-/// `quick`, the short one, for a bus a change moved during a recall's fade).
+/// Bus strip `k`'s mute and fader on its two channels, over the block's parts.
 pub(super) fn bus_fader(
-    bus: &Bus,
+    spans: &[Span],
+    k: usize,
     st: &mut BusState,
     l: usize,
     buses: &mut [Vec<f32>],
-    ramp: f32,
-    quick: f32,
 ) {
-    let ramp = if st.taken { quick } else { ramp };
-    let target = if bus.mute { 0.0 } else { db(bus.fader) };
     let (left, right) = buses.split_at_mut(l + 1);
-    let block = left[l].len();
-    let step = (target - st.gain) / (block as f32 * ramp);
-    let mut g = st.gain;
-    for (a, b) in left[l].iter_mut().zip(right[0].iter_mut()).take(block) {
-        g += step;
-        *a *= g;
-        *b *= g;
+    for sp in spans {
+        let Some(bus) = sp.s.bus(k) else {
+            continue;
+        };
+        let want = if bus.mute { 0.0 } else { db(bus.fader) };
+        let run = st.gain.follow(want, sp.bus(k), sp.at, sp.len());
+        run.scale(&mut left[l][sp.range()]);
+        run.scale(&mut right[0][sp.range()]);
     }
-    st.gain = if ramp > 1.0 { g } else { target };
 }
 
 /// A stage's share of the signal (0 off, 1 on) one sample on toward `on`: a stage
-/// switched on or off fades over [`ramp_samples`] (at the desk's `rate`). The share now.
+/// switched on or off fades over 2 ms at the desk's `rate`. The share now.
 #[inline(always)]
 pub(super) fn wet(mix: &mut f32, on: bool, rate: f32) -> f32 {
     // 2 ms at the desk's rate.
@@ -199,13 +195,6 @@ pub(super) fn wet(mix: &mut f32, on: bool, rate: f32) -> f32 {
         (*mix - step).max(0.0)
     };
     *mix
-}
-
-/// The fewest samples a gain change (a fader, a mute) is spread over: 2 ms at the desk's
-/// rate `hz` (it was 96 samples, 1 ms at 96 kHz). Within one block, a change at
-/// 32 samples took 0.67 ms and clicked.
-pub(super) fn ramp_samples(hz: u32) -> usize {
-    (hz / 500) as usize
 }
 
 /// The bus strips of the three bus stages (§M.11), in their order: the groups and FX
@@ -238,26 +227,9 @@ pub(super) fn stage_longest(strips: &[usize], chains: &BTreeMap<u32, u32>) -> Op
         .copied()
 }
 
-/// A stage's buffers and delay lines for `strips` strips of `block` samples, and room in
-/// them for its line-up of up to `most` samples, as [`run_stage`] takes them: made where
-/// the chains are set, not on the clock thread (the delay lines' rings from `rings`).
-/// Nothing kept is changed.
-pub(super) fn stage_room(
-    stage: &mut Stage,
-    strips: usize,
-    block: usize,
-    most: usize,
-    rings: &mut Rings,
-) {
-    let slots = 2 * strips;
-    if stage.prev.len() != slots || stage.prev.first().is_some_and(|p| p.len() != block) {
-        stage.prev = vec![vec![0.0; block]; slots];
-    }
-    if stage.dry.len() != slots {
-        stage.dry.resize(slots, Delay::new(stage.hz));
-        stage.delay.resize(slots, Delay::new(stage.hz));
-        stage.wet.resize(slots, Wet::default());
-    }
+/// Room in a stage's delay lines for its line-up of up to `most` samples, as [`run_stage`]
+/// takes them, their rings from `rings`. Nothing kept is changed.
+pub(super) fn stage_room(stage: &mut Stage, most: usize, rings: &mut Rings) {
     for d in stage.dry.iter_mut().chain(&mut stage.delay) {
         d.reserve_from(most, rings);
     }
@@ -293,18 +265,7 @@ pub(super) fn run_stage<'r>(
     let Some(longest) = stage_longest(strips, chains) else {
         return 0;
     };
-    let slots = 2 * strips.len();
     let block = buses.first().map_or(0, Vec::len);
-    // (Only when the stage's shape changes: the `vec!` given to `resize` was made, and
-    // freed, every block on the clock thread.)
-    if stage.prev.len() != slots || stage.prev.first().is_some_and(|p| p.len() != block) {
-        stage.prev = vec![vec![0.0; block]; slots];
-    }
-    if stage.dry.len() != slots {
-        stage.dry.resize(slots, Delay::new(stage.hz));
-        stage.delay.resize(slots, Delay::new(stage.hz));
-        stage.wet.resize(slots, Wet::default());
-    }
     let fade = Wet::fade_len(stage.hz);
     for (si, &k) in strips.iter().enumerate() {
         let (id, first) = bus_strip(k);

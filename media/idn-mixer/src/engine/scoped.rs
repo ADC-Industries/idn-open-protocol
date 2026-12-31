@@ -602,12 +602,7 @@ impl Console {
             );
         }
         v["bus"] = bus;
-        // (Made before the desk is taken: only filled with it held.)
-        let mut active: Vec<bool> = Vec::with_capacity(s.channels.len());
-        {
-            let d = self.shared.desk.lock_ok();
-            active.extend((0..s.channels.len()).map(|i| d.active(i)));
-        }
+        let active = asks::seen(&self.shared).active;
         v["channels"] = json!(
             s.channels
                 .iter()

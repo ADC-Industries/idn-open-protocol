@@ -19,7 +19,7 @@ impl Switcher {
         let alive = Alive::default();
         let outputs = open_outputs(&cfg, &publisher, &alive)?;
         let shared = new_shared(cfg, rate, publisher, outputs, alive.clone());
-        // The routable receiver: routes come from the Node, sound into lanes while chosen.
+        // The routable receiver: its routes come from the Node.
         if let Some(node) = &shared.cfg.node {
             *shared.routing.node.lock_ok() = Some(node.clone());
             start_routing(&shared, node)?;
@@ -50,6 +50,7 @@ impl Switcher {
             titles,
             data,
             title_files,
+            sound,
         } = spawn_threads(&shared)?;
         started.0 = None;
         Ok(Switcher {
@@ -61,6 +62,7 @@ impl Switcher {
             titles: Some(titles),
             data: Some(data),
             title_files: Some(title_files),
+            sound,
             _alive: alive,
         })
     }
@@ -199,6 +201,8 @@ fn new_shared(
             gain_db: 0.0,
             delay_ms: 0,
             audio_denoise: false,
+            last_stage: LastStage::default(),
+            net_wait: NET_WAIT,
             take_feed: false,
             triggers: Vec::new(),
             stingers: vec![None; STINGERS],
@@ -279,10 +283,9 @@ fn new_shared(
             chroma: Mutex::new(ChromaRun::default()),
         },
         sound: SoundParts {
-            mixer: Mixer::new(rate, 2, "switcher"),
             heard: Mutex::new(Vec::new()),
+            timed: Arc::new(Timed::new(rate)),
             tracks: Mutex::new(Vec::new()),
-            preview_mixer: Mixer::new(rate, 2, "switcher preview"),
             #[cfg(feature = "card")]
             card: Mutex::new(None),
             #[cfg(feature = "card")]
@@ -291,12 +294,9 @@ fn new_shared(
             card_on_air: AtomicBool::new(false),
         },
         routing: RoutingParts {
-            routed: Arc::default(),
-            routed_on: Arc::new(AtomicBool::new(false)),
             desk_late: Arc::default(),
             router: Mutex::new(None),
             receiver: Mutex::new(None),
-            routed_mixer: Mixer::new(rate, FEED_CHANNELS as u16, "switcher routed"),
             feeds: Mutex::new(BTreeMap::new()),
             desks: Mutex::new(BTreeMap::new()),
             node: Mutex::new(None),
@@ -308,7 +308,6 @@ fn new_shared(
             listed: Mutex::new(None),
         },
         monitor: MonitorParts {
-            monitor_mixer: Mixer::new(rate, 2, "switcher monitor"),
             monitor_net,
             monitor_out: Mutex::new(MonitorOut::default()),
             monitor_ready: Condvar::new(),
@@ -326,7 +325,6 @@ fn new_shared(
             usage: Mutex::new(Arc::default()),
             frame_us: AtomicU64::new(0),
             late: AtomicU64::new(0),
-            late_sound: AtomicU64::new(0),
             parts: Default::default(),
             gpu_parts: Default::default(),
             scene_parts: Default::default(),
@@ -346,6 +344,7 @@ struct Threads {
     titles: std::thread::JoinHandle<()>,
     data: std::thread::JoinHandle<()>,
     title_files: std::thread::JoinHandle<()>,
+    sound: Vec<std::thread::JoinHandle<()>>,
 }
 
 /// One of the switcher's threads besides the frame clock: `run` until the switcher stops,
@@ -384,6 +383,22 @@ fn spawn_threads(shared: &Arc<Shared>) -> io::Result<Threads> {
                 )
             })?
     };
+    // The program's sound: made by one thread, sent by another.
+    let (made, sent) = (shared.sound.timed.clone(), shared.sound.timed.clone());
+    let sound = vec![
+        kept_running(
+            shared,
+            "idn-switcher-sound",
+            "the switcher's sound",
+            move |sh| make_sound(sh, &made),
+        )?,
+        kept_running(
+            shared,
+            "idn-switcher-sound-out",
+            "the sending of the switcher's sound",
+            move |sh| send_sound(sh, &sent),
+        )?,
+    ];
     // (What it has seen is kept across a restart: a scene on air doesn't fire again.)
     let mut seen = Seen::default();
     let triggers = kept_running(
@@ -433,6 +448,7 @@ fn spawn_threads(shared: &Arc<Shared>) -> io::Result<Threads> {
         titles,
         data,
         title_files,
+        sound,
     })
 }
 
@@ -534,8 +550,8 @@ impl Switcher {
 }
 
 /// The switcher as the Node's routable receiver, named like the program (§S.26): routes
-/// come from the Node, their sound into a lane per sender while the program or a mix takes
-/// it. `Err` when its router can't start; a receiver the Node refuses is said in the log.
+/// come from the Node, their sound goes to [`Timed`]. `Err` when its router can't start; a
+/// receiver the Node refuses is said in the log.
 fn start_routing(
     shared: &Arc<Shared>,
     node: &Arc<idn_open_protocol::node::Node>,
@@ -562,49 +578,21 @@ fn start_routing(
         }
     };
     *shared.routing.receiver.lock_ok() = Some(rx.clone());
-    let (lanes, on, mixer, late) = (
-        shared.routing.routed.clone(),
-        shared.routing.routed_on.clone(),
-        shared.routing.routed_mixer.clone(),
-        shared.routing.desk_late.clone(),
-    );
-    // In line with the site's other receivers of its sources (§A.14).
-    rx.attach_mixer(&mixer);
-    // Each route's lane lock to the Node, for its status and the Site Manager's.
-    RoutedLanes::report_to(&lanes, &rx);
+    let late = shared.routing.desk_late.clone();
+    let timed = shared.sound.timed.clone();
+    // How each route is played to the Node, for its status and the Site Manager's. (The
+    // program goes out stamped with when its sound was taken: it needs no floor of the
+    // site's, and asks nobody to wait for it.)
+    let t = timed.clone();
+    rx.playouts_from(move |tx| t.playout(tx));
     let r = Router::start(
         node.clone(),
         rx,
         RouterConfig::default(),
         move |ev| match ev {
-            RouterEvent::Block(b) => {
-                if !on.load(Ordering::Relaxed) {
-                    lanes.lock_ok().clear();
-                    return;
-                }
-                // Its own, unless the site sets the receiver's (§A.12). Adapting to the
-                // path (R.30), from its start (at most the switcher's own), in line with
-                // its other sources. The delay asked for the sound is not the lane's: each
-                // pair of the receiver is held back after the lanes, by its own desk mix's
-                // lateness (`ProgramSound::frame`).
-                // (Its sender's pacing is told too: paced by the site clock, as a desk may be,
-                // while the frame clock is, the lane passes through after two steady
-                // seconds, `set_site_paced`, §C.4.)
-                RoutedLanes::play_in(&lanes, &b, Follow::Site(b.latency_ms), || {
-                    Some(
-                        mixer.lane(&LaneConfig {
-                            latency_ms: b
-                                .latency_ms
-                                .unwrap_or(b.path.start_ms().min(SOUND_BUFFER_MS)),
-                            max_correction_ppm: 1000.0,
-                            adaptive: true,
-                            ..Default::default()
-                        }),
-                    )
-                });
-            }
+            RouterEvent::Block(b) => timed.routed(&b),
             RouterEvent::Gone(tx) => {
-                lanes.lock_ok().gone(tx);
+                timed.routed_gone(tx);
                 late.lock_ok().remove(tx);
             }
             // A desk says how late its own processing has each of its channels.

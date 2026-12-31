@@ -20,6 +20,8 @@ struct Outside {
     options: ps::NodeOptions,
     /// What is wrong now (§N.41.3).
     problems: Vec<Value>,
+    /// What is wrong on the machine now, every program's.
+    faults: ps::Faults,
     /// The network's sources (the panel's lists).
     network: Value,
     /// The panel's log.
@@ -71,6 +73,7 @@ impl State {
             aes67_found,
             options,
             problems: self.core.problems(),
+            faults: self.core.faults(),
             network: self.sources(),
             log: self.core.log_lines(),
             interfaces: idn_common::net::links()
@@ -188,6 +191,7 @@ fn node_status(p: &StatusParts, x: Outside) -> ps::NodeStatus {
             mixer: s.apps.mixer,
             display: s.apps.display,
             display_boot: s.apps.display_boot,
+            restart_window: s.apps.window().as_secs(),
         },
         routers: s.routers.text(),
         router_states: router_states(p),
@@ -204,6 +208,7 @@ fn node_status(p: &StatusParts, x: Outside) -> ps::NodeStatus {
         services: services_of(p),
         os: std::env::consts::OS.to_owned(),
         problems: x.problems,
+        faults: x.faults,
         video: video_settings(s),
         // The site clock as its element says (made by the clock, idn-clock.md §C.3).
         clock: Some(clock_state(&p.clock)),
@@ -430,6 +435,12 @@ fn services_of(p: &StatusParts) -> Vec<ps::ServiceState> {
             auto: v.auto,
             state: v.state.to_owned(),
             restarts: v.restarts,
+            crashes: v.lately.as_ref().map(|l| l.crashes),
+            restarts_in_window: v.lately.as_ref().map(|l| l.in_window),
+            crashes_in_window: v.lately.as_ref().map(|l| l.crashes_in_window),
+            window_s: v.lately.as_ref().map(|l| l.window_s),
+            last_exit: v.lately.as_ref().and_then(|l| l.last_exit.clone()),
+            last_ran_s: v.lately.as_ref().and_then(|l| l.last_ran_s),
             for_s: v.for_s,
             line: v.line.clone().unwrap_or_default(),
             by: v.by.clone().unwrap_or_default(),

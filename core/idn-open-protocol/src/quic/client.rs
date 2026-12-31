@@ -35,6 +35,7 @@ fn transport() -> Arc<quinn::TransportConfig> {
     t.max_idle_timeout(Some(IDLE_TIMEOUT.try_into().unwrap()));
     t.keep_alive_interval(Some(KEEPALIVE));
     t.send_window(SEND_WINDOW);
+    super::window::for_media(&mut t);
     // The receiver sends nothing on our streams and opens none.
     t.max_concurrent_bidi_streams(0u32.into());
     t.max_concurrent_uni_streams(0u32.into());
@@ -104,6 +105,10 @@ impl Client {
                 )),
             }
         })?;
+        {
+            let _g = super::runtime().enter();
+            super::window::trace(&conn, "(plain)");
+        }
         Ok(Client {
             endpoint,
             conn,

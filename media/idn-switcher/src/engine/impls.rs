@@ -29,6 +29,7 @@ impl Default for SwitcherConfig {
             data_timeout: Duration::from_secs(10),
             title_pictures_check: Duration::from_secs(2),
             restart_within: Duration::from_secs(60),
+            crash_within: Duration::from_secs(10 * 60),
             stop_wait: Duration::from_secs(10),
             state_retry: (Duration::from_secs(2), Duration::from_secs(30)),
             local_cue_web: false,
@@ -162,12 +163,6 @@ impl Drop for TracksTap {
     fn drop(&mut self) {
         if let Some(sh) = self.shared.upgrade() {
             sh.sound.tracks.lock_ok().retain(|r| r.id != self.id);
-            for slot in sh.inputs.lock_ok().values() {
-                slot.sound
-                    .track_lanes
-                    .lock_ok()
-                    .retain(|(i, ..)| *i != self.id);
-            }
         }
         if let Some(t) = self.worker.take() {
             let _ = t.join();

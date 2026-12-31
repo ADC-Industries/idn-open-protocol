@@ -553,6 +553,7 @@ impl NodeCore {
             labels: parse_labels(m.attr("labels")),
             states: BTreeMap::new(),
             need_ms: None,
+            playout: BTreeMap::new(),
             signal: Default::default(),
             levels: None,
             status: m
@@ -572,8 +573,6 @@ impl NodeCore {
                     && m.attr("origin_channels").map_or(0, str::len) <= 16 * 1024
             }),
             via: BTreeMap::new(),
-            lock: BTreeMap::new(),
-            cost: BTreeMap::new(),
         };
         {
             // What registrations carry in all (name, labels, status), per program

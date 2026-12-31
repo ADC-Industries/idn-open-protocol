@@ -435,8 +435,7 @@ fn a_looped_file_keeps_sound_with_pictures_across_the_seam() {
     .unwrap();
     let rx = input(player.output().port(), None);
     let (mut flashes, mut beeps, mut bright, mut quiet) = (Vec::new(), Vec::new(), true, 0usize);
-    // (By timecode too: the file's own time, exact; the timestamps are when each was handed
-    // over, which a loaded machine moves by a few ms.)
+    // (By timecode too: the file's own time, exact; the timestamps are when each was due.)
     let (mut flashes_tc, mut beeps_tc) = (Vec::new(), Vec::new());
     let end = Instant::now() + Duration::from_secs(8);
     while Instant::now() < end {
@@ -485,13 +484,19 @@ fn a_looped_file_keeps_sound_with_pictures_across_the_seam() {
     assert!(d.len() >= 6, "{d:?}");
     // The media's own time: exact (the seam's AAC priming slip this guards is 10 ms).
     assert!(dt.len() >= 6 && dt.iter().all(|x| x.abs() < 1.0), "{dt:?}");
-    // As handed over: within 2 ms typically, 10 ms at worst on a loaded machine.
+    // By their stamps within 1 ms: typically, and each of the file's three beeps (one of them
+    // right after the seam) in one pass at least. A stamp is the moment its picture or sound was
+    // due, however late the player's thread woke for it. (One alone can be off where the thread
+    // was held between its two looks at the clock, or the clock was pushed back between a
+    // picture and its sound.)
     let mut sorted = d.iter().map(|x| x.abs()).collect::<Vec<_>>();
     sorted.sort_by(f64::total_cmp);
-    assert!(
-        sorted[sorted.len() / 2] < 2.0 && sorted[sorted.len() - 1] < 10.0,
-        "{d:?}"
-    );
+    assert!(sorted[sorted.len() / 2] < 1.0, "{d:?}");
+    for beep in 0..3 {
+        let passes = d.iter().skip(beep).step_by(3).map(|x| x.abs());
+        let best = passes.fold(f64::INFINITY, f64::min);
+        assert!(best < 1.0, "beep {beep} of the file: {d:?}");
+    }
 }
 
 /// A seek the file can't do (far past its end, as an operator's slip) doesn't stop the

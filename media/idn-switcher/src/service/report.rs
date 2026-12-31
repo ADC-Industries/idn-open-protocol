@@ -51,6 +51,8 @@ impl Service {
         s["recordings_place"] = json!(self.streams.recordings_place());
         s["recordings_dir"] = json!(self.streams.recordings_dir().to_string_lossy());
         s["recordings"] = json!(*self.streams.settings.lock_ok());
+        // What ran before a crash and isn't brought back by itself.
+        s["was_running"] = self.was_running();
         // This program's CPU use since the last look, % of one core (a client UI's footer).
         s["cpu_percent"] = json!(self.cpu_percent());
         // Its GPU use since the last look, % of the busiest engine (null: not known here).

@@ -38,6 +38,11 @@
 //! - `editor_close` `{"chain", "index"}`.
 //! - `patient` `{"wait_ms"}` (no chain): from the next block on every chain is waited for up
 //!   to that long, as an export has no clock to keep; 0: as the live desk needs it again.
+//! - `cost` `{"every_ms", "over_share"}` (no chain): from now on the host tells what each
+//!   plugin costs with the event `cost`, so often while anything changes (50 to 10000 ms, 250
+//!   by default); a block in which one plugin alone takes more than `over_share` of the
+//!   block's time is counted. Asked again: the newest numbers. A host that isn't asked tells
+//!   nothing; one that doesn't know it answers with an error.
 //!
 //! Events from the host (no `id`): `{"event": "editor_closed", "chain", "index"}` (the
 //! user closed the window), `{"event": "param", "chain", "index", "param", "value"}` (a
@@ -48,7 +53,9 @@
 //! restarted and couldn't be started again: the chain plays on without it, its latency not
 //! counted; the host tries it again after 5 s, then twice as long each time up to a
 //! minute) and `{"event": "plugin_running", "chain", "index"}` (a later restart of it
-//! worked: it plays again).
+//! worked: it plays again), and, once asked for, `{"event": "cost", "chains": [{"chain",
+//! "plugins": [{"last_us", "mean_us", "worst_us", "over"}]}]}` ([`cost_event`]): every chain
+//! there is, its plugins by place.
 //!
 //! A plugin that is bypassed, or put in a chain that plays (`fit`, a restart done), isn't
 //! switched from one sample to the next: its sound and the passing one change places over
@@ -74,6 +81,7 @@
 //! `busy_chains` in the `shm` request): read by the desk when the host crashes, to tell
 //! which plugin did it.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -114,6 +122,47 @@ pub enum Msg {
         len: u32,
         within_us: u32,
     },
+}
+
+/// The share of a block's time past which a plugin's block is counted as over, unless the desk
+/// says another.
+pub const COST_OVER_SHARE: f64 = 0.5;
+
+/// What a plugin costs, as the event `cost` tells it: the time its processing takes on its
+/// chain's audio thread, µs of elapsed time, not processor time: a block in which the system
+/// interrupted that thread has the interruption in it, and may be the worst, or counted as
+/// over, through no fault of the plugin's. A figure the
+/// other side doesn't know is passed over, and one that is missing is 0.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginCost {
+    /// Of the last block, and smoothed over about a second; 0 while it isn't run (bypassed,
+    /// its chain asleep).
+    pub last_us: f64,
+    pub mean_us: f64,
+    /// The worst over the last 10 to 20 s.
+    pub worst_us: f64,
+    /// Blocks in which it alone took more than the share of the block's time, since its chain
+    /// was made.
+    pub over: u64,
+}
+
+/// A chain's plugins' cost, by place.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChainCost {
+    pub chain: u32,
+    pub plugins: Vec<PluginCost>,
+}
+
+/// The event `cost` with every chain's figures.
+pub fn cost_event(chains: &[ChainCost]) -> Value {
+    serde_json::json!({"event": "cost", "chains": chains})
+}
+
+/// The figures in an event `cost` (none where they can't be read).
+pub fn cost_read(event: &Value) -> Vec<ChainCost> {
+    Vec::deserialize(&event["chains"]).unwrap_or_default()
 }
 
 /// Slots in the shared memory: a block in flight and the one before it, with room.
@@ -711,6 +760,41 @@ mod tests {
             assert_eq!(&read_msg(&mut r).unwrap(), m);
         }
         assert!(read_msg(&mut r).is_err(), "end");
+    }
+
+    /// The plugins' cost comes through the pipe as it was told; a figure one side doesn't know
+    /// is passed over, one missing is 0, and what isn't figures at all is none.
+    #[test]
+    fn the_plugins_cost_round_trips() {
+        let one = PluginCost {
+            last_us: 210.5,
+            mean_us: 180.2,
+            worst_us: 1450.0,
+            over: 3,
+        };
+        let chains = vec![
+            ChainCost {
+                chain: 3,
+                plugins: vec![one, PluginCost::default()],
+            },
+            ChainCost {
+                chain: 1000,
+                plugins: Vec::new(),
+            },
+        ];
+        let mut buf = Vec::new();
+        write_msg(&mut buf, &made(&cost_event(&chains)).unwrap()).unwrap();
+        let Msg::Json(v) = read_msg(&mut &buf[..]).unwrap() else {
+            panic!("not JSON");
+        };
+        assert_eq!(v["event"], "cost");
+        assert_eq!(cost_read(&v), chains);
+        let other = serde_json::json!({"event": "cost", "chains": [
+            {"chain": 3, "of": "later", "plugins": [{"mean_us": 5, "cycles": 9}]}]});
+        let read = cost_read(&other);
+        assert_eq!((read[0].chain, read[0].plugins[0].mean_us), (3, 5.0));
+        assert_eq!(read[0].plugins[0].over, 0);
+        assert!(cost_read(&serde_json::json!({"event": "cost"})).is_empty());
     }
 
     /// JSON written from bytes made beforehand is the same message, told apart from sound

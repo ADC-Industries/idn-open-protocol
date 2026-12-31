@@ -77,7 +77,7 @@ impl Input {
             .name("input".into())
             .spawn(move || {
                 if sound_only {
-                    idn_common::rt::audio_this_thread_quick();
+                    idn_common::rt::sound_thread(idn_common::rt::Ask::FromCallback);
                 }
                 w.run(cmd_rx)
             })?;
@@ -235,6 +235,14 @@ impl Input {
         let _ = self.cmd.send(Command::Coefficients(on));
     }
 
+    /// Says that the program sending the source has ended, which the application knows (it ran
+    /// it): the source is lost at once and looked for again, as one that closed the
+    /// connection. Without it a program killed and back at its port within a moment is
+    /// noticed only by the link's idle timeout, 6 s later: its port answers again.
+    pub fn source_ended(&self) {
+        let _ = self.cmd.send(Command::SourceEnded);
+    }
+
     /// Stops using the GPU given in [`InputConfig::gpu`]: pictures in this memory from
     /// the next session on, which starts at once. For an application whose GPU failed
     /// (a lost device): its inputs went on handing over pictures there, and after a lost
@@ -301,7 +309,10 @@ fn note_command(cfg: &mut InputConfig, tally: &mut (bool, bool), c: &Command) {
         Command::GpuOff => cfg.gpu = None,
         // (For the source of that moment only; the sound's need comes again with each of
         // its blocks.)
-        Command::Metadata(_) | Command::Identify(_) | Command::SyncSound(_) => {}
+        Command::Metadata(_)
+        | Command::Identify(_)
+        | Command::SyncSound(_)
+        | Command::SourceEnded => {}
     }
 }
 
@@ -317,7 +328,7 @@ fn run_local(
 ) {
     // (For sound alone: real-time, as over the network, which this thread may go over to.)
     if !cfg.receive_video {
-        idn_common::rt::audio_this_thread_quick();
+        idn_common::rt::sound_thread(idn_common::rt::Ask::FromCallback);
     }
     let mut tally = (false, false);
     let mut output = Some(output);

@@ -14,6 +14,7 @@ mod audio;
 mod blocks;
 mod clap;
 mod commands;
+mod cost;
 mod fade;
 mod main_thread;
 mod runloop;
@@ -230,6 +231,8 @@ struct Chain {
     rate: f64,
     block: usize,
     fades: Fades,
+    /// Its place among the chains whose cost is told, once it plays.
+    listed: Option<cost::Listed>,
 }
 
 struct Slot {
@@ -277,6 +280,7 @@ impl Chain {
             rate,
             block,
             fades: Fades::new(channels, block, rate),
+            listed: None,
         }
     }
 
@@ -443,6 +447,8 @@ pub fn main_with(args: impl IntoIterator<Item = String>) -> ExitCode {
     // How long a block's plugins are waited for while the desk has no clock to keep
     // (`patient`).
     let mut patient: Option<Duration> = None;
+    // How often the plugins' cost is told, once the desk asked for it (`cost`).
+    let mut costs_every: Option<Arc<AtomicU64>> = None;
     let mut frames = Frames::default();
     while let Ok(f) = frames.next(&mut input) {
         // A chain's command: to its main thread as it came (a new chain gets its threads),
@@ -525,6 +531,7 @@ pub fn main_with(args: impl IntoIterator<Item = String>) -> ExitCode {
                         patient = (!wait.is_zero()).then_some(wait);
                         json!({"ok": true})
                     }
+                    "cost" => cost::asked(&v, &mut costs_every, &out_tx),
                     other => json!({"error": format!("no command {other:?}")}),
                 };
                 r["id"] = id;

@@ -179,6 +179,58 @@ impl Default for Comp {
     }
 }
 
+/// The last stage of every desk output: nothing leaves above the ceiling, neither a sample
+/// nor the sound between two samples. A bus's two sides are turned down together.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LastStage {
+    pub on: bool,
+    /// The highest level that leaves, dBFS (−24 to 0).
+    pub ceiling: f32,
+    /// How far it looks ahead, ms (0 to 10): every desk output is later by that much, as
+    /// its receivers are told, and the gain is down before a peak arrives. 0: no delay,
+    /// and a peak over the ceiling is bent.
+    pub look_ahead_ms: f32,
+    /// How fast the gain comes back after a peak, ms (10 to 2000).
+    pub release: f32,
+}
+
+impl Default for LastStage {
+    fn default() -> Self {
+        LastStage {
+            on: true,
+            ceiling: -1.0,
+            look_ahead_ms: 1.0,
+            release: 120.0,
+        }
+    }
+}
+
+impl LastStage {
+    /// Each value held to its range.
+    pub(super) fn held(self) -> LastStage {
+        let of =
+            |v: f32, lo: f32, hi: f32, or: f32| if v.is_finite() { v.clamp(lo, hi) } else { or };
+        let d = LastStage::default();
+        LastStage {
+            on: self.on,
+            ceiling: of(self.ceiling, -24.0, 0.0, d.ceiling),
+            look_ahead_ms: of(self.look_ahead_ms, 0.0, 10.0, d.look_ahead_ms),
+            release: of(self.release, 10.0, 2000.0, d.release),
+        }
+    }
+
+    /// As the stage takes them.
+    pub(super) fn settings(self) -> idn_sound::last::LastSettings {
+        idn_sound::last::LastSettings {
+            ceiling_db: self.ceiling,
+            look_ahead_ns: (f64::from(self.look_ahead_ms) * 1e6).round() as i64,
+            release_ms: self.release,
+            bits: None,
+        }
+    }
+}
+
 /// A limiter (off by default): nothing much above the ceiling.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -979,19 +1031,11 @@ pub struct Settings {
     pub afv: Afv,
     /// Each desk output's delay, ms (0–500; §M.15): a delay speaker, a screen running late.
     pub output_delay: Vec<f32>,
+    /// The last stage of every desk output. Kept with the desk, not taken from snapshots.
+    pub last_stage: LastStage,
     /// A Behringer X32 whose preamps the desk controls over Ethernet (§M.23.1). Kept with
     /// the desk, not taken from snapshots.
     pub x32: X32Setting,
-    /// The clock the desk follows (automatic by default, an engineer may
-    /// choose): `"auto"` (R.26: its card, else site time, else its own), `"card"`,
-    /// `"site"`, `"own"` or `"device"` (the IDN audio transmitter `clock_device`); one
-    /// not available falls back to the automatic choice. Kept with the desk, not taken
-    /// from snapshots.
-    pub clock: String,
-    /// The IDN audio transmitter (`HOST (name)`) the desk's clock follows when `clock` is
-    /// `"device"`: one the desk receives, its clock measured from its sound's arrivals.
-    /// Empty: none. Kept with the desk, not taken from snapshots.
-    pub clock_device: String,
     /// Named output endpoints, each its own IDN output. Kept with the
     /// desk, not taken from snapshots.
     pub endpoints: Vec<Endpoint>,
@@ -1009,6 +1053,11 @@ pub struct Settings {
     /// another in a file is taken as the nearest below it), 10 by default; 0: none to any
     /// phone. Kept with the desk, not taken from snapshots.
     pub iem_meter_hz: u32,
+    /// The length of the Opus frames the phones get, ms (idn-iem.md): one of
+    /// [`crate::iem::FRAME_MS_ALLOWED`]; null (the default): the link's own
+    /// ([`crate::iem::IemConfig::frame_ms`], 5). Kept with the desk, not taken from
+    /// snapshots.
+    pub iem_frame_ms: Option<f64>,
     /// In a snapshot: it holds the IEM mixes and marks, recalled with it (§M.26). Always
     /// false on the desk itself.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -1044,15 +1093,59 @@ pub struct Settings {
     /// ([`BEHIND_MS_MIN`] to [`BEHIND_MS_MAX`], 5 by default): the state's `behind` and
     /// the event of the same name. Kept with the desk, not taken from snapshots.
     pub behind_ms: f32,
+    /// How long a level takes to a new value, ms ([`LEVEL_RAMP_MS_MIN`] to
+    /// [`LEVEL_RAMP_MS_MAX`], 2 by default): faders, mutes, pans, sends, trims and bus levels,
+    /// changed by hand (a snapshot's recall has its own time). Kept with the desk, not taken
+    /// from snapshots.
+    pub level_ramp_ms: f32,
+    /// How long a network source's sound is waited for on its way to the desk, one of
+    /// [`NetWait::MODES`]: `"auto"` (the default), as long as its path needs, so a packet
+    /// sent again on a link that loses some is still played and the source's delay grows to
+    /// cover it; `"ceiling"`, the same but never longer than [`Settings::net_wait_ms`];
+    /// `"fixed"`, exactly that long, whatever the path needs. Sound that takes longer is
+    /// missing where it would have played (a few ms are covered). Kept with the desk, not
+    /// taken from snapshots.
+    pub net_wait: String,
+    /// The figure for a [`Settings::net_wait`] of `"ceiling"` or `"fixed"`, ms (0 to
+    /// [`NetWait::MOST_MS`], 20 by default; `"auto"` does not use it). Kept with the desk,
+    /// not taken from snapshots.
+    pub net_wait_ms: u32,
+    /// For how many days a network source that is not heard is remembered with the delay
+    /// its path needed: it begins with that when it is heard again (0 to
+    /// [`NET_KEPT_DAYS_MAX`], 30 by default; 0: none is remembered). Kept with the desk, not
+    /// taken from snapshots.
+    pub net_kept_days: u32,
     /// How many times a minute the desk's clock may be woken more than a block late (its
     /// CPU held by something else: the state's `clock_held`) before the problem
     /// `clock_held` says so (0 to [`CLOCK_HELD_LIMIT`], 3 by default). Kept with the desk,
     /// not taken from snapshots.
     pub clock_held_max: u32,
+    /// How long after the desk's clock was last started again the problem
+    /// `clock_restarted` stays, seconds ([`CLOCK_RESTARTED_KEEP_MIN_S`] to
+    /// [`CLOCK_RESTARTED_KEEP_MAX_S`], 600 by default). Kept with the desk, not taken from
+    /// snapshots.
+    pub clock_restarted_keep_s: u64,
+    /// How long after a source's sound was last missing the problem `sound_missing` stays,
+    /// seconds ([`SOUND_MISSING_CLEAR_MIN_S`] to [`SOUND_MISSING_CLEAR_MAX_S`], 60 by
+    /// default). Kept with the desk, not taken from snapshots.
+    pub sound_missing_clear_s: u64,
     /// The most silence a recording has written for sound lost in one go (1 to
     /// [`RECORD_GAP_LIMIT_S`] s, 60 by default): a longer gap ends the recording with an
     /// error, from the next recording. Kept with the desk, not taken from snapshots.
     pub record_gap_max_s: u64,
+    /// How much sound of a recording can wait for its disk, seconds (1 to
+    /// [`RECORD_BUFFER_MAX_S`], 4 by default), from the next recording: a disk that stalls
+    /// longer loses blocks. In memory it takes 4 bytes a sample: 192 kB a second and channel
+    /// at 48 kHz. Kept with the desk, not taken from snapshots.
+    pub record_buffer_s: u64,
+    /// How far a recording's writing may be behind before the problem `recorder_late` says
+    /// so, seconds ([`RECORD_LATE_MIN_S`] to [`RECORD_LATE_MAX_S`], 2 by default); a block
+    /// lost is one at once. Kept with the desk, not taken from snapshots.
+    pub record_late_s: f32,
+    /// How long the disk must keep up before `recorder_late` is over, seconds
+    /// ([`RECORD_LATE_CLEAR_MIN_S`] to [`RECORD_LATE_CLEAR_MAX_S`], 30 by default). Kept with
+    /// the desk, not taken from snapshots.
+    pub record_late_clear_s: u64,
     /// Whether a strip plays with its other plugins while one of them can't be loaded (false
     /// by default: the whole strip plays without its plugins until all of them load). One
     /// that takes the plugin host down while it loads keeps its whole strip out either way.
@@ -1066,6 +1159,12 @@ pub struct Settings {
     /// to [`PLUGINS_SLEEP_MAX_S`], 10 by default), or their tails when those are longer.
     /// Kept with the desk, not taken from snapshots.
     pub plugins_sleep_after_s: f32,
+    /// The share of a block's time that one plugin may take alone before that block of it is
+    /// counted ([`PLUGINS_OVER_SHARE_MIN`] to 1, 0.5 by default): the count `over_share` in the
+    /// state's `plugins.strips`. Elapsed time, not processor time: a block in which the
+    /// system interrupted the plugin's thread may count too. Nothing is switched off for it. Kept with the desk, not taken
+    /// from snapshots.
+    pub plugins_over_share: f32,
 }
 
 /// A named output endpoint: some desk outputs published as their own
@@ -1105,6 +1204,10 @@ pub struct Meters {
     pub channel_gr: Vec<(f32, f32, f32, f32)>,
     /// Per output channel.
     pub outputs: Vec<Meter>,
+    /// Per desk output, its last stage since the desk started: how often it turned the
+    /// sound down, by how much at most (dB), and samples it still had to cut. Empty
+    /// where no last stage runs.
+    pub last: Vec<(u64, f32, u64)>,
     /// Blocks whose plugins didn't finish in time (passed on dry), counted since the desk
     /// started: per channel (on a linked pair's first), and per bus strip (main, the aux
     /// buses, the groups, the matrix mixes, the FX buses, the stream bus, the headphones).
@@ -1139,6 +1242,7 @@ impl Meters {
             channel_out,
             channel_gr,
             outputs,
+            last,
             channel_late,
             bus_late,
             bus_gr,
@@ -1153,6 +1257,7 @@ impl Meters {
         self.channel_out.clone_from(channel_out);
         self.channel_gr.clone_from(channel_gr);
         self.outputs.clone_from(outputs);
+        self.last.clone_from(last);
         self.channel_late.clone_from(channel_late);
         self.bus_late.clone_from(bus_late);
         self.bus_gr.clone_from(bus_gr);

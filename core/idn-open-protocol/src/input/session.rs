@@ -46,6 +46,9 @@ pub(super) struct Session {
     pub(super) link_peer_key: Option<String>,
     /// The source's rings of shared memory, when it is on this machine (§E.26).
     pub(super) machine: Option<MachineIn>,
+    /// The connection's round trip as last measured (`stats/1`): it goes with every block
+    /// of sound ([`AudioIn::trip`]).
+    pub(super) trip: Option<Trip>,
     /// Counters at its start: x_idn_stats is per connection (§E.5).
     pub(super) report_base: [u64; 7],
     /// The audio channels its stream request asked for (§E.21.1): a change made before the
@@ -69,54 +72,178 @@ pub(super) struct Session {
     pub(super) source: Source,
 }
 
+/// How long a link's silence is borne.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Patience {
+    /// Silent this long, the source is spoken to.
+    pub(super) ask: Duration,
+    /// Silent this long although spoken to, it is lost.
+    pub(super) gone: Duration,
+}
+
+impl Patience {
+    /// As `IDN_SOURCE_ASK_MS` and `IDN_SOURCE_GONE_MS` say.
+    pub(super) fn set() -> Self {
+        let value = idn_common::switches::value;
+        Self::from(
+            value("IDN_SOURCE_ASK_MS").as_deref(),
+            value("IDN_SOURCE_GONE_MS").as_deref(),
+        )
+    }
+
+    /// From the settings' texts (milliseconds), each held to its range. `gone` is at most the
+    /// link's own idle timeout (6 s), and leaves time for an answer after `ask`.
+    pub(super) fn from(ask: Option<&str>, gone: Option<&str>) -> Self {
+        let ms = |v: Option<&str>, default: u64, least: u64, most: u64| {
+            let set = v.and_then(|v| v.trim().parse().ok());
+            Duration::from_millis(set.unwrap_or(default).clamp(least, most))
+        };
+        let ask = ms(ask, 500, 100, 2000);
+        Patience {
+            ask,
+            gone: ms(gone, 3000, 1000, 6000).max(ask + LINK_ANSWER * 2),
+        }
+    }
+}
+
+/// What a link's silence calls for now ([`Quiet::turn`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Turn {
+    /// Nothing.
+    Wait,
+    /// The source is heard again after it was spoken to.
+    Heard,
+    /// Send it something on the link: a source that lives acknowledges it at once.
+    Say,
+    /// It didn't: ask its port.
+    Ask,
+    /// Another run of its program has just announced it: this one is gone.
+    Restarted,
+    /// It has been silent for [`Patience::gone`].
+    Gone,
+}
+
+/// What the source's port says on TCP while the session runs over the link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AtPort {
+    /// The run of the program the session is with answers there.
+    Same,
+    /// Another run answers.
+    Another,
+    /// Nothing listens there.
+    Refused,
+}
+
 /// A link's silence. A program that was killed says no goodbye, and nothing on the way tells
 /// QUIC: the loss was noticed only by the idle timeout, 6 to 7 s later, however soon the
-/// program was back. Its machine does refuse a connection to the port it listened on (TCP,
-/// the link's number, §E.11.1), so a source silent for [`LINK_QUIET`] is asked there. Only
-/// that refusal ends the session early: no answer (a cable out, a network away for a
-/// moment) and a connection taken leave it to the idle timeout, as before.
+/// program was back. Silence alone proves nothing (a still picture sent now and then leaves
+/// a second between two keep-alives), so the source is first sent something: one that lives
+/// is heard within a round trip, however little it sends. One that isn't is asked at its port
+/// (TCP, the link's number, §E.11.1): refused, or answered by another run of the program, it
+/// is gone, if that port has answered for it before. So it is when another run announces it
+/// that wasn't announced until then, unless its port still answers for it. With none of these
+/// (a cable out, a machine that is down) it is lost after [`Patience::gone`].
 pub(super) struct Quiet {
+    patience: Patience,
     /// What the link had heard at the last look, and since when no more than that.
     pub(super) heard: u64,
     since: Instant,
-    /// The next look, and the next time the source may be asked.
+    /// When the source was first spoken to in this silence.
+    said: Option<Instant>,
+    /// The next look, the next time it is spoken to again, and the next time its port may be
+    /// asked.
     look: Instant,
+    say: Instant,
     ask: Instant,
-    /// The source is being asked: once at a time.
+    /// The port is being asked: once at a time.
     pub(super) asking: Arc<AtomicBool>,
+    /// The port was asked in this session.
+    pub(super) checked: bool,
+    /// In this silence, the port answered for the run the session is with.
+    lives: bool,
+    /// When another run's announcement came in this silence. It says that the network carries
+    /// again too: the source is spoken to once more, and has its time to answer.
+    told: Option<Instant>,
 }
 
 impl Quiet {
-    pub(super) fn new(now: Instant) -> Self {
+    pub(super) fn new(now: Instant, patience: Patience) -> Self {
         Quiet {
+            patience,
             heard: 0,
             since: now,
+            said: None,
             look: now,
+            say: now,
             ask: now,
             asking: Arc::default(),
+            checked: false,
+            lives: false,
+            told: None,
         }
     }
 
-    /// Whether the source is to be asked at `now`. `heard`: what the link has heard so far
-    /// (called only when a look is due).
-    pub(super) fn due(&mut self, now: Instant, heard: impl FnOnce() -> u64) -> bool {
+    /// The source's port has just answered for the run the session is with.
+    pub(super) fn answered(&mut self) {
+        self.lives = self.said.is_some();
+    }
+
+    /// What is to be done at `now`. `restarted`: another run of the source's program has just
+    /// announced it. `heard`: what the link has heard so far, and its round trip (called only
+    /// when a look is due).
+    pub(super) fn turn(
+        &mut self,
+        now: Instant,
+        restarted: bool,
+        heard: impl FnOnce() -> (u64, Duration),
+    ) -> Turn {
         if now < self.look {
-            return false;
+            return Turn::Wait;
         }
         self.look = now + LINK_LOOK;
-        let heard = heard();
+        let (heard, trip) = heard();
         if heard != self.heard {
             (self.heard, self.since) = (heard, now);
-            return false;
+            (self.lives, self.told) = (false, None);
+            return if self.said.take().is_some() {
+                Turn::Heard
+            } else {
+                Turn::Wait
+            };
         }
-        if now.saturating_duration_since(self.since) < LINK_QUIET
-            || now < self.ask
-            || self.asking.load(Ordering::Acquire)
-        {
-            return false;
+        let silent = now.saturating_duration_since(self.since);
+        let Some(said) = self.said else {
+            if silent < self.patience.ask {
+                return Turn::Wait;
+            }
+            (self.said, self.say) = (Some(now), now + LINK_SAY);
+            return Turn::Say;
+        };
+        let answer = trip.saturating_mul(3).clamp(LINK_ANSWER, LINK_ANSWER_MOST);
+        if restarted && !self.lives {
+            match self.told {
+                None => {
+                    (self.told, self.say) = (Some(now), now + LINK_SAY);
+                    return Turn::Say;
+                }
+                Some(t) if now.saturating_duration_since(t) >= answer => return Turn::Restarted,
+                Some(_) => {}
+            }
         }
-        self.ask = now + LINK_ASK;
-        true
+        if now.saturating_duration_since(said) >= answer {
+            if silent >= self.patience.gone {
+                return Turn::Gone;
+            }
+            if now >= self.ask && !self.asking.load(Ordering::Acquire) {
+                self.ask = now + LINK_ASK;
+                return Turn::Ask;
+            }
+        }
+        if now >= self.say {
+            self.say = now + LINK_SAY;
+            return Turn::Say;
+        }
+        Turn::Wait
     }
 }
 
@@ -140,10 +267,11 @@ impl Session {
             mc_keys: None,
             mc_seq: Default::default(),
             link: None,
-            quiet: Quiet::new(Instant::now()),
+            quiet: Quiet::new(Instant::now(), Patience::set()),
             link_late_seen: 0,
             link_peer_key: None,
             machine: None,
+            trip: None,
             report_base: [0; 7],
             channels_requested: None,
             size_requested: None,

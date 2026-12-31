@@ -10,8 +10,8 @@ use super::passthrough::{describe, stream_description};
 use super::{
     Cmd, Control, Play, PlayerConfig, PlayerState, PlayerStatus, limit_reads, wait_stopped,
 };
-use crate::Ffmpeg;
 use crate::ffi::Demuxer;
+use crate::{DecoderChoice, Ffmpeg, steps};
 use idn_common::backoff::Backoff;
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::{Output, OutputConfig, Publisher};
@@ -49,6 +49,13 @@ pub struct Skipped {
     pub error: String,
 }
 
+/// A file a list doesn't open, and why ([`ListConfig::refused`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    pub path: String,
+    pub why: String,
+}
+
 /// How a list plays.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ListConfig {
@@ -61,6 +68,14 @@ pub struct ListConfig {
     /// Send the items of 10 bits or more in 10 bits, as [`PlayerConfig::ten_bit`] says
     /// (default on): each item in its own bits.
     pub ten_bit: bool,
+    /// The place (in the list as given) it starts at; `None`: the first in its order.
+    pub first: Option<usize>,
+    /// Files not to be opened: their items are skipped, with the reason given
+    /// ([`ListPlayer::set_refused`]).
+    pub refused: Vec<Refused>,
+    /// Files decoded in software, whatever the [`Ffmpeg`]'s setting is: a GPU's decoder may
+    /// not live through them.
+    pub software: Vec<String>,
 }
 
 impl Default for ListConfig {
@@ -70,6 +85,9 @@ impl Default for ListConfig {
             shuffle: false,
             paused: false,
             ten_bit: true,
+            first: None,
+            refused: Vec::new(),
+            software: Vec::new(),
         }
     }
 }
@@ -101,12 +119,16 @@ enum ListCmd {
     Resume,
     Restart,
     Items(Vec<ListItem>),
+    Refused(Vec<Refused>),
 }
+
+/// Told of each item just before its file is opened, on the list's own thread.
+type Opens = Box<dyn Fn(&ListItem) + Send>;
 
 struct ListCtl {
     cmds: Mutex<VecDeque<ListCmd>>,
     status: Mutex<ListStatus>,
-    stop: AtomicBool,
+    stop: Arc<AtomicBool>,
     /// The item being opened and its stop flag, which ends the wait for an address (one
     /// this side listens at is waited for as long as it takes).
     opening: Mutex<Option<(ListItem, Arc<AtomicBool>)>>,
@@ -146,10 +168,24 @@ impl ListPlayer {
     /// Starts an output (`out_cfg`; sent as SpeedHQ) playing `items`.
     pub fn open(
         publisher: &Publisher,
+        out_cfg: OutputConfig,
+        items: Vec<ListItem>,
+        ff: Arc<Ffmpeg>,
+        cfg: ListConfig,
+    ) -> io::Result<Self> {
+        Self::open_told(publisher, out_cfg, items, ff, cfg, |_| ())
+    }
+
+    /// As [`open`](Self::open); `opens` is told each item just before its file is opened,
+    /// and the file waits for it: should the file end the whole process, whoever was told
+    /// knows which it was.
+    pub fn open_told(
+        publisher: &Publisher,
         mut out_cfg: OutputConfig,
         mut items: Vec<ListItem>,
         ff: Arc<Ffmpeg>,
         mut cfg: ListConfig,
+        opens: impl Fn(&ListItem) + Send + 'static,
     ) -> io::Result<Self> {
         if items.len() > MAX_ITEMS {
             return Err(idn_common::err::invalid_input(format!(
@@ -174,13 +210,17 @@ impl ListPlayer {
                 error: None,
                 skipped: None,
             }),
-            stop: AtomicBool::new(false),
+            stop: Arc::default(),
             opening: Mutex::default(),
         });
         let (o, c, first) = (out.clone(), ctl.clone(), items.clone());
+        let opens: Opens = Box::new(opens);
         let thread = std::thread::Builder::new()
             .name("idn-list-player".into())
-            .spawn(move || run(&o, &c, first, &ff, &cfg, own_colour))?;
+            .spawn(move || {
+                let _on = steps::enter(c.stop.clone());
+                run(&o, &c, first, &ff, &cfg, own_colour, &*opens);
+            })?;
         Ok(ListPlayer {
             out,
             items: Mutex::new(items),
@@ -253,6 +293,12 @@ impl ListPlayer {
         Ok(())
     }
 
+    /// Replaces the files not to be opened ([`ListConfig::refused`]). One playing goes on
+    /// until its item is over.
+    pub fn set_refused(&self, refused: Vec<Refused>) {
+        self.cmd(ListCmd::Refused(refused));
+    }
+
     /// The items as last given, each with its id.
     pub fn items(&self) -> Vec<ListItem> {
         self.items.lock_ok().clone()
@@ -284,7 +330,7 @@ impl Drop for ListPlayer {
 /// Gives every item of `items` its id: its own where it has one no item before it has;
 /// else that of an item of `was` (the list before) with the same file, in order, which
 /// `items` doesn't name otherwise; else a new one, in neither list.
-pub(super) fn number(items: &mut [ListItem], was: &[ListItem]) {
+pub fn number(items: &mut [ListItem], was: &[ListItem]) {
     let mut used = BTreeSet::new();
     for i in items.iter_mut() {
         i.id =
@@ -413,13 +459,14 @@ pub(super) fn start(
         compressed: false,
         paused,
         ten_bit,
-        decoder: picture.then_some(crate::DecoderChoice::Software),
+        decoder: picture.then_some(DecoderChoice::Software),
         ..Default::default()
     };
     let (o, c, f) = (out.clone(), ctl.clone(), ff.clone());
     let thread = std::thread::Builder::new()
         .name("idn-list-item".into())
         .spawn(move || {
+            let _on = steps::enter(c.stop.clone());
             let mut p = Play::new(demux, video, audio, None, o, c.clone(), cfg, f);
             p.describe = own_colour;
             if let Err(e) = p.run() {
@@ -498,12 +545,18 @@ fn run(
     ff: &Arc<Ffmpeg>,
     cfg: &ListConfig,
     own_colour: bool,
+    opens: &dyn Fn(&ListItem),
 ) {
+    // (Made only where it is wanted.)
+    let software =
+        (!cfg.software.is_empty()).then(|| Arc::new(ff.with_decoder(DecoderChoice::Software)));
     let mut ord = order(items.len(), cfg.shuffle);
     let mut at = 0usize;
     let mut paused = cfg.paused;
     // The item to start; `None` while at the end (or with no items).
-    let mut want = (!items.is_empty()).then_some(0usize);
+    let first = cfg.first.and_then(|f| ord.iter().position(|&p| p == f));
+    let mut want = (!items.is_empty()).then_some(first.unwrap_or(0));
+    let mut refused = cfg.refused.clone();
     let mut now: Option<Playing> = None;
     let set_status = |items: &[ListItem],
                       ord: &[usize],
@@ -532,6 +585,7 @@ fn run(
         });
     };
     while !ctl.stop.load(Ordering::Relaxed) {
+        steps::step();
         if let Some(place) = want.take() {
             if let Some(p) = now.take() {
                 p.stop();
@@ -548,8 +602,18 @@ fn run(
                 }
                 // (Nor did a command given just before: it is run first, below.)
                 let told = !ctl.cmds.lock_ok().is_empty();
-                let started = (!told)
-                    .then(|| start(item, out, ff, paused, own_colour, cfg.ten_bit, stop.clone()));
+                let no = refused.iter().find(|r| r.path == item.path);
+                let started = (!told).then(|| match no {
+                    Some(r) => Err(io::Error::other(r.why.clone())),
+                    None => {
+                        opens(item);
+                        let soft = software.as_ref();
+                        let ff = soft
+                            .filter(|_| cfg.software.contains(&item.path))
+                            .unwrap_or(ff);
+                        start(item, out, ff, paused, own_colour, cfg.ten_bit, stop.clone())
+                    }
+                });
                 *ctl.opening.lock_ok() = None;
                 match started {
                     None => want = Some(at),
@@ -566,7 +630,10 @@ fn run(
                         // Skipped, after a moment (a list of missing files doesn't spin).
                         ctl.status.lock_ok().error = Some(format!("{}: {e}", item.path));
                         skip(item, e.to_string());
-                        end_held.failed(at);
+                        // (One refused isn't back in a moment: it doesn't hold the end off.)
+                        if no.is_none() {
+                            end_held.failed(at);
+                        }
                         std::thread::sleep(Duration::from_millis(500));
                         want = next_place(at, ord.len(), cfg.looped);
                         ended = want.is_none();
@@ -617,6 +684,7 @@ fn run(
                         want = Some(0);
                     }
                 }
+                ListCmd::Refused(new) => refused = new,
                 ListCmd::Items(new) => {
                     // The item showing (or about to) keeps playing where it is now in the
                     // list; one that is another file now starts.

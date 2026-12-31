@@ -142,6 +142,29 @@ impl Desk {
         }
     }
 
+    /// Whether every input has been exactly silent for as long as a desk waits before it
+    /// rests ([`REST_AFTER`]), whatever its outputs, plugins and settings do meanwhile.
+    pub fn inputs_silent(&self) -> bool {
+        self.rest.silent_in >= self.rest_after
+    }
+
+    /// Whether all the desk puts out has been exactly silent for as long, whatever plugins it
+    /// has: its outputs, every bus, patched to one or not, and the IEM flow's channels. (Never
+    /// while an input isn't: it isn't looked at then.)
+    pub fn outputs_silent(&self) -> bool {
+        self.rest.silent_out >= self.rest_after
+    }
+
+    /// Whether the block just processed put out exact silence, `out` its outputs. `ran`: its
+    /// chains ran; at rest the buses hold an older block. (With sound on an input nothing is
+    /// looked at: a busy desk's block takes no longer for it.)
+    pub(super) fn puts_out_silence(&self, out: &[Vec<f32>], ran: bool) -> bool {
+        let silent = |c: &[f32]| c.iter().all(|&v| v == 0.0);
+        self.rest.silent_in > 0
+            && out.iter().all(|c| silent(c))
+            && (!ran || self.bus.buses.iter().all(|c| silent(c)) && self.iem_silent())
+    }
+
     /// The banks at rest now (§M.24), for the state and tests.
     pub fn resting_banks(&self) -> usize {
         self.rest

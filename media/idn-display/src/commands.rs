@@ -44,8 +44,8 @@ struct Rx {
     link: Arc<Link>,
     /// What it was started with: the source, the sound card, the sync group.
     with: (String, Option<String>, Option<String>),
-    /// Its pictures are shown by time (a wall's, on a screen whose refreshes are read,
-    /// §D.8.7), and how they met their moments.
+    /// Its pictures are shown by time (on a screen whose refreshes are read, §D.8.7), and
+    /// how they met their moments.
     by_time: bool,
     timing: timing::Timing,
 }
@@ -367,14 +367,13 @@ impl App {
             *link.sound.lock_ok() =
                 Some((c.settings.audio.channels.clone(), c.settings.audio.gain()));
             *link.hold.lock_ok() = hold_of(&c.settings);
+            *link.net_wait.lock_ok() = c.settings.audio.network_wait();
         }
         let latest = Arc::new(Latest::default());
         let stop = Arc::new(AtomicBool::new(false));
-        // A wall's pictures by time on a screen whose refreshes are read (§D.8.7).
-        let lead = match (&with.2, &self.paced) {
-            (Some(_), Some(c)) => Some(c.lead()),
-            _ => None,
-        };
+        // Pictures by time on a screen whose refreshes are read: a wall's by the wall's
+        // moments (§D.8.7), any other feed's in step with its sound.
+        let lead = self.paced.as_ref().map(|c| c.lead());
         let cfg = receive::Config {
             source: with.0.clone(),
             receiver_name: base.receiver_name.clone(),
@@ -493,6 +492,7 @@ impl App {
         for rx in [&ch.shown, &ch.next].into_iter().flatten() {
             *rx.link.sound.lock_ok() = Some((s.audio.channels.clone(), s.audio.gain()));
             *rx.link.hold.lock_ok() = hold_of(&s);
+            *rx.link.net_wait.lock_ok() = s.audio.network_wait();
         }
         let newest = ch
             .next

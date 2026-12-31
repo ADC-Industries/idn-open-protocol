@@ -223,6 +223,24 @@ pub struct AfvPatch {
     pub fade: Option<f32>,
 }
 
+/// The last stage of every desk output (only the keys given change). Each is held to its
+/// range.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct LastStagePatch {
+    /// On.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on: Option<bool>,
+    /// The highest level that leaves, dBFS (−24 to 0).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ceiling: Option<f32>,
+    /// How far it looks ahead, ms (0 to 10): every desk output is later by that much. 0: no delay, and a peak over the ceiling is bent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub look_ahead_ms: Option<f32>,
+    /// How fast the gain comes back after a peak, ms (10 to 2000).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release: Option<f32>,
+}
+
 /// Feedback detection's settings (§M.31; only the keys given change). Each is held to its
 /// range.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -416,7 +434,7 @@ pub struct RenderAsk {
     pub edit: Value,
 }
 
-/// What `desk` changes: only the keys given; `rate` and `clock_device` have a value that clears. Build it with
+/// What `desk` changes: only the keys given; `rate` has a value that clears. Build it with
 /// `..Default::default()`: a key added later doesn't break it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DeskPatch {
@@ -444,21 +462,21 @@ pub struct DeskPatch {
     /// Each desk output's delay, ms (null: unchanged).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_delay: Option<Vec<Option<f32>>>,
+    /// The last stage of every desk output (only the keys given change); kept with the desk, not in snapshots.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_stage: Option<LastStagePatch>,
     /// The Behringer X32 whose preamps the desk controls over Ethernet (§M.23.1); kept with the desk, not in snapshots.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x32: Option<X32Patch>,
-    /// The clock the desk follows (R.26): `auto`, `card`, `site`, `own` or `device` (the transmitter `clock_device`); kept with the desk, not in snapshots.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub clock: Option<String>,
-    /// The IDN audio transmitter (`HOST (name)`) the clock follows when `clock` is `device` (`""` or null: none); one the desk receives, not the desk's own output or one of its endpoints; at most 256 characters.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub clock_device: Option<String>,
     /// Whether phones may use a `control` token on the IEM flow (§M.26).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub iem_control: Option<bool>,
     /// Meter messages a second to phones that asked for them (§M.26): 0 (off), 1, 2, 4, 5, 10 or 20.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub iem_meter_hz: Option<u32>,
+    /// The length of the Opus frames to phones, ms (§M.26): 2.5, 5, 10 or 20.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iem_frame_ms: Option<f64>,
     /// Feedback detection's thresholds and notches (§M.31; only the keys given change); kept with the desk, not in snapshots. Each bus's `feedback` (off, detect, notch) is a bus setting.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feedback: Option<FeedbackPatch>,
@@ -480,12 +498,39 @@ pub struct DeskPatch {
     /// How late a block may start before the desk counts itself behind real time, 0.5 to 50 ms (5 by default): the state's `behind` and the `behind` event; kept with the desk, not in snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behind_ms: Option<f32>,
+    /// How long a level (a fader, a mute, a pan, a send, a trim, a bus level) takes to a new value changed by hand, 0.5 to 100 ms (2 by default); kept with the desk, not in snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level_ramp_ms: Option<f32>,
+    /// How long a network source's sound is waited for on its way to the desk: `"auto"` (the default; as long as its path needs, so a packet sent again is still played), `"ceiling"` (the same, but no longer than `net_wait_ms`) or `"fixed"` (exactly `net_wait_ms`; it never grows or falls); sound that takes longer is missing where it would have played; kept with the desk, not in snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_wait: Option<String>,
+    /// The figure for `net_wait` `"ceiling"` and `"fixed"`, 0 to 1000 ms (20 by default); kept with the desk, not in snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_wait_ms: Option<u32>,
+    /// For how many days a network source that is not heard is remembered with the delay it needed, so it begins with that when it is heard again: 0 to 365 (30 by default; 0: none is remembered); kept with the desk, not in snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_kept_days: Option<u32>,
     /// How many times a minute the desk's clock may be woken more than a block late before the problem `clock_held` says so, 0 to 600 (3 by default; 0: at the first); kept with the desk, not in snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock_held_max: Option<u32>,
+    /// How long after the desk's clock was last started again the problem `clock_restarted` stays, 10 to 86400 s (600 by default); kept with the desk, not in snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_restarted_keep_s: Option<u64>,
+    /// How long after a source's sound was last missing the problem `sound_missing` stays, 5 to 3600 s (60 by default); kept with the desk, not in snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_missing_clear_s: Option<u64>,
     /// The most silence a recording has written for sound lost in one go, 1 to 3600 s (60 by default); a longer gap ends the recording with an error; from the next recording; kept with the desk, not in snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record_gap_max_s: Option<u64>,
+    /// How much sound of a recording can wait for its disk, 1 to 30 s (4 by default); a disk that stalls longer loses blocks; in memory 192 kB a second and channel at 48 kHz; from the next recording; kept with the desk, not in snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_buffer_s: Option<u64>,
+    /// How far a recording's writing may be behind before the problem `recorder_late` says so, 0.5 to 30 s (2 by default); a block lost is one at once; kept with the desk, not in snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_late_s: Option<f32>,
+    /// How long a recording's disk must keep up before the problem `recorder_late` is over, 5 to 3600 s (30 by default); kept with the desk, not in snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_late_clear_s: Option<u64>,
     /// Whether a strip plays with its other plugins while one of them can't be loaded (`false` by default: the whole strip plays without its plugins until all of them load); kept with the desk, not in snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugins_run_without_failed: Option<bool>,
@@ -495,4 +540,7 @@ pub struct DeskPatch {
     /// How long a strip is silent before its plugins sleep, 1 to 3600 s (10 by default), or their tails when those are longer; kept with the desk, not in snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugins_sleep_after_s: Option<f32>,
+    /// The share of a block's time that one plugin may take alone before that block of it is counted (`over_share` in the state's `plugins.strips`), 0.05 to 1 (0.5 by default); kept with the desk, not in snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugins_over_share: Option<f32>,
 }

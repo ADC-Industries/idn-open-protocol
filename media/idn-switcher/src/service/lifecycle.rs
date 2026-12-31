@@ -20,6 +20,8 @@ struct Makings {
     /// The media's outputs (made before the engine starts: the one part that can fail).
     #[cfg(feature = "ffmpeg")]
     publisher: idn_open_protocol::api::Publisher,
+    #[cfg(feature = "ffmpeg")]
+    clips: Arc<crate::clips::Clips>,
 }
 
 impl Service {
@@ -37,7 +39,12 @@ impl Service {
             rate: own_rate,
             machine_rate,
             recordings,
+            clips_in_process,
+            bad_clip,
+            pictures,
         } = sc;
+        #[cfg(not(feature = "ffmpeg"))]
+        let _ = (clips_in_process, bad_clip, pictures);
         // (One given in the engine's own settings alone reached the engine, not the media,
         // the streams nor the site's tokens.)
         let node = node.or_else(|| cfg.node.clone());
@@ -59,6 +66,10 @@ impl Service {
         if let Some(n) = &node {
             let _ = cell.set(n.clone());
         }
+        let show_version: Arc<std::sync::atomic::AtomicU64> = Arc::default();
+        let store = Arc::new(store::Store::new(dir.clone(), show_version.clone()));
+        // (Before all that ends with a signal: its hook is the first.)
+        let back = after_crash::Back::new(store.clone());
         let mk = Makings {
             node: cell.clone(),
             no_node,
@@ -69,9 +80,23 @@ impl Service {
             #[cfg(feature = "ffmpeg")]
             publisher: media_publisher(cfg.secure.clone())?,
             #[cfg(feature = "ffmpeg")]
+            clips: Arc::new(
+                crate::clips::Clips::new(clips_in_process, no_node, bad_clip, pictures)
+                    .kept_in(dir.join(BAD_FILES_FILE)),
+            ),
+            #[cfg(feature = "ffmpeg")]
             ff,
         };
         let sw = Arc::new(Switcher::start(cfg.clone()).map_err(|e| e.to_string())?);
+        #[cfg(feature = "ffmpeg")]
+        {
+            let sw = Arc::downgrade(&sw);
+            mk.clips.when_ended(move |address| {
+                if let Some(sw) = sw.upgrade() {
+                    sw.source_ended(address);
+                }
+            });
+        }
         for s in &inputs {
             if let Err(e) = sw.add_input(s, Source::Network(s.clone())) {
                 idn_open_protocol::log::log(&format!("switcher: input {s:?}: {e}"));
@@ -85,8 +110,6 @@ impl Service {
         }
         let streams = Arc::new(Streams::make(&sw, &mk, events.clone()));
         let media = Media::make(&sw, &cfg, mk);
-        let show_version: Arc<std::sync::atomic::AtomicU64> = Arc::default();
-        let store = Arc::new(store::Store::new(dir.clone(), show_version.clone()));
         let displays = start_displays(&sw);
         let (retry_now, retry_asked) = std::sync::mpsc::channel();
         let api = Arc::new(Service {
@@ -118,6 +141,7 @@ impl Service {
             monitor_card: Mutex::default(),
             monitor_opening: Mutex::new(()),
             kept_program: Default::default(),
+            back,
             streams,
             media,
             outside: Default::default(),
@@ -144,7 +168,7 @@ impl Service {
         api.start_problem_watch().map_err(no_thread)?;
         #[cfg(feature = "ffmpeg")]
         api.set_picture_loaders();
-        api.restore_saved(cfg.restart_within);
+        api.restore_saved(cfg.restart_within, cfg.crash_within);
         api.start_show_follow().map_err(no_thread)?;
         api.keep_saved().map_err(no_thread)?;
         api.keep_monitor_card().map_err(no_thread)?;
@@ -153,6 +177,9 @@ impl Service {
         api.keep_unread_tried(cfg.state_retry).map_err(no_thread)?;
         #[cfg(feature = "ffmpeg")]
         api.start_stream_watch().map_err(no_thread)?;
+        api.keep_starting_again(cfg.crash_within)
+            .map_err(no_thread)?;
+        api.back.began();
         Ok(api)
     }
 
@@ -174,26 +201,32 @@ impl Service {
         )
     }
 
-    /// Slideshows read their pictures with FFmpeg's decoders, their names as a file
-    /// input's (in the media folder, or the site's library); titles' pictures likewise, and
-    /// again when their file changes.
+    /// Slideshows read their pictures with FFmpeg's decoders, in a program of their own
+    /// ([`crate::clips::Clips::picture`]), their names as a file input's (in the media
+    /// folder, or the site's library); titles' pictures likewise, and again when their file
+    /// changes.
     #[cfg(feature = "ffmpeg")]
     fn set_picture_loaders(self: &Arc<Self>) {
+        use idn_ffmpeg::player::{PictureForm, ReadPicture};
         let api = Arc::downgrade(self);
+        let clips = self.media.files.clips.clone();
         // (Each read checked: inside the allowed folders, §S.17a.)
         // (The service isn't held while the library is waited for.)
-        let resolve = move |path: &str| -> Result<String, String> {
+        let read = move |path: &str, form: PictureForm| -> Result<ReadPicture, String> {
             let files = api.upgrade().map(|a| a.media.files.clone());
             let files = files.ok_or("the switcher service has stopped")?;
-            files.resolve_until(path, &|| api.strong_count() == 0)
+            let gone = || api.strong_count() == 0;
+            let file = files.resolve_until(path, &gone)?;
+            clips.picture(&file, form, false, &gone)
         };
-        let r = resolve.clone();
-        self.sw
-            .set_picture_loader(Arc::new(move |path: &str| load_picture(&r(path)?)));
+        let r = read.clone();
+        self.sw.set_picture_loader(Arc::new(move |path: &str| {
+            r(path, PictureForm::Planes).map(frame_of)
+        }));
         // Titles' pictures as RGBA, drawn as they are (no trip through 4:2:2).
         self.sw
             .set_title_picture_loader(Arc::new(move |path: &str| {
-                load_title_picture(&resolve(path)?)
+                read(path, PictureForm::Rgba).map(title_picture_of)
             }));
         let api = Arc::downgrade(self);
         self.sw
@@ -203,9 +236,9 @@ impl Service {
     /// The titles, slideshows and scenes kept from the last run, once the inputs named on
     /// the command line exist (titles and slideshows first: scenes show them), and the
     /// program's settings; what was on air only after a restart of the switcher's own
-    /// `restart_within` ago at most. A saved input that isn't here yet holds its place, so
+    /// `restart_within` ago at most, or a crash `crash_within` ago at most. A saved input that isn't here yet holds its place, so
     /// all that names it is put back as it was; none is waited for on the network.
-    fn restore_saved(&self, restart_within: Duration) {
+    fn restore_saved(&self, restart_within: Duration, crash_within: Duration) {
         // (What can't be is said in the log, and what waits is a problem in the state.)
         let missing = &mut setups::Missing::default();
         let list = |file: &str| self.store.list(file).unwrap_or_default();
@@ -230,14 +263,19 @@ impl Service {
         }
         self.restore_mixes(list(MIXES_FILE), missing);
         self.restore_program();
-        // Black, unless the switcher restarted itself a moment ago.
+        // Black, unless the switcher restarted itself a moment ago, or crashed.
         self.sw.empty_buses();
-        self.restore_on_air(restart_within);
+        self.restore_on_air(restart_within, crash_within);
         if let Some(saved) = self.store.value(MULTIVIEW_FILE) {
             self.restore_multiview(&saved, true, missing);
         }
         // Screens last, once the mixes they may show exist.
         self.restore_screens();
+        // (Started once the service is there.)
+        self.restore_running(crash_within);
+        self.tell_clock();
+        // (What isn't brought back by itself.)
+        self.tell_was_running();
     }
 
     /// Cues that follow on by themselves (§S.27), looked at every 100 ms.
@@ -262,11 +300,12 @@ impl Service {
         })
     }
 
-    /// What is kept saved as it changes: the mixes, the program's settings, the shots waiting
-    /// for their camera, and each input's own settings.
+    /// What is kept saved as it changes: the mixes, the program's settings, what is on air, the
+    /// shots waiting for their camera, and each input's own settings.
     fn keep_saved(self: &Arc<Self>) -> std::io::Result<()> {
         self.keep_mixes_saved()?;
         self.keep_program_saved()?;
+        self.keep_on_air_saved()?;
         self.keep_pending_shots()?;
         // Inputs' filters (§S.17) and cameras' control (§S.21).
         let filters = self.keep_by_input(FILTERS_FILE, "filters", Value::clone, |sw, id, v| {
@@ -586,6 +625,8 @@ impl Media {
                 asking: Arc::default(),
                 opening: Arc::default(),
                 held: Default::default(),
+                #[cfg(feature = "ffmpeg")]
+                clips: mk.clips,
             }),
             #[cfg(feature = "ffmpeg")]
             lists: Mutex::default(),
@@ -611,7 +652,7 @@ impl Service {
     /// One round of the failure watch (§S.37): the engine's state against the last
     /// round's, the sources on the network, the load; each change an event.
     pub(super) fn watch_problems(&self) {
-        let st = self.sw.state();
+        let mut st = self.sw.state();
         let now = Instant::now();
         #[cfg(feature = "ffmpeg")]
         self.share_load(&st, now);
@@ -620,14 +661,26 @@ impl Service {
         let evs = {
             let mut w = self.watcher.lock_ok();
             let mut evs = problems::transitions(&w.before, &st);
+            evs.extend(w.clocks(&st));
             evs.extend(w.sources(&st, listed.as_deref(), now));
             evs.extend(w.stream_inputs(&st, &media, now));
+            evs.extend(w.clips(&st, &media));
+            #[cfg(feature = "ffmpeg")]
+            evs.extend(w.pictures(&self.media.files.clips.picture_failures(now)));
             evs.extend(w.load(&st, self.streams.skipping(), now));
-            w.before = st;
+            // (What the problems below are read from; the state itself has its other parts.)
+            w.before = st.clone();
             evs
         };
         for (name, level, text, f) in evs {
             self.events.emit(name, level, &text, f);
+        }
+        // What is wrong now, for the machine's one list at its Node.
+        if self.node.get().is_some() {
+            st["streams"] = self.streams.state();
+            st["media"] = media;
+            let problems = self.problems_of(&st);
+            self.events.log.problems_now("switcher", &problems);
         }
     }
 
@@ -696,12 +749,16 @@ impl Service {
     /// the mixes' and those with extra tracks too, all within `within`: before the program
     /// ends. The mixes, the inputs' settings and the program's are saved as they are. Saved
     /// inputs that couldn't be made are no longer tried again (they stay in the saved
-    /// inputs). Its push channels end, and a long poll is answered. The engine runs on, until
-    /// the service is dropped: a program that goes on after that, to start another or free
-    /// what this one uses, calls [`stop`](Self::stop).
+    /// inputs). Nothing comes back by itself at the next start, unless a stop that nobody
+    /// asked for was said before (a signal, as the program that runs this one ended). Its push
+    /// channels end, and a long poll is answered. The engine runs on, until the service is
+    /// dropped: a program that goes on after that, to start another or free what this one
+    /// uses, calls [`stop`](Self::stop).
     pub fn close(&self, within: Duration) {
         self.closing
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        // (First: whoever stops the program may not wait for the rest.)
+        self.back.end();
         *self.retry_now.lock_ok() = None;
         self.save_program();
         // (Their threads save them a moment after a change, and not once the service is

@@ -175,6 +175,27 @@ impl AacEncoder {
         }
     }
 
+    /// Where the next pushed sample goes (pts, in samples); `None` before the sample clock
+    /// was lined up.
+    pub fn next_in(&self) -> Option<i64> {
+        self.synced
+            .then(|| self.next_pts + self.fifo[0].len() as i64)
+    }
+
+    /// How many samples the frame being filled still takes (0: none is begun).
+    pub fn left_in_frame(&self) -> usize {
+        // SAFETY: our open context.
+        let n = (unsafe { (*self.ctx).frame_size } as usize).max(1);
+        (n - self.fifo[0].len() % n) % n
+    }
+
+    /// Puts the next pushed sample at `pts`, whatever was before it. Samples of a frame
+    /// begun would move with it: fill that first ([`left_in_frame`](Self::left_in_frame)).
+    pub fn jump_to(&mut self, pts: i64) {
+        self.next_pts = pts - self.fifo[0].len() as i64;
+        self.synced = true;
+    }
+
     /// The end of a file: what is left (padded with silence to a frame) encoded, and the
     /// packets the encoder still holds.
     pub fn finish(&mut self) -> io::Result<Vec<(Vec<u8>, i64)>> {

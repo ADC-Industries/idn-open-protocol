@@ -181,7 +181,8 @@ pub(super) fn work(sh: &Arc<Shared>) {
                 }
                 Err(e) => {
                     s.state = JobState::Failed;
-                    s.error = Some(e.clone());
+                    // (Told to the host's programs: no paths of this machine in it.)
+                    s.error = Some(idn_common::text::without_paths(e));
                 }
             }
             sh.finish(&mut g, s.clone());

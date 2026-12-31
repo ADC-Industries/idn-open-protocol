@@ -1,19 +1,15 @@
-//! The preview output (§S.7, §S.25): its input's sound sent by the frame clock, its
-//! pictures made and sent on a thread of its own. They are drawn and encoded on the
-//! compositor's GPU where there is one, and read back from there only while something wants
-//! their samples; without one they are fitted there on the CPU. (Read back on the frame
-//! clock, they held up the frame behind the program; and each was encoded on the CPU.)
+//! The preview output's pictures (§S.7, §S.25), made and sent on a thread of its own (its
+//! sound is one of [`TimedPlan`]'s mixes). They are drawn and encoded on the compositor's GPU
+//! where there is one, and read back from there only while something wants their samples;
+//! without one they are fitted there on the CPU. (Read back on the frame clock, they held up
+//! the frame behind the program; and each was encoded on the CPU.)
 
 use super::*;
 use crate::frame::Sampling::S422;
 
-/// What the frame clock keeps of the preview output: the inputs whose sound it carries and
-/// the thread its pictures go to (none without a preview output).
+/// What the frame clock keeps of the preview output: the thread its pictures go to (none
+/// without a preview output).
 pub(super) struct PreviewOut {
-    from: Vec<(u32, u32)>,
-    /// Where its lane is in the input's time, and the last lags between it and its picture.
-    place: Place,
-    lags: Lags,
     pictures: Option<PreviewSender>,
 }
 
@@ -22,9 +18,6 @@ impl PreviewOut {
     pub(super) fn new(sh: &Shared, drawer: SceneDrawer) -> Self {
         let size = (sh.cfg.width, sh.cfg.height);
         PreviewOut {
-            from: Vec::new(),
-            place: Place::default(),
-            lags: Lags::default(),
             pictures: sh
                 .outs
                 .preview_out
@@ -41,11 +34,9 @@ impl PreviewOut {
         }
     }
 
-    /// This frame's preview picture (`black` for an empty bus) handed to its thread, and
-    /// `span`'s samples of `sound`'s (an input's) sent to `po`, the picture stamped `stamps` and
-    /// the sound by its own age ([`sound_age`](Self::sound_age)). No picture while nothing takes
-    /// them, but for the very first: one on the GPU was read back every frame for nobody.
-    #[allow(clippy::too_many_arguments)]
+    /// This frame's preview picture (`black` for an empty bus), stamped `stamps`, handed to the
+    /// thread of `po`, the preview output. None while nothing takes them, but for the very
+    /// first: one on the GPU was read back every frame for nobody.
     pub(super) fn frame(
         &mut self,
         po: &Output,
@@ -53,8 +44,6 @@ impl PreviewOut {
         s: &State,
         inputs: &BTreeMap<u32, Arc<Slot>>,
         black: &Arc<Frame>,
-        span: &Span,
-        sound: Option<u32>,
         stamps: (i64, i64),
     ) {
         if let Some(p) = self.pictures.as_mut() {
@@ -67,65 +56,6 @@ impl PreviewOut {
             };
             p.frame(po.pictures_taken(), pic, stamps, &sh.outs.preview_dropped);
         }
-        // Its input's own sound with it, while anyone receives it (§S.25).
-        let want: Vec<(u32, u32)> = sound
-            .filter(|_| po.receivers() > 0)
-            .and_then(|i| Some((i, inputs.get(&i)?)))
-            .map(|(i, slot)| (i, sound_latency_ms(slot)))
-            .into_iter()
-            .collect();
-        if want != self.from {
-            self.place = Place::default();
-            self.lags.clear();
-        }
-        follow(
-            &sh.sound.preview_mixer,
-            inputs,
-            |sl| &sl.sound.preview_lane,
-            want,
-            &mut self.from,
-        );
-        if self.from.is_empty() {
-            return;
-        }
-        let slot = self.from.first().and_then(|(id, _)| inputs.get(id));
-        let (skip, off) = slot.map_or((span.plain(), 0), |slot| self.sound_age(slot, span));
-        let mut buf = vec![0f32; span.n * 2];
-        take_span(&sh.sound.preview_mixer, &mut buf, 2, span, skip);
-        let block = AudioBlock::new(
-            sh.rate(),
-            (0..2)
-                .map(|c| buf.iter().skip(c).step_by(2).copied().collect())
-                .collect(),
-        );
-        // (On its own, never with the picture: one its thread can't take loses no sound.)
-        let opts = idn_open_protocol::api::AudioOptions {
-            timecode: Some(stamps.0 + off),
-            timestamp: Some(stamps.1 + off),
-            ..Default::default()
-        };
-        let _ = po.send_audio(block, opts);
-    }
-
-    /// How `slot`'s lane is brought to `span`'s first sample, and how far from the preview's
-    /// picture that belongs, 100 ns: by the input's own lag, as the program's sound by its. (It
-    /// had its picture's stamp, though it waited in its lane for 30 to 40 ms at 30 a second:
-    /// receivers that go by the stamps played it that much late.)
-    pub(super) fn sound_age(&mut self, slot: &Slot, span: &Span) -> (Skip, i64) {
-        let front = {
-            let lane = slot.sound.preview_lane.lock_ok();
-            lane.as_ref().and_then(|(lane, latency_ms, tail)| {
-                Some((lane_front(lane, (*tail)?), *latency_ms))
-            })
-        };
-        if span.extra == 0 {
-            let picture = slot.sound.picture_ts.load(Ordering::Relaxed);
-            let lag = front.and_then(|(at, latency_ms)| lag_of(at, latency_ms, picture));
-            self.lags.add(picture, lag);
-        }
-        let skip = self.place.step(front.map(|f| f.0), span);
-        let lag = self.lags.middle().unwrap_or(0);
-        (skip, lag - input_lined_up(slot).stamp() - span.early())
     }
 }
 

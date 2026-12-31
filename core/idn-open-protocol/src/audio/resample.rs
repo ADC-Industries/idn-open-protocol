@@ -12,20 +12,9 @@ pub struct Rate {
     inner: SincFixedIn<f32>,
     chunk: usize,
     channels: usize,
-    /// Frames waiting for a full chunk, per channel (only the channels in use hold
-    /// them), and how many.
+    /// Frames waiting for a full chunk, per channel, and how many.
     pending: Vec<Vec<f32>>,
     frames: usize,
-    /// The channels the caller feeds ([`Rate::set_used`]; all by default): only those
-    /// are resampled. One taken out of use is fed silence for `flush` more chunks, so its
-    /// filter forgets it and starts clean when it's used again.
-    used: Vec<bool>,
-    flush: Vec<u8>,
-    mask: Vec<bool>,
-    /// Input frames left of a channel's fade-in once back in use (a routed
-    /// channel started with a step). Faded before resampling: a step in the input comes
-    /// out of the filter as one, whatever is done after.
-    fade_in: Vec<u32>,
     /// One chunk of input, reused.
     input: Vec<Vec<f32>>,
     /// The output buffer, sized for the largest chunk, reused.
@@ -42,8 +31,7 @@ pub struct Rate {
 /// after them, room for a chunk: the samples go out `delay` frames late, the filter's own
 /// delay, so passing through and filtering line up. Leaving, the filter is reset and fed
 /// those frames again (its memory is its last 256 input frames), so it carries on as if it
-/// had never stopped. Kept only while allowed; a channel out of use keeps silence there
-/// (cleared as it goes), untouched per chunk.
+/// had never stopped. Kept only while allowed.
 struct Through {
     allowed: bool,
     want: bool,
@@ -55,9 +43,6 @@ struct Through {
 
 /// The filter's length, in input frames.
 const SINC_LEN: usize = 128;
-
-/// A channel back in use fades in over this many input frames (10 ms at 48 kHz).
-const FADE_IN: u32 = 480;
 
 impl Rate {
     /// From `in_rate` to `out_rate` with `channels`, taking `chunk` input frames at a
@@ -100,15 +85,19 @@ impl Rate {
             channels,
             pending: vec![Vec::with_capacity(chunk * 2); channels],
             frames: 0,
-            used: vec![true; channels],
-            flush: vec![0; channels],
-            mask: vec![true; channels],
-            fade_in: vec![0; channels],
             input: vec![vec![0.0; chunk]; channels],
             output,
             through,
             same_rate: in_rate == out_rate,
         })
+    }
+
+    /// Room made for `frames` frames pushed at a time, so that [`Rate::push`] takes no memory
+    /// for as many. Without it there is room for a chunk's worth beside what waits.
+    pub fn room_for(&mut self, frames: usize) {
+        for p in &mut self.pending {
+            p.reserve((self.chunk + frames).saturating_sub(p.len()));
+        }
     }
 
     /// Lets the samples pass through unfiltered while asked ([`Rate::set_through`]): a
@@ -150,80 +139,6 @@ impl Rate {
         self.through.want
     }
 
-    /// Whether channel `c` has sound to resample (all channels, until `set_used`).
-    pub fn is_used(&self, c: usize) -> bool {
-        self.used.get(c).copied().unwrap_or(false)
-    }
-
-    /// Forgets the sound so far: what waits for a chunk and the filter's memory. For a
-    /// source back after a pause: the filter still held the sound from before it, which
-    /// came out ahead of the new.
-    pub fn forget(&mut self) {
-        self.inner.reset();
-        for p in &mut self.pending {
-            p.clear();
-        }
-        self.frames = 0;
-        self.flush.fill(0);
-        for h in &mut self.through.hist {
-            h.fill(0.0);
-        }
-    }
-
-    /// The channels in use (`used[c]`; those past its end aren't): a routed lane feeds a
-    /// few of the 64 channels of a mixer's inputs, and resampling all of them cost most
-    /// of the mixer's time. Their output is silence; a channel back in use
-    /// fades in over 10 ms (its first sound comes after the filter's delay). Gives the
-    /// channels just taken out of use, whose output stops at once: what the caller still
-    /// holds of them is its to fade out.
-    pub fn set_used(&mut self, used: &[bool]) -> Vec<usize> {
-        let mut gone = Vec::new();
-        // The filter's memory (its sinc length, 128 frames) in chunks, and one more.
-        let flush = (256 / self.chunk + 2).min(255) as u8;
-        // Back in use with none in use meanwhile and a flush unfinished: nothing went
-        // through the filter (a lane with no channel routed is pushed no frames), so it
-        // still held the channel's sound from before, which played at full level ahead of
-        // the fade-in. With no channel playing it is started clean.
-        let idle = !self.used.iter().any(|&u| u);
-        let back =
-            (0..self.channels).any(|c| used.get(c).copied().unwrap_or(false) && !self.used[c]);
-        if idle && back && self.flush.iter().any(|&f| f > 0) {
-            self.inner.reset();
-            self.flush.fill(0);
-        }
-        for c in 0..self.channels {
-            let u = used.get(c).copied().unwrap_or(false);
-            if u && !self.used[c] {
-                // In step with the others: silence up to what they hold.
-                self.pending[c].clear();
-                self.pending[c].resize(self.frames, 0.0);
-                self.flush[c] = 0;
-                self.fade_in[c] = FADE_IN;
-            } else if !u && self.used[c] {
-                self.pending[c].clear();
-                if let Some(h) = self.through.hist.get_mut(c) {
-                    h.fill(0.0);
-                }
-                self.flush[c] = flush;
-                self.fade_in[c] = 0;
-                gone.push(c);
-            }
-            self.used[c] = u;
-        }
-        gone
-    }
-
-    /// Goes on in place of `old`, for the same source with chunks of another size: the same
-    /// channels in use, and what waited there for a chunk. The filter starts empty, so the
-    /// channels fade in as ones back in use do; the caller fades out what `old` gave last.
-    pub(crate) fn take_over(&mut self, old: &Rate) {
-        for c in 0..self.channels {
-            self.used[c] = old.is_used(c);
-            self.fade_in[c] = if self.used[c] { FADE_IN } else { 0 };
-        }
-        self.push(&old.pending);
-    }
-
     /// Sets the ratio relative to the nominal one (1.0 = nominal), ramped over the next
     /// chunk so nothing clicks.
     pub fn set_relative(&mut self, rel: f64) {
@@ -238,12 +153,7 @@ impl Rate {
     pub fn push<C: AsRef<[f32]>>(&mut self, frames: &[C]) {
         let n = frames.iter().map(|f| f.as_ref().len()).max().unwrap_or(0);
         self.frames += n;
-        for c in 0..self.channels {
-            if !self.used[c] {
-                continue;
-            }
-            let p = &mut self.pending[c];
-            let at = p.len();
+        for (c, p) in self.pending.iter_mut().enumerate() {
             match frames.get(c).map(AsRef::as_ref) {
                 Some(f) => {
                     p.extend_from_slice(f);
@@ -251,26 +161,7 @@ impl Rate {
                 }
                 None => p.resize(p.len() + n, 0.0),
             }
-            // From its first sound: a route's channel arrives a round trip after the route
-            // (the sender asked again), as zeros until then.
-            let fade = &mut self.fade_in[c];
-            for v in &mut p[at..] {
-                if *fade == 0 {
-                    break;
-                }
-                if *fade == FADE_IN && *v == 0.0 {
-                    continue;
-                }
-                *v *= (FADE_IN - *fade + 1) as f32 / FADE_IN as f32;
-                *fade -= 1;
-            }
         }
-    }
-
-    /// The input frames taken at a time: up to one less waits for the next block
-    /// ([`pending`](Self::pending)).
-    pub fn chunk(&self) -> usize {
-        self.chunk
     }
 
     /// Frames queued but not yet resampled (less than a chunk).
@@ -288,13 +179,8 @@ impl Rate {
         while self.frames >= self.chunk {
             self.frames -= self.chunk;
             for c in 0..self.channels {
-                if self.used[c] {
-                    self.input[c].copy_from_slice(&self.pending[c][..self.chunk]);
-                    self.pending[c].drain(..self.chunk);
-                } else if self.flush[c] > 0 {
-                    self.input[c].fill(0.0);
-                }
-                self.mask[c] = self.used[c] || self.flush[c] > 0;
+                self.input[c].copy_from_slice(&self.pending[c][..self.chunk]);
+                self.pending[c].drain(..self.chunk);
             }
             let out = if self.through.allowed {
                 self.chunk_through()?
@@ -310,15 +196,8 @@ impl Rate {
     fn filter(&mut self) -> io::Result<usize> {
         let (_, out) = self
             .inner
-            .process_into_buffer(&self.input, &mut self.output, Some(&self.mask))
+            .process_into_buffer(&self.input, &mut self.output, None)
             .map_err(|e| io::Error::other(format!("resampler: {e}")))?;
-        for c in 0..self.channels {
-            if !self.used[c] && self.flush[c] > 0 {
-                // Being flushed: its filter's tail isn't played (it stopped at once).
-                self.flush[c] -= 1;
-                self.output[c].fill(0.0);
-            }
-        }
         Ok(out)
     }
 
@@ -326,7 +205,7 @@ impl Rate {
     /// filtered, passed through, or crossfaded from one to the other.
     fn chunk_through(&mut self) -> io::Result<usize> {
         let (chunk, hl) = (self.chunk, self.through.hl);
-        for c in (0..self.channels).filter(|&c| self.used[c]) {
+        for c in 0..self.channels {
             self.through.hist[c][hl..].copy_from_slice(&self.input[c]);
         }
         let (was, now) = (self.through.on, self.through.want);
@@ -339,7 +218,7 @@ impl Rate {
                     self.input[c].copy_from_slice(h);
                 }
                 self.inner
-                    .process_into_buffer(&self.input, &mut self.output, Some(&self.mask))
+                    .process_into_buffer(&self.input, &mut self.output, None)
                     .map_err(|e| io::Error::other(format!("resampler: {e}")))?;
             }
             for c in 0..self.channels {
@@ -356,9 +235,6 @@ impl Rate {
                 let d = hl - self.through.delay;
                 let n = out.min(chunk);
                 for c in 0..self.channels {
-                    if !self.mask[c] {
-                        continue;
-                    }
                     let h = &self.through.hist[c][d..d + chunk];
                     let o = &mut self.output[c];
                     for i in 0..n {
@@ -378,23 +254,18 @@ impl Rate {
             }
         };
         self.through.on = now;
-        for c in (0..self.channels).filter(|&c| self.used[c]) {
+        for c in 0..self.channels {
             self.through.hist[c].copy_within(chunk.., 0);
         }
         Ok(out)
     }
 
     /// Passes the chunk through (from frame `from` on: before it, the crossfade's), `delay`
-    /// frames late. Only the channels in use: the others' output isn't read.
+    /// frames late.
     fn pass(&mut self, from: usize) -> usize {
         let (chunk, d) = (self.chunk, self.through.hl - self.through.delay);
-        for c in (0..self.channels).filter(|&c| self.used[c]) {
+        for c in 0..self.channels {
             self.output[c][from..chunk].copy_from_slice(&self.through.hist[c][d + from..d + chunk]);
-        }
-        if self.through.on {
-            for f in self.flush.iter_mut() {
-                *f = f.saturating_sub(1);
-            }
         }
         chunk
     }
@@ -444,34 +315,6 @@ pub fn deinterleave(data: &[f32], channels: usize, out: &mut [Vec<f32>]) {
                 o.push(*s);
             }
         }
-    }
-}
-
-/// Source channels onto `n` device channels: channel for channel; a mono source goes to
-/// the first two; the rest are silent.
-pub fn map_channels<C: AsRef<[f32]>>(src: &[C], frames: usize, n: usize) -> Vec<Vec<f32>> {
-    let mut out = Vec::new();
-    map_channels_into(src, frames, n, &mut out);
-    out
-}
-
-/// As [`map_channels`], into `out`'s buffers (kept between blocks: none allocated once
-/// they have grown to a block).
-pub fn map_channels_into<C: AsRef<[f32]>>(
-    src: &[C],
-    frames: usize,
-    n: usize,
-    out: &mut Vec<Vec<f32>>,
-) {
-    out.resize_with(n, Vec::new);
-    out.truncate(n);
-    for (c, o) in out.iter_mut().enumerate() {
-        o.clear();
-        let from = if src.len() == 1 && c < 2 { 0 } else { c };
-        if let Some(s) = src.get(from).map(AsRef::as_ref) {
-            o.extend_from_slice(&s[..frames.min(s.len())]);
-        }
-        o.resize(frames, 0.0);
     }
 }
 

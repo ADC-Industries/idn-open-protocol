@@ -2,7 +2,7 @@
 
 The desk's IEM flow (spec/extensions/idn-iem.md) and the **phone mixing library** that
 takes it: a musician's phone receives the desk's IEM channels (one Opus stream each,
-5 ms frames), mixes them itself by the musician's mix (saved on the desk, followed live
+frames of 5 ms unless the desk is set otherwise), mixes them itself by the musician's mix (saved on the desk, followed live
 both ways) and plays them. Talkback goes the other way through the site's IDN Voice
 server: the phone talks in a talkback channel that only the desk hears.
 
@@ -50,6 +50,8 @@ plays the mix with its own low-latency output and pulls it with `idn_iem_render`
 IdnIemReceiver *rx = idn_iem_connect(
     "{\"desk\": \"192.168.1.20\", \"token\": \"idn1...\", \"machine\": \"ab12...\"}",
     site_ca_der, site_ca_len, &code, err, sizeof err);   // HTTPS, the site CA and the desk's machine pinned
+
+idn_iem_set_output_latency_ms(rx, 12.0f);  // your output's: what render fills is heard then
 
 // The audio callback (AAudio/Oboe, AVAudioEngine's source node): 48 kHz stereo float.
 idn_iem_render(rx, buffer, frames);
@@ -190,49 +192,79 @@ the talkback channel's latency mode says (its own, else the site's: 20 ms, or 10
 
 ### Threads
 
-The library runs two threads of its own (the UDP session and audio; the push channel)
-and a third while on multicast. `idn_iem_render` is for the audio thread: it decodes and
-mixes there (one Opus decoder per channel in the mix: 24 channels took 2.3 % of one
-core of the lab's x86 mini PC, `the_cost_of_24_channels`; expect a few % of a phone's big
-core), allocates nothing of its own in steady state and holds a lock only to take the
-next frame. Everything else may be called from any thread, but `idn_iem_free`: not
-while any other call on the same handle is under way (`idn_iem_render` included: stop
-the audio output first), and not from inside an event callback (called from one all the
-same, that thread is let go rather than waited for, and the callback must not use the
-handle after). The event callback runs on the library's threads: hand the JSON to the UI
-thread.
+The library runs three threads of its own (the UDP session and audio; the push channel;
+one that covers the frames that don't come) and a fourth while on multicast. Packets are
+decoded on the thread that takes them (one Opus decoder per channel in the mix: 24 channels
+took 2.3 % of one core of the lab's x86 mini PC, `the_cost_of_24_channels`; expect a few %
+of a phone's big core). `idn_iem_render` is for the audio thread: it mixes and plays there,
+allocates nothing and waits for none of the library's threads. Everything else may be called
+from any thread, but `idn_iem_free`: not while any other call on the same handle is under way
+(`idn_iem_render` included: stop the audio output first), and not from inside an event
+callback (called from one all the same, that thread is let go rather than waited for, and the
+callback must not use the handle after). The event callback runs on the library's threads:
+hand the JSON to the UI thread.
 
 ### Latency budget
 
 | Part | ms |
 |---|---|
-| The desk: its block, conversion to 48 kHz at other rates, a 5 ms frame, Opus's 2.5 ms look-ahead (`latency.desk_ms`) | ~10 |
+| The desk: its block, conversion to 48 kHz at other rates, a frame (5 ms; the desk's `iem_frame_ms`), Opus's 2.5 ms look-ahead (`latency.desk_ms`) | ~10 |
 | … and its channels' noise suppression (20 ms; the low-delay kind 5.3) and plugins (a block and the longest chain's delay), while any channel has them: every channel waits for them (`latency.processing_ms`, in `desk_ms`) | 0–25 |
 | Wi-Fi (multicast on some access points waits for the beacon: use unicast there) | 2–10 |
-| The jitter buffer: starts at 15 ms, grows on late frames, shrinks back after 10 s calm (10–100) | ~10–25 |
-| Decoding and mixing | < 1 |
+| What is allowed for the network: 10 ms in the first seconds, then as learned from how late packets come (nothing on a quiet network; 95 ms at most), or as `net_wait` sets it | 0–10 |
+| Mixing, the converter to the output's clock and rate, the last stage's look-ahead, the safety | ~3 |
 | The phone's sound output (AAudio/Oboe low-latency, AVAudioEngine) | 5–20 |
-| **In all** (the design accepts +20–40 ms over the desk) | ~30–55 |
+| **In all** (the design accepts +20–40 ms over the desk) | ~20–50 |
 
-Measured over loopback in the tests: from the desk's tap to the frame starting to play
-18–22 ms (the buffer settled at its 15 ms target). `idn_iem_status_json` reports
-`buffer_ms`, `target_ms`, `rtt_ms`, `loss_pct`, and `latency_ms` (the desk's part, half
-the round trip, the buffer and the output latency the app gives with
-`idn_iem_set_output_latency_ms`). Its `counters.held` are frames concealed because another
-thread was at the buffer at their turn (the audio callback never waits for it), and
-`output_errors` the errors of the sound output (`play`'s card, a buffer run empty among
-them).
+`idn_iem_status_json` reports `buffer_ms` and `target_ms` (the wait for the network, the
+mix, the converter, the last stage and the safety: as played, and as wanted), `net_ms` (what
+of that is waited for the network) and `net_learned_ms` (what would be by itself), `output_ms`
+(the output's block and its delay), `rtt_ms`, `loss_pct`, and `latency_ms`: the delay really
+played, with the desk's part and half the round trip. `clock` says how the desk's clock is
+taken (`"measured"`, `"estimated"` or `"not_believed"`: "Clocks" below); while it is not
+believed, `clock_off_ms` is how old its times are as a frame arrives (less than 0: ahead), and
+`way_or_clock_ms`, if not null, says that it may as well be the network that takes longer than
+that. Its `output_errors` are the errors of
+the sound output (`play`'s card, a buffer run empty among them).
 
-### The jitter buffer
+### The sound engine
 
-Frames are played by their number. A frame missing when later ones are there is lost
-and concealed (Opus PLC); nothing there at all means the network is late: one frame is
-concealed *without* moving on, so the buffer grows and keeps that much more from then
-on. If those frames turn out lost when sound comes again, play moves past as many as it
-waited (concealed already), as long as the target stays buffered. When a frame more than needed was always waiting for a second (the desk's clock
-running ahead of the phone's), or three for 200 ms (after a burst), one frame is taken
-out, crossfaded into the next. Playing starts with the newest frames; a stop of 200 ms
-starts afresh.
+The buffer, the mix and the playing are the sound engine's (`idn-sound`): packets are decoded
+as they arrive into a ring for each channel, by sample number, and mixed when their time
+comes; what goes to the output ends in the engine's last stage (at most −1 dBFS, 1 ms of
+look-ahead, counted in).
+
+- **The delay** is the sum of its known parts and what is allowed for the network, which is
+  learned from how late packets are. `buffer_ms` (15, a frame of 5 ms counted in) is
+  allowed in the first seconds.
+- **The wait for the network can be set** with `net_wait` and its figure `net_wait_ms` (0 to
+  1000, no frame counted in): `"auto"` waits as long as was learned (1 s at the most);
+  `"ceiling"`, the default with 95 ms, does the same but never longer than the figure;
+  `"fixed"` waits exactly the figure from the first packet on and never grows or falls
+  (`buffer_ms` is not used). What comes later than that is covered and counted
+  (`counters.late`). It is learned all the same: `net_learned_ms`. Set when connecting.
+- **A frame that isn't there when its time comes** is covered by the codec (Opus PLC) for
+  20 ms, then by the engine, which fades to silence and back. One that comes after its cover
+  was made and before its time still takes the cover's place; one that comes later, or after
+  the frame behind it, does not (`counters.late`). `counters.concealed` are the frames the
+  codec covered, `underruns` how often the engine had to, `skips` how often the delay moved
+  at once, `restarts` how often the desk's count began anew.
+- **Clocks:** one converter evens out the desk's clock and the output's. On a machine that
+  follows the site clock (`Receiver::set_site_clock`; `play` gives it if the program is
+  connected to the Node) and with a desk on it too, frames are placed by the desk's own times
+  and the time on the network is measured, in place of half the round trip (`clock` is
+  `"measured"`). A desk's clock that can't be right is
+  not believed, by the rules the desk, the switcher and displays judge a source's by: its
+  frames are later than the session's round trip explains, all lie ahead, or slide. Nor is one
+  by which every frame would come later than `net_wait` lets it wait: whatever is wrong, the
+  sound is heard. The frames are then placed by when they arrive (`"not_believed"`), as they
+  are where the two machines aren't on one clock (`"estimated"`), and by the desk's times again
+  once these have been right for 10 s. A desk's clock that is set by some milliseconds is
+  followed without a gap in the sound.
+- **The output** says how long after its call a block is heard: for each block with
+  `Receiver::render_timed` (the Android library's own does, and `play`), or once with
+  `idn_iem_set_output_latency_ms` for `idn_iem_render`.
+- The desk's frames may be 2.5, 5, 10 or 20 ms.
 
 ### Following the mix
 
@@ -288,4 +320,6 @@ part of one, in any case; or `--no-sound`) and prints the status every second. A
 lost while it plays is the status' `error` and an `error` event (`"error": "output"`); an app
 with its own output can say the same with `Receiver::set_output_error`. While the card takes no
 sound, the line begins with `STOP` (not `OK`) and ends with why; an app asks
-`Receiver::output_stopped`.
+`Receiver::output_stopped`. `clock` is the status' own word ("Clocks" above), with how far off
+the desk's clock is while it is not believed. The tool doesn't connect to the Node, so it goes
+by when the frames arrive, as a phone does: `estimated`.

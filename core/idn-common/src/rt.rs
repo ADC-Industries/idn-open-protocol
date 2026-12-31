@@ -6,8 +6,8 @@
 //! that, keeping it on one CPU did (none late in seven runs of each format). The audio threads ask for
 //! real-time scheduling where the system allows it (Linux: an rtprio limit, as `idn-node
 //! install` gives the `idn` group and audio distributions the `audio` group, else
-//! RealtimeKit, which desktop distributions run for PipeWire; Windows: time-critical), and
-//! stay as they are where it doesn't. Real-time is each thread's own: what a real-time thread
+//! RealtimeKit, which desktop distributions run for PipeWire; Windows: the multimedia
+//! scheduler's "Pro Audio" class, else time-critical), and stay as they are where it doesn't. Real-time is each thread's own: what a real-time thread
 //! starts (threads, child programs) starts at normal priority.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,15 +45,25 @@ pub fn lower_this_thread() {
     }
 }
 
-/// The CPU the calling thread runs on now, from 0 (Linux; elsewhere `None`). Neither waits
-/// nor allocates: a real-time thread may ask.
+/// The CPU the calling thread runs on now, from 0 (Linux, and Windows, where a machine with
+/// more than 64 has them in groups and this is the number in the thread's; elsewhere
+/// `None`). Neither waits nor allocates: a real-time thread may ask.
 pub fn cpu_now() -> Option<u32> {
     #[cfg(target_os = "linux")]
     {
         // SAFETY: a plain call about this thread, with no arguments.
         u32::try_from(unsafe { libc::sched_getcpu() }).ok()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcessorNumber() -> u32;
+        }
+        // SAFETY: a plain call about this thread, with no arguments.
+        Some(unsafe { GetCurrentProcessorNumber() })
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     None
 }
 
@@ -164,7 +174,24 @@ fn thread_name() -> String {
 /// sound thread asks for itself).
 #[cfg(target_os = "linux")]
 fn fifo_this_thread() -> bool {
-    let p = sched_param(60);
+    fifo_at(SOUND)
+}
+
+/// The real-time priority of a sound thread.
+#[cfg(target_os = "linux")]
+const SOUND: libc::c_int = 60;
+
+/// The real-time priority of a sound card's own thread: one step above the other sound
+/// threads. Threads of one real-time priority do not interrupt one another, so at the
+/// same step the card's thread could wait behind a network thread on its CPU while the
+/// card's buffer runs empty.
+#[cfg(target_os = "linux")]
+const CARD: libc::c_int = SOUND + 1;
+
+/// [`fifo_this_thread`] at `priority`.
+#[cfg(target_os = "linux")]
+fn fifo_at(priority: libc::c_int) -> bool {
+    let p = sched_param(priority);
     // SAFETY: a plain call about this thread (0: the caller).
     unsafe { libc::sched_setscheduler(0, libc::SCHED_FIFO | libc::SCHED_RESET_ON_FORK, &p) == 0 }
 }
@@ -194,15 +221,22 @@ pub fn audio_this_thread() -> bool {
         counted(got, &thread_name())
     }
     #[cfg(windows)]
-    // SAFETY: the current thread's pseudo-handle; no other preconditions.
-    unsafe {
-        use windows_sys::Win32::System::Threading::{
-            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
-        };
-        counted(
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) != 0,
-            &thread_name(),
-        )
+    {
+        // The multimedia scheduler's class first: it keeps the thread ahead of other
+        // work. Refused (its service off, its places taken): time-critical priority.
+        if pro_audio_this_thread() {
+            return counted(true, "");
+        }
+        // SAFETY: the current thread's pseudo-handle; no other preconditions.
+        unsafe {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+            };
+            counted(
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) != 0,
+                &thread_name(),
+            )
+        }
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     false
@@ -257,6 +291,88 @@ pub fn audio_this_thread_then(done: impl FnOnce(bool) + Send + 'static) {
     }
 }
 
+/// How a sound thread may ask for its priority ([`sound_thread`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    /// The thread may wait for the answer: one made once, that has not begun its work.
+    MayWait,
+    /// Only what the system gives at once: a thread of a kind that is made often.
+    AtOnce,
+    /// The thread must go on at once and may be answered a moment later: a sound
+    /// clock.
+    FromCallback,
+    /// As [`Ask::FromCallback`], for a sound card's own thread (its callback): where the
+    /// system gives real-time priority at once (Linux, an rtprio limit of 61 or more),
+    /// one step above the other sound threads, so none of them holds it up.
+    Card,
+}
+
+/// Makes the calling thread a sound thread, the one way for all of them: very small
+/// floats count as zero ([`flush_denormals`]), and the thread asks for the system's class
+/// for sound (Linux: real-time, by an rtprio limit or RealtimeKit; Windows: the
+/// multimedia scheduler's "Pro Audio" class, else time-critical priority). Call it once,
+/// on the thread, before its work.
+///
+/// Gives whether the thread has the class now. With [`Ask::FromCallback`] the answer may
+/// still come: `false` then only says "not yet". A refusal is counted and said as for
+/// [`audio_this_thread`].
+pub fn sound_thread(ask: Ask) -> bool {
+    flush_denormals();
+    match ask {
+        Ask::MayWait => audio_this_thread(),
+        Ask::AtOnce => audio_this_thread_quick(),
+        #[cfg(target_os = "linux")]
+        Ask::Card if fifo_at(CARD) => counted(true, ""),
+        Ask::FromCallback | Ask::Card => {
+            let got = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let told = got.clone();
+            audio_this_thread_then(move |is| told.store(is, Ordering::Relaxed));
+            got.load(Ordering::Relaxed)
+        }
+    }
+}
+
+/// Starts a thread named `name` that is a sound thread ([`sound_thread`], asked with
+/// `ask`) before `work` runs on it.
+pub fn spawn_sound_thread<T: Send + 'static>(
+    name: &str,
+    ask: Ask,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<T>> {
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            sound_thread(ask);
+            work()
+        })
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// This thread's place in the multimedia scheduler's class (null: none), kept to give
+    /// it back ([`normal_this_thread`]).
+    static MM_TASK: std::cell::Cell<*mut core::ffi::c_void> =
+        const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
+/// The calling thread in the multimedia scheduler's "Pro Audio" class, which the system
+/// keeps ahead of other work until the thread ends or gives its place back
+/// ([`normal_this_thread`]). Whether it is.
+#[cfg(windows)]
+fn pro_audio_this_thread() -> bool {
+    use windows_sys::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
+    if !MM_TASK.get().is_null() {
+        return true;
+    }
+    let class: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
+    let mut index = 0u32;
+    // SAFETY: a NUL-ended wide string and a place for the task's index, both alive for
+    // the call. The handle is the thread's own until it is given back or the thread ends.
+    let task = unsafe { AvSetMmThreadCharacteristicsW(class.as_ptr(), &mut index) };
+    MM_TASK.set(task);
+    !task.is_null()
+}
+
 /// The calling thread back to normal priority (from [`audio_this_thread`]); whether it is
 /// at normal priority after. (Real-time through RealtimeKit can't be left by a plain ask:
 /// the kernel refuses to drop the "not passed on" mark with it, so the mark is kept.)
@@ -273,9 +389,14 @@ pub fn normal_this_thread() -> bool {
     // SAFETY: the current thread's pseudo-handle; no other preconditions.
     unsafe {
         use windows_sys::Win32::System::Threading::{
-            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL,
+            AvRevertMmThreadCharacteristics, GetCurrentThread, SetThreadPriority,
+            THREAD_PRIORITY_NORMAL,
         };
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) != 0
+        // (Its place in the multimedia scheduler's class first: the scheduler would set
+        // the priority again.)
+        let task = MM_TASK.replace(std::ptr::null_mut());
+        let left = task.is_null() || AvRevertMmThreadCharacteristics(task) != 0;
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) != 0 && left
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     true

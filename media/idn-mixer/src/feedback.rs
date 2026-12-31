@@ -761,6 +761,15 @@ impl Watch {
         out
     }
 
+    /// Whether there is nothing to take from the desk with `s`: no bus watched, and none left
+    /// with a ring or a notch from when it was.
+    pub fn idle(&self, s: &Settings) -> bool {
+        let off = |k| s.bus(k).is_none_or(|b| b.feedback == FeedbackMode::Off);
+        (0..BUS_STRIPS).all(off)
+            && self.feeds.iter().all(|f| f.mode == FeedbackMode::Off)
+            && !self.buses.iter().any(|b| b.busy() || b.dirty)
+    }
+
     /// Notches to hand to the desk.
     pub fn pending(&self) -> bool {
         self.buses.iter().any(|b| b.dirty)

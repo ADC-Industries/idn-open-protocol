@@ -184,6 +184,13 @@ pub(crate) const OPERATIONS: &[Operation] = &[
         ..NONE
     },
     Operation { name: "alert", program: &[program("alert", Open, NodeCore::req_alert)], ..NONE },
+    // (What is wrong now on the machine, in one list; each program gives its own.)
+    Operation {
+        name: "faults",
+        panel: &[call("GET", "/api/v1/faults", Session)],
+        program: &[program("faults", Open, NodeCore::req_faults)],
+        ..NONE
+    },
     Operation { name: "crash", program: &[program("crash", Approved, NodeCore::req_crash)], ..NONE },
     Operation {
         name: "events",

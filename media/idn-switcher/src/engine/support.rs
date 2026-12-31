@@ -158,15 +158,9 @@ pub(super) fn run_event(sh: &Arc<Shared>, ev: &TriggerEvent) {
     }
 }
 
-/// An input's newest picture for the frame being made, noting its timestamp as shown.
+/// An input's newest picture.
 pub(super) fn shown(slot: &Slot) -> Option<Arc<Frame>> {
-    let latest = slot.pics.latest.lock_ok();
-    let f = latest.clone()?;
-    slot.sound.shown_ts.store(
-        slot.sound.picture_ts.load(Ordering::Relaxed),
-        Ordering::Relaxed,
-    );
-    Some(f)
+    slot.pics.latest.lock_ok().clone()
 }
 
 /// Heard from in the last 5 s (a desk says its feeds every 2 s).

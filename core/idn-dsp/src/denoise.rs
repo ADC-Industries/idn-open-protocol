@@ -59,10 +59,14 @@ impl Denoiser {
         let place = place % FRAME;
         let mut pending = Vec::with_capacity(FRAME);
         pending.resize(place, 0.0);
+        // (What waits in the two is a frame, and one sample more as a frame is done: with
+        // room for just the silence, it grew at the first frame, on the sound's thread.)
+        let mut ready = VecDeque::with_capacity(FRAME + 1);
+        ready.resize(FRAME - place, 0.0);
         Denoiser {
             state: nnnoiseless::DenoiseState::new(),
             pending,
-            ready: std::iter::repeat_n(0.0, FRAME - place).collect(),
+            ready,
             settled: false,
             voice: 0.0,
             place,
@@ -96,12 +100,29 @@ impl Denoiser {
     }
 }
 
+/// What the network makes only at its first frames (its transforms' tables) made now, and on
+/// this thread, should each thread have its own. A thread that may take no memory once its
+/// sound runs calls this first: a [`Denoiser`] made elsewhere doesn't bring them.
+pub fn ready_this_thread() {
+    // (Sound in it: silence may be passed over.)
+    let mut seed = 1u32;
+    let mut x = [0.0f32; 4 * FRAME];
+    for v in &mut x {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *v = (seed >> 8) as f32 / (1u32 << 24) as f32 * 0.4 - 0.2;
+    }
+    Denoiser::new().run(&mut x);
+}
+
 /// The network's own rate: sound at another is converted to it and back.
 pub const NETWORK_RATE: u32 = 48_000;
 
 /// Samples converted at a time (2.9 ms at 44.1 kHz, 1.3 at 96: a chunk is taken whole, so
 /// its length is part of the delay; 480 added up to 10.9 ms).
 const CONV_CHUNK: usize = 128;
+
+/// Samples a block may have without a conversion's buffers growing.
+const CONV_ROOM: usize = 8 * CONV_CHUNK;
 
 /// Noise suppression at any of IDN's rates (44.1, 48 or 96 kHz; `idn-node.md` §N.40):
 /// at 48 kHz the network as it is; at another rate the sound is converted to 48 kHz, run
@@ -124,26 +145,30 @@ struct Conv {
 
 impl Conv {
     fn new(rate: u32) -> Option<Conv> {
-        let down =
+        let mut down =
             idn_open_protocol::audio::resample::Rate::new(rate, NETWORK_RATE, 1, CONV_CHUNK, 0.0)
                 .ok()?;
-        let up =
+        let mut up =
             idn_open_protocol::audio::resample::Rate::new(NETWORK_RATE, rate, 1, CONV_CHUNK, 0.0)
                 .ok()?;
+        down.room_for(CONV_ROOM);
+        up.room_for(2 * CONV_ROOM);
+        let mut out = VecDeque::with_capacity(prime(rate) + 2 * CONV_ROOM);
+        out.resize(prime(rate), 0.0);
         Some(Conv {
             down,
             up,
-            input: vec![Vec::with_capacity(CONV_CHUNK * 4)],
-            mid: Vec::with_capacity(CONV_CHUNK * 4),
+            input: vec![Vec::with_capacity(CONV_ROOM)],
+            mid: Vec::with_capacity(2 * CONV_ROOM),
             // Primed with what the two chunked conversions may hold back at most, so the
             // output never runs dry and its delay stays the same.
-            out: std::iter::repeat_n(0.0, prime(rate)).collect(),
+            out,
         })
     }
 
     /// `x` through: down, `net` (any mono process at 48 kHz), up; in place.
-    /// No allocation once warm: the input and the middle kept with their room (
-    /// two a channel a block on the clock thread, `to_vec` and `take`).
+    /// No allocation for a block of up to [`CONV_ROOM`] samples: every buffer has its room
+    /// from the start.
     fn run(&mut self, x: &mut [f32], net: &mut dyn FnMut(&mut [f32])) {
         self.input[0].clear();
         self.input[0].extend_from_slice(x);

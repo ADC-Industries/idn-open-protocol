@@ -339,6 +339,11 @@ impl LinkClient {
         self.conn.stats().udp_rx.datagrams
     }
 
+    /// The connection's round trip, as QUIC measures it.
+    pub(crate) fn round_trip(&self) -> Duration {
+        self.conn.rtt()
+    }
+
     /// Per-frame streams (§E.13.2): frames dropped because a newer one was delivered
     /// first.
     pub fn late_frames(&self) -> u64 {

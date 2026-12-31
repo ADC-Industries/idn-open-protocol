@@ -218,10 +218,11 @@ that fails is left for the CPU decoder.
 A sound-only source that is a routable receiver on the IDN Node (spec/extensions/
 idn-routing.md): it appears under its name in the IDN Site Manager's routing matrix (and
 the Node's API), and plays whatever is routed to it, from any number of IDN or NDI-Compatible
-sources, each with its own buffer and drift correction. Settings: the receiver name, 1–8
-channels (OBS's speaker layouts), low latency (a 30 ms buffer instead of 60, on a wired
-network; OBS's own audio ticks of about 21 ms make anything lower underrun, and changing
-it doesn't restart the source) and lossless float sound. It needs the IDN Node on the machine.
+sources, each by the numbers of its samples at the delay its path needs and a margin (exactly
+the latency the site sets for the receiver, where it sets one). Settings: the receiver name,
+1–8 channels (OBS's speaker layouts), low latency (the lowest delay the path allows, without
+the margin, on a wired network; changing it doesn't restart the source) and lossless float
+sound. It needs the IDN Node on the machine.
 
 ## IDN Node
 

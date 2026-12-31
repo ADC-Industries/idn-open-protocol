@@ -5,6 +5,7 @@ pub mod client;
 mod ndi_crypto;
 pub mod server;
 pub mod stub;
+pub(crate) mod window;
 pub mod wire;
 
 use std::io;

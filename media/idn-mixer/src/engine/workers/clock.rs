@@ -41,8 +41,8 @@ impl WorstLate {
 /// them, the status and the failure watch read them, with no lock between them.
 ///
 /// A block is *behind* when its processing starts more than the desk's `behind_ms` after
-/// the moment it was due: the moment the clock the desk follows (its card, site time, a
-/// transmitter, or its own timer) reached the block's first frame, which is that clock's
+/// the moment it was due: the moment the clock the desk follows (site time, its card, or
+/// this machine's own) reached the block's first frame, which is that clock's
 /// start plus the frames of the blocks before it at the desk's rate. Blocks skipped after
 /// a stall (50 ms or more late) are behind, by how late the first of them was. Not
 /// counted: the block, or the blocks skipped, just as site time stepped (set forward or
@@ -62,6 +62,11 @@ pub(in crate::engine) struct Behind {
     frames: AtomicU64,
     /// The latest block start behind since the failure watch last took it, µs.
     round_worst_us: AtomicU64,
+    /// Blocks behind since the failure watch last took them (those skipped together are one),
+    /// and by how much the desk fell behind, µs: of blocks behind one after another the
+    /// latest start alone, as each only is as late as the one before left it.
+    round_blocks: AtomicU64,
+    round_fell_us: AtomicU64,
     /// The last block was behind.
     now: AtomicBool,
     /// The desk's `behind_ms`, µs, as each edit swaps the settings in.
@@ -78,6 +83,8 @@ impl Behind {
             last_us: AtomicU64::new(0),
             frames: AtomicU64::new(0),
             round_worst_us: AtomicU64::new(0),
+            round_blocks: AtomicU64::new(0),
+            round_fell_us: AtomicU64::new(0),
             now: AtomicBool::new(false),
             threshold_us: AtomicU64::new(0),
         };
@@ -105,18 +112,23 @@ impl Behind {
             self.now.store(false, Ordering::Relaxed);
             return false;
         }
-        if *in_run {
-            self.last_us.fetch_max(late_us, Ordering::Relaxed);
+        // (By how much this one is later than all before it in its run.)
+        let further_us = if *in_run {
+            late_us.saturating_sub(self.last_us.fetch_max(late_us, Ordering::Relaxed))
         } else {
             *in_run = true;
             // (Its lateness before the count: a reader that sees the new count sees it.)
             self.last_us.store(late_us, Ordering::Relaxed);
             self.count.fetch_add(1, Ordering::Release);
-        }
+            late_us
+        };
         self.worst_us.fetch_max(late_us, Ordering::Relaxed);
         self.round_worst_us.fetch_max(late_us, Ordering::Relaxed);
         self.frames.fetch_add(frames, Ordering::Relaxed);
         self.now.store(true, Ordering::Relaxed);
+        // (After the count: a reader that sees these sees the time behind they are of.)
+        self.round_fell_us.fetch_add(further_us, Ordering::Release);
+        self.round_blocks.fetch_add(1, Ordering::Release);
         true
     }
 
@@ -135,6 +147,16 @@ impl Behind {
         self.round_worst_us.swap(0, Ordering::Relaxed) as f64 / 1000.0
     }
 
+    /// Blocks behind since this was last called (those skipped together are one), and by how
+    /// much the desk fell behind, ms: the latest start of each time behind, added up, of one
+    /// that goes on only what it grew by. Taken before [`state`](Self::state), whose count
+    /// then has every time behind they are of.
+    pub(in crate::engine) fn take_round_fell(&self) -> (u64, f64) {
+        let blocks = self.round_blocks.swap(0, Ordering::Acquire);
+        let us = self.round_fell_us.swap(0, Ordering::Acquire);
+        (blocks, us as f64 / 1000.0)
+    }
+
     /// As the state gives it, the frames as time at `rate` Hz.
     pub(in crate::engine) fn state(&self, rate: u32) -> crate::engine::BehindState {
         let ms = |us: &AtomicU64| us.load(Ordering::Relaxed) as f64 / 1000.0;
@@ -146,6 +168,137 @@ impl Behind {
             last_ms: ms(&self.last_us),
             total_ms: self.frames.load(Ordering::Relaxed) as f64 * 1000.0 / f64::from(rate.max(1)),
             threshold_ms: ms(&self.threshold_us),
+        }
+    }
+}
+
+/// Why a block took longer than its period.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::engine) enum Slow {
+    /// Its own work: more processor time than the period.
+    Work,
+    /// The thread wasn't given the processor (or waited for something not measured).
+    NotRun,
+    /// The wait for the desk's lock made it late: without it the block was in time.
+    Waited,
+    /// The wait for the plugin host's results made it late: without it (and any for the
+    /// lock) the block was in time.
+    Plugins,
+}
+
+/// What a block waited for, as far as it is measured.
+#[derive(Debug, Clone, Copy, Default)]
+struct Waits {
+    /// The desk's lock, and the plugin host's results for the block before.
+    lock: Duration,
+    plugins: Duration,
+}
+
+/// Why a block that took `took` of its `period` was slow (`None`: it wasn't). `cpu`: the
+/// processor time the thread used for it, where the system says. Without it a block that no
+/// wait explains counts as not run (an interruption by the system), and as work only
+/// once the three before it, one after another, were such blocks too: a desk that
+/// can't keep up is late block after block. Real-time is given up for work alone, and then
+/// for 100 ms of it in a row, so an interruption costs nothing.
+fn slow_kind(
+    took: Duration,
+    cpu: Option<Duration>,
+    waits: Waits,
+    period: Duration,
+) -> Option<Slow> {
+    /// How many such blocks in a row may be the system's doing.
+    const SEVERAL: u32 = 3;
+    thread_local! {
+        /// How many of them the calling thread, the clock's, has had in a row.
+        static IN_A_ROW: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    let before = IN_A_ROW.replace(0);
+    if took <= period {
+        return None;
+    }
+    Some(if cpu.is_some_and(|c| c > period) {
+        Slow::Work
+    } else if took.saturating_sub(waits.lock) <= period {
+        Slow::Waited
+    } else if took.saturating_sub(waits.lock + waits.plugins) <= period {
+        Slow::Plugins
+    } else if cpu.is_some() {
+        Slow::NotRun
+    } else {
+        IN_A_ROW.set(before.saturating_add(1));
+        if before >= SEVERAL {
+            Slow::Work
+        } else {
+            Slow::NotRun
+        }
+    })
+}
+
+/// The processor time the calling thread has used, where it is fine enough to measure one
+/// block (Linux).
+fn cpu_time() -> Option<Duration> {
+    cfg!(target_os = "linux").then(idn_open_protocol::thread_cpu_time)
+}
+
+/// The blocks over their period, by why ([`Slow`]), in atomics: the clock thread writes
+/// them, the status reads them.
+#[derive(Default)]
+pub(in crate::engine) struct SlowBlocks {
+    work: AtomicU64,
+    not_run: AtomicU64,
+    waited: AtomicU64,
+    plugins: AtomicU64,
+}
+
+impl SlowBlocks {
+    fn note(&self, kind: Slow) {
+        let n = match kind {
+            Slow::Work => &self.work,
+            Slow::NotRun => &self.not_run,
+            Slow::Waited => &self.waited,
+            Slow::Plugins => &self.plugins,
+        };
+        n.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many there are of each so far.
+    pub(in crate::engine) fn counts(&self) -> SlowCounts {
+        SlowCounts {
+            work: self.work.load(Ordering::Relaxed),
+            not_run: self.not_run.load(Ordering::Relaxed),
+            waited: self.waited.load(Ordering::Relaxed),
+            plugins: self.plugins.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// How many blocks were over their period so far, by why ([`Slow`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::engine) struct SlowCounts {
+    pub work: u64,
+    pub not_run: u64,
+    pub waited: u64,
+    pub plugins: u64,
+}
+
+impl SlowCounts {
+    /// As the state gives them: `{work, not_run, waited, plugins}`.
+    pub(in crate::engine) fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "work": self.work,
+            "not_run": self.not_run,
+            "waited": self.waited,
+            "plugins": self.plugins,
+        })
+    }
+
+    /// Those since `before` was looked at.
+    pub(in crate::engine) fn since(&self, before: &SlowCounts) -> SlowCounts {
+        SlowCounts {
+            work: self.work.saturating_sub(before.work),
+            not_run: self.not_run.saturating_sub(before.not_run),
+            waited: self.waited.saturating_sub(before.waited),
+            plugins: self.plugins.saturating_sub(before.plugins),
         }
     }
 }
@@ -166,7 +319,7 @@ pub(in crate::engine) struct Held {
     round_worst: AtomicU64,
 }
 
-/// One late wake: how late, and the CPU the thread then ran on (Linux).
+/// One late wake: how late, and the CPU the thread then ran on (Linux, Windows).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(in crate::engine) struct HeldAt {
     pub ms: f64,
@@ -192,16 +345,14 @@ impl HeldAt {
 }
 
 impl Held {
-    /// The thread, to be woken at `planned`, ran at `now` (blocks of `period`), on the CPU
-    /// `cpu` finds: counted when that is later than a block and [`HELD_MIN`].
+    /// The thread ran `late` after it was to be woken (blocks of `period`), on the CPU
+    /// `cpu` finds: counted when that is more than a block and [`HELD_MIN`].
     pub(in crate::engine) fn woke(
         &self,
-        planned: Instant,
-        now: Instant,
+        late: Duration,
         period: Duration,
         cpu: impl FnOnce() -> Option<u32>,
     ) {
-        let late = now.saturating_duration_since(planned);
         if late <= period.max(HELD_MIN) {
             return;
         }
@@ -233,88 +384,13 @@ impl Held {
     }
 }
 
-/// What the desk's settings say its clock follows, handed to the pacer (looked at every
-/// 500 blocks). `clock_device`: the IDN audio transmitter the pacer was handed to follow
-/// (the desk's `clock_device` while its `clock` is "device"). Takes the desk's lock, and
-/// looks at the settings under it: a copy of them kept here could be the last one, freed
-/// on this thread.
-fn follow_settings(
-    sh: &Shared,
-    pacer: &mut idn_open_protocol::audio::pace::Pacer,
-    clock_device: &mut Option<String>,
-) {
-    use idn_open_protocol::audio::pace::Source;
-    let (prefer, device_changed) = {
-        let d = sh.desk.lock_ok();
-        let s = d.settings();
-        let device =
-            (s.clock == "device" && !s.clock_device.is_empty()).then_some(s.clock_device.as_str());
-        // (Copied only when it changes: nothing allocated on this thread otherwise.)
-        let changed = device != clock_device.as_deref();
-        if changed {
-            *clock_device = device.map(str::to_owned);
-        }
-        let prefer = match s.clock.as_str() {
-            // An offline desk keeps no site's time: its card's, else its own.
-            _ if sh.cfg.offline && sh.cfg.card_out.is_some() => Some(Source::Reference),
-            _ if sh.cfg.offline => Some(Source::Own),
-            "card" => Some(Source::Reference),
-            "site" => Some(Source::Site),
-            "own" => Some(Source::Own),
-            "device" => Some(Source::Device),
-            _ => None,
-        };
-        (prefer, changed)
-    };
-    // The transmitter followed: its sound's arrivals as its clock (no reading
-    // while the desk doesn't receive it).
-    if device_changed {
-        pacer.set_device(
-            clock_device
-                .as_ref()
-                .map(|name| (name.clone(), sh.arrivals.clock_of(name))),
-        );
-    }
-    pacer.set_prefer(prefer);
-}
-
-/// Virtual soundcheck: the recording in place of its inputs (silent while paused), but
-/// for the ones kept live. `live`: the desk inputs kept live, as last read (read again
-/// with `try_lock`: held by a control thread, the copy before serves one block more).
-/// Takes the soundcheck's lock.
-fn soundcheck_block(sh: &Shared, planar: &mut [Vec<f32>], live: &mut Vec<bool>) {
-    if let Some(sc) = sh.soundcheck.lock_ok().as_ref() {
-        if let Some(l) = sh.live.try_lock_ok() {
-            live.clone_from(&l);
-        }
-        let kept = |i: usize| live.get(i).copied().unwrap_or(false);
-        match sc.next() {
-            Some(block) => {
-                for (i, v) in &block {
-                    if let Some(p) = planar.get_mut(*i).filter(|_| !kept(*i)) {
-                        let k = p.len().min(v.len());
-                        p[..k].copy_from_slice(&v[..k]);
-                    }
-                }
-                // (Freed by the soundcheck's reader, not here.)
-                sc.done(block);
-            }
-            None => {
-                for &i in &sc.inputs {
-                    if let Some(p) = planar.get_mut(i).filter(|_| !kept(i)) {
-                        p.fill(0.0);
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// The desk run for one block, `planar` in and the buses into `out`, and the IEM flow's
-/// part handed to its thread (`iem_kept`: its buffer kept when that thread was too far
-/// behind to take a block), stamped `stamp` as the outputs are; the block after is due at
-/// `next_due`. `player`: told, before the desk is let go, which channels its next block
+/// part handed to its thread (`iem_kept`: the buffer for its next block), stamped
+/// `stamp` as the outputs are; the block after is due at `next_due`. `player`: told, before the desk is let go, which channels its next block
 /// goes on. Takes the desk's lock, twice: let go while it waits for the plugin host.
+///
+/// Says how much later the outputs' last stage has made them, in samples, and how long
+/// it waited for what.
 fn desk_block(
     sh: &Shared,
     planar: &[Vec<f32>],
@@ -323,13 +399,24 @@ fn desk_block(
     player: &mut player::ClockFeed,
     stamp: i64,
     next_due: Instant,
-) {
+) -> (usize, Waits) {
     // The plugin host's results for the last block waited for with the desk let go
     //: a control thread can take the desk meanwhile, and the block waits
     // for the host alone, not for a control thread that waited for the host.
-    let ask = sh.desk.lock_ok().plugin_ask();
+    let before = Instant::now();
+    let d = sh.desk.lock_ok();
+    let mut waits = Waits {
+        lock: before.elapsed(),
+        ..Waits::default()
+    };
+    let ask = d.plugin_ask();
+    drop(d);
+    let before = Instant::now();
     let fetched = ask.map(crate::desk::PluginAsk::wait);
+    waits.plugins = before.elapsed();
+    let before = Instant::now();
     let mut d = sh.desk.lock_ok();
+    waits.lock += before.elapsed();
     let fetched = fetched.map(|(f, host)| {
         d.give_back(host);
         f
@@ -337,40 +424,52 @@ fn desk_block(
     d.next_due(Some(next_due));
     // (The desk's meters are said as it ends: `Said`, tried, never waited for.)
     d.process_fetched(planar, out, fetched);
+    let last = d.last_delay();
     player.look(&d, planar.len());
     // The IEM flow (§M.26): the marked channels before their faders, to its thread
     // (with a buffer it handed back, made ready there for the flow's channels: nothing
     // allocated here once running).
     if d.iem_len() > 0 {
-        let mut buf = match iem_kept.take() {
-            Some(b) => b,
-            None => sh.iem.spare.lock_ok().try_recv().unwrap_or_default(),
-        };
+        let mut buf = iem_kept
+            .take()
+            .or_else(|| iem_spare(sh))
+            .unwrap_or_default();
         let ids = d.iem_tap(&mut buf);
         drop(d);
-        if let Err(e) = sh.iem.to_flow.try_send(iem_link::Block {
+        let block = iem_link::Block {
             ids,
             audio: buf,
             stamp,
-        }) {
-            sh.iem.dropped.fetch_add(1, Ordering::Relaxed);
-            // Its buffer kept for the next block, not freed here.
-            let (TrySendError::Full(b) | TrySendError::Disconnected(b)) = e;
-            *iem_kept = Some(b.audio);
-        }
+        };
+        *iem_kept = match sh.iem.to_flow.try_send(block) {
+            // (The next block's buffer looked for now, and again then if there was none, or
+            // the flow's thread had the pool at this moment.)
+            Ok(()) => iem_spare(sh),
+            Err(e) => {
+                sh.iem.dropped.fetch_add(1, Ordering::Relaxed);
+                // Its buffer kept for the next block, not freed here.
+                let (TrySendError::Full(b) | TrySendError::Disconnected(b)) = e;
+                Some(b.audio)
+            }
+        };
     } else {
         drop(d);
     }
+    (last, waits)
 }
 
-/// The outputs leave the clock thread: a block handed to the output thread, which feeds
-/// the sound card and sends to the network, and hands back buffers for a block. The
-/// block's buffers go on, shared, with the network sends (the desk's own output and
-/// every endpoint: none copies a channel), and come back to `pool` when the last
-/// receiver has sent them: the buffers handed back are those (shared sound buffers;
-/// a block was allocated anew and copied for each endpoint).
-/// Nothing is allocated here per block (67 allocations a block, and the card's
-/// resampler, on this thread).
+/// A buffer the IEM flow's thread handed back, if one is there now: tried, never waited for.
+fn iem_spare(sh: &Shared) -> Option<Vec<Vec<f32>>> {
+    sh.iem.spare.try_lock_ok()?.try_recv().ok()
+}
+
+/// The outputs leave the clock thread for the network: a block handed to the output thread,
+/// which sends it and hands back buffers for a block. (The sound card's part goes from the
+/// clock thread itself.) The block's buffers go on, shared, with the network sends (the
+/// desk's own output and every endpoint: none copies a channel), and come back to `pool`
+/// when the last receiver has sent them: the buffers handed back are those (shared sound
+/// buffers; a block was allocated anew and copied for each endpoint).
+/// Nothing is allocated here per block (67 allocations a block, on this thread).
 struct Outputs {
     /// Each block with its stamp: the site time it was due, 100 ns.
     to_out: std::sync::mpsc::SyncSender<(Vec<Vec<f32>>, i64)>,
@@ -404,22 +503,19 @@ impl Outputs {
             std::thread::Builder::new()
                 .name("idn-mixer-out".into())
                 .spawn(move || {
-                    // It feeds the sound card and the network: real-time as the clock is
-                    // (it asks for itself; the clock's priority isn't passed on).
+                    // It feeds the network: real-time as the clock is (it asks for itself;
+                    // the clock's priority isn't passed on).
                     idn_common::rt::audio_this_thread();
                     idn_common::rt::flush_denormals();
                     while let Ok((block, stamp)) = from_clock.recv() {
-                        if let Some(card) = sh.card_out.lock_ok().as_ref() {
-                            card.push_all(hz, &block);
-                        }
                         let _ = to_clock
                             .try_send((0..block.len()).map(|_| pool.take_silent(bs)).collect());
                         let block: Vec<_> = block.into_iter().map(|c| pool.share(c)).collect();
                         // Cut by the site clock: the clock marks say so (§C.3).
                         let paced_by_site = sh.paced_by_site.load(Ordering::Relaxed);
                         sh.endpoints.send(&block, hz, paced_by_site, stamp);
-                        // An offline desk has no output of its own on the network: its card,
-                        // and the endpoints it was given, only (§M.33).
+                        // An offline desk has no output of its own on the network: the
+                        // endpoints it was given only, beside its card (§M.33).
                         if sh.cfg.offline {
                             continue;
                         }
@@ -494,50 +590,41 @@ impl Outputs {
 /// holder still has to do, not what else the system gives its processor to. A control thread
 /// must still hold none of them for long.
 ///
-/// 1. What it follows ([`follow_settings`], every 500 blocks): the desk, waited for.
-/// 2. The block's due time (every 100 ms with the count of the card or the transmitter it
-///    may follow, waited for: a transmitter's is behind an ordinary lock, held for a few
-///    numbers) and the wait for it; blocks skipped after a stall (the recorder, waited for,
-///    to note the samples lost).
-/// 3. The inputs (each lane's own, tried, with a block's worth of sound beside it), the
-///    network-audio device's rings (none), the track player's stems (the player, waited for;
-///    where they go was read in step 6 of the block before).
-/// 4. The recorder, waited for (taken to queue the block; never waits for its writer).
-/// 5. The soundcheck ([`soundcheck_block`]): the soundcheck, waited for, and `live`, tried
-///    (held, the inputs kept live are the block before's).
-/// 6. The desk ([`desk_block`]): the desk, waited for twice, let go while the plugin host
-///    works. Under it, the meters for those that read them ([`Said`]), tried (held, the next
-///    block's are put there), and the IEM flow's spare buffers, waited for (only the flow's
-///    thread takes them too, a buffer at a time).
-/// 7. The outputs ([`Outputs`]): none (a queue to the output thread).
+/// The desk, and what runs beside it ([`beside`](crate::engine::beside)), are this thread's
+/// own while it runs the blocks: their locks are only the token of that, taken by another
+/// thread while no clock runs them. A lock said to be tried is gone on without when held.
 ///
-/// The status (`clock_source`, `net_audio`) is given with `try_lock` only. The player and
-/// the soundcheck each have a lock of their own inside, which their readers' threads sleep
-/// on: an ordinary one, held for moments. What panels read (the settings, the sizes, the
-/// meters) is in [`Said`]: they never hold the desk for it.
-pub(in crate::engine) fn run(sh: &Arc<Shared>, input: &Mixer) {
+/// 1. The block's due time and the wait for it ([`idn_audio::timed_desk::DeskSide::wait`]:
+///    until the input card's sound for it is there); blocks skipped after a stall (told to
+///    the recording's intake, which counts them).
+/// 2. The inputs (the card's and the network sources' rings: none), the
+///    network-audio device's rings (none), the track player's stems (what is rendered ahead,
+///    tried: held, a copy of the block made at the last one is played; where they go was
+///    read in step 5 of the block before).
+/// 3. The recording's intake: none (a queue to its writer; full, the block is counted lost
+///    for the recording).
+/// 4. The soundcheck: what is read ahead, tried as the player's.
+/// 5. The desk ([`desk_block`]), let go while the plugin host works (its results waited for,
+///    half a millisecond at the most). Under it, the meters for those that read them
+///    ([`Said`]), tried (held, the next block's are put there), and the IEM flow's spare
+///    buffers, tried.
+/// 6. The outputs: the card's ring, then [`Outputs`]: none (a queue to the output thread).
+///
+/// The status (`clock_source`, `net_audio`) is given with `try_lock` only. What panels read
+/// (the settings, the sizes, the meters) is in [`Said`]: they never hold the desk for it.
+pub(in crate::engine) fn run(sh: &Arc<Shared>) {
     idn_common::rt::flush_denormals();
-    let n = input.channels() as usize;
-    let outputs = sh.said.io().1;
+    // (What noise suppression makes once for each thread that runs it: a setting may turn it
+    // on in any block.)
+    idn_dsp::denoise::ready_this_thread();
+    let (n, outputs) = sh.said.io();
     // Samples a block (32 to 256) and the rate, as the desk was made.
     let bs = sh.said.block();
     let hz = sh.rate;
     let period = Duration::from_micros(bs as u64 * 1_000_000 / u64::from(hz));
-    // When each block is due: its card, else site time, else its own timer (R.26); a
-    // transmitter it receives when the engineer chose one.
-    let mut pacer = idn_open_protocol::audio::pace::Pacer::new(
-        "mixer: the desk's",
-        "card",
-        bs as u32,
-        hz,
-        sh.card_time.lock_ok().clone(),
-    );
     // What it follows from here (started again after a panic: what the run before
     // followed is no longer).
-    *sh.clock_source.lock_ok() = (pacer.source_name(), pacer.ppm());
-    // The IDN audio transmitter the pacer was handed to follow (the desk's `clock_device`
-    // while its `clock` is "device").
-    let mut clock_device: Option<String> = None;
+    *sh.clock_source.lock_ok() = "own";
     let (base, base_mono) = (Instant::now(), idn_open_protocol::ptp::mono_ns());
     let mut k: u64 = 0;
     // What it follows and the network-audio device's state, waiting to be handed to the
@@ -546,11 +633,6 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>, input: &Mixer) {
     let (mut source_due, mut net_due) = (false, false);
     // When the 10 s of the worst late start began (`WorstLate`).
     let mut late_since = Instant::now();
-    // The desk inputs kept live during a soundcheck, as last read: read again with
-    // `try_lock` each block (held by a control thread, the copy before serves one block
-    // more). Room for every input from the start: nothing allocated after.
-    let mut live: Vec<bool> = sh.live.lock_ok().clone();
-    live.reserve(sh.said.io().0.max(n).saturating_sub(live.len()));
     // The track player's part of each block (§M.32), its lists made here.
     let mut player_feed = player::ClockFeed::new();
     player_feed.look(&sh.desk.lock_ok(), n);
@@ -565,39 +647,63 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>, input: &Mixer) {
     let mut net_scratch = vec![0f32; bs];
     let mut planar = vec![vec![0f32; bs]; n];
     let mut out = vec![vec![0f32; bs]; outputs];
-    // The IEM flow's buffer, kept when its thread was too far behind to take a block: the
-    // next block's (it was freed here).
+    // The buffer for the IEM flow's next block.
     let mut iem_kept: Option<Vec<Vec<f32>>> = None;
     let outputs_to = Outputs::start(sh, bs, outputs);
+    // What the other threads ask of the desk is taken here from now on, between two
+    // blocks ([`crate::engine::asks`]); an answer that could not be handed back at once
+    // is kept for the next block. The desk as it then is, is copied for them in the same
+    // breath, and every 20 ms for what changes by itself.
+    let _takes = sh.mail.begin();
+    let mut mail_kept = idn_sound::mail::Kept::none();
+    let take_ask = |mut ask: crate::engine::Ask| {
+        let no = sh.mail.count() + 1;
+        let mut d = sh.desk.lock_ok();
+        #[cfg(test)]
+        asks::TestCrash::look(sh, &ask, false);
+        asks::take(&mut d, &mut sh.beside.lock_ok(), &mut ask);
+        #[cfg(test)]
+        asks::TestCrash::look(sh, &ask, true);
+        asks::show(sh, &d, no);
+        (no, ask)
+    };
+    let show_every = (u64::from(hz) / 50 / bs as u64).max(1);
     // Blocks in a row that started a period or more late, and how many make 100 ms.
     let mut behind = 0u32;
     let behind_limit = (0.1 * hz as f32) as u32 / bs as u32;
-    // Blocks in a row done within their period, and how many make 30 s.
+    // Blocks in a row whose own work fitted their period, and how many make 30 s.
     let mut calm = 0u32;
     let calm_limit = 30 * hz / bs as u32;
     // The clock couldn't be put back to normal priority: not tried at every block.
     let mut stays_realtime = false;
     // Blocks started past the desk's `behind_ms` one after another (`Behind`).
     let mut behind_run = false;
+    // Its sources and its cards on the timeline: each block runs as the input card's sound
+    // for it arrives, without one as its time comes.
+    let mut cards = sh.card_engine.desk_side();
+    let card_first = sh.cfg.card_in.as_ref().map_or(0, |c| c.first);
+    // Started again after a panic: where the run before left a recording (0: it left none).
+    let mut resumes = sh.recorded_to.load(Ordering::Relaxed);
     while !sh.stop.load(Ordering::Relaxed) {
         // In 64 bits: `period * k as u32` wrapped after 2³² blocks (99 days), and the
         // clock then skipped ahead for ever, the desk silent.
-        let due_mono = pacer.due(k);
-        // On site time: the inputs' lanes and the outputs' marks know (§C.3, §C.4).
-        let on_site = pacer.source() == idn_open_protocol::audio::pace::Source::Site;
-        sh.paced_by_site.store(on_site, Ordering::Relaxed);
-        input.set_site_paced(on_site);
+        let Some(timed) = cards.wait(k, &sh.stop) else {
+            break;
+        };
+        let due_mono = timed.due_mono;
+        // On site time: the outputs' marks know (§C.3).
+        sh.paced_by_site
+            .store(timed.source() == "site", Ordering::Relaxed);
         // Its time stepped (site time set forward or back): blocks skipped for it weren't
         // the desk falling behind.
-        let stepped = pacer.stepped();
+        let stepped = timed.stepped;
         let due = base + Duration::from_nanos(due_mono.saturating_sub(base_mono).max(0) as u64);
         if k.is_multiple_of(500) {
-            follow_settings(sh, &mut pacer, &mut clock_device);
             source_due = true;
             net_due = net.is_some();
         }
         if source_due && let Some(mut c) = sh.clock_source.try_lock_ok() {
-            *c = (pacer.source_name(), pacer.ppm());
+            *c = timed.source();
             source_due = false;
         }
         if net_due
@@ -607,25 +713,22 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>, input: &Mixer) {
             *g = Some(n.snapshot());
             net_due = false;
         }
-        // When this thread asks to run again: the block's time, or at once when late.
+        // Still blocking for a moment each block, late or not. Real-time through RealtimeKit,
+        // the process may run 200 ms without blocking (RLIMIT_RTTIME), then the kernel stops
+        // it. (Whatever the flag says: it follows the thread's priority a moment late, and a
+        // clock that skipped this while still real-time was stopped so. After a wait too: one
+        // whose sound came in just before it didn't block.) Not on Windows: there is no such
+        // limit, and the shortest sleep takes a good part of a block.
         let asked = Instant::now();
-        let planned = due.max(asked);
-        if let Some(d) = due.checked_duration_since(asked) {
-            if !idn_open_protocol::audio::pace::sleep_unless_stopped(d, &sh.stop) {
-                break;
-            }
-        } else {
-            // Late: still blocking for a moment each block. Real-time through RealtimeKit,
-            // the process may run 200 ms without blocking (RLIMIT_RTTIME), then the kernel
-            // stops it. (Whatever the flag says: it follows the thread's priority a moment
-            // late, and a clock that skipped this while still real-time was stopped so.)
-            std::thread::sleep(Duration::from_micros(1));
-        }
+        #[cfg(not(windows))]
+        std::thread::sleep(Duration::from_micros(1));
         // (Looked at after the sleep: one that ran far too long had its block run as if on
         // time, with a due time long gone.)
         let now = Instant::now();
-        // (Its CPU held by something else, however late the desk already was.)
-        sh.held.woke(planned, now, period, idn_common::rt::cpu_now);
+        // Its CPU held by something else, however late the desk already was: woken late from
+        // the wait or from this sleep, the later of the two.
+        let late = now.saturating_duration_since(asked).max(timed.woken_late);
+        sh.held.woke(late, period, idn_common::rt::cpu_now);
         if now
             .checked_duration_since(due)
             .is_some_and(|l| l > Duration::from_millis(50))
@@ -640,7 +743,11 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>, input: &Mixer) {
             // (Its recording kept in time: silence for the blocks that never ran, up to
             // the desk's `record_gap_max_s`; more ends it. Not for a step of the time it
             // follows, which is no time gone by.)
-            if !stepped && let Some(r) = sh.recorder.lock_ok().as_ref() {
+            // (Nor while the gap since the run before is still to be told: it has these.)
+            if !stepped
+                && resumes == 0
+                && let Some(r) = &sh.beside.lock_ok().recorder
+            {
                 r.lost(skip * bs as u64);
             }
             k += skip;
@@ -650,6 +757,8 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>, input: &Mixer) {
         // recording misses them: neither starts while the other runs.)
         if sh.render.parks_clock() {
             sh.clock_beat.beat();
+            // (The pass changes the desk itself: no change is taken here meanwhile.)
+            sh.mail.turn(&mut mail_kept, false, take_ask);
             // Silence goes out meanwhile, block by block: the card stays fed, and a
             // receiver of one of its endpoints doesn't count the source lost for the
             // length of the pass. (A spare block is silent; none spare: none sent.)
@@ -659,14 +768,26 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>, input: &Mixer) {
             continue;
         }
         let t0 = Instant::now();
+        let cpu0 = cpu_time();
         sh.clock_beat.beat();
+        // The number of the block's first sample, which changes begin at.
+        sh.desk.lock_ok().begins_at(timed.first);
+        // What was asked of the desk, if anything waits: done before this block. (Its
+        // time counts as the block's.) Then the copy the other threads read, when it is
+        // due, or when an ask was done that a reader kept it from showing.
+        sh.mail.turn(&mut mail_kept, true, take_ask);
+        let asked = sh.mail.count();
+        if k.is_multiple_of(show_every) || sh.seen_asks.load(Ordering::Acquire) < asked {
+            asks::show(sh, &sh.desk.lock_ok(), asked);
+        }
         // For trying the restart (lab): one panic about 5 s in, with `IDN_CLOCK_CRASH_TEST`.
         if crash_test && k >= 5 * u64::from(hz) / bs as u64 && sh.clock_beat.restarts() == 0 {
             panic!("IDN_CLOCK_CRASH_TEST: the desk's clock stops, as asked");
         }
         // Real-time and its blocks' own work more than their period for 100 ms (the desk
         // can't keep up): back to normal priority, so the threads feeding it get their
-        // turn. (Counted on the work, not on starting late: catching up after one stall
+        // turn. (Counted on the processor time used ([`Slow::Work`]), not on a block that
+        // waited for a lock or wasn't run, nor on starting late: catching up after one stall
         // under 50 ms started every block late and dropped real-time for good.)
         // (Where the system won't let it go back, it stays real-time, and says so once.)
         if behind >= behind_limit && sh.realtime.load(Ordering::Relaxed) && !stays_realtime {
@@ -720,10 +841,11 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>, input: &Mixer) {
                 sh.behind.note(late, bs as u64, &mut behind_run);
             }
         }
-        // Summed straight into the channels' buffers (not interleaved to be split).
-        // (Taken at the block's due moment, as the lanes by time count it; and sent
-        // stamped with it, below.)
-        input.fill_planar_at(&mut planar, due_mono);
+        // The input card's sound and the network sources', summed into the channels' buffers.
+        planar.iter_mut().for_each(|x| x.fill(0.0));
+        cards.read(&timed, &mut planar, card_first);
+        cards.read_net(&timed, &mut planar);
+        // (Sent stamped with the block's due moment, below.)
         let stamp = idn_open_protocol::api::timestamp_at(due_mono);
         // The network's block from the device's rings, onto its channels (and where this
         // block's outputs go, below).
@@ -733,14 +855,24 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>, input: &Mixer) {
             Some(t)
         });
         // The track player's stems in place of their channels' inputs (§M.32).
-        player_feed.run(sh, &mut planar);
+        let mut beside = sh.beside.lock_ok();
+        if let Some(p) = &mut beside.player {
+            player_feed.run(p, &mut planar);
+        }
         // Multitrack recording: the inputs as they came (§M.13), the player's stems
         // included, but not the channels for the musicians' ears only.
-        if let Some(r) = sh.recorder.lock_ok().as_ref() {
+        if let Some(r) = &beside.recorder {
+            if resumes != 0 {
+                r.resumed(resumes, due_mono);
+            }
             r.push_except(&planar, player_feed.quiet(), Some(due_mono));
         }
-        soundcheck_block(sh, &mut planar, &mut live);
-        desk_block(
+        resumes = 0;
+        let block_ns = bs as i64 * 1_000_000_000 / i64::from(hz);
+        sh.recorded_to.store(due_mono + block_ns, Ordering::Relaxed);
+        beside.soundcheck_block(&mut planar);
+        drop(beside);
+        let (last, waits) = desk_block(
             sh,
             &planar,
             &mut out,
@@ -752,24 +884,82 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>, input: &Mixer) {
         if let (Some(n), Some(t)) = (&mut net, &net_tick) {
             n.write(t, &out, idn_open_protocol::node::clock::site_now());
         }
+        cards.play(&timed, &out, last);
         if !outputs_to.send(&mut out, stamp) {
             sh.out_dropped.fetch_add(1, Ordering::Relaxed);
         }
         let took = t0.elapsed();
+        let cpu = cpu_time()
+            .zip(cpu0)
+            .map(|(end, start)| end.saturating_sub(start));
         sh.block_us
             .store(took.as_micros() as u64, Ordering::Relaxed);
         // Over its time: the DSP over its budget (§M.27's `overloaded`).
-        if took > period {
+        let slow = slow_kind(took, cpu, waits, period);
+        if let Some(kind) = slow {
             sh.slow_blocks.fetch_add(1, Ordering::Relaxed);
+            sh.slow_by.note(kind);
         }
-        behind = if took > period { behind + 1 } else { 0 };
-        calm = if took > period {
-            0
-        } else {
-            calm.saturating_add(1)
-        };
+        // Real-time is given up, and asked again, for the desk's own work only.
+        let too_much = slow == Some(Slow::Work);
+        behind = if too_much { behind + 1 } else { 0 };
+        calm = if too_much { 0 } else { calm.saturating_add(1) };
         sh.behind.ran(bs as u64);
         k += 1;
     }
     outputs_to.finish();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slow_block_is_told_by_why() {
+        let ms = Duration::from_millis;
+        let lock = |lock| Waits {
+            lock: ms(lock),
+            ..Waits::default()
+        };
+        let kind = |took, cpu, held| slow_kind(ms(took), Some(ms(cpu)), lock(held), ms(2));
+        // In time, whatever it was made of.
+        assert_eq!(kind(2, 2, 1), None);
+        // More processor time than the period, a lock wait beside it or not.
+        assert_eq!(kind(3, 3, 0), Some(Slow::Work));
+        assert_eq!(kind(9, 3, 5), Some(Slow::Work));
+        // Little work, little waiting: not run.
+        assert_eq!(kind(9, 1, 0), Some(Slow::NotRun));
+        // In time but for the lock.
+        assert_eq!(kind(5, 1, 4), Some(Slow::Waited));
+        // In time but for the plugin host, the lock beside it or not; not with it alone.
+        let host = |took, held, plugins| {
+            let waits = Waits {
+                lock: ms(held),
+                plugins: ms(plugins),
+            };
+            slow_kind(ms(took), Some(ms(1)), waits, ms(2))
+        };
+        assert_eq!(host(5, 0, 4), Some(Slow::Plugins));
+        assert_eq!(host(5, 2, 2), Some(Slow::Plugins));
+        assert_eq!(host(5, 4, 4), Some(Slow::Waited));
+        assert_eq!(host(9, 1, 1), Some(Slow::NotRun));
+        // Where the processor time isn't known.
+        let unknown = |took, held| slow_kind(ms(took), None, lock(held), ms(2));
+        assert_eq!(unknown(5, 4), Some(Slow::Waited));
+        // An interruption, and again after blocks in time: not the desk's work.
+        for _ in 0..5 {
+            assert_eq!(unknown(9, 0), Some(Slow::NotRun));
+            assert_eq!(unknown(3, 0), Some(Slow::NotRun));
+            assert_eq!(unknown(1, 0), None);
+        }
+        // Block after block: its work, from the fourth on.
+        for _ in 0..3 {
+            assert_eq!(unknown(3, 0), Some(Slow::NotRun));
+        }
+        for _ in 0..100 {
+            assert_eq!(unknown(3, 0), Some(Slow::Work));
+        }
+        assert_eq!(unknown(1, 0), None);
+        assert_eq!(unknown(3, 0), Some(Slow::NotRun));
+    }
 }

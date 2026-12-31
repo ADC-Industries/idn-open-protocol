@@ -33,6 +33,41 @@ pub fn unknown_key<'a>(v: &'a serde_json::Value, known: &[&str]) -> Option<&'a s
     keys.find(|k| !known.contains(k))
 }
 
+/// `text` with every absolute file path in it cut to the file's own name: for a failure told
+/// to people and programs elsewhere (the log keeps the whole of it). A path goes on to the
+/// next `": "` or the line's end, spaces and all, which is how the system's and FFmpeg's
+/// messages put one (`opening PATH: why`).
+pub fn without_paths(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let (mut at, mut before) = (0, ' ');
+    while let Some(c) = text[at..].chars().next() {
+        let rest = &text[at..];
+        if (before.is_whitespace() || "\"'`([<{=:,".contains(before)) && starts_a_path(rest) {
+            let ends = [rest.find('\n'), rest.find(": ")];
+            let end = ends.into_iter().flatten().min().unwrap_or(rest.len());
+            let path = rest[..end].trim_end_matches(['/', '\\']);
+            out.push_str(path.rsplit(['/', '\\']).next().unwrap_or(""));
+            at += end;
+            before = 'a';
+            continue;
+        }
+        out.push(c);
+        at += c.len_utf8();
+        before = c;
+    }
+    out
+}
+
+/// Whether `s` starts as an absolute path does: `/x`, `C:\x`, `\\server`.
+fn starts_a_path(s: &str) -> bool {
+    match s.as_bytes() {
+        [b'/', next, ..] => !next.is_ascii_whitespace(),
+        [drive, b':', b'\\' | b'/', ..] => drive.is_ascii_alphabetic(),
+        [b'\\', b'\\', ..] => true,
+        _ => false,
+    }
+}
+
 /// `WIDTHxHEIGHT` (`x` or `X`, spaces around allowed), each 1–16384. Callers narrow it
 /// further where they need to.
 pub fn parse_size(s: &str) -> Option<(usize, usize)> {
@@ -320,6 +355,35 @@ pub fn percent_encode(s: &str, keep: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A failure's text keeps the file's name and why, never the folders it is in.
+    #[test]
+    fn paths_are_cut_to_the_files_name() {
+        let cut = super::without_paths;
+        assert_eq!(
+            cut("opening /srv/My Library/Sunday/Broken.mp3: Invalid data"),
+            "opening Broken.mp3: Invalid data"
+        );
+        assert_eq!(
+            cut("/models/ggml.bin: not the model"),
+            "ggml.bin: not the model"
+        );
+        assert_eq!(cut("opening C:\\Media\\a b.mp3: no"), "opening a b.mp3: no");
+        assert_eq!(cut("\\\\nas\\share\\x.wav: gone"), "x.wav: gone");
+        assert_eq!(cut("in (\"/var/lib/idn\")"), "in (\"idn\")");
+        assert_eq!(
+            cut("the folder /mnt/takes/: away"),
+            "the folder takes: away"
+        );
+        for same in [
+            "and / or",
+            "1/2 done",
+            "Sunday/talk.wav: no",
+            "language: en",
+        ] {
+            assert_eq!(cut(same), same);
+        }
+    }
+
     #[test]
     fn a_key_nobody_knows_is_named() {
         use super::unknown_key;

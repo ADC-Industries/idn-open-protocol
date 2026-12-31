@@ -6,7 +6,7 @@
  * A handset app (a fleet app on Android, e.g. for the Inrico B01) is a Voice client through
  * it: the library connects (QUIC on IDN's link first, the WebSocket otherwise), keeps
  * the session across dropped links (resume), codes the microphone (Opus) and plays the
- * channels (a jitter buffer per talker, mixed).
+ * channels (each talker at a delay of its own, mixed).
  *
  *   - One opaque handle per client (IdnVoiceClient).
  *   - The configuration and commands as JSON (UTF-8, NUL-terminated); events to the
@@ -16,9 +16,10 @@
  *   - Results: IDN_VOICE_OK (0) or a negative IDN_VOICE_* code.
  *   - Threads: every function may be called from any thread, together, except
  *     idn_voice_close, which must be the handle's last call (nothing else on it under way
- *     or after). idn_voice_pull_speaker_i16 is for the audio output thread (it decodes
- *     there and never waits for the network). The callback runs on the library's own
- *     threads, one event at a time: hand the JSON to the app's thread, don't block.
+ *     or after). idn_voice_pull_speaker_i16 (or _at) is for the audio output thread (it
+ *     plays what the library's threads decoded as it came; it never waits for them or the
+ *     network). The callback runs on the library's own threads, one event at a time:
+ *     hand the JSON to the app's thread, don't block.
  *   - No call unwinds into C (a panic is IDN_VOICE_PANIC, or a null handle).
  *
  * MIT OR Apache-2.0, (c) ADC Industries.
@@ -139,6 +140,13 @@ int32_t idn_voice_push_mic_i16(const IdnVoiceClient *client, const int16_t *pcm,
 int32_t idn_voice_pull_speaker_i16(const IdnVoiceClient *client, int16_t *out,
                                    size_t samples);
 
+/* The same, from an app that knows how long its output holds the sound: output_ms from
+ * this call until the first sample is heard (AAudio: from AAudioStream_getTimestamp), at
+ * most 10000; 0 or less: not known. It is part of the delay the stats say
+ * ("target_ms", "buffered_ms"). Use this one for every pull or for none. */
+int32_t idn_voice_pull_speaker_i16_at(const IdnVoiceClient *client, int16_t *out,
+                                      size_t samples, float output_ms);
+
 /* The device's network changed (ConnectivityManager.NetworkCallback): QUIC moves to a
  * fresh socket and goes on; a WebSocket on the old network is resumed on the new one. */
 int32_t idn_voice_network_changed(const IdnVoiceClient *client);
@@ -151,8 +159,9 @@ int64_t idn_voice_channel_id(const IdnVoiceClient *client, const char *name);
 /* How the client is doing, as JSON: {"transport": "quic"|"websocket"|null, "talking",
  * "latency": "standard"|"low"|"datagram", "frame_ms", "streams", "packets",
  * "buffered_ms", "target_ms", "mic_held", "mic_dropped", "lost", "stalls", "late",
- * "duplicates", "dropped", "speaker_held", "datagrams_out", "datagrams_in"}. NULL for a
- * NULL handle.
+ * "duplicates", "dropped", "at_most", "speaker_held", "datagrams_out", "datagrams_in"}.
+ * "at_most": talkers whose packets come later, again and again, than the most their
+ * channel allows for. NULL for a NULL handle.
  * Free with idn_voice_free_string. */
 char *idn_voice_stats_json(const IdnVoiceClient *client);
 

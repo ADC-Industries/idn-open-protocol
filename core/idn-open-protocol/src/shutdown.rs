@@ -303,6 +303,10 @@ mod hook_time_tests {
 /// person logging off doesn't stop it; a service's stop is its own to handle: call
 /// [`run_hooks`] on it). Returns the console events now handled (`CTRL_*_EVENT`); calling
 /// it again does nothing.
+///
+/// From then on a program that runs this one can also ask it to stop
+/// ([`idn_common::ask_stop`]; IDN's supervisors do, as Windows has no SIGTERM): the notices
+/// go, then the process ends with status 0.
 #[cfg(windows)]
 pub fn install() -> Vec<i32> {
     static INSTALLED: OnceLock<Vec<i32>> = OnceLock::new();
@@ -418,7 +422,30 @@ mod win {
             });
     }
 
+    /// Ends the process, the hooks run first, once whoever runs it asks for that.
+    fn end_when_asked() {
+        // (Listening before the thread runs: asked from here on, it hears it.)
+        let Some(asked) = idn_common::ask_stop::Asked::listen() else {
+            return;
+        };
+        let _ = std::thread::Builder::new()
+            .name("idn-shutdown-asked".into())
+            .spawn(move || {
+                if !asked.wait() {
+                    return;
+                }
+                if FIRED.swap(true, Ordering::AcqRel) {
+                    // The hooks run already (the session ends too): not cut short.
+                    std::thread::sleep(super::hook_time());
+                } else {
+                    super::run_hooks_bounded();
+                }
+                std::process::exit(0);
+            });
+    }
+
     pub(super) fn install() -> Vec<i32> {
+        end_when_asked();
         end_session_window();
         // SAFETY: a handler of the right signature, for the whole process life.
         if unsafe { SetConsoleCtrlHandler(Some(on_console), 1) } == 0 {

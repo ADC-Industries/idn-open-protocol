@@ -55,6 +55,7 @@ pub mod player;
 pub mod remote;
 pub mod screens;
 pub mod sitelink;
+mod steps;
 #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
 mod surfaces;
 #[cfg(all(feature = "gpu", target_os = "linux"))]

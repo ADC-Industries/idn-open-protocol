@@ -15,8 +15,43 @@ pub fn roundtrip_give_up_s() -> f32 {
     GIVE_UP_S
 }
 
+/// Why there is no round trip: numbers, their words made by whoever reads them (made on the
+/// clock thread, they took memory there).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoRoundTrip {
+    /// Another test runs.
+    Running,
+    /// No such desk output, or input: the most there is.
+    Output(usize),
+    Input(usize),
+    /// Desk input (from 1) that was never quiet.
+    NotQuiet(usize),
+    /// Desk input (from 1) the click didn't come back on.
+    NotBack(usize),
+}
+
+impl std::fmt::Display for NoRoundTrip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NoRoundTrip::Running => {
+                f.write_str("a latency test is running: try again in a few seconds")
+            }
+            NoRoundTrip::Output(most) => write!(f, "output: 1 to {most}"),
+            NoRoundTrip::Input(most) => write!(f, "input: 1 to {most}"),
+            NoRoundTrip::NotQuiet(input) => write!(
+                f,
+                "input {input} wasn't quiet for {GIVE_UP_S} s with the output silent: not a loop of it alone"
+            ),
+            NoRoundTrip::NotBack(input) => write!(
+                f,
+                "the click didn't come back on input {input} within {GIVE_UP_S} s"
+            ),
+        }
+    }
+}
+
 /// A round-trip test in progress, or its result.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum RoundTrip {
     #[default]
     Idle,
@@ -40,23 +75,23 @@ pub enum RoundTrip {
         input: usize,
     },
     /// Why not.
-    Failed(String),
+    Failed(NoRoundTrip),
 }
 
 impl Desk {
     /// Starts a round-trip test from desk output `output` to desk input `input` (both
     /// from 1); refused while one runs (the second took the first's place, and both
     /// callers got its result).
-    pub fn start_round_trip(&mut self, output: usize, input: usize) -> Result<(), String> {
+    pub fn start_round_trip(&mut self, output: usize, input: usize) -> Result<(), NoRoundTrip> {
         if self.round_trip_active() {
-            return Err("a latency test is running: try again in a few seconds".into());
+            return Err(NoRoundTrip::Running);
         }
         let (inputs, outputs) = self.io();
         if !(1..=outputs).contains(&output) {
-            return Err(format!("output: 1 to {outputs}"));
+            return Err(NoRoundTrip::Output(outputs));
         }
         if !(1..=inputs).contains(&input) {
-            return Err(format!("input: 1 to {inputs}"));
+            return Err(NoRoundTrip::Input(inputs));
         }
         self.round_trip = RoundTrip::Asked {
             output: output - 1,
@@ -68,7 +103,7 @@ impl Desk {
 
     /// The test's state now.
     pub fn round_trip(&self) -> RoundTrip {
-        self.round_trip.clone()
+        self.round_trip
     }
 
     /// Before a block: listen for the click on the test's input.
@@ -79,10 +114,7 @@ impl Desk {
             // (Its output is silent meanwhile: what it still hears is something else.)
             RoundTrip::Asked {
                 input: i, blocks, ..
-            } if blocks >= give_up => RoundTrip::Failed(format!(
-                "input {} wasn't quiet for {GIVE_UP_S} s with the output silent: not a loop of it alone",
-                i + 1
-            )),
+            } if blocks >= give_up => RoundTrip::Failed(NoRoundTrip::NotQuiet(i + 1)),
             RoundTrip::Asked {
                 output,
                 input: i,
@@ -102,10 +134,7 @@ impl Desk {
                     output,
                     input: i,
                 },
-                None if blocks >= give_up => RoundTrip::Failed(format!(
-                    "the click didn't come back on input {} within {GIVE_UP_S} s",
-                    i + 1
-                )),
+                None if blocks >= give_up => RoundTrip::Failed(NoRoundTrip::NotBack(i + 1)),
                 None => RoundTrip::Sent {
                     output,
                     input: i,

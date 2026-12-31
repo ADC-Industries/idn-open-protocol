@@ -23,6 +23,8 @@ idn-iem = { path = "../idn-iem", default-features = false }
 socket2 = { version = "0.6.5", features = ["all"] }
 # A sound card on the desk directly (§M.6).
 idn-audio = { path = "../idn-audio" }
+# The last stage of every desk output.
+idn-sound = { path = "../../core/idn-sound" }
 # Mackie Control surfaces (§M.6).
 midir = "0.11"
 # The strips' filters (0.23.x: a later minor's docs build failed upstream; checked here).
@@ -35,5 +37,7 @@ schemars = "1"
 realfft = "3.5"
 
 [dev-dependencies]
+# Test sounds and measurements (`examples/baseline_desk.rs`).
+idn-sound-bench = { path = "../../core/idn-sound-bench" }
 # The push channel's test (a WebSocket client).
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }

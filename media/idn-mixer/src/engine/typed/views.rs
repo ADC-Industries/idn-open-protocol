@@ -5,6 +5,7 @@
 use super::Console;
 use crate::desk::{BUS_STRIPS, bus_strip_name};
 use crate::dsp::to_db;
+use idn_open_protocol::node::routing::RoutePlayout;
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// A value that may be null in the JSON, as its default.
@@ -137,63 +138,32 @@ pub struct RouteView {
     /// The transport, as the library names it.
     #[serde(default)]
     pub transport: Option<String>,
-    /// Its lane's lock to the source, while it plays.
-    #[serde(default)]
-    pub lock: Option<RouteLock>,
-    /// What its lane costs, while it plays (routes from one transmitter share a lane and
-    /// say the same).
-    #[serde(default)]
-    pub cost: Option<RouteCost>,
+    /// How its sound is played: the delay, what its path needs, and what was missing.
+    /// `None`: not said (nothing plays it yet).
+    #[serde(default, with = "playout_json")]
+    pub playout: Option<RoutePlayout>,
 }
 
-/// A lane's lock to its source, in words.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct RouteLock {
-    #[serde(default)]
-    pub state: String,
-    #[serde(default)]
-    pub detail: String,
-    /// Why it last stopped passing straight through, or that it hasn't been locked yet
-    /// (`None`: locked, and it never stopped).
-    #[serde(default)]
-    pub why_stopped: Option<String>,
-}
+/// A route's playout as the routing's JSON has it ([`RoutePlayout::json`]; null: none).
+mod playout_json {
+    use super::RoutePlayout;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde_json::Value;
 
-/// A lane's processing cost.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct RouteCost {
-    /// Time spent taking sound in and giving it out, µs for each second of sound.
-    #[serde(default)]
-    pub push_us_per_s: f64,
-    #[serde(default)]
-    pub pull_us_per_s: f64,
-    /// Both together, as a percentage of one core.
-    #[serde(default)]
-    pub pct: f64,
-    #[serde(default)]
-    pub push_ns: u64,
-    #[serde(default)]
-    pub push_blocks: u64,
-    /// The share taken in while correcting drift.
-    #[serde(default)]
-    pub correcting_ns: u64,
-    #[serde(default)]
-    pub correcting_blocks: u64,
-    #[serde(default)]
-    pub correcting_us_per_s: f64,
-    /// The share taken in while passing straight through.
-    #[serde(default)]
-    pub through_ns: u64,
-    #[serde(default)]
-    pub through_blocks: u64,
-    #[serde(default)]
-    pub through_us_per_s: f64,
-    #[serde(default)]
-    pub pull_ns: u64,
-    #[serde(default)]
-    pub pull_calls: u64,
-    #[serde(default)]
-    pub pull_mean_us_per_s: f64,
+    pub(super) fn serialize<S: Serializer>(
+        p: &Option<RoutePlayout>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        p.as_ref().map(RoutePlayout::json).serialize(s)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<RoutePlayout>, D::Error> {
+        // (One that doesn't read is none: the rest of the routing is still good.)
+        let v = Option::<Value>::deserialize(d)?;
+        Ok(v.as_ref().and_then(RoutePlayout::from_json))
+    }
 }
 
 /// A level in dBFS (silence: −144).
@@ -201,6 +171,17 @@ pub struct RouteCost {
 pub struct Level {
     pub peak: f32,
     pub rms: f32,
+}
+
+/// What a desk output's last stage has done since the desk started.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct LastMeters {
+    /// How often it turned the sound down.
+    pub limited: u64,
+    /// By how much at most, dB.
+    pub most_db: f32,
+    /// Samples it still had to cut (0, unless its settings are out of proportion).
+    pub cut: u64,
 }
 
 /// A loudness reading, LUFS.
@@ -266,6 +247,9 @@ pub struct MetersView {
     pub channels: Vec<ChannelMeters>,
     /// Per internal bus channel, as the output patch numbers them (`bus:J`).
     pub outputs: Vec<Level>,
+    /// Per desk output, its last stage; empty where no last stage runs.
+    #[serde(default)]
+    pub last: Vec<LastMeters>,
     /// Per bus strip: main, the aux buses, the groups, the matrix mixes, the FX buses, the
     /// stream bus, the headphones.
     pub buses: Vec<BusMeters>,
@@ -326,6 +310,13 @@ impl Console {
         MetersView {
             channels,
             outputs: m.outputs.iter().map(level).collect(),
+            last: (m.last.iter())
+                .map(|&(limited, most_db, cut)| LastMeters {
+                    limited,
+                    most_db,
+                    cut,
+                })
+                .collect(),
             buses,
             main: Lufs::from((m.lufs_m, m.lufs_s, m.lufs_i)),
             stream: Lufs::from(m.stream_lufs),

@@ -68,8 +68,7 @@ pub(super) fn process(
         && let Some(a) = frame.audio.take()
     {
         // Its timestamp too: with the site clock's tag receivers play it by that time,
-        // and at the frame's own it read as up to a second later than it was (lanes
-        // correcting without end).
+        // and at the frame's own it read as up to a second later than it was.
         let back = carried as i64 * 10_000_000 / a.sample_rate.max(1) as i64;
         sender.send(MediaFrame {
             fourcc,

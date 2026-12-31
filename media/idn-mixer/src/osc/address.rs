@@ -43,6 +43,7 @@ pub(super) const DESK: &[&str] = &[
     "duckers",
     "afv",
     "output_delay",
+    "last_stage",
 ];
 
 /// Every value OSC can reach, by address, as the settings are now.
@@ -305,7 +306,11 @@ pub fn command_for(msg: &Message, settings: &Value) -> Result<Option<(String, Va
         ["clear_solo"] => return Ok(Some(("clear_solo".into(), json!({})))),
         ["loudness_reset"] => return Ok(Some(("loudness_reset".into(), json!({})))),
         ["record", "start"] => return Ok(Some(("record_start".into(), json!({})))),
-        ["record", "stop"] => return Ok(Some(("record_stop".into(), json!({})))),
+        // (Not waited for: a disk that doesn't answer held up every message after it for 20 s.
+        // How it went is the event `record_finished`.)
+        ["record", "stop"] => {
+            return Ok(Some(("record_stop".into(), json!({"wait": false}))));
+        }
         // A marker in the recording being made (§M.13), named by a text argument; a
         // button's release (0) does nothing.
         ["record", "marker"] => {

@@ -1,5 +1,6 @@
 //! Video and audio message extension headers and the `fowt` audio payload (spec §2.4, §2.5).
 
+use idn_sound::time::{ACCOUNT_BYTES, Account};
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +37,17 @@ fn metadata_at(b: &[u8], o: usize) -> Option<String> {
     let rest = b.get(o..)?;
     let end = rest.iter().position(|&c| c == 0).unwrap_or(rest.len());
     (end > 0).then(|| String::from_utf8_lossy(&rest[..end]).into_owned())
+}
+
+/// The account after an audio header's metadata: exactly its bytes after the metadata's
+/// NUL. Anything else there is no account, and no error.
+fn account_at(b: &[u8], o: usize) -> Option<Account> {
+    let rest = b.get(o..)?;
+    let nul = rest.iter().position(|&c| c == 0)?;
+    let after = &rest[nul + 1..];
+    (after.len() == ACCOUNT_BYTES)
+        .then(|| Account::from_bytes(after))
+        .flatten()
 }
 
 fn push_metadata(out: &mut Vec<u8>, md: &Option<String>) {
@@ -161,6 +173,9 @@ pub struct AudioHeader {
     pub timestamp: i64,
     /// Per-block XML metadata from the source, if any.
     pub metadata: Option<String>,
+    /// Where the block lies on the sample timeline and what has been added to it since,
+    /// when the source says so (`audio-account/1`): after the metadata's NUL.
+    pub account: Option<Account>,
 }
 
 impl AudioHeader {
@@ -179,6 +194,7 @@ impl AudioHeader {
             timecode: i64_at(ext, 16),
             timestamp: i64_at(ext, 24),
             metadata: metadata_at(ext, Self::FIXED_LEN),
+            account: account_at(ext, Self::FIXED_LEN),
         })
     }
 
@@ -191,6 +207,9 @@ impl AudioHeader {
         out.extend_from_slice(&self.timecode.to_le_bytes());
         out.extend_from_slice(&self.timestamp.to_le_bytes());
         push_metadata(&mut out, &self.metadata);
+        if let Some(a) = &self.account {
+            out.extend_from_slice(&a.to_bytes());
+        }
         out
     }
 }
@@ -359,6 +378,7 @@ mod tests {
             timecode: 0x0102_0304_0506_0708,
             timestamp: 0x1112_1314_1516_1718,
             metadata: Some("<m/>".into()),
+            account: None,
         };
         #[rustfmt::skip]
         let want = [
@@ -394,6 +414,7 @@ mod tests {
             timecode: 0,
             timestamp: 0,
             metadata: None,
+            account: None,
         };
         let got = fowt_decode(&h, &want).unwrap();
         assert_eq!(got.len(), 2);
@@ -414,6 +435,7 @@ mod tests {
             timecode: 0,
             timestamp: 0,
             metadata: None,
+            account: None,
         };
         let scales = [0u8; 4 * 128];
         assert_eq!(fowt_decode(&h(32_768), &scales).unwrap().len(), 128);
@@ -458,6 +480,7 @@ mod tests {
             timecode: 0,
             timestamp: 0,
             metadata: None,
+            account: None,
         };
         assert_eq!(
             fowt_decode(&h(AudioHeader::FOWT, 0x7fff_ffff, 2), &[0; 8]),
@@ -489,8 +512,76 @@ mod tests {
             timecode: 1,
             timestamp: 2,
             metadata: None,
+            account: None,
         };
         assert_eq!(AudioHeader::parse(&h.encode()).unwrap(), h);
+    }
+
+    /// An account follows the metadata's NUL, with metadata or without; a header without
+    /// one is as it was.
+    #[test]
+    fn an_audio_header_carries_an_account() {
+        use idn_sound::time::Clock;
+        let account = Account::taken(96_000, 48_000, Clock::Site(0xABCD)).after(1_333_333);
+        for metadata in [None, Some("<m/>".to_owned())] {
+            let plain = AudioHeader {
+                fourcc: AudioHeader::FOWT,
+                samples: 96,
+                channels: 2,
+                sample_rate: 48000,
+                timecode: 1,
+                timestamp: 2,
+                metadata,
+                account: None,
+            };
+            let with = AudioHeader {
+                account: Some(account),
+                ..plain.clone()
+            };
+            let (p, w) = (plain.encode(), with.encode());
+            assert_eq!(w.len(), p.len() + ACCOUNT_BYTES);
+            assert_eq!(w[..p.len()], p, "nothing before it changes");
+            assert_eq!(p.last(), Some(&0), "after the NUL");
+            assert_eq!(w[p.len()..], account.to_bytes());
+            assert_eq!(AudioHeader::parse(&p).unwrap(), plain);
+            assert_eq!(AudioHeader::parse(&w).unwrap(), with);
+        }
+    }
+
+    /// Bytes after the metadata that are no account: none, and the header still parses.
+    #[test]
+    fn other_bytes_after_the_metadata_are_no_account() {
+        use idn_sound::time::Clock;
+        let h = AudioHeader {
+            fourcc: AudioHeader::FOWT,
+            samples: 96,
+            channels: 2,
+            sample_rate: 48000,
+            timecode: 1,
+            timestamp: 2,
+            metadata: Some("<m/>".into()),
+            account: None,
+        };
+        let good = Account::taken(1, 48_000, Clock::Own(3)).to_bytes();
+        let mut unknown_clock = good;
+        unknown_clock[16] = 9;
+        let mut longer = good.to_vec();
+        longer.push(0);
+        let no_accounts: [&[u8]; 4] = [
+            &good[..ACCOUNT_BYTES - 1],
+            &longer,
+            &unknown_clock,
+            &[0; ACCOUNT_BYTES], // a rate of 0
+        ];
+        for after in no_accounts {
+            let mut b = h.encode();
+            b.extend_from_slice(after);
+            assert_eq!(AudioHeader::parse(&b).unwrap(), h, "{after:?}");
+        }
+        // No NUL after the metadata: all of it is text.
+        let mut b = h.encode();
+        b.pop();
+        assert_eq!(AudioHeader::parse(&b).unwrap(), h);
     }
 
     #[test]
@@ -514,6 +605,7 @@ mod tests {
             timecode: 0,
             timestamp: 0,
             metadata: None,
+            account: None,
         };
         let d = fowt_decode(&h, &p).unwrap();
         assert_eq!(d[0][0], 0.5);
@@ -543,6 +635,7 @@ mod tests {
             timecode: 0,
             timestamp: 0,
             metadata: None,
+            account: None,
         };
         let d = fowt_decode(&h, &p).unwrap();
         assert_eq!(
@@ -683,6 +776,7 @@ mod idf3_tests {
             timecode: 0,
             timestamp: 0,
             metadata: None,
+            account: None,
         };
         let d = idf3_decode(&h, &p).unwrap();
         for (a, b) in chans.iter().flatten().zip(d.iter().flatten()) {

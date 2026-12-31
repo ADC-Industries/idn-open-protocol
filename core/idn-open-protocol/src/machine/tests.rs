@@ -386,13 +386,18 @@ fn pictures_go_round_the_ring_and_old_ones_are_gone() {
 #[test]
 fn sound_goes_round_its_ring_and_the_bell_wakes_a_watcher() {
     let ch = vec![vec![0.25f32; 96], vec![-0.5; 96]];
-    let w = Ring::create("idn-test-a", sound_bytes(&ch, Some("<t/>")), AUDIO_SLOTS).unwrap();
+    let w = Ring::create(
+        "idn-test-a",
+        sound_bytes(&ch, Some("<t/>"), false),
+        AUDIO_SLOTS,
+    )
+    .unwrap();
     let r = Ring::open(w.name(), w.slot_bytes(), AUDIO_SLOTS, w.region.namespace()).unwrap();
     let c = Control::create().unwrap();
     let watcher = Control::open(c.name(), c.region.namespace()).unwrap();
     let t = std::thread::spawn(move || watcher.wait((0, 0), Duration::from_secs(5)));
     std::thread::sleep(Duration::from_millis(50));
-    assert!(put_sound(&w, 1, 48000, 10, 20, &ch, Some("<t/>")));
+    assert!(put_sound(&w, 1, 48000, 10, 20, &ch, Some("<t/>"), None));
     c.publish(true, 1);
     assert_eq!(t.join().unwrap(), (0, 1), "woken with the new block");
     let got = get_sound(&r, 1).unwrap();
@@ -409,8 +414,47 @@ fn sound_goes_round_its_ring_and_the_bell_wakes_a_watcher() {
         0,
         0,
         &[vec![0.0; 3], vec![0.0; 4]],
+        None,
         None
     ));
+}
+
+/// A block's account goes round the ring with it, with metadata or without; bytes there
+/// that are no account are none, and the block is taken all the same.
+#[test]
+fn a_blocks_account_goes_round_the_ring() {
+    use idn_sound::time::Clock;
+    let ch = vec![vec![0.25f32; 96], vec![-0.5; 96]];
+    let need = sound_bytes(&ch, Some("<t/>"), true);
+    let ring = Ring::create("idn-test-n", need, AUDIO_SLOTS).unwrap();
+    let account = Account::taken(96_000, 48_000, Clock::Site(7)).after(1_333_333);
+    let mut seq = 0;
+    for metadata in [None, Some("<t/>")] {
+        for account in [None, Some(account)] {
+            seq += 1;
+            assert!(put_sound(
+                &ring,
+                seq,
+                48000,
+                10,
+                20,
+                &ch,
+                metadata,
+                account.as_ref()
+            ));
+            let got = get_sound(&ring, seq).unwrap();
+            assert_eq!(got.account, account);
+            assert_eq!(got.metadata.as_deref(), metadata);
+            assert_eq!(got.channels, ch);
+        }
+    }
+    // The last block again, its last bytes (the account) of a clock not known here.
+    let slot = seq as usize % AUDIO_SLOTS;
+    let mut b = slot_bytes_of(&ring, slot, 16 + need);
+    b[16 + need - ACCOUNT_BYTES + 16] = 9;
+    assert!(ring.write(seq + 1, &[&b[16..]]));
+    let got = get_sound(&ring, seq + 1).unwrap();
+    assert_eq!((got.account, got.channels), (None, ch));
 }
 
 /// The bytes of slot `slot` of `ring`, `n` of them.
@@ -524,6 +568,7 @@ fn a_sounds_slot_has_the_spec_s_layout() {
         timestamp: 0x1112_1314_1516_1718,
         channels: vec![vec![1.0, -2.0], vec![0.5, 0.0]],
         metadata: Some("<s/>".into()),
+        account: None,
     };
     let put = |ring: &Ring, seq| {
         put_sound(
@@ -534,6 +579,7 @@ fn a_sounds_slot_has_the_spec_s_layout() {
             sound.timestamp,
             &sound.channels,
             sound.metadata.as_deref(),
+            sound.account.as_ref(),
         )
     };
     assert!(put(&ring, 65));

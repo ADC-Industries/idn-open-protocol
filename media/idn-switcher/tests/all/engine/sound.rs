@@ -158,7 +158,7 @@ fn per_input_sound_delay() {
     assert_eq!(off(a), Some(80));
     assert_eq!(off(b), Some(2000), "capped at 2000 ms");
     assert!(sw.input_delays(999, 0, 10).is_err());
-    // Following program with offsets set: the frame clock re-makes the lane, no trouble.
+    // Following program with offsets set: the sound is placed by them, no trouble.
     sw.program(scene_of(&sw, b)).unwrap();
     std::thread::sleep(Duration::from_millis(200));
 }
@@ -168,14 +168,15 @@ fn tone(publisher: &Publisher, name: &str, amp: f32) -> (Arc<Output>, Arc<Atomic
     tones(publisher, name, [amp; 2])
 }
 
-/// As [`tone`], each side at its own level.
+/// As [`tone`], each side at its own level. Each picture and its sound are stamped with when
+/// they were due: one this machine sends late comes late, and is not sound that was lost.
 fn tones(publisher: &Publisher, name: &str, amps: [f32; 2]) -> (Arc<Output>, Arc<AtomicBool>) {
     let out = Arc::new(Output::new(publisher, OutputConfig::new(name)).unwrap());
     let stop = Arc::new(AtomicBool::new(false));
     let (o, s) = (out.clone(), stop.clone());
     std::thread::spawn(move || {
         let mut k = 0usize;
-        let start = Instant::now();
+        let (begun, start) = (timestamp_now(), Instant::now());
         let mut n = 0u32;
         while !s.load(Ordering::Relaxed) {
             let wave = amps.map(|amp| -> Vec<f32> {
@@ -190,7 +191,7 @@ fn tones(publisher: &Publisher, name: &str, amps: [f32; 2]) -> (Arc<Output>, Arc
                 width: W,
                 height: H,
                 planes: Arc::new(f.into_planes()),
-                timestamp: None,
+                timestamp: Some(begun + i64::from(n) * 333_330),
                 timecode: None,
                 audio: Some(idn_open_protocol::api::AudioBlock::new(
                     48_000,
@@ -373,8 +374,64 @@ fn a_broken_source_leaves_the_program_its_sound() {
     stop_b.store(true, Ordering::Relaxed);
 }
 
+/// The least silence that counts as a gap, in samples at 48 kHz: 5 ms.
+const GAP: usize = 240;
+
+/// Whether `heard`, tones at the level `from` and then at the level `to`, is silent for
+/// [`GAP`] or longer where it changes from the one to the other. Silence with the same tone
+/// before and after it is that source's own sound held up, and is not counted.
+fn gap_at_the_change(heard: &[f32], from: f32, to: f32) -> bool {
+    // Whether it is the new tone that is heard in these samples; `None`: neither.
+    let new_in = |range: std::ops::Range<usize>| {
+        let part = &heard[range.start.min(heard.len())..range.end.min(heard.len())];
+        let level = part.iter().fold(0f32, |m, v| m.max(v.abs()));
+        (level > from.min(to) / 2.0).then(|| (level - to).abs() < (level - from).abs())
+    };
+    let (mut quiet, mut new) = (0, false);
+    // (The end closes the last silence.)
+    for (i, v) in heard.iter().copied().chain([1.0]).enumerate() {
+        if v.abs() < 0.005 {
+            quiet += 1;
+            continue;
+        }
+        let start = i - quiet;
+        if std::mem::take(&mut quiet) < GAP {
+            continue;
+        }
+        // (A gap is first covered with what came before, fading, and faded back from: what is
+        // heard some ms before and after it.)
+        let before = new_in(start.saturating_sub(1200)..start.saturating_sub(480)).unwrap_or(new);
+        new = new_in(i + 240..i + 960).unwrap_or(before);
+        if new && !before {
+            return true;
+        }
+    }
+    false
+}
+
+/// Silence between two sources is a gap; one source's own silence before the change is not.
+#[test]
+fn a_gap_is_told_from_a_source_s_own_silence() {
+    let tone = |amp: f32, n: usize| {
+        (0..n).map(move |i| amp * (i as f32 * 2.0 * std::f32::consts::PI / 48.0).sin())
+    };
+    let silence = |n: usize| std::iter::repeat_n(0f32, n);
+    for (from, to) in [(0.5, 0.2), (0.2, 0.5)] {
+        let own: Vec<f32> = (tone(from, 4_800).chain(silence(960)))
+            .chain(tone(from, 4_800))
+            .chain(tone(to, 4_800).chain(silence(960)))
+            .chain(tone(to, 4_800))
+            .collect();
+        assert!(!gap_at_the_change(&own, from, to), "{from} to {to}");
+        let between: Vec<f32> = (tone(from, 4_800).chain(silence(GAP + 10)))
+            .chain(tone(to, 4_800))
+            .collect();
+        assert!(gap_at_the_change(&between, from, to), "{from} to {to}");
+    }
+}
+
 /// The stream's sound goes from one source to another without a gap: the old one plays until
-/// the new one is ready, then they crossfade. (Every cut left 60 ms of silence or more.)
+/// the new one is ready, then they crossfade.
 #[test]
 fn a_cut_leaves_no_gap_in_the_sound() {
     let publisher = Publisher::new(PublisherConfig {
@@ -429,16 +486,10 @@ fn a_cut_leaves_no_gap_in_the_sound() {
         wait_for("the other source", Duration::from_secs(10), || {
             near(level(), amps[k % 2])
         });
-        let quiet = heard
-            .lock_ok()
-            .iter()
-            .fold((0usize, 0usize), |(run, most), v| {
-                let run = if v.abs() < 0.005 { run + 1 } else { 0 };
-                (run, run.max(most))
-            });
-        without += usize::from(quiet.1 < 240);
+        let (from, to) = (amps[(k + 1) % 2], amps[k % 2]);
+        without += usize::from(!gap_at_the_change(&heard.lock_ok(), from, to));
     }
-    // (A busy machine may hold a source's own sound up now and then.)
+    // (A busy machine may hold a source up right at a cut now and then.)
     assert!(without >= 4, "{without} of 6 cuts without a gap");
     stop_a.store(true, Ordering::Relaxed);
     stop_b.store(true, Ordering::Relaxed);

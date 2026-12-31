@@ -75,21 +75,24 @@ impl Core {
             stop.store(true, Ordering::Relaxed);
             join_unless_current(t);
         }
-        self.jitter.lock_ok().reset();
+        self.forget_sound();
         self.net_cv.notify_all();
         self.events_cv.notify_all();
+    }
+
+    /// What waits to be played is let go: the flow ended, or this phone may not play it.
+    fn forget_sound(&self) {
+        self.timed.input.lock_ok().begin_again();
     }
 
     /// The gains for the audio thread, from the mix and channels now.
     pub(super) fn recompile(&self, c: &Ctl) {
         let compiled = mixing::compile(c.mix.as_ref(), &c.channels);
         let mut slot = self.compiled.lock_ok();
-        if **slot != compiled {
-            let compiled = Arc::new(compiled);
-            *slot = compiled.clone();
+        if *slot != compiled {
             // Its decoders made here, before the audio thread is told.
-            self.handover.lock_ok().offer(compiled);
-            self.compiled_version.fetch_add(1, Ordering::Release);
+            self.timed.input.lock_ok().offer(&compiled);
+            *slot = compiled;
         }
     }
 
@@ -189,13 +192,23 @@ impl Core {
         n.session = refused;
         n.keepalive_sent = None;
         n.next_subscribe = Instant::now() + Duration::from_secs(3);
-        self.jitter.lock_ok().reset();
+        self.forget_sound();
         drop(n);
         self.net_cv.notify_all();
     }
 
     /// An AUDIO packet in, its tag checked.
     pub(super) fn audio(&self, a: wire::Audio, mcast: bool) {
+        // (The site's time first: this thread set aside between the two makes a frame look
+        // taken later than it was, which the fit passes over, and never earlier.)
+        let site = if a.flags & wire::TIME_SITE != 0 {
+            let clock = self.site_clock.lock_ok().clone();
+            clock.and_then(|now| now())
+        } else {
+            None
+        };
+        let came = self.steady_ns();
+        let taken = site.map(|now| came - (now - i128::from(a.time)));
         {
             let mut n = self.net.lock_ok();
             // (Nor while its token is refused: the desk no longer sends to it, and a
@@ -223,18 +236,7 @@ impl Core {
                 n.mcast_audio_at = Some(now);
             }
         }
-        // Made ready before the buffer is locked (its Opus frames moved, not copied), and
-        // a packet it didn't keep let go after: the audio thread takes this lock for each
-        // frame it plays.
-        let part = super::jitter::Part::from(a);
-        // (The frames the audio thread has played are freed here too, not on it.)
-        let mut spent = Vec::with_capacity(super::jitter::SPENT_ROOM);
-        let unkept = {
-            let mut j = self.jitter.lock_ok();
-            j.swap_spent(&mut spent);
-            j.insert(part)
-        };
-        drop((unkept, spent));
+        self.timed.input.lock_ok().arrived(&a, came, taken);
     }
 
     pub(super) fn reply(&self, r: wire::Reply) {
@@ -266,7 +268,12 @@ impl Core {
                     if let Some(t) = n.keepalive_sent.take()
                         && n.session == Session::Ok
                     {
-                        let ms = t.elapsed().as_secs_f32() * 1000.0;
+                        let trip = t.elapsed();
+                        // (As measured: the frames' lateness is held against it.)
+                        let trip_ns = i64::try_from(trip.as_nanos()).unwrap_or(i64::MAX);
+                        let now = self.steady_ns();
+                        self.timed.input.lock_ok().round_trip(Some(trip_ns), now);
+                        let ms = trip.as_secs_f32() * 1000.0;
                         n.rtt_ms = Some(n.rtt_ms.map_or(ms, |r| r + (ms - r) * 0.2));
                     }
                     if n.session != Session::Ok && n.subscribe_sent && !keepalive_due {
@@ -281,7 +288,7 @@ impl Core {
                     if r.flow != n.flow && r.flow != 0 {
                         // The desk started again: its new flow, described afresh.
                         n.flow = r.flow;
-                        self.jitter.lock_ok().reset();
+                        self.forget_sound();
                         self.refetch.store(true, Ordering::Relaxed);
                     }
                     if r.layout != n.layout {
@@ -291,6 +298,9 @@ impl Core {
                 Reply::Unknown => {
                     // (A KEEPALIVE's answer: none is due now.)
                     n.keepalive_sent = None;
+                    // (Another session: its way here is measured anew.)
+                    let input = &self.timed.input;
+                    input.lock_ok().round_trip(None, self.steady_ns());
                     n.session = Session::Connecting;
                     n.next_subscribe = n.next_subscribe.min(now + Duration::from_millis(100));
                     events.push(Event::Disconnected {
@@ -319,7 +329,7 @@ impl Core {
                     // anything after, until the desk takes the session again).
                     if not_listening(&n.session) {
                         n.keepalive_sent = None;
-                        self.jitter.lock_ok().reset();
+                        self.forget_sound();
                     }
                     // Auto, fallen back to unicast for want of multicast audio, and the
                     // desk has no room for another unicast phone: back to the group, whose
@@ -519,7 +529,7 @@ impl Core {
             let other_flow = d.flow != n.flow;
             if other_flow {
                 n.flow = d.flow;
-                self.jitter.lock_ok().reset();
+                self.forget_sound();
             }
             n.layout = d.layout;
             if let Some(p) = self.cfg.udp_port.or(d.unicast) {
@@ -871,6 +881,20 @@ pub(super) fn net_loop(core: Arc<Core>) {
                 }
             }
         }
+    }
+}
+
+/// The thread for frames that don't come: covered when their time is there
+/// (no packet's arrival says it).
+///
+/// An ordinary thread, not one of the system's class for sound: it waits for the lock the
+/// packets' thread and the status take. That it wakes late now and then is allowed for
+/// (`TimedSettings::cover_ahead_ns`).
+pub(super) fn late_loop(core: Arc<Core>) {
+    while !core.stop.load(Ordering::Relaxed) {
+        let wait = core.timed.input.lock_ok().overdue(core.steady_ns());
+        // (Never without a pause, however near the next one is.)
+        std::thread::sleep(Duration::from_nanos(wait.max(200_000) as u64));
     }
 }
 

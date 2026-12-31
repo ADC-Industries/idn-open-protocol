@@ -16,6 +16,7 @@
 
 use crate::shq::{Format, Fourcc, Picture, Plane, Plane16};
 use idn_common::shm::{Namespace, Region};
+use idn_sound::time::{ACCOUNT_BYTES, Account};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use std::time::Duration;
 
@@ -847,13 +848,20 @@ pub struct Sound {
     pub timestamp: i64,
     pub channels: Vec<Vec<f32>>,
     pub metadata: Option<String>,
+    /// Where it lies on the sample timeline, when the source says so.
+    pub account: Option<Account>,
 }
 
-/// The bytes a block takes in a slot.
-pub fn sound_bytes<C: AsRef<[f32]>>(channels: &[C], metadata: Option<&str>) -> usize {
+/// The bytes a block takes in a slot; `account`: with one.
+pub fn sound_bytes<C: AsRef<[f32]>>(
+    channels: &[C],
+    metadata: Option<&str>,
+    account: bool,
+) -> usize {
     AUDIO_HEAD
         + channels.iter().map(|c| c.as_ref().len() * 4).sum::<usize>()
         + metadata.map_or(0, str::len)
+        + if account { ACCOUNT_BYTES } else { 0 }
 }
 
 fn u16_bytes(c: &[u16]) -> &[u8] {
@@ -866,7 +874,9 @@ fn f32_bytes(c: &[f32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(c.as_ptr() as *const u8, c.len() * 4) }
 }
 
-/// Writes block `seq`; false if it doesn't fit or its channels differ in length.
+/// Writes block `seq`; false if it doesn't fit or its channels differ in length. The account
+/// goes last, after the metadata: the slot's count of bytes used says whether it is there.
+#[allow(clippy::too_many_arguments)] // the block's parts; a struct would have to borrow them all
 pub fn put_sound<C: AsRef<[f32]>>(
     ring: &Ring,
     seq: u64,
@@ -875,6 +885,7 @@ pub fn put_sound<C: AsRef<[f32]>>(
     timestamp: i64,
     channels: &[C],
     metadata: Option<&str>,
+    account: Option<&Account>,
 ) -> bool {
     let samples = channels.first().map_or(0, |c| c.as_ref().len());
     if channels.is_empty()
@@ -895,9 +906,13 @@ pub fn put_sound<C: AsRef<[f32]>>(
     }
     h.extend_from_slice(&timecode.to_le_bytes());
     h.extend_from_slice(&timestamp.to_le_bytes());
+    let account = account.map(Account::to_bytes);
     let mut parts: Vec<&[u8]> = vec![&h];
     parts.extend(channels.iter().map(|c| f32_bytes(c.as_ref())));
     parts.push(meta.as_bytes());
+    if let Some(a) = &account {
+        parts.push(a);
+    }
     ring.write(seq, &parts)
 }
 
@@ -932,12 +947,9 @@ pub fn get_sound_in(
             .checked_mul(samples)
             .and_then(|x| x.checked_mul(4))
             .and_then(|x| x.checked_add(AUDIO_HEAD))
-            .and_then(|x| x.checked_add(meta_len));
-        if n == 0
-            || n > 256
-            || size.is_none_or(|s| s > used)
-            || !crate::media::AUDIO_RATES.contains(&sample_rate)
-        {
+            .and_then(|x| x.checked_add(meta_len))
+            .filter(|&s| s <= used)?;
+        if n == 0 || n > 256 || !crate::media::AUDIO_RATES.contains(&sample_rate) {
             return None;
         }
         let mut p = at + AUDIO_HEAD;
@@ -960,12 +972,21 @@ pub fn get_sound_in(
             r.read(p, &mut m);
             String::from_utf8_lossy(&m).into_owned()
         });
+        // Exactly its bytes after everything else: the account.
+        let account = (used - size == ACCOUNT_BYTES)
+            .then(|| {
+                let mut a = [0u8; ACCOUNT_BYTES];
+                r.read(p + meta_len, &mut a);
+                Account::from_bytes(&a)
+            })
+            .flatten();
         Some(Sound {
             sample_rate,
             timecode: i64_at(16),
             timestamp: i64_at(24),
             channels,
             metadata,
+            account,
         })
     })
 }

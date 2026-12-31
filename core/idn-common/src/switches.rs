@@ -291,6 +291,16 @@ pub const ALL: &[Switch] = &[
         "Site Manager: the addresses its discovery server is reached at besides its own (a container's published port), address[:port] in numbers, comma separated (at most 8)",
     ),
     s(
+        "IDN_DISPLAY_APART_MS",
+        Value,
+        "idn-display: sound further from its pictures than this is told as a problem (ms, default 80), once it has been for IDN_DISPLAY_APART_S",
+    ),
+    s(
+        "IDN_DISPLAY_APART_S",
+        Value,
+        "idn-display: how long sound has to be too far from its pictures before that is told (s, default 5)",
+    ),
+    s(
         "IDN_DISPLAY_BY_TIME",
         Default,
         "idn-display: a wall's pictures shown each at the refresh nearest its moment, on screens driven directly (§D.8.7)",
@@ -304,6 +314,21 @@ pub const ALL: &[Switch] = &[
         "IDN_DISPLAY_GPU_TONEMAP",
         Default,
         "idn-display: HDR pictures tone-mapped on its GPU, decoded there or on the CPU (§D.1)",
+    ),
+    s(
+        "IDN_DISPLAY_SCREEN_MS",
+        Value,
+        "idn-display, and the Android display where its app says nothing (`screenMs`): how long the screen itself takes to show a picture it was given, counted in where picture and sound are lined up (ms, default 0, at most 500)",
+    ),
+    s(
+        "IDN_DISPLAY_WAIT_MB",
+        Value,
+        "idn-display: the most memory pictures waiting for their moment take (MB, default 512, 16 to 65536); past it they are shown early",
+    ),
+    s(
+        "IDN_DISPLAY_WAIT_MS",
+        Value,
+        "idn-display: the longest a picture waits for its moment (ms, default 2000, at most 10000); with a longer wait asked for they are shown early",
     ),
     s(
         "IDN_DOOR_HANDSHAKES",
@@ -506,16 +531,6 @@ pub const ALL: &[Switch] = &[
         "IDN_LAB_STALL_TAP_WORKER",
         Test,
         "switcher: an input tap's worker thread sleeps on purpose, `ms`, `ms/every_ms` or `ms/every_ms/name` (as IDN_LAB_STALL_FRAME_CLOCK; with a name only the inputs whose source name or label has it); not set or 0: never",
-    ),
-    s(
-        "IDN_LANE_BETWEEN",
-        Default,
-        "sound lanes count what a source has made since its last block into the level they hold, so the level moves with the clocks and never by a block at once",
-    ),
-    s(
-        "IDN_LANE_THROUGH",
-        Default,
-        "sound lanes on the consumer's clock (by site time, at its rate) pass their samples through unresampled",
     ),
     s(
         "IDN_LIBRARY_ARCHIVE_AFTER_DAYS",
@@ -773,6 +788,11 @@ pub const ALL: &[Switch] = &[
         "glibc's allocator kept from holding freed memory (idn_common::memory; off: glibc's own behaviour)",
     ),
     s(
+        "IDN_MEDIA_ACK_MS",
+        Value,
+        "media connections: the longest a receiver is asked to hold an acknowledgement back, ms (1-25; unset: the receiver's own, 25)",
+    ),
+    s(
         "IDN_MEDIA_OPEN_WAIT_S",
         Value,
         "files played from a network address: how long opening one waits for its server, and then reading what it holds, s (default 10; 1 to 600)",
@@ -781,6 +801,16 @@ pub const ALL: &[Switch] = &[
         "IDN_MEDIA_PORTS",
         Value,
         "media ports, one per connection: FIRST-LAST (default 29300-29499), or off (the system picks)",
+    ),
+    s(
+        "IDN_MEDIA_TRACE",
+        Test,
+        "media connections: 1 logs each sending side's window, lost packets and round trip once a second",
+    ),
+    s(
+        "IDN_MEDIA_WINDOW_PACKETS",
+        Value,
+        "media connections: full packets a sender may always have on their way, whatever was lost before (2-64; default 10; 2: the usual congestion control's own floor)",
     ),
     s(
         "IDN_MEDIA_WORKER",
@@ -1051,6 +1081,21 @@ pub const ALL: &[Switch] = &[
         "Site Manager: the folders /api/snapshot may write into (comma separated; every mode)",
     ),
     s(
+        "IDN_SOUND_STATUS_FAST",
+        Opt,
+        "idn audio send and recv: the status line each second and not every ten; idn-display: the delay of picture and sound, part by part, each second, on its error output (of the display service: on the service's, so in the Node's log where that runs it)",
+    ),
+    s(
+        "IDN_SOURCE_ASK_MS",
+        Value,
+        "every program that receives: ms an IDN link may hear nothing before its source is sent something to answer, and its port asked 300 ms (or three round trips) later if it doesn't (100-2000; default 500)",
+    ),
+    s(
+        "IDN_SOURCE_GONE_MS",
+        Value,
+        "every program that receives: ms an IDN link may hear nothing, although its source was asked, before the source is lost and connected to anew (1000-6000; default 3000; 6000: left to the link's idle timeout)",
+    ),
+    s(
         "IDN_SQLITE_ODBC",
         Test,
         "The SQL module's tests: the SQLite ODBC driver's library",
@@ -1064,6 +1109,16 @@ pub const ALL: &[Switch] = &[
         "IDN_STATE_DIR",
         Value,
         "where the programs keep their state",
+    ),
+    s(
+        "IDN_STOP_WAIT_MS",
+        Value,
+        "programs that run others (the Node, the switcher, the Site Manager): how long one asked to stop may take before it is ended, in ms (default 2000, 100 to 60000)",
+    ),
+    s(
+        "IDN_STOP_WORD",
+        Value,
+        "set by the IDN Node's supervisor for the programs it runs: a file that is there while one is stopped because somebody asked for that (supervisor::stop_was_asked), not because whoever runs it ends",
     ),
     s(
         "IDN_STORAGE_FOLDERS",
@@ -1211,6 +1266,11 @@ pub const ALL: &[Switch] = &[
         "switcher: scenes drawn on the CPU",
     ),
     s(
+        "IDN_SWITCHER_SEND_LATE_MS",
+        Value,
+        "switcher: sound handed to its outputs later than this after it was due is counted as sent late, ms (default 10, 0 to 1000)",
+    ),
+    s(
         "IDN_SWITCHER_SOFTWARE_GPU",
         Opt,
         "switcher: allow a software GPU",
@@ -1219,6 +1279,26 @@ pub const ALL: &[Switch] = &[
         "IDN_SWITCHER_SOUND_WAIT_MS",
         Value,
         "switcher: how long the stream's sound goes on from its old source at most while the new one gets ready, ms, beside the new one's delay (default 500, 0 to 5000; 0: changed at once, silent until the new one plays)",
+    ),
+    s(
+        "IDN_SYNC_CLOCK_EARLY_FOR_MS",
+        Value,
+        "sync: how long the clock of a source that names this machine's site clock must have been ahead before it is no longer believed, ms (default 250, 0 to 60000)",
+    ),
+    s(
+        "IDN_SYNC_CLOCK_EARLY_MOST_MS",
+        Value,
+        "sync: how far the clock of a source that names this machine's site clock may be off before it is no longer believed, beside what the measurement can err by, ms (default 20, 1 to 10000)",
+    ),
+    s(
+        "IDN_SYNC_CLOCK_LATE_FOR_MS",
+        Value,
+        "sync: how long the clock of a source that names this machine's site clock must have been behind before it is no longer believed, ms (default 1000, 0 to 60000)",
+    ),
+    s(
+        "IDN_SYNC_CLOCK_RIGHT_FOR_S",
+        Value,
+        "sync: how long a source's site clock must have been right before it is believed again, s (default 10, 1 to 600)",
     ),
     s(
         "IDN_SYNC_FALL_AFTER_S",

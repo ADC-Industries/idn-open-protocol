@@ -20,8 +20,8 @@ use idn_voice_audio::hello as H;
 use serde_json::Value;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
@@ -202,7 +202,7 @@ pub(crate) struct Shared {
     pub closed: AtomicBool,
     pub connected: AtomicBool,
     pub state: Mutex<State>,
-    pub speaker: Mutex<Speaker>,
+    pub speaker: Arc<Speaker>,
     /// The app's audio thread's way to it, which never waits.
     pub ear: Ear,
     pub mic: Mutex<Mic>,
@@ -279,7 +279,7 @@ impl Shared {
             closed: AtomicBool::new(false),
             connected: AtomicBool::new(false),
             state: Mutex::new(state),
-            speaker: Mutex::new(Speaker::new()),
+            speaker: Arc::new(Speaker::new()),
             ear: Ear::default(),
             mic,
             close,

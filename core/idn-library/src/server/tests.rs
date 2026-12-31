@@ -1165,6 +1165,31 @@ fn a_hosted_probe_out_of_time_waits() {
     assert_eq!(s.item(&slow).unwrap().duration, None);
 }
 
+/// A file renamed just before it is probed is not kept as an item without details (its size
+/// and time stay, so it never got any): it waits.
+#[test]
+fn a_file_renamed_before_its_probe_waits() {
+    let base = idn_common::testing::TempDir::new("lib-host-probe-renamed");
+    let dir = base.join("library");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Before.mp4"), b"a long talk").unwrap();
+    let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+    let id = s.id_of("Before.mp4").unwrap();
+    let (asks, after) = (Arc::new(AtomicU64::new(0)), dir.join("After.mp4"));
+    let asked = asks.clone();
+    s.set_prober(Arc::new(move |p: &Path| {
+        if p.ends_with("Before.mp4") {
+            std::fs::rename(p, &after).unwrap();
+            asked.fetch_add(1, Ordering::SeqCst);
+        }
+        None
+    }));
+    let soon = Duration::from_secs(10);
+    idn_common::testing::wait_for("its probe", soon, || asks.load(Ordering::SeqCst) == 1);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!s.known.facts.lock_ok().contains_key(&id));
+}
+
 /// An HTTP request to `addr`: the answer's head (status line and headers) and body.
 fn http(
     addr: std::net::SocketAddr,

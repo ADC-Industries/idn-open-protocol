@@ -5,10 +5,10 @@
 //!
 //! This crate is what the desk and the phones share: the flow's wire format ([`wire`],
 //! §I.4) and its coding ([`codec`]: one Opus stream per channel, mono, 48 kHz, 5 ms
-//! frames). It depends on nothing of IDN's own but idn-voice-audio (Opus and a small
-//! resampler: libopus only), idn-pin (rustls and ring only) and, for talkback,
-//! idn-voice-client (itself built for Android), so the phone mixing library builds on it
-//! for Android and iOS.
+//! frames). On a phone it depends on nothing of IDN's own but idn-voice-audio (Opus:
+//! libopus only), idn-pin (rustls and ring only), idn-sound (the sound engine, plain Rust)
+//! and, for talkback, idn-voice-client (itself built for Android), so the phone mixing
+//! library builds on it for Android and iOS.
 //!
 //! The phone mixing library ([`receiver`], feature `receiver`, on by default) is the
 //! receiving side: it takes the flow, mixes it by the musician's mix (followed live over

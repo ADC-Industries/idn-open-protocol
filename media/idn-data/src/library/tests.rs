@@ -687,4 +687,13 @@ fn an_item_not_looked_at_is_once_it_can_be() {
     assert_eq!(l.no_worker(), None);
     l.refresh();
     assert_eq!(LOOKS.load(Ordering::SeqCst), 1);
+    // One renamed since the library's last look at its folder: not kept as an item without
+    // details, but looked at again after a wait.
+    std::fs::write(dir.join("Before.mp4"), b"another talk").unwrap();
+    s.rescan();
+    let id = s.id_of("Before.mp4").unwrap();
+    std::fs::rename(dir.join("Before.mp4"), dir.join("After.mp4")).unwrap();
+    assert!(l.look_through());
+    assert!(!lib::read_meta(&dir).contains_key(&id));
+    assert!(!l.probe_waits.lock_ok().is_empty());
 }

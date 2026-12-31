@@ -21,6 +21,8 @@ pub(super) struct Shared {
     pub(super) port: u16,
     /// The senders listened to; empty: any on this network ([`listened_to`]).
     pub(super) allow: Vec<IpAddr>,
+    /// What has come and is not done yet.
+    pub(super) waiting: Waiting,
     pub(super) subscribers: Mutex<Vec<Subscriber>>,
     pub(super) stop: AtomicBool,
     /// The desk's settings as JSON, by the desk's version: made again only when it
@@ -45,7 +47,8 @@ pub(super) const MAX_SUBSCRIBERS_PER_ADDRESS: usize = 4;
 /// (A packet has room for thousands of queries, and the desk's OSC did nothing else while
 /// it worked through them.)
 pub(super) const MAX_MESSAGES: usize = 256;
-/// The time one packet's messages are worked on at most, as [`MAX_MESSAGES`].
+/// The time one packet's commands that do more than change settings (a snapshot recalled, a
+/// preset loaded) are worked on at most; those after it are left out, and that is answered.
 pub(super) const PACKET_TIME: Duration = Duration::from_millis(500);
 /// What a query takes of its address's budget before it is looked up, whatever it finds
 /// (bytes): one that finds nothing costs the desk as much as one that does.
@@ -127,6 +130,33 @@ pub(super) struct Refused {
     pub(super) last_heard: u64,
     pub(super) heard_at: Instant,
     pub(super) messages: u64,
+}
+
+/// What is sent back for a message once the changes made with it are in force.
+struct Answer {
+    to: SocketAddr,
+    /// The values under this address, as they are then.
+    values_of: Option<String>,
+    error: Option<String>,
+}
+
+/// What comes of the packets done together.
+#[derive(Default)]
+struct Work {
+    answers: Vec<Answer>,
+    /// The commands run, each its sender's and by its address, as the desk counts them
+    /// ([`Console::counted`]).
+    asked: Vec<(SocketAddr, String)>,
+}
+
+impl Answer {
+    fn error(to: SocketAddr, e: String) -> Answer {
+        Answer {
+            to,
+            values_of: None,
+            error: Some(e),
+        }
+    }
 }
 
 /// Who is on the port (§M.38): nothing kept across a restart.
@@ -218,6 +248,7 @@ impl Shared {
             socket,
             port,
             allow,
+            waiting: Waiting::default(),
             subscribers: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
             cached: Mutex::new(None),
@@ -449,6 +480,7 @@ impl Shared {
         self.send(to, msgs, Instant::now());
     }
 
+    /// The settings in force, as JSON.
     pub(super) fn settings(&self) -> Arc<Value> {
         let version = self.console.version();
         let mut c = self.cached.lock_ok();
@@ -457,7 +489,8 @@ impl Shared {
         {
             return s.clone();
         }
-        let s = Arc::new(serde_json::to_value(self.console.settings()).unwrap_or(Value::Null));
+        let s =
+            Arc::new(serde_json::to_value(&*self.console.settings_said()).unwrap_or(Value::Null));
         *c = Some((version, s.clone()));
         s
     }
@@ -495,139 +528,210 @@ impl Shared {
             .collect()
     }
 
-    /// The messages of one packet from `from`, as many and for as long as one packet may
-    /// take ([`MAX_MESSAGES`], [`PACKET_TIME`]). How many were done.
-    pub(super) fn packet(&self, msgs: &[Message], from: SocketAddr) -> usize {
-        let started = Instant::now();
-        let mut done = 0;
+    /// A packet of `from`'s: put with those that wait, its messages counted. (On the
+    /// thread that reads the port: it does nothing that waits for the desk.)
+    pub(super) fn arrived(&self, from: SocketAddr, msgs: Vec<Message>) {
+        let now = Instant::now();
         for m in msgs.iter().take(MAX_MESSAGES) {
-            if started.elapsed() >= PACKET_TIME {
-                break;
-            }
-            self.heard(from, Some(m.addr.as_str()), Instant::now());
-            self.handle(m, from);
-            done += 1;
+            self.heard(from, Some(m.addr.as_str()), now);
         }
-        if done < msgs.len() {
-            let e = format!(
-                "one packet's messages: the first {done} of {} done",
-                msgs.len()
-            );
+        let sent = msgs.len();
+        if sent > MAX_MESSAGES {
+            let e = format!("one packet's messages: the first {MAX_MESSAGES} of {sent} done");
             self.answer(from, &[Message::new("/error", vec![Arg::Str(e)])]);
         }
-        done
+        let left = self.waiting.put(from, msgs);
+        if left > 0 {
+            let e = format!("busy: too many messages wait: {left} of these {sent} not done");
+            self.answer(from, &[Message::new("/error", vec![Arg::Str(e)])]);
+        }
     }
 
-    /// One message from `from`.
-    pub(super) fn handle(&self, msg: &Message, from: SocketAddr) {
+    /// Does the messages of `packets`, one after another: the settings they change are in
+    /// force together, from one sample, when this returns, and only then are they answered
+    /// (what a query finds has every change before it).
+    pub(super) fn packets(&self, packets: &[Packet]) {
+        let mut work = Work::default();
+        let ((), failed) = self.console.together(|| {
+            for p in packets {
+                self.packet(p, &mut work);
+            }
+        });
+        let Work { mut answers, asked } = work;
+        for (n, e) in failed {
+            if let Some((from, addr)) = asked.get(n) {
+                answers.extend(self.refused_answer(*from, addr, &e));
+            }
+        }
+        for a in answers {
+            let mut msgs = Vec::new();
+            if let Some(addr) = &a.values_of {
+                msgs = query_flat(addr, &self.flat());
+                if a.error.is_none() {
+                    msgs.extend(self.preamps(addr));
+                }
+            }
+            msgs.extend((a.error).map(|e| Message::new("/error", vec![Arg::Str(e)])));
+            self.answer(a.to, &msgs);
+        }
+    }
+
+    /// One packet's messages. What only changes settings is always done; the other commands
+    /// for [`PACKET_TIME`] together, and those left out are told.
+    fn packet(&self, p: &Packet, work: &mut Work) {
+        let mut time = Duration::ZERO;
+        let mut left = 0;
+        for m in p.msgs.iter().flatten() {
+            if time >= PACKET_TIME && self.takes_time(m) {
+                left += 1;
+                continue;
+            }
+            time += self.message(m, p.from, work);
+        }
+        if left > 0 {
+            let e = format!(
+                "one packet's messages: {left} of {} not done, those before them took too long",
+                p.sent
+            );
+            work.answers.push(Answer::error(p.from, e));
+        }
+    }
+
+    /// Whether `msg` is a command that does more than change settings.
+    fn takes_time(&self, msg: &Message) -> bool {
+        matches!(command_for(msg, &self.settings()),
+            Ok(Some((cmd, body))) if !self.console.joins(&cmd, &body))
+    }
+
+    /// One message from `from`; the time it took, when it is a command that does more than
+    /// change settings.
+    fn message(&self, msg: &Message, from: SocketAddr, work: &mut Work) -> Duration {
         match msg.addr.as_str() {
             "/subscribe" => {
-                // Only from a sender listened to (as every message, checked where it is
-                // received; again here, as subscribing makes the desk send to it unasked).
-                if !listened_to(&self.allow, from.ip()) {
-                    return;
-                }
-                let meters = matches!(msg.args.first(), Some(Arg::Str(s)) if s == "meters");
-                let mut subs = self.subscribers.lock_ok();
-                let fresh = !subs.iter().any(|s| s.to == from);
-                if fresh {
-                    let here = subs.iter().filter(|s| s.to.ip() == from.ip()).count();
-                    let full = if here >= MAX_SUBSCRIBERS_PER_ADDRESS {
-                        Some(format!("{here} from this address already"))
-                    } else {
-                        (subs.len() >= MAX_SUBSCRIBERS).then(|| format!("{} already", subs.len()))
-                    };
-                    if let Some(why) = full {
-                        drop(subs);
-                        let e = format!("/subscribe: too many subscribers: {why}");
-                        self.answer(from, &[Message::new("/error", vec![Arg::Str(e)])]);
-                        return;
-                    }
-                }
-                // A new subscriber gets everything, so it starts in step: the desk read
-                // with the list held, and listed with it, so the out thread's first
-                // changes for it count from what it was sent. A renewal
-                // keeps one not taken yet.
-                let welcome = if fresh {
-                    let pre: Flat = self.console.preamp_osc().into_iter().collect();
-                    Some((self.settings(), pre))
-                } else {
-                    subs.iter_mut()
-                        .find(|s| s.to == from)
-                        .and_then(|s| s.welcome.take())
-                };
-                let all = welcome.as_ref().filter(|_| fresh).map(|(s, pre)| {
-                    let mut all = query("/", s);
-                    for (a, v) in pre {
-                        all.extend(arg_of(v).map(|x| Message::new(a.clone(), vec![x])));
-                    }
-                    all
-                });
-                subs.retain(|s| s.to != from);
-                subs.push(Subscriber {
-                    to: from,
-                    until: Instant::now() + SUBSCRIPTION,
-                    meters,
-                    welcome,
-                });
-                drop(subs);
-                if fresh {
-                    self.say_of("subscribed", from, Instant::now());
-                    self.console.touch();
-                }
-                if let Some(all) = all
-                    && !self.send(from, &all, Instant::now())
-                {
-                    // Not sent (its address's budget spent): the out thread sends it all,
-                    // as changes from nothing, once the budget is back (
-                    // it was never sent, only later changes).
-                    if let Some(s) = self.subscribers.lock_ok().iter_mut().find(|s| s.to == from) {
-                        s.welcome = Some((Arc::new(Value::Null), Flat::new()));
-                    }
-                }
-                return;
+                self.subscribe(msg, from);
+                return Duration::ZERO;
             }
             "/unsubscribe" => {
-                let was = {
-                    let mut subs = self.subscribers.lock_ok();
-                    let n = subs.len();
-                    subs.retain(|s| s.to != from);
-                    subs.len() != n
-                };
-                if was {
-                    self.say_of("unsubscribed", from, Instant::now());
-                    self.console.touch();
-                }
-                return;
+                self.unsubscribe(from);
+                return Duration::ZERO;
             }
             _ => {}
         }
-        let settings = self.settings();
-        match command_for(msg, &settings) {
-            Ok(None) if !self.may_query(from) => {}
+        match command_for(msg, &self.settings()) {
             Ok(None) => {
-                let mut q = query_flat(&msg.addr, &self.flat());
-                q.extend(self.preamps(&msg.addr));
-                self.answer(from, &q)
+                if self.may_query(from) {
+                    work.answers.push(Answer {
+                        to: from,
+                        values_of: Some(msg.addr.clone()),
+                        error: None,
+                    });
+                }
             }
             Ok(Some((cmd, _))) if cmd.is_empty() => {}
             Ok(Some((cmd, body))) => {
+                let started = (!self.console.joins(&cmd, &body)).then(Instant::now);
                 // Written in the audit as this sender's (§M.25).
                 let who = idn_web::Who::osc(from.ip());
-                let done = self.console.command_as(&who, &cmd, &body);
-                if let Err(e) = done
-                    && self.may_query(from)
-                {
-                    // The control goes back to where the desk is.
-                    let mut back = query_flat(msg.addr.trim_end_matches("/travel"), &self.flat());
-                    back.push(Message::new(
-                        "/error",
-                        vec![Arg::Str(format!("{}: {e}", msg.addr))],
-                    ));
-                    self.answer(from, &back);
+                self.console.counted();
+                work.asked.push((from, msg.addr.clone()));
+                if let Err(e) = self.console.command_as(&who, &cmd, &body) {
+                    (work.answers).extend(self.refused_answer(from, &msg.addr, &e));
                 }
+                return started.map_or(Duration::ZERO, |t| t.elapsed());
             }
-            Err(e) => self.answer(from, &[Message::new("/error", vec![Arg::Str(e)])]),
+            Err(e) => work.answers.push(Answer::error(from, e)),
+        }
+        Duration::ZERO
+    }
+
+    /// What `from` is sent for its change of `addr` refused, `e` why: the control goes back to
+    /// where the desk is. (`None`: its address's budget is spent.)
+    fn refused_answer(&self, from: SocketAddr, addr: &str, e: &str) -> Option<Answer> {
+        self.may_query(from).then(|| Answer {
+            to: from,
+            values_of: Some(addr.trim_end_matches("/travel").to_owned()),
+            error: Some(format!("{addr}: {e}")),
+        })
+    }
+
+    /// `/subscribe` from `from`, or its subscription renewed.
+    fn subscribe(&self, msg: &Message, from: SocketAddr) {
+        // Only from a sender listened to (as every message, checked where it is
+        // received; again here, as subscribing makes the desk send to it unasked).
+        if !listened_to(&self.allow, from.ip()) {
+            return;
+        }
+        let meters = matches!(msg.args.first(), Some(Arg::Str(s)) if s == "meters");
+        let mut subs = self.subscribers.lock_ok();
+        let fresh = !subs.iter().any(|s| s.to == from);
+        if fresh {
+            let here = subs.iter().filter(|s| s.to.ip() == from.ip()).count();
+            let full = if here >= MAX_SUBSCRIBERS_PER_ADDRESS {
+                Some(format!("{here} from this address already"))
+            } else {
+                (subs.len() >= MAX_SUBSCRIBERS).then(|| format!("{} already", subs.len()))
+            };
+            if let Some(why) = full {
+                drop(subs);
+                let e = format!("/subscribe: too many subscribers: {why}");
+                self.answer(from, &[Message::new("/error", vec![Arg::Str(e)])]);
+                return;
+            }
+        }
+        // A new subscriber gets everything, so it starts in step: the desk read
+        // with the list held, and listed with it, so the out thread's first
+        // changes for it count from what it was sent. A renewal
+        // keeps one not taken yet.
+        let welcome = if fresh {
+            let pre: Flat = self.console.preamp_osc().into_iter().collect();
+            Some((self.settings(), pre))
+        } else {
+            subs.iter_mut()
+                .find(|s| s.to == from)
+                .and_then(|s| s.welcome.take())
+        };
+        let all = welcome.as_ref().filter(|_| fresh).map(|(s, pre)| {
+            let mut all = query("/", s);
+            for (a, v) in pre {
+                all.extend(arg_of(v).map(|x| Message::new(a.clone(), vec![x])));
+            }
+            all
+        });
+        subs.retain(|s| s.to != from);
+        subs.push(Subscriber {
+            to: from,
+            until: Instant::now() + SUBSCRIPTION,
+            meters,
+            welcome,
+        });
+        drop(subs);
+        if fresh {
+            self.say_of("subscribed", from, Instant::now());
+            self.console.touch();
+        }
+        if let Some(all) = all
+            && !self.send(from, &all, Instant::now())
+        {
+            // Not sent (its address's budget spent): the out thread sends it all,
+            // as changes from nothing, once the budget is back (
+            // it was never sent, only later changes).
+            if let Some(s) = self.subscribers.lock_ok().iter_mut().find(|s| s.to == from) {
+                s.welcome = Some((Arc::new(Value::Null), Flat::new()));
+            }
+        }
+    }
+
+    /// `/unsubscribe` from `from`.
+    fn unsubscribe(&self, from: SocketAddr) {
+        let was = {
+            let mut subs = self.subscribers.lock_ok();
+            let n = subs.len();
+            subs.retain(|s| s.to != from);
+            subs.len() != n
+        };
+        if was {
+            self.say_of("unsubscribed", from, Instant::now());
+            self.console.touch();
         }
     }
 }

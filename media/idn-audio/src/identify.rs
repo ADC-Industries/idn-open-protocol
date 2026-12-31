@@ -3,10 +3,10 @@
 //! log, the LED named by `--identify-led` blinking (Linux; its trigger put back after),
 //! the machine's name on its screens (the display service, when it runs), and, only when
 //! the request asks for the tone and this device plays sound, three short beeps on its
-//! outputs. One blink, one screens request and one set of beeps at a time: a request
-//! while they run lengthens the blink and adds no beeps. A program takes part only when
-//! it opts in (`identify` in its input's, output's or router's configuration); it then
-//! announces `identify/1`.
+//! outputs, beside what its receiver plays. One blink, one screens request and one set of
+//! beeps at a time: a request while they run lengthens the blink and adds no beeps. A program
+//! takes part only when it opts in (`identify` in its input's, output's or router's
+//! configuration); it then announces `identify/1`.
 //!
 //! An LED two programs on the machine both name (`send` and `recv` on one box) has one
 //! owner at a time: a blink holds an exclusive lock on a file of the LED's own (in
@@ -16,9 +16,10 @@
 //! (Each saving and putting back on its own left the LED dark: one saved the other's
 //! blink as the LED's state.)
 
-use crate::LaneMaker;
+use crate::timed_recv::{Arrival, DelayMode, OWN_TONE, Receiver};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::ext::Identify;
+use idn_sound::time::{Account, Clock, Ns, SampleNo, Trip, sample_at};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -52,10 +53,9 @@ pub const BLINK_MS: u64 = 125;
 /// `--identify-blink-ms` is held within these.
 pub const BLINK_MS_RANGE: std::ops::RangeInclusive<u64> = 20..=5000;
 
-/// The beeps' lane holds this much, whatever the device's latency: they are paced by a
-/// timer in 10 ms blocks, which a receiver at 2 ms (`--ultra-low`) can't absorb (the
-/// beeps broke up). Twice the block and more: a late wake-up still finds sound queued.
-pub const BEEP_LATENCY_MS: u32 = 40;
+/// The beeps are numbered this far ahead of the time they are handed over at, in ms: a
+/// timer that wakes that much late leaves no gap in them.
+const BEEP_AHEAD_MS: u32 = 20;
 
 /// `--identify-led`'s NAME checked: a name under `/sys/class/leds`, not a path.
 pub fn led_name(name: String) -> Result<String, String> {
@@ -103,11 +103,11 @@ impl Identifier {
         self
     }
 
-    /// Asked by `from` (a source or a receiver, by name): shows where this device is for
-    /// the request's seconds; beeps on the first `outputs` of `sound`'s device (`(maker,
-    /// outputs)`) when the request asks for the tone (`None`: this device plays no sound,
-    /// so never).
-    pub fn act(&self, from: &str, i: Identify, sound: Option<(&LaneMaker, u16)>) {
+    /// Asked by `from` (a source or a receiver, by name): shows where this device is for the
+    /// request's seconds; beeps on the first `outputs` of the device of `sound`'s receiver
+    /// (`(receiver, outputs)`) when the request asks for the tone (`None`: this device plays
+    /// no sound, so never).
+    pub fn act(&self, from: &str, i: Identify, sound: Option<(&Receiver, u16)>) {
         let sound = sound.filter(|_| self.tone);
         println!(
             "asked to identify this device by {from}: {} s{}",
@@ -123,14 +123,14 @@ impl Identifier {
         }
         self.show_on_screens(u64::from(i.seconds));
         if i.tone
-            && let Some((m, outputs)) = sound
+            && let Some((receiver, outputs)) = sound
             && !self.beeping.swap(true, Ordering::AcqRel)
         {
-            let (m, beeping) = (m.clone(), self.beeping.clone());
+            let (receiver, beeping) = (receiver.clone(), self.beeping.clone());
             let spawned = std::thread::Builder::new()
                 .name("idn-identify-tone".into())
                 .spawn(move || {
-                    beeps(&m, outputs);
+                    beeps(&receiver, outputs);
                     beeping.store(false, Ordering::Release);
                 });
             if spawned.is_err() {
@@ -387,32 +387,91 @@ fn beep_sample(k: usize) -> f32 {
     LEVEL * gain * (std::f32::consts::TAU * 1000.0 * t).sin()
 }
 
-/// Three short 1 kHz beeps at −20 dBFS on the device's first `outputs` outputs (the
-/// receiver's channels), through a lane of their own mixed with what plays; paced in
-/// 10 ms blocks as a source sends them, the lane holding [`BEEP_LATENCY_MS`] whatever
-/// the device's latency. The mixer adds lanes as they are: sound near full scale under
-/// the beeps clips at the device for their 0.75 s.
-fn beeps(maker: &LaneMaker, outputs: u16) {
-    const BLOCK: usize = 480;
-    let outputs = outputs.clamp(1, maker.device_channels().max(1));
+/// Three short 1 kHz beeps at −20 dBFS on the first `outputs` outputs of `receiver`'s
+/// device (the receiver's channels), mixed with what plays; paced in 10 ms blocks as a
+/// source sends them. They are added as they are: sound near full scale under the beeps
+/// clips at the device for their 0.75 s.
+fn beeps(receiver: &Receiver, outputs: u16) {
+    let outputs = outputs.clamp(1, receiver.channels().max(1));
     let map: Vec<(usize, u16)> = (0..outputs).map(|c| (0, c)).collect();
-    let lane = maker.lane_at(BEEP_LATENCY_MS);
-    let total = 6 * BEEP;
+    let (now, clock) = crate::timed::now();
+    let numbers = Numbers::from(now, clock);
+    paced(|n, block| {
+        let (now, clock) = crate::timed::now();
+        numbers.hand_over(receiver, &map, n, block, (now, clock));
+    });
+    // What the device still holds is played out before the source goes (and before another
+    // set of beeps may start).
+    let delay_ms = receiver.playout(OWN_TONE).map_or(0.0, |p| p.delay_ms);
+    let rest = Duration::from_millis(BEEP_AHEAD_MS.into())
+        + Duration::from_secs_f64(delay_ms.max(0.0) / 1_000.0);
+    std::thread::sleep(rest + Duration::from_millis(20));
+    receiver.gone(OWN_TONE);
+}
+
+/// A block of the beeps: 10 ms.
+const BLOCK: usize = 480;
+
+/// The beeps in blocks, each given to `hand_over` when it is due, with how many samples
+/// were before it.
+fn paced(mut hand_over: impl FnMut(usize, &[Vec<f32>])) {
     let mut block = vec![vec![0f32; BLOCK]];
     let start = Instant::now();
-    let mut n = 0;
-    while n < total {
-        for (i, s) in block[0].iter_mut().enumerate() {
-            *s = beep_sample(n + i);
-        }
-        lane.push(RATE, &block, &map);
-        n += BLOCK;
-        let due = start + Duration::from_micros(n as u64 * 1_000_000 / u64::from(RATE));
+    for n in (0..6 * BEEP).step_by(BLOCK) {
+        beep_block(n, &mut block[0]);
+        hand_over(n, &block);
+        let done = (n + BLOCK) as u64;
+        let due = start + Duration::from_micros(done * 1_000_000 / u64::from(RATE));
         std::thread::sleep(due.saturating_duration_since(Instant::now()));
     }
-    // What the lane holds and the device after it played out before the lane goes (and
-    // before another set of beeps may start).
-    std::thread::sleep(lane.latency() + Duration::from_millis(20));
+}
+
+/// The beeps from sample `n` on.
+fn beep_block(n: usize, block: &mut [f32]) {
+    for (i, s) in block.iter_mut().enumerate() {
+        *s = beep_sample(n + i);
+    }
+}
+
+/// The beeps' places on the sample timeline.
+#[derive(Clone, Copy)]
+struct Numbers {
+    first: SampleNo,
+    clock: Clock,
+}
+
+impl Numbers {
+    /// For beeps handed over from `now` on, read from `clock`.
+    fn from(now: Ns, clock: Clock) -> Self {
+        let ahead = Ns::from(BEEP_AHEAD_MS) * 1_000_000;
+        Self {
+            first: sample_at(now + ahead, RATE),
+            clock,
+        }
+    }
+
+    /// The block that begins `n` samples after the first, into `receiver` at `at` (the time
+    /// and the clock it was read from). (The automatic delay: what the device needs, which
+    /// a figure set here could be too short for.)
+    fn hand_over(
+        &self,
+        receiver: &Receiver,
+        map: &[(usize, u16)],
+        n: usize,
+        block: &[Vec<f32>],
+        at: (Ns, Clock),
+    ) {
+        let arrival = Arrival {
+            source: OWN_TONE,
+            account: &Account::taken(self.first + n as i64, RATE, self.clock),
+            trip: Some(Trip::HERE),
+            channels: block,
+            numbers: None,
+            map,
+            mode: DelayMode::Auto,
+        };
+        receiver.arrived_at(&arrival, at.0, at.1);
+    }
 }
 
 #[cfg(test)]
@@ -433,6 +492,53 @@ mod tests {
         assert!(peak(0, 8 * BEEP) <= LEVEL);
     }
 
+    /// In pretend time: the three beeps are heard whole on the outputs they are for and on no
+    /// other, although the timer that paces them wakes up to 12 ms late; they are none of
+    /// what the receiver needs, and leave it when done.
+    #[test]
+    fn the_beeps_are_heard_whole() {
+        const CARD: usize = 240;
+        const MS: i64 = 1_000_000;
+        const HERE: Clock = Clock::Own(7);
+        let ns = |samples: usize| idn_sound::time::length_ns(samples as i64, RATE);
+        let (receiver, mut out) = crate::timed_recv::ends(RATE, 3, Default::default());
+        let start = Ns::from(1_000_000 * MS);
+        // (The card runs already when it is asked.)
+        let asked = start + Ns::from(500 * MS);
+        let numbers = Numbers::from(asked, HERE);
+        let (mut n, mut heard) = (0, Vec::new());
+        for k in 0..400 {
+            let now = start + Ns::from(ns(k * CARD));
+            while n < 6 * BEEP {
+                let late = [0, 12, 3, 7][n / BLOCK % 4] * MS;
+                let at = asked + Ns::from(ns(n) + late);
+                if at > now {
+                    break;
+                }
+                let mut block = vec![vec![0f32; BLOCK]];
+                beep_block(n, &mut block[0]);
+                numbers.hand_over(&receiver, &[(0, 0), (0, 1)], n, &block, (at, HERE));
+                n += BLOCK;
+            }
+            let mut mix = vec![0f32; 3 * CARD];
+            out.add_at(&mut mix, 3, 5 * MS, now, HERE);
+            for frame in mix.as_chunks::<3>().0 {
+                assert_eq!((frame[0], frame[2]), (frame[1], 0.0));
+                heard.push(frame[0]);
+            }
+        }
+        // As loud altogether as they were made: nothing of them is missing. (A block of one
+        // would be over 2 %; the sound may fade in over its first samples.)
+        let energy = |x: &[f32]| x.iter().map(|x| f64::from(x * x)).sum::<f64>();
+        let made: Vec<f32> = (0..6 * BEEP).map(beep_sample).collect();
+        let share = energy(&heard) / energy(&made);
+        assert!((0.98..1.01).contains(&share), "{share}");
+        assert_eq!(receiver.need_ms(), None);
+        assert!(receiver.playout(OWN_TONE).is_some());
+        receiver.gone(OWN_TONE);
+        assert!(receiver.playout(OWN_TONE).is_none());
+    }
+
     #[test]
     fn led_names_are_names_not_paths() {
         assert_eq!(
@@ -443,12 +549,6 @@ mod tests {
         for bad in ["../../power/state", "a/b", "..", "x..y", "/etc", ".", " . "] {
             assert!(led_name(bad.into()).is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn beeps_come_in_blocks_their_lane_absorbs() {
-        // 10 ms blocks: no larger than half the lane's latency.
-        const { assert!(2 * 480 * 1000 / RATE <= BEEP_LATENCY_MS) };
     }
 
     #[test]

@@ -16,6 +16,7 @@ impl Service {
             if let Some(d) = &t.data {
                 sw.title_data_allowed(d)?;
             }
+            self.media.files.ask_again(t.pictures());
             sw.set_title(id, t)
         };
         set().map_err(|e| hide_in_text(&e, &v))?;

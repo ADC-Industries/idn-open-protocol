@@ -172,6 +172,10 @@ pub(super) struct NewFile {
     pub(super) mark: Option<recordings::Mark>,
 }
 
+/// Without FFmpeg no recording starts: there is none.
+#[cfg(not(feature = "ffmpeg"))]
+pub(super) type NewFile = std::convert::Infallible;
+
 #[cfg(feature = "ffmpeg")]
 impl NewFile {
     pub(super) fn path(&self) -> &std::path::Path {
@@ -232,15 +236,10 @@ pub(super) fn recording_dir(target: &str) -> Option<std::path::PathBuf> {
     })
 }
 
-/// A picture file, by its name: shown as a still, not played.
+/// A picture read as planes ([`crate::clips::Clips::picture`]), its alpha kept.
 #[cfg(feature = "ffmpeg")]
-/// A picture file read whole (any size, its alpha kept).
-#[cfg(feature = "ffmpeg")]
-pub(super) fn load_picture(path: &str) -> Result<Frame, String> {
-    let p = idn_ffmpeg::player::still(path).map_err(|e| e.to_string())?;
-    // The decoder's planes moved in, not copied (nobody else holds them).
-    let planes = std::sync::Arc::try_unwrap(p.planes).unwrap_or_else(|a| (*a).clone());
-    let mut planes = planes.into_iter().map(|p| p.data);
+pub(super) fn frame_of(p: idn_ffmpeg::player::ReadPicture) -> Frame {
+    let mut planes = p.planes.into_iter();
     let (y, cb, cr) = (
         planes.next().unwrap_or_default(),
         planes.next().unwrap_or_default(),
@@ -249,15 +248,15 @@ pub(super) fn load_picture(path: &str) -> Result<Frame, String> {
     let mut f = Frame::from_planes(p.width, p.height, crate::frame::Sampling::S422, y, cb, cr);
     // Its alpha, for a layer keyed over the whole picture.
     f.a = planes.next();
-    Ok(f)
+    f
 }
 
-/// A picture file for a title (a logo): RGBA from the decoder, drawn with the title's
-/// other graphics as it is.
+/// A picture for a title (a logo), read as RGBA: drawn with the title's other graphics as it
+/// is.
 #[cfg(feature = "ffmpeg")]
-pub(super) fn load_title_picture(path: &str) -> Result<crate::title::Picture, String> {
-    let (w, h, rgba) = idn_ffmpeg::player::still_rgba(path).map_err(|e| e.to_string())?;
-    Ok(crate::title::Picture::from_rgba(w, h, &rgba, false))
+pub(super) fn title_picture_of(p: idn_ffmpeg::player::ReadPicture) -> crate::title::Picture {
+    let rgba = p.planes.first().map_or(&[][..], Vec::as_slice);
+    crate::title::Picture::from_rgba(p.width, p.height, rgba, false)
 }
 
 /// The items the player plays, of a list as kept ([`list_made`]).
@@ -510,6 +509,7 @@ mod tests {
             std::fs::write(d.join(f), b"x").unwrap();
         }
         let media = MediaFiles {
+            clips: Arc::default(),
             node: NodeCell::default(),
             late: std::sync::atomic::AtomicBool::new(false),
             roots: vec![d.path().to_path_buf()],

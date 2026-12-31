@@ -685,6 +685,7 @@ mod tests {
             TEMPLATES_FILE,
             PCO_FILE,
             super::super::destinations::DESTINATIONS_FILE,
+            super::super::after_crash::RUNNING_FILE,
             "setups/A.json",
         ]) {
             assert!(s.keep(name, &json!({})));

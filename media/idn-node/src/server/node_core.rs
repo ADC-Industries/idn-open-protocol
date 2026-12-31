@@ -133,6 +133,7 @@ impl NodeCore {
             alerts: alerts.clone(),
             problem_events,
             problems_now: Mutex::default(),
+            own_faults: Mutex::default(),
             audio_apps: Mutex::default(),
             trial_site: Mutex::default(),
             routers_now: Mutex::default(),
@@ -494,6 +495,7 @@ impl NodeCore {
                         regs: BTreeMap::new(),
                         out: None,
                         services: None,
+                        faults: BTreeMap::new(),
                     })
                     .regs = regs;
             }

@@ -1,10 +1,12 @@
 //! A sound card on the desk directly (spec/extensions/idn-mixer.md §M.6), without the
 //! routing matrix: its inputs on channels of the desk, the desk's outputs on its outputs.
-//! Both are drift-corrected to this machine's clock by `idn-audio`.
+//! Both go by the numbers of their samples, on the desk's timeline
+//! ([`idn_audio::timed_desk`]): each block of the desk runs as the input card's sound for it
+//! arrives.
 
-use idn_audio::{Capture, CaptureConfig, Lane, Playback, PlaybackConfig};
-use idn_common::sync::{BoostMutex, LockOk as _};
-use idn_open_protocol::audio::{LaneConfig, Mixer};
+use idn_audio::timed_desk::DeskCards;
+use idn_audio::{Capture, CaptureConfig, DeviceState, Playback, PlaybackConfig};
+use idn_common::sync::LockOk as _;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
@@ -30,31 +32,20 @@ pub struct CardOut {
     pub device: Option<String>,
 }
 
-/// A card's clock as the desk reads it (roadmap R.26): frames the card took or gave, when
-/// (`idn_open_protocol::ptp::mono_ns`), and its nominal rate. `None` before it ran.
-pub type CardTime = idn_open_protocol::audio::pace::ClockRef;
-
-/// What the desk's outputs play on: the output card's lane while it is open (`None` while
-/// it is not), changed when the card is opened again. (The desk's output thread, real-time,
-/// takes it every block: a holder is lent its priority.)
-pub type CardOutLane = Arc<BoostMutex<Option<Arc<Lane>>>>;
+/// The desk a card is opened for: its block (samples) and its rate (Hz).
+#[derive(Debug, Clone, Copy)]
+pub struct Sizes {
+    pub block: usize,
+    pub rate: u32,
+}
 
 /// The cards, running on a thread of their own (some audio systems tie a device's stream
 /// to the thread that opened it); stopped when dropped.
 pub struct Cards {
     /// Its thread, stopped and waited for with it.
     _worker: idn_common::worker::Worker,
-    /// The card the desk follows: its output when it has one (the desk's sound goes
-    /// there), else its input, read without drift correction.
-    pub time: Option<CardTime>,
     status: Arc<Mutex<Value>>,
 }
-
-/// Frames counted as an input card delivers them, and when (one pair under a lock: two
-/// atomics could be read as a new time with the old count, a block off in the clock's
-/// fit; set once a period, read every 100 ms, it is never contended).
-#[derive(Default)]
-struct Counted(BoostMutex<(u64, i64)>);
 
 /// Keeps one card open, the input and the output alike: opened again
 /// when lost (unplugged, its driver ended the stream) or when it couldn't be opened at
@@ -87,246 +78,37 @@ const CARDS_ENDED: &str = "the sound card's part of the desk ended on an error (
                            report has it): start the desk again";
 
 impl Cards {
-    /// Opens the cards asked for, at the desk's `rate` (Hz); one that can't be opened says
-    /// why in [`Cards::status`] and is tried again. The desk's outputs play on what
-    /// `out_lane` holds: the output card's lane, set here as the card opens (again).
+    /// Opens the cards asked for, for a desk of these `sizes`; one that can't be opened says
+    /// why in [`Cards::status`] and is tried again. Their sound goes to and from the desk
+    /// through `desk`.
     pub fn start(
         input: Option<CardIn>,
         output: Option<CardOut>,
-        desk_in: Arc<Mixer>,
-        out_lane: CardOutLane,
-        latency_ms: u32,
-        block: usize,
-        rate: u32,
+        sizes: Sizes,
+        desk: DeskCards,
     ) -> Cards {
         let stop = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(json!({})));
-        let counted = Arc::new(Counted::default());
-        // The output card's device, while it is open: its clock (read by the desk's).
-        let out_clock: Arc<BoostMutex<Option<Arc<Mixer>>>> = Arc::default();
-        let time: Option<CardTime> = if output.is_some() {
-            // The output card while it is open (opened again: its count starts afresh,
-            // which the clock's fit takes as a new start). Before it ever opened, the
-            // input card's count; after, nothing while it is away (a count from another
-            // card would read as a jump).
-            let (clock, c, has_input) = (out_clock.clone(), counted.clone(), input.is_some());
-            let seen = AtomicBool::new(false);
-            Some(Arc::new(move || {
-                if let Some(m) = clock.lock_ok().as_ref() {
-                    seen.store(true, Ordering::Relaxed);
-                    return m.clock();
-                }
-                if !has_input || seen.load(Ordering::Relaxed) {
-                    return None;
-                }
-                let (frames, at) = *c.0.lock_ok();
-                (at != 0).then_some((frames, at, rate))
-            }))
-        } else if input.is_some() {
-            let c = counted.clone();
-            Some(Arc::new(move || {
-                let (frames, at) = *c.0.lock_ok();
-                (at != 0).then_some((frames, at, rate))
-            }))
-        } else {
-            None
-        };
         let (tx, rx) = channel::<()>();
         let thread = {
             let (stop, status) = (stop.clone(), status.clone());
             std::thread::Builder::new()
                 .name("idn-mixer-cards".into())
                 .spawn(move || {
-                    let (said, was_out, was_clock) =
-                        (status.clone(), out_lane.clone(), out_clock.clone());
-                    let run = std::panic::AssertUnwindSafe(move || {
-                    let lane_cfg = LaneConfig { latency_ms, max_correction_ppm: 1000.0, ..Default::default() };
-                    let counting = counted.clone();
-                    // (Its lane's state in the status too: what the card's sound waits in.)
-                    let mut in_lane: Option<Arc<idn_open_protocol::audio::Lane>> = None;
-                    // The capture, opened (and again when lost: the lane and the count go on).
-                    let open_capture = |c: &CardIn, lane: Arc<idn_open_protocol::audio::Lane>, counting: Arc<Counted>| {
-                        let first = c.first;
-                        let cfg = CaptureConfig {
-                            device: c.device.clone(),
-                            channels: c.channels,
-                            sample_rate: rate,
-                            // The card's period the desk's block (128 frames
-                            // whatever the block), each handed on as it comes.
-                            block_ms: 0,
-                            device_buffer: Some(block as u32),
-                            // None here: the lane it feeds corrects the drift (to the
-                            // desk's clock), once; the capture then passes its samples
-                            // through at the desk's rate (no filter, no delay).
-                            max_correction_ppm: 0.0,
-                            ..Default::default()
-                        };
-                        let mut map = Vec::new();
-                        Capture::start(&cfg, move |block, _timecode, _age| {
-                            let n = block.channels.first().map_or(0, |c| c.len()) as u64;
-                            {
-                                let mut c = counting.0.lock_ok();
-                                c.0 += n;
-                                c.1 = idn_open_protocol::ptp::mono_ns();
-                            }
-                            if map.len() != block.channels.len() {
-                                map = (0..block.channels.len()).map(|k| (k, (first + k) as u16)).collect();
-                            }
-                            lane.push(block.sample_rate, &block.channels, &map);
-                        })
-                    };
-                    let mut capture = input.map(|c| {
-                        let lane = Arc::new(desk_in.lane(&lane_cfg));
-                        in_lane = Some(lane.clone());
-                        let r = open_capture(&c, lane, counting.clone());
-                        (c, r)
-                    });
-                    // The playback, opened (and again): at the desk's rate where the card
-                    // offers it (then nothing is converted) and with the desk's block as
-                    // its buffer, as the input; its lane and clock
-                    // handed to the desk.
-                    let open_playback = |o: &CardOut| -> std::io::Result<(Playback, Arc<Lane>)> {
-                        let p = Playback::start(&PlaybackConfig {
-                            device: o.device.clone(),
-                            latency_ms,
-                            max_correction_ppm: 1000.0,
-                            device_buffer: Some(block as u32),
-                            sample_rate: Some(rate),
-                            channels: None,
-                        })?;
-                        let lane = Arc::new(p.lane());
-                        *out_lane.lock_ok() = Some(lane.clone());
-                        *out_clock.lock_ok() = Some(p.lanes().mixer());
-                        Ok((p, lane))
-                    };
-                    let mut playback = output.map(|o| {
-                        let r = open_playback(&o);
-                        (o, r)
-                    });
-                    // Their tries when lost or not open (idn_audio::reopen: a start grace,
-                    // backing off).
-                    let mut again_in = idn_audio::reopen::Reopen::default();
-                    let mut again_out = idn_audio::reopen::Reopen::default();
-                    let _ = tx.send(());
-                    let mut first = true;
-                    while !stop.load(Ordering::Relaxed) {
-                        // The input card lost or not open: opened again on the same lane
-                        // (it stayed silent for good).
-                        if let (Some((c, r)), Some(lane)) = (&mut capture, &in_lane) {
-                            keep_open(
-                                r,
-                                &mut again_in,
-                                "input",
-                                |cap: &Capture| {
-                                    (cap.status().state == idn_audio::DeviceState::Lost, cap.stats().frames_in > 0)
-                                },
-                                || {
-                                    // Its count from 0: the desk measures the card afresh
-                                    // (a count going on past a gap read as a wild rate
-                                    // for 30 s).
-                                    *counting.0.lock_ok() = (0, 0);
-                                    open_capture(c, lane.clone(), counting.clone())
-                                },
-                            );
-                        }
-                        // The output card the same (one that didn't open at
-                        // the start was never tried again; one that ended started the
-                        // whole desk again): the desk's outputs and clock move to the new
-                        // one. Nothing plays on it while it is closed.
-                        if let Some((o, r)) = &mut playback {
-                            keep_open(
-                                r,
-                                &mut again_out,
-                                "output",
-                                |(p, _): &(Playback, Arc<Lane>)| {
-                                    let lost = p.status().state == idn_audio::DeviceState::Lost;
-                                    (lost, p.lanes().clock().is_some_and(|c| c.0 > 0))
-                                },
-                                || {
-                                    *out_lane.lock_ok() = None;
-                                    *out_clock.lock_ok() = None;
-                                    open_playback(o)
-                                },
-                            );
-                        }
-                        let mut st = json!({});
-                        if let Some((c, r)) = &capture {
-                            st["input"] = match r {
-                                Ok(cap) => {
-                                    let s = cap.stats();
-                                    let l = in_lane.as_ref().map(|l| l.stats());
-                                    // Lost: said as an error (the failure watch's card_lost).
-                                    let cs = cap.status();
-                                    // A standing problem the same (a device with no clock,
-                                    // faster than its rate, paced by the capture).
-                                    let lost = (cs.state == idn_audio::DeviceState::Lost)
-                                        .then_some(cs.text)
-                                        .or_else(|| s.problem.clone());
-                                    let mut v = json!({"device": s.device, "channels": s.channels, "first_channel": c.first + 1, "error": lost,
-                                           "device_rate": s.device_rate, "correction_ppm": s.correction_ppm,
-                                           "errors": s.errors, "resyncs": s.resyncs,
-                                           "fill_ms": l.as_ref().map(|l| l.fill_ms), "target_ms": l.as_ref().map(|l| l.target_ms),
-                                           "underruns": l.as_ref().map(|l| l.underruns), "dropped_ms": l.as_ref().map(|l| l.dropped_ms),
-                                           "lane_correction_ppm": l.as_ref().map(|l| l.correction_ppm),
-                                           "through": l.as_ref().map(|l| l.through), "through_fixed_ms": l.as_ref().map(|l| l.through_fixed_ms),
-                                           "calm_drift_ppm": l.as_ref().map(|l| l.calm_drift_ppm),
-                                           "through_ended": l.as_ref().map(|l| l.through_ended),
-                                           "lock": l.as_ref().map(|l| l.lock_state().json())});
-                                    // (Set apart: this json! is long already.)
-                                    v["cost"] = json!(l.as_ref().map(|l| l.cost.json()));
-                                    v["held_silent"] = json!(l.as_ref().map(|l| l.held_silent));
-                                    v
-                                }
-                                Err(e) => json!({"device": c.device, "error": e.to_string()}),
-                            };
-                        }
-                        if let Some((o, r)) = &playback {
-                            st["output"] = match r {
-                                Ok((p, lane)) => {
-                                    let s = lane.stats();
-                                    // Lost: said as an error (the failure watch's card_lost).
-                                    let ps = p.status();
-                                    let lost = ps.state == idn_audio::DeviceState::Lost;
-                                    let mut v = json!({"device": s.device, "channels": p.device_channels(), "underruns": s.underruns,
-                                           "error": lost.then_some(ps.text),
-                                           "device_errors": s.errors, "fill_ms": s.fill_ms, "margin_ms": s.margin_ms,
-                                           "correction_ppm": s.correction_ppm, "dropped_ms": s.dropped_ms,
-                                           "through": s.through, "through_fixed_ms": s.through_fixed_ms,
-                                           "calm_drift_ppm": s.calm_drift_ppm, "through_ended": s.through_ended,
-                                           "lock": s.lock_state().json()});
-                                    v["cost"] = s.cost.json();
-                                    v["held_silent"] = json!(s.held_silent);
-                                    v
-                                }
-                                Err(e) => json!({"device": o.device, "error": e.to_string()}),
-                            };
-                        }
-                        if first {
-                            for (k, v) in st.as_object().into_iter().flatten() {
-                                if let Some(e) = v["error"].as_str() {
-                                    idn_open_protocol::log::log(&format!("mixer: sound card {k}: {e}"));
-                                }
-                            }
-                            first = false;
-                        }
-                        *status.lock_ok() = st;
-                        std::thread::sleep(Duration::from_millis(500));
-                    }
-                    // Nothing goes to a card that is closing.
-                    *out_lane.lock_ok() = None;
-                    *out_clock.lock_ok() = None;
+                    let run = std::panic::AssertUnwindSafe(|| {
+                        keep_cards(input, output, sizes, &desk, &stop, &status, &tx);
                     });
                     // (A panic ended the thread alone: the status went on saying what it
                     // last said, that the cards play.)
                     if std::panic::catch_unwind(run).is_err() {
-                        *was_out.lock_ok() = None;
-                        *was_clock.lock_ok() = None;
-                        let mut st = said.lock_ok();
+                        let mut st = status.lock_ok();
                         for part in ["input", "output"] {
                             if st[part].is_object() {
                                 st[part]["error"] = json!(CARDS_ENDED);
                             }
                         }
+                        drop(st);
+                        desk.set_output(None);
                     }
                 })
                 .expect("a thread")
@@ -334,7 +116,6 @@ impl Cards {
         let _ = rx.recv();
         Cards {
             _worker: idn_common::worker::Worker::from_parts(stop, thread),
-            time,
             status,
         }
     }
@@ -349,6 +130,164 @@ impl Cards {
     pub fn status_cell(&self) -> Arc<Mutex<Value>> {
         self.status.clone()
     }
+}
+
+/// The capture on the card `c`, into the desk's rings by its samples' numbers.
+fn open_capture(c: &CardIn, sizes: Sizes, desk: &DeskCards) -> std::io::Result<Capture> {
+    let cfg = CaptureConfig {
+        device: c.device.clone(),
+        channels: c.channels,
+        sample_rate: sizes.rate,
+        // The card's period the desk's block (128 frames whatever the block), each handed on
+        // as it comes.
+        block_ms: 0,
+        device_buffer: Some(sizes.block as u32),
+        // None here: the desk's timeline follows the card, else the taking end evens its
+        // drift out.
+        max_correction_ppm: 0.0,
+        ..Default::default()
+    };
+    Capture::start_leading(&cfg, desk.capture_sink())
+}
+
+/// The playback on the card `o`, handed to the desk: at the desk's rate where the card offers
+/// it (then nothing is converted) and with the desk's block as its buffer, as the input.
+/// `same_card`: the desk's inputs come from it too.
+fn open_playback(
+    o: &CardOut,
+    sizes: Sizes,
+    desk: &DeskCards,
+    same_card: bool,
+) -> std::io::Result<Playback> {
+    let p = Playback::start(&PlaybackConfig {
+        device: o.device.clone(),
+        device_buffer: Some(sizes.block as u32),
+        sample_rate: Some(sizes.rate),
+        ..Default::default()
+    })?;
+    // (The card the inputs come from: its own numbers play with no converter.)
+    let timed = if same_card {
+        p.timed().on_the_leading_card()
+    } else {
+        p.timed()
+    };
+    desk.set_output(Some((timed, usize::from(p.device_channels()))));
+    Ok(p)
+}
+
+/// The cards' thread: opens them (then tells `opened`), opens each again when it is lost,
+/// and writes `status`, until `stop`.
+fn keep_cards(
+    input: Option<CardIn>,
+    output: Option<CardOut>,
+    sizes: Sizes,
+    desk: &DeskCards,
+    stop: &AtomicBool,
+    status: &Mutex<Value>,
+    opened: &std::sync::mpsc::Sender<()>,
+) {
+    // One card for both ways (the same device named, or the system's default for both): its
+    // outputs run on its inputs' clock.
+    let same_card = matches!((&input, &output), (Some(i), Some(o)) if i.device == o.device);
+    let mut capture = input.map(|c| {
+        let r = open_capture(&c, sizes, desk);
+        (c, r)
+    });
+    let mut playback = output.map(|o| {
+        let r = open_playback(&o, sizes, desk, same_card);
+        (o, r)
+    });
+    // Their tries when lost or not open (idn_audio::reopen: a start grace, backing off).
+    let mut again_in = idn_audio::reopen::Reopen::default();
+    let mut again_out = idn_audio::reopen::Reopen::default();
+    let _ = opened.send(());
+    let mut first = true;
+    while !stop.load(Ordering::Relaxed) {
+        // The input card lost or not open: opened again (it stayed silent for good).
+        if let Some((c, r)) = &mut capture {
+            keep_open(
+                r,
+                &mut again_in,
+                "input",
+                |cap: &Capture| {
+                    let lost = cap.status().state == DeviceState::Lost;
+                    (lost, cap.stats().frames_in > 0)
+                },
+                || open_capture(c, sizes, desk),
+            );
+        }
+        // The output card the same (one that didn't open at the start was never tried again;
+        // one that ended started the whole desk again): the desk's outputs move to the new
+        // one. Nothing plays on it while it is closed.
+        if let Some((o, r)) = &mut playback {
+            keep_open(
+                r,
+                &mut again_out,
+                "output",
+                |p: &Playback| {
+                    let lost = p.status().state == DeviceState::Lost;
+                    (lost, p.clock().is_some_and(|c| c.0 > 0))
+                },
+                || {
+                    desk.set_output(None);
+                    open_playback(o, sizes, desk, same_card)
+                },
+            );
+        }
+        let mut st = json!({});
+        if let Some((c, r)) = &capture {
+            st["input"] = match r {
+                Ok(cap) => input_state(c, cap, desk),
+                Err(e) => json!({"device": c.device, "error": e.to_string()}),
+            };
+        }
+        if let Some((o, r)) = &playback {
+            st["output"] = match r {
+                Ok(p) => output_state(p),
+                Err(e) => json!({"device": o.device, "error": e.to_string()}),
+            };
+        }
+        if first {
+            for (k, v) in st.as_object().into_iter().flatten() {
+                if let Some(e) = v["error"].as_str() {
+                    idn_open_protocol::log::log(&format!("mixer: sound card {k}: {e}"));
+                }
+            }
+            first = false;
+        }
+        *status.lock_ok() = st;
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    // Nothing goes to a card that is closing.
+    desk.set_output(None);
+}
+
+/// The input card's state.
+fn input_state(c: &CardIn, cap: &Capture, desk: &DeskCards) -> Value {
+    let s = cap.stats();
+    // Lost: said as an error (the failure watch's card_lost). A standing problem the same (a
+    // device with no clock, faster than its rate, paced by the capture).
+    let cs = cap.status();
+    let lost = (cs.state == DeviceState::Lost)
+        .then_some(cs.text)
+        .or(s.problem);
+    let (missing, unwaited) = desk.counts();
+    json!({"device": s.device, "channels": s.channels, "first_channel": c.first + 1,
+           "error": lost, "device_rate": s.device_rate, "correction_ppm": s.correction_ppm,
+           "errors": s.errors, "resyncs": s.resyncs,
+           "engine": {"missing_samples": missing, "blocks_not_waited_for": unwaited,
+                      "waits_ms": desk.waits_ns() as f64 / 1e6}})
+}
+
+/// The output card's state.
+fn output_state(p: &Playback) -> Value {
+    let s = p.stats();
+    // Lost: said as an error (the failure watch's card_lost).
+    let ps = p.status();
+    let lost = ps.state == DeviceState::Lost;
+    json!({"device": s.device, "channels": p.device_channels(),
+           "error": lost.then_some(ps.text), "device_errors": s.errors,
+           "engine": p.timed_line()})
 }
 
 #[cfg(test)]

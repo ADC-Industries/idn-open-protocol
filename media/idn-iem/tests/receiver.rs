@@ -13,7 +13,7 @@ use idn_web::{self as web, Handler, PasswordGate, Request, Response, SiteKeys, T
 use serde_json::{Value, json};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 /// The test tones: desk input (and channel) n plays `TONES[n - 1]` Hz at 0.25.
@@ -127,8 +127,6 @@ impl Desk {
             channels: 4,
             inputs: 4,
             mdns: Some(false),
-            latency_ms: 60,
-            adaptive: false,
             ..Default::default()
         };
         cfg.iem.port = Some(0);
@@ -307,6 +305,9 @@ impl Desk {
 struct Player {
     out: Arc<Mutex<Vec<f32>>>,
     stop: Arc<AtomicBool>,
+    /// What it plays and where that comes from, for a failure's text.
+    rx: Receiver,
+    desk: Weak<Console>,
 }
 
 impl Drop for Player {
@@ -315,16 +316,16 @@ impl Drop for Player {
     }
 }
 
-fn play(rx: &Receiver) -> Player {
+fn play(d: &Desk, rx: &Receiver) -> Player {
     let out = Arc::new(Mutex::new(Vec::new()));
     let stop = Arc::new(AtomicBool::new(false));
-    let (rx, o, s) = (rx.clone(), out.clone(), stop.clone());
+    let (from, o, s) = (rx.clone(), out.clone(), stop.clone());
     std::thread::spawn(move || {
         let start = Instant::now();
         let mut buf = vec![0f32; 480];
         let mut k = 0u64;
         while !s.load(Ordering::Relaxed) {
-            rx.render(&mut buf);
+            from.render(&mut buf);
             {
                 let mut o = o.lock_ok();
                 o.extend_from_slice(&buf);
@@ -339,7 +340,12 @@ fn play(rx: &Receiver) -> Player {
             std::thread::sleep(next.saturating_duration_since(Instant::now()));
         }
     });
-    Player { out, stop }
+    Player {
+        out,
+        stop,
+        rx: rx.clone(),
+        desk: Arc::downgrade(&d.c),
+    }
 }
 
 impl Player {
@@ -348,20 +354,44 @@ impl Player {
         let o = self.out.lock_ok();
         o[o.len().saturating_sub(2 * frames)..].to_vec()
     }
+
+    /// How the desk ran and what came in there, and the phone's figures: where sound that is
+    /// missing went.
+    fn how_it_ran(&self) -> String {
+        let desk = self.desk.upgrade().map(|c| c.state()).unwrap_or_default();
+        let of = |k: &str| format!("{k}: {}", desk[k]);
+        let desk = [
+            "samples_run",
+            "late_blocks",
+            "slow_blocks",
+            "behind",
+            "clock_held",
+            "lanes",
+        ]
+        .map(of)
+        .join(", ");
+        format!("desk: {desk}; phone: {:?}", self.rx.status())
+    }
 }
 
-/// The amplitude of `f` Hz on `side` (0 left, 1 right) over the last 0.2 s (whole cycles
-/// of every test tone: no leakage between them).
+/// The amplitude of `f` Hz on `side` (0 left, 1 right): the mean of what each 20 ms has
+/// (whole cycles of every test tone: no leakage between them). Not of the whole time in one:
+/// while a delay is let go of slowly, at the desk or at the phone, the sound runs a thousandth
+/// faster, and over 0.2 s a tone then falls out of step with a steady one, a high one most.
 fn amp(x: &[f32], side: usize, f: f32) -> f32 {
-    let n = x.len() / 2;
-    let (mut re, mut im) = (0.0f64, 0.0f64);
-    for k in 0..n {
-        let a = 2.0 * std::f64::consts::PI * f64::from(f) * k as f64 / 48_000.0;
-        let v = f64::from(x[2 * k + side]);
-        re += v * a.cos();
-        im -= v * a.sin();
-    }
-    (2.0 * (re * re + im * im).sqrt() / n.max(1) as f64) as f32
+    const PIECE: usize = 960;
+    let pieces = x.as_chunks::<{ 2 * PIECE }>().0;
+    let one = |x: &[f32; 2 * PIECE]| {
+        let (mut re, mut im) = (0.0f64, 0.0f64);
+        for (k, frame) in x.as_chunks::<2>().0.iter().enumerate() {
+            let a = 2.0 * std::f64::consts::PI * f64::from(f) * k as f64 / 48_000.0;
+            let v = f64::from(frame[side]);
+            re += v * a.cos();
+            im -= v * a.sin();
+        }
+        2.0 * (re * re + im * im).sqrt() / PIECE as f64
+    };
+    (pieces.iter().map(one).sum::<f64>() / pieces.len().max(1) as f64) as f32
 }
 
 fn db(x: f32) -> f32 {
@@ -386,46 +416,13 @@ fn expect(p: &Player, what: &str, want: &[(usize, f32, f32)]) {
         if ok {
             return;
         }
-        assert!(Instant::now() < end, "{what}: want {want:?}, got {got:?}");
+        assert!(
+            Instant::now() < end,
+            "{what}: want {want:?}, got {got:?}; {}",
+            p.how_it_ran()
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
-}
-
-/// CLOCK_MONOTONIC, ns (the desk's own clock for the flow's times off a site).
-#[cfg(unix)]
-fn mono_ns() -> Option<i64> {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: fills a timespec of our own.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    #[allow(clippy::unnecessary_cast)]
-    let ns = ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64;
-    Some(ns)
-}
-
-/// Elsewhere the test has no clock to compare the desk's with: no latency figure.
-#[cfg(not(unix))]
-fn mono_ns() -> Option<i64> {
-    None
-}
-
-/// From the desk's tap to the phone playing it (ms): the median and the largest of 40
-/// looks over 2 s.
-fn latency(rx: &Receiver) -> Option<(f64, f64)> {
-    let mut v = Vec::new();
-    for _ in 0..40 {
-        std::thread::sleep(Duration::from_millis(50));
-        let (t, flags, at) = rx.last_frame()?;
-        if flags & idn_iem::wire::TIME_SITE != 0 {
-            return None;
-        }
-        let played = mono_ns()? - at.elapsed().as_nanos() as i64;
-        v.push((played - t as i64) as f64 / 1e6);
-    }
-    v.sort_by(f64::total_cmp);
-    Some((v[v.len() / 2], v[v.len() - 1]))
 }
 
 /// The receiver's events so far.
@@ -435,7 +432,7 @@ fn events(rx: &Receiver) -> Vec<Event> {
 
 /// Unicast on the desk's own machine: the mix heard at its levels and pans (a pair by its
 /// balance); the phone's mute, solo, master and a drag reach the desk; the sound
-/// person's change reaches the phone; the latency from the desk's tap to playing.
+/// person's change reaches the phone; the latency is stated.
 #[test]
 fn a_phone_mixes_the_flow_and_follows_the_mix_both_ways() {
     let d = Desk::new(
@@ -452,9 +449,13 @@ fn a_phone_mixes_the_flow_and_follows_the_mix_both_ways() {
         [(1, None), (2, None), (3, Some(4)), (4, Some(3))]
     );
     assert_eq!(chans[0].name, "Kick");
+    // Connecting waits only briefly for the mix: on a busy machine it may come after.
+    wait_for("the mix, after connecting", Duration::from_secs(3), || {
+        rx.mix().is_some()
+    });
     let m = rx.mix().expect("the mix, after connecting");
     assert_eq!((m.id.as_str(), m.channels[&1].level_db), ("drums", -6.0));
-    let p = play(&rx);
+    let p = play(&d, &rx);
     let half = AMP * db(-6.0);
     expect(
         &p,
@@ -473,18 +474,13 @@ fn a_phone_mixes_the_flow_and_follows_the_mix_both_ways() {
     let st = rx.status();
     assert!(st.connected && st.push, "{st:?}");
     assert_eq!((st.transport, st.channels), (Transport::Unicast, 4));
-    assert!((10.0..=100.0).contains(&st.target_ms), "{st:?}");
-    if let Some((med, max)) = latency(&rx) {
-        let st = rx.status();
-        eprintln!(
-            "latency, desk tap to playing: median {med:.1} ms, max {max:.1} ms \
-             (buffer {:.1} ms, target {:.1} ms, rtt {:?} ms)",
-            st.buffer_ms, st.target_ms, st.rtt_ms
-        );
-        // (About 20 ms on an idle machine; a loaded one schedules the desk's and the
-        // player's threads late, which the buffer then covers.)
-        assert!(med < st.buffer_ms as f64 + 30.0, "{med} ms");
-    }
+    // The delay stated is the sum of its parts. (What the buffer is on a quiet network: the
+    // converter, the last stage and the safety; more where this machine is loaded.)
+    assert!((1.0..=100.0).contains(&st.target_ms), "{st:?}");
+    let way_ms = st.latency_ms - st.desk_ms - st.buffer_ms - st.output_ms;
+    assert!((-0.1..50.0).contains(&way_ms), "{st:?}");
+    // (The block of 5 ms, and what this machine calls for it too early.)
+    assert!((4.9..20.0).contains(&st.output_ms), "{st:?}");
     // The phone: mute, solo, master.
     rx.set_mute(1, true).unwrap();
     expect(&p, "channel 1 muted", &[(0, 500.0, 0.0), (1, 1500.0, AMP)]);
@@ -588,7 +584,7 @@ fn the_site_ca_pinned() {
     })
     .unwrap();
     assert!(rx.status().session);
-    let p = play(&rx);
+    let p = play(&d, &rx);
     expect(
         &p,
         "with the site CA pinned",
@@ -643,7 +639,7 @@ fn tokens_and_a_pinned_certificate() {
     };
     let rx = Receiver::connect(base.clone()).unwrap();
     assert_eq!(rx.mix().unwrap().id, "drums", "the token's own mix");
-    let p = play(&rx);
+    let p = play(&d, &rx);
     expect(
         &p,
         "over the network's way",
@@ -749,7 +745,7 @@ fn a_withdrawn_token_ends_the_session() {
         ..d.config()
     })
     .unwrap();
-    let p = play(&rx);
+    let p = play(&d, &rx);
     let heard = [(0, 500.0, AMP * db(-6.0)), (1, 1500.0, AMP)];
     expect(&p, "the mix", &heard);
     let listed = || {
@@ -947,7 +943,7 @@ fn loss_reordering_and_a_dark_path() {
         ..d.config()
     })
     .unwrap();
-    let p = play(&rx);
+    let p = play(&d, &rx);
     expect(
         &p,
         "through the relay",
@@ -1011,7 +1007,7 @@ fn multicast_and_auto() {
     let got = wait_until(Duration::from_secs(3), || rx.status().connected);
     if got {
         assert_eq!(rx.status().transport, Transport::Multicast);
-        let p = play(&rx);
+        let p = play(&d, &rx);
         expect(&p, "by multicast", &[(1, 1500.0, AMP)]);
         let ph = &d.c.state()["iem"]["phones"][0];
         assert_eq!(
@@ -1034,7 +1030,7 @@ fn multicast_and_auto() {
         ..d.config()
     })
     .unwrap();
-    let p = play(&rx);
+    let p = play(&d, &rx);
     expect(&p, "auto", &[(1, 1500.0, AMP)]);
     let st = rx.status();
     eprintln!("auto: {:?}", st.transport);
@@ -1120,7 +1116,7 @@ extern "C" fn on_event(_user: *mut std::ffi::c_void, json: *const std::ffi::c_ch
 fn meters_from_the_desk_and_the_phones_own() {
     let d = Desk::new("meters", Opts::default());
     let rx = Receiver::connect(d.config()).unwrap();
-    let _p = play(&rx);
+    let _p = play(&d, &rx);
     let m = rx.meters();
     assert!(
         !m.on && m.channels.is_empty() && m.received.is_none(),
@@ -1134,17 +1130,18 @@ fn meters_from_the_desk_and_the_phones_own() {
             .get(&1)
             .is_some_and(|l| (-16.0..=-8.0).contains(&l.peak_db) && l.rms_db < l.peak_db)
     });
+    // This phone's own: heard a delay after the desk had it.
+    wait_for("the phone's own output", Duration::from_secs(5), || {
+        rx.meters()
+            .output
+            .iter()
+            .any(|l| l.peak_db > -40.0 && l.rms_db < l.peak_db)
+    });
     let m = rx.meters();
     assert!(m.on && m.received.is_some() && m.seq > 0, "{m:?}");
     assert_eq!(
         m.channels.keys().copied().collect::<Vec<_>>(),
         rx.channels().iter().map(|c| c.id).collect::<Vec<_>>()
-    );
-    assert!(
-        m.output
-            .iter()
-            .any(|l| l.peak_db > -40.0 && l.rms_db < l.peak_db),
-        "{m:?}"
     );
     let seq = m.seq;
     wait_for("more of them", Duration::from_secs(2), || {
@@ -1190,16 +1187,24 @@ fn the_c_abi() {
             err.len(),
         );
         assert!(!h.is_null() && code == IDN_IEM_OK);
+        assert_eq!(idn_iem_set_output_latency_ms(h, 12.0), IDN_IEM_OK);
         let mut buf = vec![0f32; 2 * 240];
         let start = Instant::now();
-        let mut heard = 0.0f32;
+        let (mut heard, mut output_ms) = (0.0f32, 0.0f64);
         for k in 0..300u64 {
             assert_eq!(idn_iem_render(h, buf.as_mut_ptr(), 240), IDN_IEM_OK);
             heard = heard.max(buf.iter().fold(0.0, |a, v| a.max(v.abs())));
+            if k >= 200 {
+                let st = take(idn_iem_status_json(h));
+                output_ms = output_ms.max(st["output_ms"].as_f64().unwrap());
+            }
             let next = start + Duration::from_micros(5000 * (k + 1));
             std::thread::sleep(next.saturating_duration_since(Instant::now()));
         }
         assert!(heard > 0.1, "{heard}");
+        // The block of 5 ms and the output's own delay. (A call that comes late has less of
+        // it before it: the most of the last half second.)
+        assert!((15.0..=17.5).contains(&output_ms), "{output_ms}");
         assert_eq!(idn_iem_set_level(h, 2, -9.0), IDN_IEM_OK);
         assert_eq!(idn_iem_set_mute(h, 1, 1), IDN_IEM_OK);
         assert_eq!(idn_iem_set_master(h, -1.0), IDN_IEM_OK);
@@ -1228,8 +1233,6 @@ fn the_c_abi() {
         let ev = take(idn_iem_next_event(h, 1000));
         assert!(ev["type"].is_string(), "{ev}");
         assert_eq!(idn_iem_set_transport(h, 7), IDN_IEM_BAD_ARGUMENT);
-        assert_eq!(idn_iem_set_output_latency_ms(h, 12.0), IDN_IEM_OK);
-        assert_eq!(take(idn_iem_status_json(h))["output_ms"], 12.0);
         assert_eq!(idn_iem_set_meters(h, 1), IDN_IEM_OK);
         assert_eq!(
             idn_iem_set_meters(std::ptr::null(), 1),

@@ -60,6 +60,10 @@ data class IdnConfig(
     /** The outbox's limit on the device, in MB: 16 to 1024; null: 64. Beyond it the
      *  oldest values go first, then the oldest messages (docs/ANDROID-OUTBOX.md). */
     val outboxMaxMb: Int? = null,
+    /** How long the TV itself takes to show a picture it is given, in milliseconds (0 to
+     *  500); null: 0. Android can't tell: raise it when the sound comes before the
+     *  picture. */
+    val screenMs: Double? = null,
 ) {
     // (The keys are the native library's `Config` fields: a Rust test reads them here.)
     internal fun toJson(): String {
@@ -76,6 +80,7 @@ data class IdnConfig(
         localPort?.let { j.put("local_port", it) }
         j.put("decode_limit", decodeLimit)
         outboxMaxMb?.let { j.put("outbox_max_mb", it) }
+        screenMs?.let { j.put("screen_ms", it) }
         // The system build: an update forgets the steps the decoders took.
         j.put("fingerprint", Build.FINGERPRINT ?: "")
         return j.toString()

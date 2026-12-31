@@ -42,6 +42,7 @@ pub(super) fn end_recording(
     // Busy until its files are finished (before, taken out first, the desk could end
     // while its writer still wrote the last seconds and the headers).
     let _busy = Busy::new(&sh.recording_busy);
+    beside::recorder(sh, None);
     let r = sh.recorder.lock_ok().take()?;
     taken();
     Some(r.stop_with(end.as_deref()))
@@ -67,10 +68,10 @@ impl Console {
 
     /// [`record_start`](Self::record_start); with `wait` false it answers once the folder is
     /// there, and the recording's files are made behind it: a busy disk holds the answer up
-    /// no longer. What the desk plays from the answer on is recorded (up to 4 s of it wait
-    /// for the files; more is silence, counted as blocks dropped). Files that can't be made
-    /// then end the recording as an error while it runs does (the state's `record`, the
-    /// problem `recorder_failed`), and `record_stop` takes the empty folder away.
+    /// no longer. What the desk plays from the answer on is recorded (up to
+    /// `record_buffer_s` of it wait for the files; more is silence, counted as blocks
+    /// dropped). Files that can't be made then end the recording as an error while it runs
+    /// does (the state's `record`, the problem `recorder_failed`), and `record_stop` takes the empty folder away.
     pub fn record_start_as(
         &self,
         channels: Option<Vec<usize>>,
@@ -78,9 +79,8 @@ impl Console {
         wait: bool,
     ) -> Result<String, String> {
         let sh = &self.shared;
-        // The files are made with the recorder's lock not held: the clock thread takes it
-        // every block, and creating 64 WAV files on a slow disk was a dropout at the start of
-        // every recording. Starts take turns on a lock of their own.
+        // The files are made with the recorder's lock not held (the state takes it, and 64
+        // WAV files on a slow disk take their time). Starts take turns on a lock of their own.
         let _one = sh.starting.lock_ok();
         if sh.recorder.lock_ok().is_some() {
             return Err("already recording".into());
@@ -89,14 +89,9 @@ impl Console {
         if sh.render.pending() {
             return Err(super::render::NO_RECORDING.into());
         }
-        let ((n, _), (inputs, _)) = (sh.said.shape(), sh.said.io());
-        // (The list made before the desk is taken: only filled with it held.)
-        let mut active: Vec<bool> = Vec::with_capacity(n);
-        let s = {
-            let d = sh.desk.lock_ok();
-            active.extend((0..n).map(|i| d.active(i)));
-            d.settings_arc()
-        };
+        let (inputs, _) = sh.said.io();
+        let active = asks::seen(sh).active;
+        let s = sh.said.settings();
         let chosen: Vec<usize> = match channels {
             // Each channel once, in order: one given twice wrote two tracks into one file.
             Some(c) => {
@@ -111,7 +106,9 @@ impl Console {
                     .into_iter()
                     .collect()
             }
-            None => (0..s.channels.len()).filter(|&i| active[i]).collect(),
+            None => (0..s.channels.len())
+                .filter(|&i| active.get(i) == Some(&true))
+                .collect(),
         };
         // (Not those for the musicians' ears only, §M.32.)
         let tracks: Vec<crate::record::Track> = chosen
@@ -137,6 +134,7 @@ impl Console {
             desk: Some(sh.cfg.name.clone()),
             settings: Some(desk_file(sh, None)?),
             gap_max_s: Some(s.record_gap_max_s),
+            buffer_s: Some(s.record_buffer_s),
             others: self.other_places(&root),
             later: !wait,
         };
@@ -150,7 +148,10 @@ impl Console {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let intake = r.intake();
         *sh.recorder.lock_ok() = Some(r);
+        // The clock's blocks go to it from here on.
+        beside::recorder(sh, Some(intake));
         // Its mix moves written beside it (§M.35).
         self.moves_recording(true);
         self.bump();
@@ -170,6 +171,7 @@ impl Console {
         }
         let end = desk_file(sh, None).ok();
         let busy = BusyFor::new(sh.clone());
+        beside::recorder(sh, None);
         let Some(r) = sh.recorder.lock_ok().take() else {
             return Err("not recording".into());
         };
@@ -187,7 +189,7 @@ impl Console {
             drop(busy);
             let _ = sh.places.disks().there(&dir);
             let text = match st["error"].as_str() {
-                Some(e) => format!("the recording's files are finished: {e}"),
+                Some(e) => format!("the recording has stopped: {e}"),
                 None => "the recording's files are finished".to_owned(),
             };
             let level = if st["error"].is_null() {
@@ -262,13 +264,18 @@ impl Console {
         // (Before the one it was made on goes: where the hand let go is a place there. Ended
         // after, a control set and held was released at its last move.)
         self.moves_source_leaves();
-        // The one before let go outside the lock: its drop joins its reader thread, and
-        // the clock takes this lock every block.
-        let played = sc.as_ref().map(|s| s.inputs.clone()).unwrap_or_default();
-        let old = std::mem::replace(&mut *sh.soundcheck.lock_ok(), sc);
+        // The one before let go outside the lock: its drop joins its reader thread.
+        let played = sc.as_ref();
+        let played = played.map(|s| crate::desk::inputs_marked(&s.inputs, sh.said.io().0));
+        let played = played.unwrap_or_default();
+        let old = {
+            let mut slot = sh.soundcheck.lock_ok();
+            beside::soundcheck(sh, sc.as_ref());
+            std::mem::replace(&mut *slot, sc)
+        };
         drop(old);
         // Its inputs' channels are in use while it is loaded, routed or not.
-        sh.desk.lock_ok().set_played(&played);
+        asks::put(sh, || Ask::Played(played.clone()));
         // An offline desk plays its mix moves (§M.35); an edit list open on another
         // recording is closed (§M.37).
         self.moves_source(name);
@@ -290,6 +297,7 @@ impl Console {
         if let Some(x) = l.get_mut(input) {
             *x = live;
         }
+        asks::put(sh, || Ask::Live(l.clone()));
         drop(l);
         self.bump();
         Ok(())
@@ -334,8 +342,7 @@ impl Console {
                     .filter(|s| (SPEED_MIN..=SPEED_MAX).contains(s))
                     .ok_or_else(|| format!("speed: {SPEED_MIN} to {SPEED_MAX}"))?,
             };
-            // (The markers read with the soundcheck's lock let go: the clock takes it each
-            // block.)
+            // (The markers read with the soundcheck's lock let go: the state takes it.)
             let mut markers = None;
             let from = section_end(&v["from"], "from", rate, &dir, &mut markers)?;
             let to = section_end(&v["to"], "to", rate, &dir, &mut markers)?;

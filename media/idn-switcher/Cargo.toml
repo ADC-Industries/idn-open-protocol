@@ -10,6 +10,8 @@ publish = false
 
 [dependencies]
 idn-dsp = { path = "../../core/idn-dsp" }
+# The sound engine: sound by its sample numbers.
+idn-sound = { path = "../../core/idn-sound" }
 idn-common = { path = "../../core/idn-common" }
 idn-open-protocol = { path = "../../core/idn-open-protocol" }
 idn-library = { path = "../../core/idn-library" }
@@ -29,14 +31,14 @@ bytemuck = { version = "1.25", optional = true }
 idn-shq-gpu = { path = "../../core/idn-shq-gpu", optional = true }
 # Titles and text (§S.16): shaping, fallback fonts and glyphs, pure Rust (MIT OR Apache-2.0).
 cosmic-text = "0.19.0"
-# A sound card as the program's sound (§S.6, stage 3).
-idn-audio = { path = "../idn-audio", optional = true }
+# The sound engine's clock; with `card`, a sound card as the program's sound (§S.6, stage 3).
+idn-audio = { path = "../idn-audio", default-features = false }
 idn-feeds = { path = "../../core/idn-feeds" }
 
 [features]
 default = ["ffmpeg", "gpu", "card"]
 gpu = ["dep:wgpu", "dep:bytemuck", "dep:idn-shq-gpu", "idn-open-protocol/gpu", "idn-ffmpeg?/gpu"]
-card = ["dep:idn-audio"]
+card = ["idn-audio/asio"]
 ffmpeg = ["dep:idn-ffmpeg"]
 
 [dev-dependencies]

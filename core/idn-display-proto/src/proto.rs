@@ -4,6 +4,7 @@
 //! process's standard input closing ends it (as `--parent-pipe`).
 
 use crate::view::View;
+use idn_sound::delay::{NetWait, too_short_ms};
 use serde::{Deserialize, Serialize};
 
 /// A screen's sound.
@@ -31,6 +32,24 @@ pub struct Audio {
     /// The most the sound makes them wait, in ms (5 to 200).
     #[serde(default = "sixty")]
     pub hold_max_ms: u32,
+    /// How long the feed's sound and pictures are waited for on the network: `auto` (the
+    /// default), as long as the arrivals have shown to be needed; `ceiling`, the same but no
+    /// longer than `net_wait_ms`; `fixed`, exactly `net_wait_ms`, never more or less. Sound
+    /// that comes later is missing, a picture is shown late. In a wall the wall's delay
+    /// is the least there is.
+    #[serde(default = "auto")]
+    pub net_wait: String,
+    /// The figure for `net_wait` `ceiling` and `fixed`, in ms (0 to 1000).
+    #[serde(default = "usual_wait")]
+    pub net_wait_ms: u32,
+}
+
+fn auto() -> String {
+    NetWait::Auto.name().to_owned()
+}
+
+fn usual_wait() -> u32 {
+    NetWait::USUAL_MS
 }
 
 fn sixty() -> u32 {
@@ -50,6 +69,8 @@ impl Default for Audio {
             mute: false,
             hold_pictures: false,
             hold_max_ms: sixty(),
+            net_wait: auto(),
+            net_wait_ms: usual_wait(),
         }
     }
 }
@@ -64,7 +85,13 @@ impl Audio {
         }
     }
 
+    /// How long the network is waited for, as the sound engine takes it.
+    pub fn network_wait(&self) -> NetWait {
+        NetWait::of(&self.net_wait, self.net_wait_ms).unwrap_or_default()
+    }
+
     pub fn check(&self) -> Result<(), String> {
+        NetWait::of(&self.net_wait, self.net_wait_ms).map_err(|e| format!("audio: {e}"))?;
         if self.channels.len() > 8 || self.channels.iter().any(|&c| c >= 64) {
             return Err("audio: channels, at most 8, each 0 to 63".into());
         }
@@ -437,6 +464,17 @@ pub struct Stats {
     /// How a wall's pictures meet their moments (§D.8.7), while the feed is synced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pictures: Option<PictureStats>,
+    /// How long pictures wait for their moment, off a wall.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits: Option<WaitStats>,
+    /// Which clock picture and sound go by now: `site`, `held` (the site's as last heard,
+    /// while the machine's IDN Node looks for it or is gone), `own` (this machine's, as its
+    /// Node gives it) or `none` (no clock from a Node: this machine's steady one).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub clock_in_use: String,
+    /// For how long it has been held, in seconds, while it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_held_s: Option<u64>,
     /// The limit an Android display's decoder is asked to take now, where it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decode_limit: Option<DecodeLimitStats>,
@@ -477,6 +515,18 @@ pub struct PictureStats {
     pub worst_ms: f64,
 }
 
+/// How long a feed's pictures wait on the screen for their moment, so that they are seen
+/// with their sound. With a longer wait asked for than there is room for, each is shown as
+/// late as there is, before its sound.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WaitStats {
+    /// How long they are to wait, and how long they can, ms.
+    pub asked_ms: f64,
+    pub possible_ms: f64,
+    /// Pictures shown before their moment for want of room, since the feed was set.
+    pub early: u64,
+}
+
 /// The sound card a screen plays its feed's sound on (§D.8.7).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SoundCardStats {
@@ -504,19 +554,74 @@ pub enum SoundCardState {
 /// How a screen plays its feed's sound (§D.8.7).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SoundStats {
-    /// Played by time: each sample at its site time plus the latency (the block is on
-    /// the grandmaster this machine follows, idn-clock.md §C.4); else by the card's level.
-    pub by_time: bool,
-    /// The latency held, ms (on a wall, by time: the group's delay, so the sound is heard
-    /// at its picture's moment).
+    /// The delay it is played at, from the moment it was taken at its source to the moment it
+    /// is heard, ms (on a wall the group's delay, so the sound is heard at its picture's
+    /// moment).
     pub latency_ms: u32,
-    /// By time: how late it played against its time, ms.
-    pub late_ms: f64,
-    /// Locked to the source: `{state, detail, why_stopped}` (`LaneLock::json`).
-    pub lock: serde_json::Value,
-    /// What the lane costs, as the desk's lanes say it: `{push_us_per_s, pull_us_per_s,
-    /// pct, …}` (`LaneCost::json`).
-    pub cost: serde_json::Value,
+    /// What of that is waited for the network, and what would be by itself
+    /// (`audio.net_wait` `auto`), ms.
+    #[serde(default)]
+    pub net_ms: f64,
+    #[serde(default)]
+    pub net_learned_ms: f64,
+    /// Where `audio.net_wait` is set to less than the network needs, so that sound will be
+    /// missing: what is waited and what it needs, ms. Left out while it is enough.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_set_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_needs_ms: Option<f64>,
+    /// Samples that were not there at their moment since the source began: they came too
+    /// late or never, and were covered.
+    #[serde(default)]
+    pub missing_samples: u64,
+    /// How long after its pictures the sound is heard, ms (less than 0: before them), as
+    /// far as this screen knows. Left out while it plays no sound or places no pictures
+    /// (games).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off_pictures_ms: Option<f64>,
+    /// That has been far off for a while: the problem `sound_apart`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub apart: bool,
+    /// Its sound arrives, but for some seconds all of it was missing when it was due, so
+    /// nothing is heard: the problem `sound_not_heard`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_heard: bool,
+}
+
+impl SoundStats {
+    /// Of a delay of `played_ns` and, for the network, what is waited and what would be by
+    /// itself, all in nanoseconds.
+    pub fn of(played_ns: i64, network_ns: Option<(i64, i64)>, missing_samples: u64) -> Self {
+        let ms = |ns: i64| (ns as f64 / 10_000.0).round() / 100.0;
+        let (net, learned) = network_ns.unwrap_or_default();
+        let short = too_short_ms(net, learned);
+        SoundStats {
+            latency_ms: (played_ns.max(0) as f64 / 1e6).round() as u32,
+            net_ms: ms(net),
+            net_learned_ms: ms(learned),
+            wait_set_ms: short.map(|s| s.0),
+            wait_needs_ms: short.map(|s| s.1),
+            missing_samples,
+            off_pictures_ms: None,
+            apart: false,
+            not_heard: false,
+        }
+    }
+
+    /// With how long after its pictures it is heard, in nanoseconds, and whether that has
+    /// been too far for too long. `None`: not known.
+    pub fn beside_pictures(mut self, off: Option<(i64, bool)>) -> Self {
+        // (To a tenth.)
+        self.off_pictures_ms = off.map(|(ns, _)| (ns as f64 / 1e5).round() / 10.0);
+        self.apart = off.is_some_and(|(_, too_far)| too_far);
+        self
+    }
+
+    /// With whether nothing of it is heard though it arrives.
+    pub fn unheard(mut self, not_heard: bool) -> Self {
+        self.not_heard = not_heard;
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, schemars::JsonSchema)]
@@ -524,6 +629,11 @@ pub struct SyncStats {
     pub group: String,
     pub mode: String,
     pub delay_ms: f64,
+    /// What this screen needs of the group's delay by itself, ms. A delay that stays above what
+    /// every screen of the group needs is one that is on its way down. Left out with a delay
+    /// set by hand, and until it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub need_ms: Option<f64>,
     pub late: u64,
     /// This screen's sound makes the group's pictures wait (`audio.hold_pictures`).
     #[serde(default)]
@@ -533,6 +643,15 @@ pub struct SyncStats {
     /// while it plays no sound by time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sound_adds_ms: Option<f64>,
+    /// The source names this machine's site clock, but its clock is this far off, ms (more
+    /// than 0: behind; less: ahead), so it isn't believed: its pictures and sound are
+    /// presented by its clock as measured. Left out while it is believed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_clock_off_ms: Option<f64>,
+    /// With `source_clock_off_ms`: its clock looks right again, and is watched for a while
+    /// before it is believed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_clock_looks_right: bool,
 }
 
 /// A screen's status, as its process reports it.
@@ -682,31 +801,71 @@ mod tests {
         assert_eq!(back, st);
     }
 
+    /// Settings from before the wait for the network was one have the automatic one; a mode
+    /// or a figure that is none is refused.
+    #[test]
+    fn the_wait_for_the_network_is_a_mode_and_a_figure() {
+        let audio = |j| serde_json::from_value::<Audio>(j).unwrap();
+        let before = audio(serde_json::json!({}));
+        assert_eq!(before, Audio::default());
+        assert_eq!(before.network_wait(), NetWait::Auto);
+        let fixed = audio(serde_json::json!({"net_wait": "fixed", "net_wait_ms": 12}));
+        assert_eq!(fixed.check(), Ok(()));
+        assert_eq!(fixed.network_wait(), NetWait::Fixed(12_000_000));
+        for wrong in [
+            serde_json::json!({"net_wait": "never"}),
+            serde_json::json!({"net_wait": "ceiling", "net_wait_ms": 1001}),
+        ] {
+            assert!(audio(wrong).check().is_err());
+        }
+    }
+
     #[test]
     fn the_sound_is_reported_only_while_it_plays() {
         let quiet = serde_json::to_value(Stats::default()).unwrap();
         assert!(quiet.get("sound").is_none());
         // Nor a sound card where none is set.
         assert!(quiet.get("sound_card").is_none());
+        // Nor which clock is gone by where it isn't said.
+        assert!(quiet.get("clock_in_use").is_none() && quiet.get("clock_held_s").is_none());
         // Nor a wall's pictures off a wall.
         assert!(quiet.get("pictures").is_none());
         let playing = Stats {
-            sound: Some(SoundStats {
-                by_time: true,
-                latency_ms: 120,
-                late_ms: 0.3,
-                lock: serde_json::json!({"state": "locked"}),
-                cost: serde_json::json!({"push_us_per_s": 120.5, "pct": 0.012}),
-            }),
+            sound: Some(SoundStats::of(
+                120_000_000,
+                Some((20_000_000, 34_567_000)),
+                5,
+            )),
             ..Default::default()
         };
         let j = serde_json::to_value(&playing).unwrap();
-        assert_eq!(j["sound"]["by_time"], true);
-        assert_eq!(j["sound"]["latency_ms"], 120);
-        assert_eq!(j["sound"]["lock"]["state"], "locked");
-        assert_eq!(j["sound"]["cost"]["push_us_per_s"], 120.5);
+        assert_eq!(
+            j["sound"],
+            serde_json::json!({"latency_ms": 120, "net_ms": 20.0, "net_learned_ms": 34.57,
+                "wait_set_ms": 20.0, "wait_needs_ms": 34.6, "missing_samples": 5})
+        );
+        // As long as it needs is waited: nothing is said of it.
+        let enough = SoundStats::of(120_000_000, Some((20_000_000, 20_000_000)), 0);
+        let j_enough = serde_json::to_value(&enough).unwrap();
+        assert!(j_enough.get("wait_set_ms").is_none());
+        assert!(j_enough.get("wait_needs_ms").is_none());
         let back: Stats = serde_json::from_value(j).unwrap();
         assert_eq!(back, playing);
+        // How far it is from its pictures, where that is known; that it is far only then.
+        let sound = playing.sound.clone().unwrap();
+        let near = serde_json::to_value(sound.clone().beside_pictures(Some((-1_260_000, false))));
+        let near = near.unwrap();
+        assert_eq!(near["off_pictures_ms"], -1.3);
+        assert!(near.get("apart").is_none());
+        assert!(near.get("not_heard").is_none());
+        let silent = serde_json::to_value(sound.clone().unheard(true)).unwrap();
+        assert_eq!(silent["not_heard"], true);
+        let far = sound.beside_pictures(Some((1_023_600_000, true)));
+        let far = serde_json::to_value(far).unwrap();
+        assert_eq!(
+            (&far["off_pictures_ms"], &far["apart"]),
+            (&serde_json::json!(1023.6), &serde_json::json!(true))
+        );
         let late = Stats {
             sound_card: Some(SoundCardStats {
                 device: "HDMI".into(),

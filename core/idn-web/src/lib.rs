@@ -134,8 +134,23 @@ impl std::fmt::Debug for More {
 }
 
 /// A connection both ways (plain or TLS), as a WebSocket runs over it.
-pub trait Duplex: Read + Write + Send {}
-impl<T: Read + Write + Send> Duplex for T {}
+pub trait Duplex: Read + Write + Send {
+    /// Whether a read waits for something to come (for the connection's read timeout), or
+    /// gives [`io::ErrorKind::WouldBlock`] at once when nothing is there.
+    fn set_waiting(&mut self, on: bool) -> io::Result<()>;
+}
+
+impl Duplex for std::net::TcpStream {
+    fn set_waiting(&mut self, on: bool) -> io::Result<()> {
+        self.set_nonblocking(!on)
+    }
+}
+
+impl Duplex for rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream> {
+    fn set_waiting(&mut self, on: bool) -> io::Result<()> {
+        self.sock.set_nonblocking(!on)
+    }
+}
 
 /// A WebSocket on a connection of [`serve`]'s.
 pub type WebSocket = tungstenite::WebSocket<Box<dyn Duplex>>;

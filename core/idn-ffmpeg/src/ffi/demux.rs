@@ -177,15 +177,40 @@ fn open_wait(set: Option<&str>) -> (u64, Option<String>) {
 }
 
 /// What interrupts FFmpeg's waits on a network stream: `stop`, or a read that waited past
-/// its deadline.
+/// its deadline. FFmpeg asks before each piece it reads, of a file here too, so it also sees
+/// how far a read is.
 struct Interrupt {
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// `None`: a file here, whose reads nothing ends.
+    stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// The context of a file here, to see where it reads (null: not a file, or it is closed).
+    file: std::sync::atomic::AtomicPtr<ff::AVFormatContext>,
     epoch: std::time::Instant,
     /// When the read under way gives up: ms after `epoch` (0: no deadline).
     deadline_ms: std::sync::atomic::AtomicU64,
 }
 
 impl Interrupt {
+    fn stopped(&self) -> bool {
+        self.stop
+            .as_ref()
+            .is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Says where a file here is being read ([`crate::steps::reaches`]).
+    ///
+    /// # Safety
+    /// Called by FFmpeg, on the thread that uses the context.
+    unsafe fn says_place(&self) {
+        let ic = self.file.load(std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: a context that is set here is open, and used by this very thread now; its
+        // `pb` is null or live.
+        unsafe {
+            if !ic.is_null() && !(*ic).pb.is_null() {
+                crate::steps::reaches((*(*ic).pb).pos);
+            }
+        }
+    }
+
     fn late(&self) -> bool {
         match self.deadline_ms.load(std::sync::atomic::Ordering::Relaxed) {
             0 => false,
@@ -210,7 +235,9 @@ unsafe extern "C" fn demux_interrupt(opaque: *mut std::ffi::c_void) -> c_int {
     // SAFETY: `opaque` is the Interrupt in the Demuxer's `interrupt`, alive as long as the
     // context that calls this.
     let i = unsafe { &*(opaque as *const Interrupt) };
-    c_int::from(i.stop.load(std::sync::atomic::Ordering::Relaxed) || i.late())
+    // SAFETY: FFmpeg calls this as it reads, on the thread that reads.
+    unsafe { i.says_place() };
+    c_int::from(i.stopped() || i.late())
 }
 
 // SAFETY: the format context and packet are its own, used through &mut self; the stop
@@ -243,6 +270,11 @@ unsafe fn tags_of(d: *const ff::AVDictionary) -> Vec<(String, String)> {
 
 impl Drop for Demuxer {
     fn drop(&mut self) {
+        let _reads = crate::steps::reads();
+        if let Some(i) = &self.interrupt {
+            i.file
+                .store(ptr::null_mut(), std::sync::atomic::Ordering::Relaxed);
+        }
         // SAFETY: the context opened in `open_with`, closed once.
         unsafe { ff::avformat_close_input(&mut self.ic) };
     }
@@ -320,7 +352,8 @@ impl Demuxer {
     pub fn stop_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
         self.interrupt
             .as_ref()
-            .map_or_else(Default::default, |i| i.stop.clone())
+            .and_then(|i| i.stop.clone())
+            .unwrap_or_default()
     }
 
     /// Whether it is a caller's stream, which comes once only: read further, there is no way
@@ -391,6 +424,7 @@ impl Demuxer {
         open_timeout: Option<std::time::Duration>,
         probe_timeout: Option<std::time::Duration>,
     ) -> io::Result<Self> {
+        let _reads = crate::steps::reads();
         let p = CString::new(path).map_err(io::Error::other)?;
         // The options first: a NUL in one returns before anything is allocated.
         let opts = options
@@ -401,9 +435,12 @@ impl Demuxer {
             .collect::<Result<Vec<_>, _>>()
             .map_err(io::Error::other)?;
         let mut ic = ptr::null_mut();
-        let interrupt = stop.map(|stop| {
+        // (Not a capture device, which is no file.)
+        let file = fmt.is_null() && !path.contains("://");
+        let interrupt = (stop.is_some() || file).then(|| {
             std::sync::Arc::new(Interrupt {
                 stop,
+                file: Default::default(),
                 epoch: std::time::Instant::now(),
                 deadline_ms: Default::default(),
             })
@@ -415,6 +452,9 @@ impl Demuxer {
             ic = unsafe { ff::avformat_alloc_context() };
             if ic.is_null() {
                 return Err(io::Error::other("out of memory"));
+            }
+            if file {
+                s.file.store(ic, std::sync::atomic::Ordering::Relaxed);
             }
             // SAFETY: `ic` just allocated; `opaque` points into the Arc the Demuxer keeps for as
             // long as the context.
@@ -449,7 +489,7 @@ impl Demuxer {
             let late = i.late();
             i.deadline_ms.store(0, std::sync::atomic::Ordering::Relaxed);
             // (A stop is an error as before; an open that finished is kept, late or not.)
-            if r < 0 && late && !i.stop.load(std::sync::atomic::Ordering::Relaxed) {
+            if r < 0 && late && !i.stopped() {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, NoCaller));
             }
         }
@@ -628,7 +668,7 @@ impl Demuxer {
         self.fresh = false;
         // The read's deadline, for the interrupt callback; cleared after.
         let armed = match (&self.interrupt, self.read_timeout) {
-            (Some(i), Some(t)) => {
+            (Some(i), Some(t)) if i.stop.is_some() => {
                 let at = (i.epoch.elapsed() + t).as_millis().max(1) as u64;
                 i.deadline_ms
                     .store(at, std::sync::atomic::Ordering::Relaxed);
@@ -636,8 +676,11 @@ impl Demuxer {
             }
             _ => None,
         };
-        // SAFETY: our open context and packet.
-        let r = unsafe { ff::av_read_frame(self.ic, self.pkt.0) };
+        let r = {
+            let _reads = crate::steps::reads();
+            // SAFETY: our open context and packet.
+            unsafe { ff::av_read_frame(self.ic, self.pkt.0) }
+        };
         if let Some(i) = armed {
             let late = i.late();
             i.deadline_ms.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -696,6 +739,7 @@ impl Demuxer {
     /// Seeks to the keyframe at or before `us` (microseconds from the start).
     pub fn seek(&mut self, us: i64) -> io::Result<()> {
         self.fresh = false;
+        let _reads = crate::steps::reads();
         check(
             // SAFETY: our open context.
             unsafe { ff::av_seek_frame(self.ic, -1, us, ff::AVSEEK_FLAG_BACKWARD as c_int) },

@@ -16,8 +16,7 @@ pub(in crate::engine) fn watch_switcher(sh: &Arc<Shared>) {
     let mut waited = sh.late_node.waits();
     let forget = |sh: &Shared| {
         // (What was on air before freed with the desk let go.)
-        let old = sh.desk.lock_ok().set_on_air(None);
-        drop(old);
+        drop(asks::tell(sh, Ask::OnAir(None)));
         let mut st = sh.afv.lock_ok();
         if st.connected {
             *st = AfvStatus::default();
@@ -85,8 +84,7 @@ pub(in crate::engine) fn watch_switcher(sh: &Arc<Shared>) {
                     heard = Some(Instant::now());
                     // (Made before the desk is taken, the one before freed after.)
                     let names = on_air.iter().cloned().collect();
-                    let old = sh.desk.lock_ok().set_on_air(Some(names));
-                    drop(old);
+                    drop(asks::tell(sh, Ask::OnAir(Some(names))));
                     let now = AfvStatus {
                         connected: true,
                         program,

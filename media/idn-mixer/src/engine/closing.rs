@@ -18,6 +18,7 @@ pub(super) fn final_save(shared: &Shared) {
     // may end there.)
     let mut saved = workers::SavedDesk::default();
     save_desk(shared, &mut saved);
+    kept_delays::keep(shared, true);
     // A recording finished, its headers written (the
     // Node's restart of its network desk, on a rate change, cut its last
     // seconds).

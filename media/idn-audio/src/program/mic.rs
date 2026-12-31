@@ -5,6 +5,7 @@ use super::recv::recv_routable;
 #[cfg(target_os = "linux")]
 use super::remove_on_stop;
 use crate::PlaybackConfig;
+use crate::timed_recv::DelayMode;
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
 
@@ -14,7 +15,14 @@ pub(super) const DEFAULT_NAME: &str = "IDN Microphone";
 /// The flags `mic` reads a value after (whatever it is), for the early aim
 /// (`super::aim`), which reads the arguments as `mic` does.
 #[cfg(target_os = "linux")]
-pub(super) const VALUE_FLAGS: &[&str] = &["--name", "--device", "--latency", "--seconds"];
+pub(super) const VALUE_FLAGS: &[&str] = &[
+    "--name",
+    "--device",
+    "--latency",
+    "--net-wait",
+    "--net-wait-ms",
+    "--seconds",
+];
 
 /// Linux: the microphone of IDN's own made for `name` (as programs show it), unless a
 /// `device` is named (then it plays into that). Both the early aim and [`mic`] ask this.
@@ -26,17 +34,22 @@ pub(super) fn own_microphone(name: &str, device: Option<&str>) -> Option<String>
 /// `mic`: what the routing matrix sends "IDN Microphone", played into a virtual cable.
 pub(super) fn mic(mut args: idn_open_protocol::cli::Args) {
     let (mut name, mut device, mut latency, mut seconds) =
-        (DEFAULT_NAME.to_owned(), None::<String>, 30u32, 0u64);
+        (DEFAULT_NAME.to_owned(), None::<String>, None::<u32>, 0u64);
+    let mut net_wait = super::recv::NetWaitArgs::default();
     while let Some(a) = args.next() {
+        if net_wait.take(&a, &mut args) {
+            continue;
+        }
         match a.as_str() {
             "--name" => name = args.value("--name"),
             "--device" => device = Some(args.value("--device")),
-            "--latency" => latency = args.value("--latency"),
+            "--latency" => latency = Some(args.value("--latency")),
             "--seconds" => seconds = args.value("--seconds"),
             "--help" | "-h" => args.help(),
             s => args.fail(&format!("unexpected argument: {s}")),
         }
     }
+    let net_wait = (net_wait.wait(latency.is_some())).unwrap_or_else(|e| args.fail(&e));
     // The virtual cables (Windows products: IDN's virtual sound card, VoiceMeeter, Virtual
     // Audio Cable). On Linux looked for only when a device is named (for what programs
     // record it from): with none, the microphone is IDN's own, which this process's sound
@@ -90,7 +103,7 @@ pub(super) fn mic(mut args: idn_open_protocol::cli::Args) {
     );
     let cfg = PlaybackConfig {
         device: Some(dev),
-        latency_ms: latency,
+        latency_ms: latency.unwrap_or(30),
         ..Default::default()
     };
     recv_routable(
@@ -99,7 +112,12 @@ pub(super) fn mic(mut args: idn_open_protocol::cli::Args) {
         Some(2),
         false,
         seconds,
-        false,
+        // (A delay only when one was asked for.)
+        super::recv::Engine {
+            mode: latency.map_or(DelayMode::Auto, DelayMode::Set),
+            net_wait,
+            ..Default::default()
+        },
         // Programs record it: a virtual microphone, not a room's sound card.
         idn_open_protocol::node::routing::ReceiverKind::Program,
         // Its outputs are a virtual microphone, not a room: never the tone.

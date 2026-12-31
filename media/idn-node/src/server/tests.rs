@@ -128,6 +128,7 @@ fn route_states_too_long_or_out_of_range_are_dropped() {
             )]),
             out: None,
             services: None,
+            faults: BTreeMap::new(),
         },
     );
     let route = |ch: &str| {
@@ -143,21 +144,21 @@ fn route_states_too_long_or_out_of_range_are_dropped() {
     ];
     core.apply_routes(&changes, false).unwrap();
     let long = "A".repeat(routes_of::MAX_ROUTE_STATE + 1);
-    // The playing channel with its lane's lock and cost, which its status route carries.
-    let cost = idn_open_protocol::audio::LaneCost {
-        through_ns: 1_000,
-        through_blocks: 2,
-        through_sound_ns: 10_000_000,
-        push_us_per_s: 100.0,
+    // The playing channel with its playout, which its status route carries.
+    let playout = idn_open_protocol::node::routing::RoutePlayout {
+        delay_ms: 12.5,
+        needs_ms: 9.25,
+        missing_samples: 480,
+        concealed: 2,
+        concealed_ms: 10.0,
         ..Default::default()
     };
-    let playing = idn_open_protocol::node::routing::with_cost(
+    let playing = idn_open_protocol::node::routing::with_playout(
         Element::new("ch")
             .with_attr("n", "0")
             .with_attr("state", "ok"),
-        &cost,
-    )
-    .with_attr("lock", "1");
+        &playout,
+    );
     let m = Element::new("route_state")
         .with_attr("id", "1")
         .with_attr("receiver", "Desk In")
@@ -201,9 +202,9 @@ fn route_states_too_long_or_out_of_range_are_dropped() {
         .flat_map(|e| e.children_named("route").cloned().collect::<Vec<_>>())
         .collect();
     let j = idn_open_protocol::node::routing::route_json(&routes[0]);
-    assert_eq!(j["cost"], cost.json());
-    assert_eq!(j["lock"]["state"], "locked");
-    assert!(idn_open_protocol::node::routing::route_json(&routes[1])["cost"].is_null());
+    assert_eq!(j["playout"], playout.json());
+    assert_eq!(j["playout"]["missing_samples"], 480);
+    assert!(idn_open_protocol::node::routing::route_json(&routes[1])["playout"].is_null());
 }
 
 /// While the settings are being saved (a busy disk takes seconds) those before are read at
@@ -357,6 +358,7 @@ fn offers(core: &NodeCore, receivers: &[&str]) -> tokio::sync::mpsc::UnboundedRe
             regs: receivers.iter().map(reg).collect(),
             out: Some(Outbox::new(tx)),
             services: None,
+            faults: BTreeMap::new(),
         },
     );
     rx
@@ -602,6 +604,7 @@ fn settings_round_trip_and_stay_private() {
             mixer: false,
             display: true,
             display_boot: true,
+            restart_window: Some(600),
         },
         services_off: ServicesOff::parse("screen:1\naes67-recv:Stage box"),
         services_now: ServicesNow::default(),
@@ -2696,6 +2699,7 @@ fn a_waiting_link_is_told_without_its_code_to_the_nodes_own_programs() {
         regs: BTreeMap::new(),
         out: None,
         services: None,
+        faults: BTreeMap::new(),
     };
     let Some(programs) = idn_common::paths::programs_dir() else {
         idn_common::testing::skip("programs", "IDN's programs have no folder here");
@@ -2773,6 +2777,7 @@ fn the_nodes_own_tools_are_an_administrators_while_programs_need_approval() {
             regs: BTreeMap::new(),
             out: None,
             services: None,
+            faults: BTreeMap::new(),
         };
         core.clients.lock_ok().insert(cid, c);
     }
@@ -2887,6 +2892,7 @@ fn a_relayed_pairings_ticket_is_only_the_asking_accounts() {
         regs: BTreeMap::new(),
         out: None,
         services: None,
+        faults: BTreeMap::new(),
     };
     let exe = "/usr/bin/idn";
     {

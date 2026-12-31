@@ -760,7 +760,7 @@ fn an_export_begun_is_cancelled_and_keeps_its_recording() {
     let (second, _) = recording(root.path(), "Second", 48_000);
     let c = offline(root.path(), &dir, None);
     // (The export waits for the change under way, taken up but not begun.)
-    let turn = c.shared.editing.lock_ok();
+    let turn = c.shared.editing.alone();
     let ask = json!({"recording": "Second", "what": "main", "name": "Early"});
     let id = c.render(&ask).unwrap();
     idn_common::testing::wait_for("taken up", Duration::from_secs(20), || {
@@ -803,7 +803,7 @@ fn an_export_cut_short_by_a_crash_is_told() {
         let c = offline(root.path(), &dir, None);
         assert!(!kept.exists());
         // (The export waits for the change under way.)
-        let turn = c.shared.editing.lock_ok();
+        let turn = c.shared.editing.alone();
         let id = c.render(&json!({"what": "main"})).unwrap();
         idn_common::testing::wait_for("noted", Duration::from_secs(20), || {
             read().is_some_and(|v| v["running"]["id"] == id["id"])

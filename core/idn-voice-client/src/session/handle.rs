@@ -343,7 +343,7 @@ impl Shared {
         // (An app that only talks: let go at once.)
         if self.cfg.listen {
             let key = (f.kind, f.talker, f.channel);
-            crate::speaker::put(&self.speaker, key, f.seq, f.packet.to_vec());
+            self.speaker.put(key, f.seq, f.packet.to_vec());
         }
     }
 
@@ -368,20 +368,19 @@ impl Shared {
                 );
             }
         }
-        self.speaker.lock_ok().set_limits(site, each);
+        self.speaker.set_limits(site, each);
     }
 
     /// A `settings` or `link` message's `link` block: the site's jitter settings where it
     /// gives them (the channels' own kept until a channel list comes).
     fn site_jitter(&self, link: &Value) {
-        let mut sp = self.speaker.lock_ok();
-        let (start, max) = sp.site_limits();
+        let (start, max) = self.speaker.site_limits();
         let site = (
             ms(link, "jitter_start_ms").unwrap_or(start),
             ms(link, "jitter_max_ms").unwrap_or(max),
         );
         if site != (start, max) {
-            sp.set_site_limits(site);
+            self.speaker.set_site_limits(site);
         }
     }
 
@@ -418,7 +417,7 @@ impl Shared {
         };
         // (A fresh session: a replay the old one was in is over, unsaid.)
         if first && !resumed {
-            self.speaker.lock_ok().replay_ended();
+            self.speaker.replay_ended();
         }
         if again {
             self.rejoin(&v, !resumed);
@@ -552,7 +551,7 @@ impl Shared {
             }
             // A replay's last frame: the next replay's numbers start again.
             "replay_end" => {
-                self.speaker.lock_ok().replay_ended();
+                self.speaker.replay_ended();
                 self.emit(Event::Other(v));
             }
             "message" => self.emit(Event::Message(v["message"].clone())),
@@ -588,7 +587,7 @@ impl Shared {
                 });
             }
             "channels" => {
-                let (start, max) = self.speaker.lock_ok().site_limits();
+                let (start, max) = self.speaker.site_limits();
                 let site = json!({"jitter_start_ms": start, "jitter_max_ms": max});
                 self.learn_channels(&v["channels"]);
                 Self::forget_unlisted(&mut self.state.lock_ok(), &v["channels"]);
@@ -615,7 +614,7 @@ impl Shared {
                     out.quic_offered = v["link"]["quic"].is_object();
                 }
                 if v["channels"].is_array() {
-                    let (start, max) = self.speaker.lock_ok().site_limits();
+                    let (start, max) = self.speaker.site_limits();
                     let site = json!({"jitter_start_ms": start, "jitter_max_ms": max});
                     self.learn_channels(&v["channels"]);
                     self.jitter_settings(&site, &v["channels"]);

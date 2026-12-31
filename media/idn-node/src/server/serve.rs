@@ -219,6 +219,7 @@ impl NodeCore {
                 regs: BTreeMap::new(),
                 out: Some(tx.clone()),
                 services: None,
+                faults: BTreeMap::new(),
             },
         );
         self.log(&format!(

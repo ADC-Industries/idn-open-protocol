@@ -367,9 +367,11 @@ impl NodeFiles {
         )
         .await?;
         let (node, info2) = (node.clone(), info.clone());
-        let r = tokio::task::spawn_blocking(move || node.files().queue_offer(&node, &info2))
-            .await
-            .map_err(|e| Refused::Io(io::Error::other(e)))?;
+        let r = crate::blocking::run("queueing a file offer", move || {
+            node.files().queue_offer(&node, &info2)
+        })
+        .await
+        .map_err(Refused::Io)?;
         r.map_err(Refused::Io)
     }
 
@@ -712,9 +714,10 @@ impl NodeFiles {
         };
         let (inbox, part2, info2) = (self.inbox.clone(), part.clone(), info.clone());
         // Kept (moved into place, synced) before the Site Manager hears it was taken.
-        tokio::task::spawn_blocking(move || lf::keep(&inbox, &part2, &info2))
-            .await
-            .map_err(io::Error::other)??;
+        crate::blocking::run("keeping a fetched file", move || {
+            lf::keep(&inbox, &part2, &info2)
+        })
+        .await??;
         ack.taken().await;
         let _ = std::fs::remove_file(self.inbox.dir().join(format!("{}{OFFER_SUFFIX}", o.id)));
         Ok(info)
@@ -835,7 +838,9 @@ pub(crate) async fn run(node: impl Fn() -> Option<LinkClient> + Send + 'static) 
         let files = me.files().clone();
         if let Some(link) = me.link_now() {
             let (files2, me2) = (files.clone(), me.clone());
-            let _ = tokio::task::spawn_blocking(move || files2.offer_again(&me2)).await;
+            // (Refused a thread: the next time round.)
+            let _ = crate::blocking::run("offering files again", move || files2.offer_again(&me2))
+                .await;
             for o in files.pending() {
                 if !files.fetching.lock_ok().insert(o.id.clone()) {
                     continue;
@@ -844,8 +849,12 @@ pub(crate) async fn run(node: impl Fn() -> Option<LinkClient> + Send + 'static) 
                 tokio::spawn(async move {
                     let _permit = files2.fetches.clone().acquire_owned().await;
                     let (files3, o3) = (files2.clone(), o.clone());
-                    let here = tokio::task::spawn_blocking(move || files3.kept_already(&o3)).await;
-                    if matches!(here, Ok(true)) {
+                    let here = crate::blocking::run("looking for a file kept", move || {
+                        files3.kept_already(&o3)
+                    })
+                    .await;
+                    // (Not known: not fetched now, but at the next time round.)
+                    if !matches!(here, Ok(false)) {
                         files2.fetching.lock_ok().remove(&o.id);
                         return;
                     }

@@ -78,6 +78,7 @@ usage: idn-node run [--user] [--state DIR] [--endpoint PATH] [--panel-port N] [-
                    [sitemanager-password=TEXT|- (its panel's site password)]
                    [apps-switcher=on|off] [apps-mixer=on|off] [apps-display=on|off] (started when someone logs on)
                    [apps-display-boot=on|off] (Linux: the display service from boot, no desktop)
+                   [apps-restart-window=SECONDS] (how far back restarts are counted; empty: 3600)
                    [panel-pin=PIN (empty: none)]
                    [service-on=ID] [service-off=ID]
        idn-node routes

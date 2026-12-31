@@ -70,19 +70,24 @@ pub struct Stats {
     /// Talkers' streams being played, and the sound frames received.
     pub streams: usize,
     pub packets: u64,
-    /// The fullest stream's buffer and its target, ms.
+    /// The longest delay of a talker, ms: as it is played, and as it is wanted.
     pub buffered_ms: u32,
     pub target_ms: u32,
     /// Microphone packets held (the link down, or sent and not yet confirmed), and
     /// dropped past `hold_mic_s` (or with the talk refused or taken).
     pub mic_held: usize,
     pub mic_dropped: u64,
-    /// Frames lost (concealed), stalls (the buffer grew), frames late, again, dropped.
+    /// Frames lost (concealed), stalls (packets came after their time), frames late, again,
+    /// dropped.
     pub lost: u64,
     pub stalls: u64,
     pub late: u64,
     pub duplicates: u64,
     pub dropped: u64,
+    /// Talkers whose packets come later, again and again, than the most their channel
+    /// allows for (its longest jitter setting): the delay stays at that most, and what
+    /// comes later is missing.
+    pub at_most: usize,
     /// Pulls of the speaker that found it held by another thread (the machine busy): the
     /// sound faded out for them.
     pub speaker_held: u64,
@@ -99,9 +104,9 @@ pub struct Stats {
 /// A Voice client: one session with the server, kept across dropped links.
 ///
 /// Every method takes `&self` and may be called from any thread. [`Client::pull_speaker_f32`]
-/// (or `_i16`) is for the app's audio output thread: it decodes and mixes there, never
-/// waiting for another thread or the network. Events come on the library's own
-/// threads, one at a time.
+/// (or `_i16`) is for the app's audio output thread: it plays and mixes there what the
+/// library's threads decoded as it came, never waiting for another thread or the network.
+/// Events come on the library's own threads, one at a time.
 pub struct Client {
     sh: Arc<Shared>,
     handle: tokio::runtime::Handle,
@@ -429,17 +434,34 @@ impl Client {
     /// The speaker: fills `out` with the next samples, 48 kHz mono (−1…+1), every
     /// talker heard mixed. Silence when nobody talks. For the audio output callback: it
     /// never waits for another thread (while one keeps the speaker, the sound fades out
-    /// and then goes on from where it was: [`Stats::speaker_held`]).
+    /// and then goes on where it would be by now: [`Stats::speaker_held`]).
     pub fn pull_speaker_f32(&self, out: &mut [f32]) {
-        self.sh.ear.pull(&self.sh.speaker, out);
+        self.pull_speaker_f32_at(out, 0);
+    }
+
+    /// As [`Client::pull_speaker_f32`], from an app that knows how long its output holds the
+    /// sound: `held_ns` from this call until the first sample is heard. It is part of
+    /// the delay said ([`Stats::target_ms`], [`Stats::buffered_ms`]). Give it with every pull
+    /// or with none.
+    pub fn pull_speaker_f32_at(&self, out: &mut [f32], held_ns: i64) {
+        self.sh
+            .ear
+            .pull(&self.sh.speaker.playing, out, held_ns.max(0));
     }
 
     /// As [`Client::pull_speaker_f32`], 16-bit samples.
     pub fn pull_speaker_i16(&self, out: &mut [i16]) {
+        self.pull_speaker_i16_at(out, 0);
+    }
+
+    /// As [`Client::pull_speaker_f32_at`], 16-bit samples.
+    pub fn pull_speaker_i16_at(&self, out: &mut [i16], held_ns: i64) {
         let mut f = [0.0f32; 480];
-        for chunk in out.chunks_mut(f.len()) {
+        for (k, chunk) in out.chunks_mut(f.len()).enumerate() {
+            // (All pieces are asked for now; each is heard after the ones before it.)
+            let held = held_ns.max(0).saturating_add(k as i64 * 10_000_000);
             let f = &mut f[..chunk.len()];
-            self.pull_speaker_f32(f);
+            self.pull_speaker_f32_at(f, held);
             for (o, v) in chunk.iter_mut().zip(f.iter()) {
                 *o = idn_common::pcm::to_i16(*v);
             }
@@ -448,7 +470,7 @@ impl Client {
 
     /// A channel's volume (1 as it comes, 0 silent, up to 4).
     pub fn set_channel_volume(&self, channel: u32, gain: f32) {
-        self.sh.speaker.lock_ok().set_volume(channel, gain);
+        self.sh.speaker.set_volume(channel, gain);
     }
 
     /// The device's network changed (Android's `ConnectivityManager` callback): QUIC
@@ -481,7 +503,7 @@ impl Client {
             let st = self.sh.state.lock_ok();
             (st.transport, st.talk.is_some(), st.latency, st.frame_ms)
         };
-        let s = self.sh.speaker.lock_ok().stats();
+        let s = self.sh.speaker.stats();
         let (mic_held, mic_dropped) = {
             let ob = self.sh.outbox.lock_ok();
             (ob.held(), ob.dropped)
@@ -500,6 +522,7 @@ impl Client {
             late: s.late,
             duplicates: s.duplicates,
             dropped: s.dropped,
+            at_most: s.at_most,
             speaker_held: self.sh.ear.held(),
             latency,
             frame_ms,

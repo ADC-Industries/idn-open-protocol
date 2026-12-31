@@ -5,9 +5,9 @@
 //!
 //! - Inputs (network sources in use): `lost` (with `reason` and `cause`), `reconnecting`
 //!   (each new `attempt`), `recovered`, `other_site` (the source belongs to another site),
-//!   `gone` (no longer listed on the network for 10 s), `renamed` (listed again under
-//!   another name at the same address), `format_mismatch` (its size or frame rate isn't
-//!   the program's).
+//!   `gone` (not connected, and not listed on the network, for 10 s), `renamed` (listed
+//!   again under another name at the same address), `format_mismatch` (its size or frame
+//!   rate isn't the program's).
 //! - Delays: `delay_short` (an input's picture delay cut short by the most held, §S.28:
 //!   `by` `pictures` or `memory`, the hold asked for and reached), the same with `over`.
 //! - Pictures: `gpu_read_failed` (a problem only): an input's pictures, kept on the GPU,
@@ -15,12 +15,28 @@
 //! - Stream inputs: `stream_input_lost` (one that was received stopped coming for
 //!   [`STREAM_IN_DOWN`]), the same with `over`; a problem of level `info` for one never
 //!   received yet.
+//! - Clips: `clip_player_failed` (a file or a list's item ended the program that played it,
+//!   once more or for good: `bad`), the same with `over` once it plays again. Not
+//!   `file_failed` (a problem only) then: a file that can't be read.
+//! - Pictures' files: `picture_failed` (a still, a slide, a title's picture or a mask ended
+//!   the program reading it, once more or for good: `bad`), the same with `over`.
 //! - Compositing: `gpu_failed` (a problem only): the GPU failed, the switcher composes on
 //!   the CPU until the GPU, tried again after a while, composes again.
 //! - PTZ: `camera_unreachable`, and the same with `over` once it answers.
+//! - Sound: `realtime_refused` (a problem only): the system refused the program's sound
+//!   threads real-time priority, and gave it to none; it runs all the same.
 //! - Sound: `desk_link_lost` (a desk whose feed is taken stopped answering), `desk_link`
 //!   (back). `sound_card_lost` (a problem only): the program's or the monitor's sound card
 //!   is away, and tried again.
+//! - Sound: `source_clock_wrong` (a source says it is on this
+//!   machine's clock, but that cannot be: it is played by when its sound arrives), the same
+//!   with `over` once it is believed again) and, in place of those, `clock_here_wrong` (all
+//!   sources heard are off by the same: it is this machine's clock, the same with `over`).
+//! - Sound: `clock_changed` (an event only): this machine is on another
+//!   clock, or its clock was set. `voices_left_out` (`part`: whose sound): more sources sound
+//!   at once than one sound is made of, the same with `over`. `sound_not_heard` (a problem
+//!   only): a source's sound arrives, and for some seconds all of it was missing in the
+//!   sounds made here that have it.
 //! - The saved program: `program_not_restored` (a problem only): its transition, a stinger
 //!   or its sound waits for what isn't here; something else stands in for it.
 //! - Setups: `setup_half_loaded` (a problem only): the switcher ended while it loaded one,
@@ -40,11 +56,21 @@
 //! - Streams and recordings (streams.rs): `stream_auth_expired`, `stream_failed`,
 //!   `dropped_frames`. Problems only: `stream_trouble` (what its health alert said, while it
 //!   lasts) and `disk_low` (a recording's disk almost full).
+//! - After a crash (after_crash.rs, kept_program.rs): `back_on_air` (what was on air is
+//!   again, but for its `missing`), `clock_not_set` (it is, though this computer's clock
+//!   can't say how long after), `not_back_on_air` (it isn't, after several crashes in a row or
+//!   too long after one; or the program is empty, its input gone), `was_running` (what isn't
+//!   brought back by itself, for the host to `put_back`), `stream_started_again`,
+//!   `recording_started_again` (in a new file), and
+//!   `start_again_failed` (one that couldn't be, a problem while it is tried again; `waiting`,
+//!   the number `start_again_cancel` lets it go by), the same with `over`.
 //! - The inputs' own recordings (give_way.rs): `iso_reduced` (they take fewer pictures, so
 //!   that the program keeps up), `iso_restored` (a step back, `over` with the last).
 
 use super::setups::setting_name;
 use super::{Service, hide_in_text};
+#[cfg(feature = "ffmpeg")]
+use crate::clips::PictureFailure;
 use idn_common::sync::LockOk as _;
 use idn_web::problems::problem;
 use serde_json::{Value, json};
@@ -190,7 +216,193 @@ fn delay_short(i: &Value) -> (String, Value) {
     (text, f)
 }
 
-/// The events from one state to the next (inputs, cameras, the desks' feeds).
+/// The sources of sound ([`Value`]s of the state's `audio.lane.sources`), each by its name on
+/// the network, or its input's label where it has none.
+fn sound_sources(st: &Value) -> BTreeMap<String, &Value> {
+    let list = st["audio"]["lane"]["sources"].as_array();
+    list.into_iter()
+        .flatten()
+        .map(|v| (source_name(v), v))
+        .collect()
+}
+
+fn source_name(v: &Value) -> String {
+    match s(v, "source") {
+        "" => s(v, "label").to_owned(),
+        name => name.to_owned(),
+    }
+}
+
+/// A source of sound whose clock is not believed: its text and its fields, as a desk says it;
+/// `was`: the problem told of it before. `None` for one that is right.
+fn clock_wrong(v: &Value, was: Option<&Value>) -> Option<(String, Value)> {
+    // (Its numbers are that old as they arrive: more than 0 is a clock that is behind.)
+    let off = v["clock_off_ms"].as_f64()?;
+    let (off_ms, way) = off_by(told_off(-off, was));
+    let than = than(way);
+    let mut f = clock_of(v);
+    (f["off_ms"], f["way"]) = (json!(off_ms), json!(way));
+    let name = s(&f, "label");
+    let text = match v["way_or_clock_ms"].as_f64().filter(|_| off > 0.0) {
+        _ if v["clock_looks_right"] == true => {
+            let text = format!(
+                "{name}: its clock looks right again; it is watched for a while before it is \
+                 believed, and played by when its sound arrives until then"
+            );
+            f["looks_right"] = json!(true);
+            text
+        }
+        // (Not known how long the way here takes: it may be that.)
+        Some(allowed_ms) => {
+            let text = format!(
+                "{name}: its sound arrives {off_ms:.0} ms after its time: its clock is wrong, \
+                 or its way here takes too long for the {allowed_ms:.0} ms allowed for; it is \
+                 played by when it arrives"
+            );
+            f["allowed_ms"] = json!(allowed_ms);
+            text
+        }
+        None => format!(
+            "{name}: its clock is wrong, {off_ms:.0} ms {than} this machine's; it is played by \
+             when its sound arrives"
+        ),
+    };
+    Some((text, f))
+}
+
+/// How far off a clock is that is `ahead_ms` ahead (less than 0: behind), in whole ms, and
+/// which way, for a text and its fields.
+fn off_by(ahead_ms: f64) -> (f64, &'static str) {
+    let way = if ahead_ms < 0.0 { "behind" } else { "ahead" };
+    (ahead_ms.abs().round(), way)
+}
+
+/// How far off a clock is told to be that is found `ahead_ms` ahead, `was` being the problem
+/// told of it before. What is found moves by some ms from look to look with how late the
+/// sound comes: it is rounded (to 10 ms above 100 ms, else to 1 ms), and what was told
+/// stands until it has moved by more than a tenth, or 5 ms.
+fn told_off(ahead_ms: f64, was: Option<&Value>) -> f64 {
+    let told = was.and_then(|p| {
+        let ms = p["off_ms"].as_f64()?;
+        Some(if s(p, "way") == "behind" { -ms } else { ms })
+    });
+    if let Some(told) = told
+        && (ahead_ms - told).abs() <= (told.abs() / 10.0).max(5.0)
+    {
+        return told;
+    }
+    let step = if ahead_ms.abs() > 100.0 { 10.0 } else { 1.0 };
+    (ahead_ms / step).round() * step
+}
+
+/// Which way a clock is off (`ahead`, `behind`), as it stands before the other's name.
+fn than(way: &str) -> &str {
+    if way == "ahead" { "ahead of" } else { way }
+}
+
+/// How far apart sources' clocks may be found and still count as off by the same, in ms (as
+/// on a desk).
+const ALIKE_MS: f64 = 20.0;
+
+/// This machine's clock where that is what is wrong, by the same rule as a desk's: no source
+/// that is heard is believed for its clock, and two or more are off by the same. One source
+/// alone cannot tell. Its text and its fields; `was`: the problem told of it before.
+fn clock_here_wrong(st: &Value, was: Option<&Value>) -> Option<(String, Value)> {
+    let sources = sound_sources(st);
+    let mut off: Vec<f64> = sources
+        .values()
+        .filter_map(|v| v["clock_off_ms"].as_f64())
+        .collect();
+    off.sort_by(f64::total_cmp);
+    let (least, most) = (*off.first()?, *off.last()?);
+    if off.len() < 2
+        || most - least > ALIKE_MS
+        || sources.values().any(|v| v["clock"] == "measured")
+    {
+        return None;
+    }
+    // (Their numbers old: it is this machine's clock that is ahead.)
+    let middle = off[off.len() / 2];
+    let (off_ms, way) = off_by(told_off(middle, was));
+    let than = than(way);
+    let mut f = json!({"off_ms": off_ms, "way": way, "sources": off.len()});
+    let mut told = (sources.values()).filter(|v| v["clock_off_ms"].is_number());
+    let text = if told.all(|v| v["clock_looks_right"] == true) {
+        f["looks_right"] = json!(true);
+        format!(
+            "this machine's clock looks right again to all {} sources that say they share it; \
+             it is watched for a while before they are believed, and they are played by when \
+             their sound arrives until then",
+            off.len()
+        )
+    } else {
+        format!(
+            "this machine's clock is wrong: {off_ms:.0} ms {than} all {} sources that say they \
+             share it; they are played by when their sound arrives",
+            off.len()
+        )
+    };
+    Some((text, f))
+}
+
+/// The sounds made here that have more sources than voices, by name (the `program`, or a
+/// side's): the text and the fields of each.
+fn voices_left_out(st: &Value) -> BTreeMap<String, (String, Value)> {
+    let lane = &st["audio"]["lane"];
+    let sides = lane["sides"].as_array().into_iter().flatten();
+    let all = std::iter::once(("program", lane)).chain(sides.map(|v| (s(v, "name"), v)));
+    all.filter_map(|(part, v)| {
+        let n = v["voices_left_out"].as_u64().filter(|&n| n > 0)?;
+        let most = lane["voices_most"].as_u64().unwrap_or(0);
+        let text = format!(
+            "{part}: {n} more sources than the {most} that can sound at once; they are not \
+             heard"
+        );
+        let f = json!({"part": part, "left_out": n, "most": most});
+        Some((part.to_owned(), (text, f)))
+    })
+    .collect()
+}
+
+/// The sound of this machine is numbered by another clock than in the state before, or that
+/// clock was set.
+fn clock_changed(before: &Value, now: &Value) -> Option<Ev> {
+    let of = |st: &Value| st["audio"]["lane"]["clock"]["changes"].as_u64();
+    let times = of(now)?.checked_sub(of(before)?).filter(|&n| n > 0)?;
+    let clock = &now["audio"]["lane"]["clock"];
+    let step = match clock["step_ms"].as_f64() {
+        Some(ms) => format!(", whose time is {ms:+} ms from the one before"),
+        None => String::new(),
+    };
+    let which = match s(clock, "kind") {
+        "site" => "the site's",
+        _ => "its own",
+    };
+    Some((
+        "clock_changed",
+        "info",
+        format!("this machine is on another clock now ({which}){step}; its sound goes on"),
+        json!({"kind": clock["kind"], "step_ms": clock["step_ms"], "times": times}),
+    ))
+}
+
+/// What names a source of sound in an event: its name, its label, and its input where it is
+/// one.
+fn clock_of(v: &Value) -> Value {
+    let source = source_name(v);
+    let label = match s(v, "label") {
+        "" => source.as_str(),
+        label => label,
+    };
+    let mut f = json!({"source": source, "label": label});
+    if !v["input"].is_null() {
+        f["input"] = v["input"].clone();
+    }
+    f
+}
+
+/// The events from one state to the next (inputs, cameras, the desks' feeds, this machine's
+/// clock changed).
 pub fn transitions(before: &Value, now: &Value) -> Vec<Ev> {
     let mut out: Vec<Ev> = Vec::new();
     let (b, n) = (network_inputs(before), network_inputs(now));
@@ -356,11 +568,25 @@ pub fn transitions(before: &Value, now: &Value) -> Vec<Ev> {
             _ => {}
         }
     }
+    // Another clock on this machine.
+    out.extend(clock_changed(before, now));
+    // More sources than voices.
+    let (vb, vn) = (voices_left_out(before), voices_left_out(now));
+    for (part, (text, f)) in &vn {
+        if !vb.contains_key(part) {
+            out.push(("voices_left_out", "warning", text.clone(), f.clone()));
+        }
+    }
+    for part in vb.keys().filter(|p| !vn.contains_key(*p)) {
+        let f = json!({"part": part, "over": true});
+        let text = format!("{part}: no source is left out any more");
+        out.push(("voices_left_out", "ok", text, f));
+    }
     out
 }
 
-/// What is wrong now in a state (the inputs, cameras and feeds; the service adds the
-/// streams', the engine's load and the sources gone).
+/// What is wrong now in a state (the inputs, cameras, feeds and sources' clocks; the
+/// service adds the streams', the engine's load and the sources gone).
 pub fn problems(st: &Value) -> Vec<Value> {
     let mut out = Vec::new();
     for (id, i) in network_inputs(st) {
@@ -423,7 +649,10 @@ pub fn problems(st: &Value) -> Vec<Value> {
             false => continue,
         };
         let error = s(failed, "error");
-        if error.is_empty() {
+        // (One that ended its player is said below.)
+        let ended = |f: &Value| !m["list"].is_object() || f["path"] == failed["path"];
+        let mut ends = m["player_failed"].as_array().into_iter().flatten();
+        if error.is_empty() || ends.any(ended) {
             continue;
         }
         let id: Value = id.parse::<u64>().map_or_else(|_| json!(id), |n| json!(n));
@@ -441,6 +670,10 @@ pub fn problems(st: &Value) -> Vec<Value> {
             &format!("{name}: {error}"),
             json!({"input": id, "path": failed["path"], "error": error}),
         ));
+    }
+    for (id, name, f) in clips_failed(st, &st["media"]) {
+        let (level, text, fields) = clip_player_failed(id, &name, f);
+        out.push(problem("clip_player_failed", level, &text, fields));
     }
     if let Some(e) = st["compositor"]
         .as_str()
@@ -484,6 +717,19 @@ pub fn problems(st: &Value) -> Vec<Value> {
             ));
         }
     }
+    for (text, f) in voices_left_out(st).into_values() {
+        out.push(problem("voices_left_out", "warning", &text, f));
+    }
+    for v in sound_sources(st).into_values() {
+        if v["not_heard"] == true {
+            let f = clock_of(v);
+            let text = format!(
+                "{}: its sound arrives, but nothing of it is heard",
+                s(&f, "label")
+            );
+            out.push(problem("sound_not_heard", "warning", &text, f));
+        }
+    }
     out
 }
 
@@ -501,10 +747,37 @@ fn card_lost(part: &str, card: &Value, error: &str) -> Value {
     )
 }
 
+/// Real-time priority refused to the sound threads of this program, `(granted, refused)`
+/// asks so far ([`idn_common::rt::asks`]). Where some were given, the system does allow it:
+/// a refusal then is a thread asked for in passing, which waits for no answer.
+fn realtime_refused((granted, refused): (u64, u64)) -> Option<Value> {
+    (refused > 0 && granted == 0).then(|| {
+        problem(
+            "realtime_refused",
+            "warning",
+            &format!(
+                "the system refused the switcher's sound real-time priority: it runs, but its \
+                 sound can break up while this computer is busy. {REFUSED_REMEDY}"
+            ),
+            json!({}),
+        )
+    })
+}
+
+/// What to do where real-time priority is refused.
+#[cfg(target_os = "linux")]
+const REFUSED_REMEDY: &str = "Give the account it runs as an rtprio limit of 61 or more \
+     (/etc/security/limits.d, or LimitRTPRIO= in its service), or install RealtimeKit \
+     (rtkit), then start the switcher again";
+#[cfg(not(target_os = "linux"))]
+const REFUSED_REMEDY: &str = "Let the account it runs as raise a program's priority (on \
+     Windows, start the service \"Multimedia Class Scheduler\"), then start the switcher \
+     again";
+
 impl Service {
     /// What is wrong now (§S.37): in the state `s` (the inputs, cameras, feeds, streams),
     /// the saved settings and inputs not given back, the files not saved, the sources gone,
-    /// the load.
+    /// the clocks that are wrong, the load.
     pub(super) fn problems_of(&self, s: &Value) -> Vec<Value> {
         let mut out = problems(s);
         out.extend(self.unapplied_problems(s));
@@ -529,7 +802,13 @@ impl Service {
         out.extend(stream_problems(s));
         #[cfg(feature = "ffmpeg")]
         out.extend(self.streams.iso_reduced_problem());
+        #[cfg(feature = "ffmpeg")]
+        out.extend(picture_problems(
+            &self.media.files.clips.picture_failures(Instant::now()),
+        ));
+        out.extend(self.not_started_again());
         out.extend(watched_problems(s, &self.streams.watch.lock_ok()));
+        out.extend(realtime_refused(idn_common::rt::asks()));
         out
     }
 
@@ -781,7 +1060,7 @@ pub struct Watcher {
     pub before: Value,
     /// Network inputs whose source isn't listed: the source, since when, and whether said.
     unlisted: BTreeMap<u64, (String, Instant, bool)>,
-    /// Each listed source's address as last seen, by name.
+    /// Each listed source's address as last seen, by name in small letters.
     addr_of: BTreeMap<String, String>,
     /// The engine's late frames at the last round, and the overload: since when, why,
     /// and when it last showed.
@@ -790,8 +1069,89 @@ pub struct Watcher {
     calm_since: Option<Instant>,
     /// Inputs gone or renamed now, for the problems: id → the problem.
     pub sources: BTreeMap<u64, Value>,
+    /// The clocks that are wrong now, as told: this machine's, and each source's of sound by
+    /// its name.
+    clock_here: Option<Value>,
+    source_clocks: BTreeMap<String, Value>,
     /// The stream inputs, by id.
     streams_in: BTreeMap<u64, StreamInSeen>,
+    /// The files that ended their players, by input and path: the input's name, how many
+    /// players each ended in all, and whether it was marked bad.
+    clips: BTreeMap<(u64, String), (String, u64, bool)>,
+    /// The picture files that ended the program reading them, by path: as `clips`.
+    #[cfg(feature = "ffmpeg")]
+    pictures: BTreeMap<String, (String, u64, bool)>,
+}
+
+/// What is said of `f`, a picture file that ended the program reading it, or whose program
+/// can't run: its level, text and fields. (Its name alone: its folder is nobody's business.)
+#[cfg(feature = "ffmpeg")]
+fn picture_failed(f: &PictureFailure) -> (&'static str, String, Value) {
+    let (name, error) = (&f.name, &f.error);
+    let (level, text) = match (f.bad, f.deaths) {
+        // (Marked bad before: `error` says all there is.)
+        (true, 0) => ("error", format!("picture {name}: {error}")),
+        (true, n) => (
+            "error",
+            format!(
+                "picture {name}: {error}, {n} times: it isn't read until it changes or is asked for again"
+            ),
+        ),
+        (false, _) => ("warning", format!("picture {name}: {error}")),
+    };
+    let fields = json!({"file": name, "error": error, "deaths": f.deaths, "bad": f.bad});
+    (level, text, fields)
+}
+
+/// `failed` as problems.
+#[cfg(feature = "ffmpeg")]
+fn picture_problems(failed: &[PictureFailure]) -> Vec<Value> {
+    let one = |f| {
+        let (level, text, fields) = picture_failed(f);
+        problem("picture_failed", level, &text, fields)
+    };
+    failed.iter().map(one).collect()
+}
+
+/// The files of `media` (the state's, by input) that ended their players: the input, its
+/// name, and the failure as the state has it.
+fn clips_failed<'a>(st: &Value, media: &'a Value) -> Vec<(u64, String, &'a Value)> {
+    let mut out = Vec::new();
+    for (id, m) in media.as_object().into_iter().flatten() {
+        let Ok(id) = id.parse::<u64>() else { continue };
+        for f in m["player_failed"].as_array().into_iter().flatten() {
+            let mut all = st["inputs"].as_array().into_iter().flatten();
+            let name = all.find(|i| i["id"].as_u64() == Some(id)).map(label);
+            let name = name.filter(|l| !l.is_empty());
+            out.push((id, name.unwrap_or_else(|| format!("input {id}")), f));
+        }
+    }
+    out
+}
+
+/// What is said of `f`, a file that ended the player of input `id` ([`clips_failed`]): its
+/// level, text and fields.
+fn clip_player_failed(id: u64, name: &str, f: &Value) -> (&'static str, String, Value) {
+    let (path, error) = (s(f, "path"), s(f, "error"));
+    let deaths = f["deaths"].as_u64().unwrap_or(0);
+    let (level, text) = if f["bad"] == true {
+        // (One marked bad by another input: `error` says all there is.)
+        let text = match deaths {
+            0 => format!("{name}: {path}: {error}"),
+            _ => format!(
+                "{name}: {path} ended its player {deaths} times ({error}): it isn't played until it changes or is started by hand"
+            ),
+        };
+        ("error", text)
+    } else if deaths == 0 {
+        ("warning", format!("{name}: {path}: {error}; tried again"))
+    } else {
+        let text = format!("{name}: {path}: {error}; it is started again");
+        ("warning", text)
+    };
+    let fields = json!({"input": id, "label": name, "path": path, "error": error,
+        "deaths": deaths, "bad": f["bad"] == true});
+    (level, text, fields)
 }
 
 /// A stream input as the watch knows it.
@@ -807,11 +1167,12 @@ struct StreamInSeen {
 }
 
 impl Watcher {
-    /// Network inputs' sources gone from the network (not listed for [`GONE_AFTER`]) or
-    /// renamed (another name at the same address); `listed`: every source with its
-    /// address, `None` while the list isn't read yet. With nothing listed at all, an input
-    /// still connected isn't gone: it is the list that is missing (the Discovery Server
-    /// away).
+    /// Network inputs' sources gone from the network (not connected and not listed for
+    /// [`GONE_AFTER`]) or renamed (another name at the same address); `listed`: every source
+    /// with its address, `None` while the list isn't read yet. An input still connected is
+    /// never gone, listed or not: its source may be announced nowhere this switcher looks, or
+    /// the list itself is missing (the Discovery Server away). Names are the same in any case,
+    /// as where a source is looked for by its name.
     pub fn sources(
         &mut self,
         st: &Value,
@@ -822,7 +1183,7 @@ impl Watcher {
         let Some(listed) = listed else {
             return out;
         };
-        let names: BTreeSet<&str> = listed.iter().map(|(n, _)| n.as_str()).collect();
+        let names: BTreeSet<String> = listed.iter().map(|(n, _)| n.to_lowercase()).collect();
         let inputs = network_inputs(st);
         self.unlisted.retain(|id, _| inputs.contains_key(id));
         self.sources.retain(|id, _| inputs.contains_key(id));
@@ -839,7 +1200,22 @@ impl Watcher {
                 self.sources.remove(id);
                 continue;
             }
-            if names.contains(src) {
+            let key = src.to_lowercase();
+            let here = names.contains(&key);
+            // Renamed: its last address is listed under another name.
+            let renamed = self
+                .addr_of
+                .get(&key)
+                .filter(|a| !here && !a.is_empty())
+                .and_then(|a| listed.iter().find(|(_, x)| x == a))
+                .map(|(n, _)| n.clone());
+            let connected = i["connected"] == true;
+            // (With no list, what was said of a new name still stands.)
+            let was_renamed = |p: &Value| s(p, "problem") == "renamed";
+            if connected && listed.is_empty() && self.sources.get(id).is_some_and(was_renamed) {
+                continue;
+            }
+            if here || (connected && renamed.is_none()) {
                 if self.unlisted.remove(id).is_some_and(|(_, _, said)| said) {
                     out.push((
                         "gone",
@@ -851,10 +1227,6 @@ impl Watcher {
                 self.sources.remove(id);
                 continue;
             }
-            if listed.is_empty() && i["connected"] == true {
-                self.unlisted.retain(|k, (_, _, said)| k != id || *said);
-                continue;
-            }
             let e = self
                 .unlisted
                 .entry(*id)
@@ -863,13 +1235,6 @@ impl Watcher {
                 continue;
             }
             e.2 = true;
-            // Renamed: its last address is listed under another name.
-            let renamed = self
-                .addr_of
-                .get(src)
-                .filter(|a| !a.is_empty())
-                .and_then(|a| listed.iter().find(|(n, x)| x == a && n != src))
-                .map(|(n, _)| n.clone());
             let (ev, text, f) = match &renamed {
                 Some(to) => (
                     "renamed",
@@ -887,11 +1252,11 @@ impl Watcher {
             out.push((ev, "warning", text, f));
         }
         for (n, a) in listed {
-            self.addr_of.insert(n.clone(), a.clone());
+            self.addr_of.insert(n.to_lowercase(), a.clone());
         }
         // Bounded: names not listed now let go past 4096.
         if self.addr_of.len() > 4096 {
-            self.addr_of.retain(|n, _| names.contains(n.as_str()));
+            self.addr_of.retain(|n, _| names.contains(n));
         }
         out
     }
@@ -936,6 +1301,59 @@ impl Watcher {
                     let text = format!("{name}: its stream isn't received ({state})");
                     out.push(("stream_input_lost", "warning", text, f));
                 }
+            }
+        }
+        out
+    }
+
+    /// The files of `media` that ended their players: an event for each player ended, one
+    /// that the file is marked bad, and one that it is over.
+    pub fn clips(&mut self, st: &Value, media: &Value) -> Vec<Ev> {
+        let mut out = Vec::new();
+        let now = clips_failed(st, media);
+        self.clips.retain(|(id, path), (name, _, _)| {
+            let there = now.iter().any(|(i, _, f)| i == id && s(f, "path") == path);
+            // (An input taken out is no file that plays again.)
+            if !there && media[id.to_string()].is_object() {
+                let f = json!({"input": id, "label": name, "path": path, "over": true});
+                let text = format!("{name}: {path}: its player runs again");
+                out.push(("clip_player_failed", "ok", text, f));
+            }
+            there
+        });
+        for (id, name, f) in now {
+            let (all, bad) = (f["all"].as_u64().unwrap_or(0), f["bad"] == true);
+            let key = (id, s(f, "path").to_owned());
+            let was = self.clips.insert(key, (name.clone(), all, bad));
+            if was.is_none_or(|(_, a, b)| a != all || b != bad) {
+                let (level, text, fields) = clip_player_failed(id, &name, f);
+                out.push(("clip_player_failed", level, text, fields));
+            }
+        }
+        out
+    }
+
+    /// The picture files that ended the program reading them: an event for each it ended, one
+    /// that the file is marked bad, and one that it is over (it can be read, or nobody wants
+    /// it any more).
+    #[cfg(feature = "ffmpeg")]
+    pub fn pictures(&mut self, failed: &[PictureFailure]) -> Vec<Ev> {
+        let mut out = Vec::new();
+        self.pictures.retain(|path, (name, _, _)| {
+            let there = failed.iter().any(|f| f.path == *path);
+            if !there {
+                let text = format!("picture {name}: no longer a problem");
+                let f = json!({"file": name, "over": true});
+                out.push(("picture_failed", "ok", text, f));
+            }
+            there
+        });
+        for f in failed {
+            let now = (f.name.clone(), f.all, f.bad);
+            let was = self.pictures.insert(f.path.clone(), now);
+            if was.is_none_or(|(_, all, bad)| all != f.all || bad != f.bad) {
+                let (level, text, fields) = picture_failed(f);
+                out.push(("picture_failed", level, text, fields));
             }
         }
         out
@@ -994,9 +1412,60 @@ impl Watcher {
         out
     }
 
-    /// What is wrong now of what it watches: the sources gone or renamed, the overload.
+    /// This machine's clock and the clocks of the sources of sound, in the state `st`: one
+    /// found wrong is told once, and the problem's figures follow. While it is this machine's
+    /// that is wrong, none of the sources' is.
+    pub fn clocks(&mut self, st: &Value) -> Vec<Ev> {
+        const SOURCE: &str = "source_clock_wrong";
+        const HERE: &str = "clock_here_wrong";
+        let mut out: Vec<Ev> = Vec::new();
+        let here = clock_here_wrong(st, self.clock_here.as_ref());
+        let is_here = here.is_some();
+        if let Some((text, f)) = here {
+            let p = problem(HERE, "warning", &text, f.clone());
+            if self.clock_here.replace(p).is_none() {
+                out.push((HERE, "warning", text, f));
+            }
+        } else if self.clock_here.take().is_some() {
+            out.push((
+                HERE,
+                "ok",
+                "this machine's clock no longer differs from all its sources'".to_owned(),
+                json!({"over": true}),
+            ));
+        }
+        let sources = sound_sources(st);
+        // (One that is gone: not right again, only forgotten.)
+        self.source_clocks
+            .retain(|name, _| sources.contains_key(name));
+        for (name, v) in sources {
+            let was = self.source_clocks.get(&name);
+            if let Some((text, f)) = clock_wrong(v, was).filter(|_| !is_here) {
+                let p = problem(SOURCE, "warning", &text, f.clone());
+                if self.source_clocks.insert(name, p).is_none() {
+                    out.push((SOURCE, "warning", text, f));
+                }
+            } else if self.source_clocks.remove(&name).is_some() {
+                let mut f = clock_of(v);
+                let name = s(&f, "label");
+                let text = if is_here {
+                    format!("{name}: it is this machine's clock that is wrong, not its own")
+                } else {
+                    format!("{name}: its clock is right again")
+                };
+                f["over"] = json!(true);
+                out.push((SOURCE, "ok", text, f));
+            }
+        }
+        out
+    }
+
+    /// What is wrong now of what it watches: the sources gone or renamed, the clocks, the
+    /// overload.
     fn problems(&self) -> Vec<Value> {
         let mut out: Vec<Value> = self.sources.values().cloned().collect();
+        out.extend(self.clock_here.iter().cloned());
+        out.extend(self.source_clocks.values().cloned());
         for (id, seen) in self.streams_in.iter().filter(|(_, s)| s.lost) {
             let state = seen.down.as_ref().map_or("", |d| d.1.as_str());
             let name = &seen.label;
@@ -1094,7 +1563,7 @@ mod tests {
         w.load(&load, false, t0 + Duration::from_secs(1));
         w.load(&load, false, t0 + Duration::from_secs(12));
         assert!(w.problems().is_empty());
-        let st = state(None, 0, true, 1920, 60.0);
+        let st = state(Some("connection timed out"), 0, false, 0, 0.0);
         let other = [("X (Y)".to_owned(), "10.0.0.9:5961".to_owned())];
         w.sources(&st, Some(&other), t0);
         w.sources(&st, Some(&other), t0 + Duration::from_secs(11));
@@ -1137,6 +1606,84 @@ mod tests {
         assert!(w.problems().is_empty());
     }
 
+    /// A file that ends its player is said once for each one it ends, then as marked bad, then
+    /// as over; meanwhile it is a problem that names it, and not `file_failed` too.
+    #[test]
+    fn a_file_that_ends_its_player_is_said() {
+        let st = |failed: Value| {
+            json!({"inputs": [{"id": 6, "label": "Clip"}], "media": {"6": {
+                "path": "v/x.mp4", "state": "failed", "error": "its player ended (signal: 11)",
+                "player_failed": failed,
+            }}})
+        };
+        let f = |deaths: u64, bad: bool| {
+            json!([{"path": "v/x.mp4", "error": "its player ended (signal: 11)",
+                "deaths": deaths, "all": deaths, "bad": bad}])
+        };
+        let mut w = Watcher::default();
+        let mut round = |s: &Value| w.clips(s, &s["media"]);
+        let once = st(f(1, false));
+        let e = round(&once);
+        assert_eq!(names(&e), ["clip_player_failed"]);
+        assert_eq!((e[0].1, &e[0].3["bad"]), ("warning", &json!(false)));
+        assert!(
+            e[0].2.starts_with("Clip: v/x.mp4: its player ended"),
+            "{}",
+            e[0].2
+        );
+        assert!(round(&once).is_empty(), "said already");
+        assert_eq!(round(&st(f(2, false))).len(), 1);
+        let bad = st(f(3, true));
+        let e = round(&bad);
+        assert_eq!(
+            (e.len(), e[0].1, &e[0].3["deaths"]),
+            (1, "error", &json!(3))
+        );
+        assert!(
+            e[0].2.contains("isn't played until it changes"),
+            "{}",
+            e[0].2
+        );
+        let p = problems(&bad);
+        assert_eq!(told(&p).0, ["clip_player_failed"]);
+        assert_eq!(
+            (&p[0]["path"], &p[0]["input"]),
+            (&json!("v/x.mp4"), &json!(6))
+        );
+        let e = round(&st(Value::Null));
+        assert_eq!((e.len(), e[0].1, &e[0].3["over"]), (1, "ok", &json!(true)));
+        // Its input taken out: nothing more is said.
+        round(&once);
+        assert!(round(&json!({"inputs": [], "media": {}})).is_empty());
+    }
+
+    /// A picture that ends its program is said once for each one it ends, then as marked bad,
+    /// then as over, by its file's name and never its folder.
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn a_picture_that_ends_its_program_is_said() {
+        let f =
+            |deaths: u32, bad: bool| [PictureFailure::for_test("/srv/media/logo.png", deaths, bad)];
+        let mut w = Watcher::default();
+        let e = w.pictures(&f(1, false));
+        assert_eq!((names(&e), e[0].1), (vec!["picture_failed"], "warning"));
+        assert_eq!(e[0].3["file"], "logo.png");
+        assert!(w.pictures(&f(1, false)).is_empty(), "said already");
+        let e = w.pictures(&f(3, true));
+        assert_eq!(
+            (e.len(), e[0].1, &e[0].3["bad"]),
+            (1, "error", &json!(true))
+        );
+        let p = picture_problems(&f(3, true));
+        assert_eq!(told(&p).0, ["picture_failed"]);
+        for said in [e[0].2.as_str(), p[0]["text"].as_str().unwrap()] {
+            assert!(!said.contains("/srv"), "{said}");
+        }
+        let e = w.pictures(&[]);
+        assert_eq!((e.len(), e[0].1, &e[0].3["over"]), (1, "ok", &json!(true)));
+        assert!(w.pictures(&[]).is_empty());
+    }
+
     /// The GPU's failure and a sound card away are problems, by what the state says of them.
     #[test]
     fn a_failed_gpu_and_a_lost_card_are_problems() {
@@ -1154,6 +1701,19 @@ mod tests {
             (&json!("program"), &json!("Desk"))
         );
         assert!(problems(&json!({"compositor": "CPU (no GPU here)"})).is_empty());
+    }
+
+    /// Real-time priority refused to every sound thread that asked is a problem, with what
+    /// to do; none asked, or some given, is none.
+    #[test]
+    fn real_time_priority_refused_is_a_problem() {
+        assert_eq!(realtime_refused((0, 0)), None);
+        assert_eq!(realtime_refused((3, 0)), None);
+        assert_eq!(realtime_refused((1, 2)), None);
+        let p = realtime_refused((0, 2)).unwrap();
+        assert_eq!(told(std::slice::from_ref(&p)).0, ["realtime_refused"]);
+        assert_eq!(p["level"], "warning");
+        assert!(s(&p, "text").contains("start the switcher again"), "{p}");
     }
 
     /// A file not saved, with its name and why.
@@ -1416,6 +1976,240 @@ mod tests {
         assert!(problems(&silent(true)).is_empty());
     }
 
+    /// A state with these sources of sound.
+    fn with_sources(sources: Value) -> Value {
+        json!({"audio": {"lane": {"sources": sources}}})
+    }
+
+    /// A source whose clock isn't believed is told once and is a problem while it lasts, its
+    /// numbers as they are now; right again is told, gone is not.
+    #[test]
+    fn a_source_with_a_wrong_clock_is_a_problem() {
+        let st = |cam: Option<f64>, desk: Option<f64>| {
+            with_sources(json!([
+                {"input": 3, "source": "STAGE (Cam)", "label": "Wide", "clock_off_ms": cam},
+                {"source": "FOH (Mix)", "label": "Mix", "clock_off_ms": desk},
+            ]))
+        };
+        let mut w = Watcher::default();
+        assert!(w.clocks(&st(None, None)).is_empty());
+        let e = w.clocks(&st(Some(600.4), Some(-3000.0)));
+        assert_eq!(names(&e), ["source_clock_wrong", "source_clock_wrong"]);
+        assert_eq!(
+            e[0].3,
+            json!({"source": "FOH (Mix)", "label": "Mix", "off_ms": 3000.0, "way": "ahead"})
+        );
+        assert_eq!(
+            e[1].3,
+            json!({"source": "STAGE (Cam)", "label": "Wide", "input": 3, "off_ms": 600.0,
+                   "way": "behind"})
+        );
+        assert!(e[0].2.contains("3000 ms ahead of this machine's"));
+        assert!(
+            e[1].2
+                .contains("Wide: its clock is wrong, 600 ms behind this machine's")
+        );
+        let told_once = w.clocks(&st(Some(700.0), Some(-3000.0)));
+        assert!(told_once.is_empty(), "told once");
+        let p = w.problems();
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[1]["problem"], "source_clock_wrong");
+        assert_eq!(p[1]["off_ms"], json!(700.0), "its figure follows");
+        let e = w.clocks(&st(None, Some(-3000.0)));
+        assert_eq!((names(&e), e[0].1), (vec!["source_clock_wrong"], "ok"));
+        assert_eq!(
+            (&e[0].3["input"], &e[0].3["over"]),
+            (&json!(3), &json!(true))
+        );
+        // With the sources gone: nothing.
+        assert_eq!(w.problems().len(), 1);
+        assert!(w.clocks(&json!({"audio": {"lane": null}})).is_empty());
+        assert!(w.problems().is_empty());
+    }
+
+    /// What is told of a wrong clock can be read: a round figure that stands still while the
+    /// source's lateness moves by a few milliseconds from round to round, and moves with the
+    /// clock.
+    #[test]
+    fn the_figure_of_a_wrong_clock_stands_still() {
+        let mut w = Watcher::default();
+        let mut told = |off_ms: f64, allowed_ms: Option<f64>| {
+            w.clocks(&with_sources(json!([
+                {"source": "STAGE (Cam)", "label": "Wide", "clock_off_ms": off_ms,
+                 "way_or_clock_ms": allowed_ms},
+            ])));
+            w.problems().remove(0)
+        };
+        let first = told(503.4, None);
+        assert_eq!(first["off_ms"], json!(500.0));
+        for off_ms in [505.0, 508.9, 499.1, 512.0, 545.0] {
+            assert_eq!(told(off_ms, None), first, "{off_ms}");
+        }
+        assert_eq!(told(566.0, None)["off_ms"], json!(570.0));
+        // A little one: to the millisecond, and 5 ms count.
+        assert_eq!(told(22.6, None)["off_ms"], json!(23.0));
+        assert_eq!(told(27.9, None)["off_ms"], json!(23.0));
+        assert_eq!(told(28.2, None)["off_ms"], json!(28.0));
+        // The other way.
+        let ahead = told(-250.0, Some(50.0));
+        assert_eq!(
+            (&ahead["way"], &ahead["off_ms"]),
+            (&json!("ahead"), &json!(250.0))
+        );
+        assert!(
+            ahead.get("allowed_ms").is_none(),
+            "sound that is early has no long way"
+        );
+    }
+
+    /// A clock that was set right is told as being watched until it is believed, a source's
+    /// or this machine's, as a desk tells it.
+    #[test]
+    fn a_clock_that_looks_right_again_is_told_as_that() {
+        let one = |label: &str, off_ms: f64, looks_right: bool| {
+            json!({"source": label, "label": label, "clock": "not_believed",
+                   "clock_off_ms": off_ms, "clock_looks_right": looks_right})
+        };
+        let mut w = Watcher::default();
+        w.clocks(&with_sources(json!([one("Wide", 1000.0, false)])));
+        assert!(w.problems()[0].get("looks_right").is_none());
+        let e = w.clocks(&with_sources(json!([one("Wide", 2.0, true)])));
+        assert!(e.is_empty(), "no event of its own");
+        let p = w.problems();
+        assert_eq!((p.len(), &p[0]["looks_right"]), (1, &json!(true)));
+        assert_eq!(
+            p[0]["text"],
+            "Wide: its clock looks right again; it is watched for a while before it is \
+             believed, and played by when its sound arrives until then"
+        );
+        for right in [false, true] {
+            let both = json!([one("Wide", 2.0, true), one("Mix", 3.0, right)]);
+            w.clocks(&with_sources(both));
+            let p = w.problems();
+            assert_eq!(p[0]["problem"], "clock_here_wrong");
+            assert_eq!(p[0]["looks_right"] == true, right, "{p:?}");
+        }
+    }
+
+    /// Not known how long a source's way here takes: both that may be wrong are named, as a
+    /// desk names them.
+    #[test]
+    fn a_long_way_or_a_wrong_clock_are_both_named() {
+        let st = with_sources(json!([
+            {"source": "STAGE (Cam)", "label": "Wide", "clock_off_ms": 96.0,
+             "way_or_clock_ms": 50.0},
+        ]));
+        let e = Watcher::default().clocks(&st);
+        assert_eq!(
+            e[0].2,
+            "Wide: its sound arrives 96 ms after its time: its clock is wrong, or its way here \
+             takes too long for the 50 ms allowed for; it is played by when it arrives"
+        );
+        assert_eq!(
+            e[0].3,
+            json!({"source": "STAGE (Cam)", "label": "Wide", "off_ms": 96.0, "way": "behind",
+                   "allowed_ms": 50.0})
+        );
+    }
+
+    /// All sources off by the same: this machine's clock is the problem, and no source's; a
+    /// source's told before is over with it.
+    #[test]
+    fn a_wrong_clock_here_is_told_as_that() {
+        let st = |cam: Option<f64>, desk: Option<f64>| {
+            let clock = |off: Option<f64>| off.map_or("measured", |_| "not_believed");
+            with_sources(json!([
+                {"input": 3, "source": "STAGE (Cam)", "label": "Wide", "clock_off_ms": cam,
+                 "clock": clock(cam)},
+                {"source": "FOH (Mix)", "label": "Mix", "clock_off_ms": desk,
+                 "clock": clock(desk)},
+            ]))
+        };
+        let mut w = Watcher::default();
+        assert_eq!(
+            names(&w.clocks(&st(Some(3000.0), None))),
+            ["source_clock_wrong"]
+        );
+        let all = st(Some(3000.0), Some(3004.0));
+        let e = w.clocks(&all);
+        assert_eq!(names(&e), ["clock_here_wrong", "source_clock_wrong"]);
+        assert_eq!((e[0].1, e[1].1), ("warning", "ok"));
+        // The sources look old: the clock here is ahead.
+        assert_eq!(
+            e[0].3,
+            json!({"off_ms": 3000.0, "way": "ahead", "sources": 2})
+        );
+        assert!(w.clocks(&all).is_empty(), "told once");
+        let p = w.problems();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0]["problem"], "clock_here_wrong");
+        let e = w.clocks(&st(None, None));
+        assert_eq!((names(&e), e[0].1), (vec!["clock_here_wrong"], "ok"));
+        assert!(w.problems().is_empty());
+        // Off by unlike amounts: each its own.
+        w.clocks(&st(Some(3000.0), Some(-3000.0)));
+        assert_eq!(w.problems().len(), 2);
+    }
+
+    /// Another clock on this machine is told once, with by how much its time differs.
+    #[test]
+    fn another_clock_here_is_told_once() {
+        let st = |changes: u64, step: Option<f64>| {
+            json!({"audio": {"lane": {"clock":
+                {"kind": "site", "changes": changes, "step_ms": step}}}})
+        };
+        let (first, then) = (st(0, None), st(1, Some(2000.0)));
+        assert!(transitions(&Value::Null, &then).is_empty());
+        let e = transitions(&first, &then);
+        assert_eq!((names(&e), e[0].1), (vec!["clock_changed"], "info"));
+        assert_eq!(
+            e[0].3,
+            json!({"kind": "site", "step_ms": 2000.0, "times": 1})
+        );
+        assert!(e[0].2.contains("+2000 ms"), "{}", e[0].2);
+        assert!(transitions(&then, &then).is_empty());
+        assert!(problems(&then).is_empty());
+    }
+
+    /// More sources than voices, in the program and beside it: a problem for each sound while
+    /// it lasts, with how many.
+    #[test]
+    fn sources_left_out_are_a_problem() {
+        let st = |program: u64, monitor: u64| {
+            json!({"audio": {"lane": {"voices_left_out": program, "voices_most": 32,
+                "sides": [{"name": "monitor", "voices_left_out": monitor}]}}})
+        };
+        assert!(problems(&st(0, 0)).is_empty());
+        let e = transitions(&st(0, 0), &st(3, 1));
+        assert_eq!(names(&e), ["voices_left_out", "voices_left_out"]);
+        assert_eq!(
+            e[1].3,
+            json!({"part": "program", "left_out": 3, "most": 32})
+        );
+        assert!(transitions(&st(3, 1), &st(4, 1)).is_empty(), "told once");
+        assert_eq!(problems(&st(4, 1)).len(), 2);
+        let e = transitions(&st(4, 1), &st(4, 0));
+        assert_eq!(e[0].3, json!({"part": "monitor", "over": true}));
+    }
+
+    /// A source whose sound arrives and isn't heard: a problem that names it, while it lasts.
+    #[test]
+    fn a_source_that_is_not_heard_is_a_problem() {
+        let st = |not_heard: bool| {
+            with_sources(json!([
+                {"input": 3, "source": "STAGE (Cam)", "label": "Wide", "not_heard": not_heard},
+                {"source": "FOH (Mix)", "label": "Mix", "not_heard": false},
+            ]))
+        };
+        assert!(problems(&st(false)).is_empty());
+        let p = problems(&st(true));
+        assert_eq!((p.len(), &p[0]["problem"]), (1, &json!("sound_not_heard")));
+        assert_eq!(
+            (&p[0]["input"], &p[0]["source"], &p[0]["label"]),
+            (&json!(3), &json!("STAGE (Cam)"), &json!("Wide"))
+        );
+    }
+
     /// An input whose pictures can't be read back from the GPU: a problem while it lasts.
     #[test]
     fn a_failed_read_from_the_gpu_is_a_problem() {
@@ -1575,8 +2369,8 @@ mod tests {
         assert_eq!(e[0].3["part"], "encoder");
     }
 
-    /// A source not listed for 10 s is gone; one listed under another name at its address
-    /// was renamed; listed again, it is back.
+    /// A source not connected and not listed for 10 s is gone; one listed under another name
+    /// at its address was renamed; listed again, it is back.
     #[test]
     fn sources_gone_and_renamed() {
         let t0 = Instant::now();
@@ -1602,9 +2396,10 @@ mod tests {
         // Gone with nothing else at its address.
         let mut w = Watcher::default();
         let other = vec![("X (Y)".to_owned(), "10.0.0.9:5961".to_owned())];
-        w.sources(&st, Some(&other), t0);
+        let lost = state(Some("connection timed out"), 0, false, 0, 0.0);
+        w.sources(&lost, Some(&other), t0);
         assert_eq!(
-            names(&w.sources(&st, Some(&other), t0 + Duration::from_secs(11))),
+            names(&w.sources(&lost, Some(&other), t0 + Duration::from_secs(11))),
             ["gone"]
         );
         // The only source there was: gone as well, from an empty list, once it is no longer
@@ -1614,7 +2409,6 @@ mod tests {
         let after = |s: u64| t0 + Duration::from_secs(s);
         assert!(w.sources(&st, Some(&[]), after(2)).is_empty());
         assert!(w.sources(&st, Some(&[]), after(20)).is_empty(), "connected");
-        let lost = state(Some("connection timed out"), 0, false, 0, 0.0);
         assert!(w.sources(&lost, Some(&[]), after(21)).is_empty());
         assert_eq!(names(&w.sources(&lost, Some(&[]), after(32))), ["gone"]);
         assert_eq!(w.sources.len(), 1);
@@ -1622,5 +2416,72 @@ mod tests {
         assert_eq!((e[0].0, e[0].1), ("gone", "ok"));
         // No list yet: nothing.
         assert!(Watcher::default().sources(&st, None, t0).is_empty());
+        // Renamed as said, the list away for a moment: it still is.
+        let mut w = Watcher::default();
+        w.sources(&st, Some(&listed), t0);
+        w.sources(&st, Some(&renamed), after(1));
+        assert_eq!(
+            names(&w.sources(&st, Some(&renamed), after(12))),
+            ["renamed"]
+        );
+        assert!(w.sources(&st, Some(&[]), after(13)).is_empty());
+        assert_eq!(told(&w.problems()).0, ["renamed"]);
+    }
+
+    /// A source of sound alone that isn't in the list, its input connected: no problem,
+    /// however long. Once it stops, it is lost at once and gone 10 s later; back, though
+    /// still not in the list, both are over.
+    #[test]
+    fn a_connected_source_that_is_not_listed_is_not_gone() {
+        let t0 = Instant::now();
+        let sends = state(None, 0, true, 0, 0.0);
+        let stopped = state(Some("sender closed the connection"), 0, false, 0, 0.0);
+        let other = [("X (Y)".to_owned(), "10.0.0.9:5961".to_owned())];
+        let mut w = Watcher::default();
+        let mut before = sends.clone();
+        // One round of the watch, a second after the last: its events, and the problems then.
+        let mut round = |st: &Value, second: u64| {
+            let mut e = transitions(&before, st);
+            e.extend(w.sources(st, Some(&other), t0 + Duration::from_secs(second)));
+            before = st.clone();
+            let mut p = problems(st);
+            p.extend(w.problems());
+            let p: Vec<String> = p.iter().map(|x| s(x, "problem").to_owned()).collect();
+            (e, p)
+        };
+        for second in 0..30 {
+            let (e, p) = round(&sends, second);
+            assert!(e.is_empty() && p.is_empty(), "{e:?} {p:?} at {second} s");
+        }
+        let (e, p) = round(&stopped, 30);
+        assert_eq!((names(&e), p), (vec!["lost"], vec!["lost".to_owned()]));
+        for second in 31..40 {
+            let (e, p) = round(&stopped, second);
+            assert!(e.is_empty() && p == ["lost"], "{e:?} {p:?} at {second} s");
+        }
+        let (e, p) = round(&stopped, 40);
+        assert_eq!(names(&e), ["gone"]);
+        assert_eq!(p, ["lost", "gone"]);
+        let (e, p) = round(&sends, 41);
+        assert_eq!(names(&e), ["recovered", "gone"]);
+        assert_eq!((e[1].1, &e[1].3["over"]), ("ok", &json!(true)));
+        assert!(p.is_empty(), "{p:?}");
+    }
+
+    /// An input that names its source in other capitals than the list has the same source:
+    /// it is found by it, and here it is listed, connected or not.
+    #[test]
+    fn a_source_is_listed_whatever_the_case_of_its_name() {
+        let t0 = Instant::now();
+        let listed = [("Booth (CAM 1)".to_owned(), "10.0.0.5:5961".to_owned())];
+        for connected in [true, false] {
+            let st = state(None, 0, connected, 1920, 60.0);
+            let mut w = Watcher::default();
+            for second in 0..30 {
+                let e = w.sources(&st, Some(&listed), t0 + Duration::from_secs(second));
+                assert!(e.is_empty(), "{e:?}");
+            }
+            assert!(w.problems().is_empty());
+        }
     }
 }

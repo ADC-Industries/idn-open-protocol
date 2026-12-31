@@ -35,10 +35,12 @@ pub const ANSWER_MAX: usize = 5000;
 pub const PLUGIN_STATE: &str = "plugin_state";
 /// The settings that are not part of a mix: kept with the desk, the IEM mixes, the
 /// headphones and how solo is heard.
-pub const NOT_MIX: [&str; 26] = [
+pub const NOT_MIX: [&str; 36] = [
     "x32",
-    "clock",
-    "clock_device",
+    "last_stage",
+    "net_wait",
+    "net_wait_ms",
+    "net_kept_days",
     "endpoints",
     "block",
     "rate",
@@ -48,15 +50,23 @@ pub const NOT_MIX: [&str; 26] = [
     "edit_cut_fade_ms",
     "osc_client_keep_s",
     "behind_ms",
+    "level_ramp_ms",
     "clock_held_max",
+    "clock_restarted_keep_s",
+    "sound_missing_clear_s",
     "record_gap_max_s",
+    "record_buffer_s",
+    "record_late_s",
+    "record_late_clear_s",
     "plugins_run_without_failed",
     "plugins_sleep",
     "plugins_sleep_after_s",
+    "plugins_over_share",
     "player_patch",
     "auto_park",
     "iem_control",
     "iem_meter_hz",
+    "iem_frame_ms",
     "iem_mixes",
     "includes_iem",
     "feedback",
@@ -585,11 +595,15 @@ pub fn change(before: &Settings, after: &Settings) -> Option<Value> {
     }
     sections!(&a, section:
         main aux dca groups matrix fx mute_groups talkback buttons monitor stream solo_afl
-        auto_park block rate outputs automix duckers afv output_delay x32 clock clock_device
-        endpoints iem_mixes iem_control iem_meter_hz includes_iem feedback player_patch
+        auto_park block rate outputs automix duckers afv output_delay last_stage x32
+        endpoints iem_mixes iem_control iem_meter_hz iem_frame_ms includes_iem feedback
+        player_patch
         record_format recordings_place edit_history_max edit_cut_fade_ms osc_client_keep_s
-        behind_ms clock_held_max record_gap_max_s plugins_run_without_failed plugins_sleep
-        plugins_sleep_after_s
+        behind_ms level_ramp_ms net_wait net_wait_ms net_kept_days clock_held_max clock_restarted_keep_s
+        sound_missing_clear_s
+        record_gap_max_s record_buffer_s record_late_s record_late_clear_s
+        plugins_run_without_failed
+        plugins_sleep plugins_sleep_after_s plugins_over_share
     );
     if d.is_empty() {
         return None;

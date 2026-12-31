@@ -215,11 +215,11 @@ fn what_a_change_turns_on_is_made_ahead() {
     (s.stream.denoise, s.stream.denoise_kind) = (true, DenoiseKind::LowDelay);
     let (n, outputs) = d.shape();
     let s = s.normalised(n, outputs);
-    let need = d.denoisers_needed(&s);
-    assert_eq!(need.len(), 3);
-    let made = Prepared::make(&s, outputs, d.rate_hz(), need, Vec::new());
+    let made = Prepared::make(&s, d.rate_hz(), d.needed(&s));
+    assert_eq!(made.denoisers(), 3);
     drop(d.set_normalised_with(s.clone(), false, made));
-    assert!(d.denoisers_needed(&s).is_empty());
+    let made = Prepared::make(&s, d.rate_hz(), d.needed(&s));
+    assert_eq!(made.denoisers(), 0);
 }
 
 /// Each desk output's own lateness: noise suppression on a bus, on what feeds a matrix mix

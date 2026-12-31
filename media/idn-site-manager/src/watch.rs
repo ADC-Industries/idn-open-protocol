@@ -11,7 +11,7 @@ use idn_authority::{Authority, NodeReport};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::discovery::{Device, DeviceKind, Monitor};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,10 @@ pub const UNLOCKED_ALERT: Duration = Duration::from_secs(30);
 pub const SETTLE: Duration = Duration::from_secs(30);
 /// A stream losing more than this share of its pictures over the last minute is alerted.
 pub const LOSS_ALERT: f64 = 0.01;
+
+/// Links remembered as seen up at most, a machine: past it, those its report no longer has
+/// are let go of.
+const MOST_LINKS: usize = 256;
 
 /// What is wrong now, by what it is about (so each is alerted once as it starts and
 /// once as it ends).
@@ -61,6 +65,10 @@ struct WatchState {
     samples: BTreeMap<String, VecDeque<(Instant, u64, u64)>>,
     /// Since when each machine's clock has been unlocked, by fingerprint.
     unlocked_since: BTreeMap<String, Instant>,
+    /// The network cards' links seen up since this Site Manager started, by fingerprint: only
+    /// these are told as down (a spare port never in use isn't wrong). In memory only: after a
+    /// restart a link must be seen up once before its going down is told.
+    links_up: BTreeMap<String, BTreeSet<String>>,
     /// What was alerted as wrong and not yet as right, by key.
     alerted: Conditions,
     /// The roll-up's problems last round (idn-site-manager.md §SM.7.4), as
@@ -68,8 +76,8 @@ struct WatchState {
     attention: BTreeMap<String, (Value, Instant)>,
     /// The join codes waiting last round, by id; and those used or burned since (§E.10.10):
     /// one gone otherwise expired.
-    codes: std::collections::BTreeSet<u64>,
-    pub(crate) codes_ended: std::collections::BTreeSet<u64>,
+    codes: BTreeSet<u64>,
+    pub(crate) codes_ended: BTreeSet<u64>,
 }
 
 impl Watch {
@@ -128,7 +136,7 @@ impl Watch {
                 }
             }
         }
-        let ids: std::collections::BTreeSet<&str> = devices.iter().map(|d| d.id.as_str()).collect();
+        let ids: BTreeSet<&str> = devices.iter().map(|d| d.id.as_str()).collect();
         st.samples.retain(|k, _| ids.contains(k.as_str()));
         let mut now_wrong = Conditions::new();
         for r in &reports {
@@ -161,7 +169,9 @@ impl Watch {
                     );
                 }
             }
-            for (k, text) in link_conditions(&machine, &r.report) {
+            let up = st.links_up.entry(r.fingerprint.clone()).or_default();
+            see_links_up(up, &r.report);
+            for (k, text) in link_conditions(&machine, &r.report, up) {
                 now_wrong.insert(
                     format!("{}/{k}", r.fingerprint),
                     Wrong {
@@ -197,14 +207,15 @@ impl Watch {
         // A machine not reporting now (switched off, its cable out) hasn't put anything
         // right: what was wrong with it stays so, not "right again". One the site no
         // longer has (revoked, removed) is let go quietly.
-        let reporting: std::collections::BTreeSet<&str> =
-            reports.iter().map(|r| r.fingerprint.as_str()).collect();
-        let members: std::collections::BTreeSet<String> = a
+        let reporting: BTreeSet<&str> = reports.iter().map(|r| r.fingerprint.as_str()).collect();
+        let members: BTreeSet<String> = a
             .devices()
             .into_iter()
             .filter(|d| !d.revoked)
             .map(|d| d.fingerprint)
             .collect();
+        st.links_up
+            .retain(|fp, _| members.contains(fp) || reporting.contains(fp.as_str()));
         let held: Vec<(String, Wrong)> = st
             .alerted
             .iter()
@@ -449,7 +460,7 @@ impl Watch {
 
     /// A join code that left the list neither used nor burned expired (§E.10.10).
     fn code_events(&self, st: &mut WatchState, a: &Authority) {
-        let now: std::collections::BTreeSet<u64> = a.join_codes().iter().map(|c| c.id).collect();
+        let now: BTreeSet<u64> = a.join_codes().iter().map(|c| c.id).collect();
         for id in st.codes.difference(&now) {
             if !st.codes_ended.contains(id) {
                 self.events.emit(
@@ -631,29 +642,50 @@ pub fn clock_conditions(
     out
 }
 
-/// A machine's links' wrong conditions: down (one that has an address), or under a
-/// gigabit where the system says its speed (a cable or switch port fallen back).
-pub fn link_conditions(
-    machine: &str,
+/// The links of a machine's report that are watched: network cards only. Container bridges
+/// and tunnels are often down by design (11 Docker bridges alerted on the lab host).
+fn cards(
     report: &idn_open_protocol::xml::Element,
-) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for l in report
+) -> impl Iterator<Item = (&str, &idn_open_protocol::xml::Element)> {
+    report
         .child("links")
         .into_iter()
         .flat_map(|e| e.children_named("link"))
-    {
-        let name = l.attr("name").unwrap_or("");
-        // Network cards only: container bridges and tunnels are often down by design (11
-        // Docker bridges alerted on the lab host).
-        if l.attr("physical") != Some("true") {
-            continue;
+        .filter(|l| l.attr("physical") == Some("true"))
+        .map(|l| (l.attr("name").unwrap_or(""), l))
+}
+
+/// Puts the links a machine's report has as up into `seen`, those of it seen up so far.
+fn see_links_up(seen: &mut BTreeSet<String>, report: &idn_open_protocol::xml::Element) {
+    for (name, l) in cards(report) {
+        if l.attr("up") == Some("true") && !seen.contains(name) {
+            if seen.len() >= MOST_LINKS {
+                seen.retain(|s| cards(report).any(|(n, _)| n == s));
+            }
+            if seen.len() < MOST_LINKS {
+                seen.insert(name.to_owned());
+            }
         }
+    }
+}
+
+/// A machine's links' wrong conditions: down (one of `seen_up`, the links seen up since the
+/// Site Manager started: one never up is a port not in use), or under a gigabit where the
+/// system says its speed (a cable or switch port fallen back).
+pub fn link_conditions(
+    machine: &str,
+    report: &idn_open_protocol::xml::Element,
+    seen_up: &BTreeSet<String>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (name, l) in cards(report) {
         if l.attr("up") == Some("false") {
-            out.push((
-                format!("link-down/{name}"),
-                format!("{machine}: network link {name} is down"),
-            ));
+            if seen_up.contains(name) {
+                out.push((
+                    format!("link-down/{name}"),
+                    format!("{machine}: network link {name} is down"),
+                ));
+            }
         } else if let Some(s) = l.attr("speed_mbps").and_then(|s| s.parse::<u64>().ok())
             && s < 1000
         {
@@ -968,9 +1000,87 @@ mod tests {
                         .with_attr("physical", "false"),
                 ),
         );
-        let c = link_conditions("BOOTH", &r);
+        let c = link_conditions("BOOTH", &r, &["wlan0".to_owned()].into());
         let keys: Vec<&str> = c.iter().map(|x| x.0.as_str()).collect();
         assert_eq!(keys, ["link-slow/eth1", "link-down/wlan0"]);
+    }
+
+    /// A report with these network cards' links, each up or down.
+    fn links(l: &[(&str, bool)]) -> Element {
+        let mut e = Element::new("links");
+        for (name, up) in l {
+            e = e.with_child(
+                Element::new("link")
+                    .with_attr("name", name)
+                    .with_attr("physical", "true")
+                    .with_attr("up", if *up { "true" } else { "false" }),
+            );
+        }
+        Element::new("report").with_child(e)
+    }
+
+    /// The links told as down after each of a machine's reports, one after the other.
+    fn told_down(seen: &mut BTreeSet<String>, reports: &[Element]) -> Vec<Vec<String>> {
+        reports
+            .iter()
+            .map(|r| {
+                see_links_up(seen, r);
+                link_conditions("BOOTH", r, seen)
+                    .into_iter()
+                    .map(|(k, _)| k)
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_link_never_seen_up_is_not_told_as_down() {
+        let spare = links(&[("eth0", true), ("wlan0", false)]);
+        let told = told_down(&mut BTreeSet::new(), &[spare.clone(), spare]);
+        assert!(told.iter().all(Vec::is_empty), "{told:?}");
+    }
+
+    #[test]
+    fn a_link_seen_up_is_told_as_down() {
+        let (up, down) = (links(&[("eth0", true)]), links(&[("eth0", false)]));
+        let told = told_down(&mut BTreeSet::new(), &[up.clone(), down.clone()]);
+        assert_eq!(told, [vec![], vec!["link-down/eth0".to_owned()]]);
+        // Down at first: from its first time up on.
+        let told = told_down(&mut BTreeSet::new(), &[down.clone(), up, down]);
+        assert_eq!(told, [vec![], vec![], vec!["link-down/eth0".to_owned()]]);
+    }
+
+    /// A link seen up on one machine says nothing of another machine's of that name.
+    #[test]
+    fn links_of_one_name_are_told_apart_by_machine() {
+        let (up, down) = (links(&[("eth0", true)]), links(&[("eth0", false)]));
+        let mut st = WatchState::default();
+        let mut round = |fp: &str, r: &Element| {
+            told_down(
+                st.links_up.entry(fp.to_owned()).or_default(),
+                std::slice::from_ref(r),
+            )
+            .concat()
+        };
+        assert!(round("ab", &up).is_empty());
+        assert!(round("cd", &down).is_empty());
+        assert_eq!(round("ab", &down), ["link-down/eth0"]);
+        assert!(round("cd", &down).is_empty());
+    }
+
+    /// The links remembered are bounded; those the machine still has are the ones kept.
+    #[test]
+    fn the_links_seen_up_are_bounded() {
+        let mut seen = BTreeSet::new();
+        for n in 0..MOST_LINKS + 10 {
+            see_links_up(
+                &mut seen,
+                &links(&[("eth0", true), (format!("usb{n}").as_str(), true)]),
+            );
+            assert!(seen.len() <= MOST_LINKS);
+        }
+        assert!(seen.contains("eth0"));
+        assert!(seen.contains(&format!("usb{}", MOST_LINKS + 9)));
     }
 
     #[test]

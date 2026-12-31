@@ -52,13 +52,6 @@ impl Endpoints {
         idn_open_protocol::discovery::extra_source_name(desk, name)
     }
 
-    /// The full name receivers see for endpoint `name` of desk `desk`: `HOST (<desk> <name>)`.
-    pub(super) fn full_name(&self, desk: &str, name: &str) -> String {
-        self.publisher
-            .lock_ok()
-            .full_name(&Self::output_name(desk, name))
-    }
-
     /// The endpoints of desk `desk`, which took no receiver as the Node hadn't answered, go
     /// on with `publisher`'s encryption, as do those made from now on.
     pub(super) fn take_site(&self, desk: &str, publisher: &Publisher) -> io::Result<()> {
@@ -326,7 +319,7 @@ impl Console {
 
     fn edit_endpoints(
         &self,
-        f: impl FnOnce(&mut Settings) -> Result<(), String>,
+        f: impl FnMut(&mut Settings) -> Result<(), String>,
     ) -> Result<(), String> {
         change_settings(&self.shared, false, f)?;
         self.changed();
@@ -394,15 +387,15 @@ impl Console {
             }
             let outs = match bus {
                 Some(j) if s.endpoints.iter().any(|e| e.id == id) => Some(bus_outputs(s, j)?),
-                _ => outs,
+                _ => outs.clone(),
             };
             let e = s
                 .endpoints
                 .iter_mut()
                 .find(|e| e.id == id)
                 .ok_or(format!("no endpoint {id:?}"))?;
-            if let Some(n) = name {
-                e.name = n;
+            if let Some(n) = &name {
+                e.name.clone_from(n);
             }
             if let Some(o) = outs {
                 e.outputs = o;

@@ -32,7 +32,7 @@ messages, values and files in it: `docs/ANDROID-OUTBOX.md`.)
 ```kotlin
 // app/build.gradle.kts
 dependencies {
-    implementation(files("libs/idn-android-0.4.57-Beta92.aar"))
+    implementation(files("libs/idn-android-0.4.58-Beta93.aar"))
 }
 ```
 
@@ -240,7 +240,9 @@ The device has one screen, `1`, named `HDMI`.
   - `lanPort`, `localPort`: as above;
   - `decodeLimit`: `auto` (default), `none`, or a limit (`2160p30`); see "Keeping up";
   - `outboxMaxMb`: the outbox's limit in MB, 16 to 1024; null: 64
-    (`docs/ANDROID-OUTBOX.md`).
+    (`docs/ANDROID-OUTBOX.md`);
+  - `screenMs`: how long the TV itself takes to show a picture, in ms (0 to 500); null: 0.
+    Android can't tell it: raise it if the sound comes before the picture.
 - `idn.queueMessage(type, payload)` (`payload` a `ByteArray`, a `String` or a
   `JSONObject`), `idn.queueValues(listOf(IdnValue(name, value)))`,
   `idn.queueFile(name, path)`: your app's own items for the site, kept in the device's

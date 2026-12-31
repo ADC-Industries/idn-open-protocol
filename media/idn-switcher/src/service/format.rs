@@ -68,15 +68,17 @@ impl Service {
             // the inputs' own and the mixes' too, are finished, not cut off by the exit.
             #[cfg(feature = "ffmpeg")]
             let streams = self.streams.clone();
-            let (sw, store) = (self.sw.clone(), self.store.clone());
+            let (sw, back) = (self.sw.clone(), self.back.clone());
             self.save_program();
             // (After the answer has gone.)
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(300));
+                back.end_running();
                 #[cfg(feature = "ffmpeg")]
                 streams.close(RESTART_CLOSE_WAIT);
                 // (Last: what is on air as it leaves.)
-                super::kept_program::keep_on_air(&sw, &store);
+                let on_air = super::kept_program::on_air(&sw.state_to_keep());
+                back.hand_on_air(on_air);
                 std::process::exit(idn_common::supervisor::AGAIN_NOW);
             });
             return Ok(json!({ "restart": true }));

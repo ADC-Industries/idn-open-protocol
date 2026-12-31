@@ -169,6 +169,14 @@ pub(super) fn event_words(event: &str, screen: &str, f: &Value) -> (&'static str
         "tv" => ("info", crate::tv::tv_words(screen, f)),
         "tv_asked" => ("info", crate::tv::tv_asked_words(screen, f)),
         "format" => ("info", format!("{screen}: {feed} changed its format")),
+        "source_clock_wrong" if f["over"] == true => {
+            let source = f["source"].as_str().unwrap_or("");
+            (
+                "ok",
+                format!("{screen}: {source}: its clock is right again"),
+            )
+        }
+        "source_clock_wrong" => ("warning", clock_words(screen, f)),
         "decoder_trouble" => (
             "warning",
             format!(
@@ -178,6 +186,38 @@ pub(super) fn event_words(event: &str, screen: &str, f: &Value) -> (&'static str
         ),
         e => ("info", format!("{screen}: {e}")),
     }
+}
+
+/// How far off the site clock of a screen's source is, where it isn't believed for it
+/// (`source`, `label`, `off_ms`, `way`), from the screen's `stats.sync`.
+fn clock_fields(off_ms: Option<f64>, feed: &str) -> Option<Value> {
+    // (More than 0 is a clock that is behind.)
+    let off = off_ms?;
+    Some(
+        json!({"source": feed, "label": feed, "off_ms": off.abs().round(),
+                "way": if off > 0.0 { "behind" } else { "ahead" }}),
+    )
+}
+
+/// [`clock_fields`] in words.
+fn clock_words(screen: &str, f: &Value) -> String {
+    if f["looks_right"] == true {
+        return format!(
+            "{screen}: {}: its clock looks right again; it is watched for a while before it is \
+             believed, and shown by its clock as measured until then",
+            f["source"].as_str().unwrap_or("")
+        );
+    }
+    let way = match f["way"].as_str().unwrap_or("") {
+        "ahead" => "ahead of",
+        way => way,
+    };
+    format!(
+        "{screen}: {}: its clock is wrong, {:.0} ms {way} this machine's; it is shown by its \
+         clock as measured",
+        f["source"].as_str().unwrap_or(""),
+        f["off_ms"].as_f64().unwrap_or(0.0)
+    )
 }
 
 /// The service's saved files that can't be read now, or were damaged.
@@ -235,8 +275,9 @@ pub fn screen_problems(screen: &str, s: &Status, error: &str) -> Vec<Value> {
 }
 
 /// A screen's problems from its figures (§D.8.5): a screen whose mode is smaller than
-/// its feed (shown scaled down: a wall's screens excepted, each shows a part), and
-/// pictures dropped over the last minute.
+/// its feed (shown scaled down: a wall's screens excepted, each shows a part), pictures
+/// dropped over the last minute, a sound card that isn't open, and a wall's source whose
+/// site clock is wrong.
 pub fn size_and_drop_problems(s: &Value) -> Vec<Value> {
     use idn_web::problems::problem;
     let id = s["id"].as_str().unwrap_or("");
@@ -296,6 +337,44 @@ pub fn size_and_drop_problems(s: &Value) -> Vec<Value> {
             json!({"screen": id, "device": device, "error": error}),
         ));
     }
+    let off = s["stats"]["sync"]["source_clock_off_ms"].as_f64();
+    if let Some(mut f) = clock_fields(off, s["feed"].as_str().unwrap_or("")) {
+        // (Not believed yet, though right by now as far as can be told.)
+        if s["stats"]["sync"]["source_clock_looks_right"] == true {
+            f["looks_right"] = json!(true);
+        }
+        let text = clock_words(id, &f);
+        f["screen"] = json!(id);
+        out.push(problem("source_clock_wrong", "warning", &text, f));
+    }
+    // Its sound has been far from its pictures for a while, whatever the reason.
+    let sound = &s["stats"]["sound"];
+    if let Some(off) = sound["off_pictures_ms"].as_f64()
+        && sound["apart"] == true
+    {
+        let way = if off < 0.0 { "before" } else { "after" };
+        let off = off.abs().round();
+        out.push(problem(
+            "sound_apart",
+            "warning",
+            &format!("{id}: its sound is heard {off:.0} ms {way} its pictures"),
+            json!({"screen": id, "off_ms": off, "way": way}),
+        ));
+    }
+    if sound["not_heard"] == true {
+        let source = s["feed"].as_str().unwrap_or("");
+        let missing = sound["missing_samples"].as_u64().unwrap_or(0);
+        out.push(problem(
+            "sound_not_heard",
+            "warning",
+            &format!(
+                "{id}: its feed's sound arrives, but nothing of it is heard; take the feed again \
+                 if this stays"
+            ),
+            json!({"screen": id, "source": source, "missing_samples": missing,
+                   "latency_ms": sound["latency_ms"]}),
+        ));
+    }
     out
 }
 
@@ -305,7 +384,8 @@ pub fn size_and_drop_problems(s: &Value) -> Vec<Value> {
 /// comes, with nothing to show it on: an app in the background) and `shown` (it is seen
 /// again), `format` (the feed's size or frame rate changed), `routed`, `decoder_trouble`
 /// (pictures failed to decode, or decoding fell back from the GPU to the CPU, while it
-/// plays).
+/// plays), `source_clock_wrong` (a wall's source names this machine's site clock and isn't
+/// believed for it; `over` once it is).
 pub fn transitions(before: &Status, now: &Status, feed: &str) -> Vec<(&'static str, Value)> {
     let mut out = Vec::new();
     let was = before.state;
@@ -378,6 +458,22 @@ pub fn transitions(before: &Status, now: &Status, feed: &str) -> Vec<(&'static s
                        "reason": "decoding fell back from the GPU to the CPU"}),
             ));
         }
+    }
+    let clock_off = |s: &Status| s.stats.sync.as_ref().and_then(|y| y.source_clock_off_ms);
+    match (clock_off(before), clock_off(now)) {
+        (None, off @ Some(_)) => {
+            out.extend(clock_fields(off, feed).map(|f| ("source_clock_wrong", f)));
+        }
+        // (Not a feed lost, or found again: nothing is known of its clock then.)
+        (Some(_), None)
+            if was == State::Playing && now.state == State::Playing && now.stats.sync.is_some() =>
+        {
+            out.push((
+                "source_clock_wrong",
+                json!({"source": feed, "label": feed, "over": true}),
+            ));
+        }
+        _ => {}
     }
     if now.routed_to.is_some() && now.routed_to != before.routed_to {
         out.push(("routed", json!({"feed": feed, "to": now.routed_to})));

@@ -485,8 +485,16 @@ impl Service {
         std::thread::Builder::new()
             .name("idn-display-service".into())
             .spawn(move || {
+                let mut looks = 0u32;
                 while !me.stop.load(Ordering::Relaxed) {
                     me.tend();
+                    // What is wrong now, for the machine's one list at its Node: each second.
+                    if looks.is_multiple_of(10) {
+                        let state = me.state();
+                        let problems = state["problems"].as_array().map(Vec::as_slice);
+                        me.log.problems_now("display", problems.unwrap_or_default());
+                    }
+                    looks = looks.wrapping_add(1);
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 me.inner.lock_ok().running.clear();
@@ -1073,6 +1081,11 @@ impl Service {
                 s.routed_to.clone(),
                 s.stats.source_size,
                 s.stats.sound_card.clone(),
+                // (Whether, not how far: that moves with every measurement.)
+                s.stats.sync.as_ref().map_or((false, false), |y| {
+                    (y.source_clock_off_ms.is_some(), y.source_clock_looks_right)
+                }),
+                (s.stats.sound.as_ref()).map_or((false, false), |y| (y.apart, y.not_heard)),
             )
         };
         let moved = key(&before) != key(&st);

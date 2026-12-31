@@ -1,4 +1,4 @@
-//! A minute of 48 kHz sound through a lane's resampler, filtered and passed through:
+//! A minute of 48 kHz sound through the resampler, filtered and passed through:
 //! the time each takes (`cargo run --release --example bench_through [channels]`).
 use idn_open_protocol::audio::resample::Rate;
 use std::time::Instant;

@@ -518,7 +518,11 @@ fn wants_now(cx: &Ctx, heard: &Heard) -> Option<Wants> {
         let mc = wn.multicast && cx.link_conn.is_some();
         (wn.quic, wn.udp, wn.tcp, wn.multicast) = (None, None, None, mc);
     }
-    wn.audio_f32 &= cx.client.ext.lock_ok().has("audio-f32");
+    {
+        let ext = cx.client.ext.lock_ok();
+        wn.audio_f32 &= ext.has("audio-f32");
+        wn.account = ext.has("audio-account");
+    }
     Some(wn)
 }
 

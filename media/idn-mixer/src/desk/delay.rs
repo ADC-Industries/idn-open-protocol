@@ -41,8 +41,9 @@ impl Delay {
         d
     }
 
-    /// Room made for delays up to `most` samples (not on the clock thread: where a setting
-    /// or a chain's latency changes), the sound so far kept; nothing when there is room.
+    /// Room made for delays up to `most` samples, the sound so far kept; nothing when there
+    /// is room. (Not for the clock thread: that takes a ring made before,
+    /// [`reserve_from`](Self::reserve_from).)
     pub(super) fn reserve(&mut self, most: usize) {
         self.reserve_from(most, &mut Rings::default());
     }
@@ -151,14 +152,16 @@ impl Delay {
 }
 
 impl Stage {
-    /// An empty stage for a desk at `hz`.
-    pub(super) fn new(hz: u32) -> Stage {
+    /// A stage of `strips` strips for a desk at `hz` of `block` samples a block. (Its delay
+    /// lines' rings come with the first plugins: [`stage_room`].)
+    pub(super) fn new(hz: u32, strips: usize, block: usize) -> Stage {
+        let slots = 2 * strips;
         Stage {
             hz,
-            prev: Vec::new(),
-            dry: Vec::new(),
-            delay: Vec::new(),
-            wet: Vec::new(),
+            prev: vec![vec![0.0; block]; slots],
+            dry: vec![Delay::new(hz); slots],
+            delay: vec![Delay::new(hz); slots],
+            wet: vec![Wet::default(); slots],
         }
     }
 }

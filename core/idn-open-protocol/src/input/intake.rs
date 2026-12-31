@@ -141,7 +141,7 @@ impl Intake {
                 .name("idn-quic-in".into())
                 .spawn(move || {
                     if sound_only {
-                        idn_common::rt::audio_this_thread_quick();
+                        idn_common::rt::sound_thread(idn_common::rt::Ask::FromCallback);
                     }
                     let mut pause = idn_common::pause::Pause::new();
                     while !stop.load(Ordering::Relaxed) {

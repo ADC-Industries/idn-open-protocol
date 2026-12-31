@@ -8,9 +8,12 @@ use crate::iem::{self, IemMix, MAX_MIXES};
 impl Console {
     /// The mixes' changes: the settings, without the plugins brought in line (a phone's
     /// fader moves many times a second, and touches no plugin).
-    fn edit_iem(&self, f: impl FnOnce(&mut Settings) -> Result<(), String>) -> Result<(), String> {
+    fn edit_iem(&self, f: impl FnMut(&mut Settings) -> Result<(), String>) -> Result<(), String> {
         change_settings(&self.shared, false, f)?;
-        self.changed();
+        // (One of several made together: once they are in force.)
+        if !together::stepping(&self.shared) {
+            self.changed();
+        }
         Ok(())
     }
 
@@ -107,12 +110,13 @@ impl Console {
         } else {
             (64.0 + block as f64) * 1000.0 / f64::from(rate)
         };
-        let frame_ms = idn_iem::FRAME_SAMPLES as f64 * 1000.0 / f64::from(idn_iem::RATE);
+        let frame_samples = hub.frame_samples();
+        let frame_ms = frame_samples as f64 * 1000.0 / f64::from(idn_iem::RATE);
         let look_ahead_ms = 2.5;
         let r1 = |v: f64| (v * 10.0).round() / 10.0;
         let codec = json!({
             "name": "opus", "rate": idn_iem::RATE, "channels": 1,
-            "frame_samples": idn_iem::FRAME_SAMPLES, "frame_ms": frame_ms,
+            "frame_samples": frame_samples, "frame_ms": frame_ms,
             "bitrate": idn_iem::BITRATE, "vbr": "constrained",
             "application": "restricted_lowdelay", "fec": false,
         });

@@ -404,9 +404,11 @@ fn settings_are_checked_and_kept() {
     ok(json!({"screen": "DP-1", "rotation": 90, "fit": "fill"}));
     ok(json!({"screen": "DP-1", "overscan": 2.5}));
     bad(json!({"screen": "DP-1", "audio": {"hold_pictures": true, "hold_max_ms": 300}}));
+    bad(json!({"screen": "DP-1", "audio": {"net_wait": "never"}}));
+    bad(json!({"screen": "DP-1", "audio": {"net_wait": "fixed", "net_wait_ms": 1001}}));
     ok(
         json!({"screen": "DP-1", "audio": {"device": "", "channels": [2, 3], "volume_db": -6,
-        "hold_pictures": true}}),
+        "hold_pictures": true, "net_wait": "fixed", "net_wait_ms": 15}}),
     );
     ok(
         json!({"screen": "DP-1", "fallback": {"after_s": 3, "show": "logo", "logo": "church.jpg", "reconnect_cap": 5}}),
@@ -426,6 +428,9 @@ fn settings_are_checked_and_kept() {
     assert_eq!(s0["audio"]["channels"], json!([2, 3]));
     assert_eq!(s0["audio"]["hold_pictures"], true);
     assert_eq!(s0["audio"]["hold_max_ms"], 60);
+    assert_eq!(s0["audio"]["net_wait"], "fixed");
+    assert_eq!(s0["audio"]["net_wait_ms"], 15);
+    assert_eq!(st["screens"][1]["settings"]["audio"]["net_wait"], "auto");
     assert_eq!(
         st["screens"][1]["settings"]["audio"]["hold_pictures"],
         false
@@ -1861,6 +1866,119 @@ fn a_sound_card_that_isnt_open_is_a_problem() {
     assert!(with(json!({"device": "HDMI", "state": "open"})).is_empty());
     // No sound card set: nothing to say.
     assert!(with(Value::Null).is_empty());
+}
+
+/// Sound that has been far from its pictures for a while is a problem that says how far and
+/// which way; how far it is by itself is only a figure.
+#[test]
+fn sound_far_from_its_pictures_is_a_problem() {
+    let with = |off_ms: f64, apart: bool| {
+        let ns = (off_ms * 1e6) as i64;
+        let sound = idn_display_proto::proto::SoundStats::of(1_058_000_000, None, 0)
+            .beside_pictures(Some((ns, apart)));
+        size_and_drop_problems(&json!({"id": "DP-1", "status": {"state": "playing"},
+            "stats": {"sound": sound}}))
+    };
+    let p = with(1_023.6, true);
+    assert_eq!((p.len(), &p[0]["problem"]), (1, &json!("sound_apart")));
+    assert_eq!(
+        (&p[0]["screen"], &p[0]["off_ms"], &p[0]["way"]),
+        (&json!("DP-1"), &json!(1_024.0), &json!("after"))
+    );
+    assert_eq!(
+        p[0]["text"],
+        "DP-1: its sound is heard 1024 ms after its pictures"
+    );
+    assert_eq!(with(-300.0, true)[0]["way"], "before");
+    assert!(with(1_023.6, false).is_empty());
+}
+
+/// Sound that arrives and is not heard is a problem of its own, whatever its delay says, and
+/// gone once it is heard.
+#[test]
+fn sound_that_arrives_and_is_not_heard_is_a_problem() {
+    let with = |not_heard: bool| {
+        let sound = idn_display_proto::proto::SoundStats::of(35_600_000, None, 240_000)
+            .beside_pictures(Some((0, false)))
+            .unheard(not_heard);
+        size_and_drop_problems(&json!({"id": "DP-1", "feed": "BOOTH (Clip)",
+            "status": {"state": "playing"}, "stats": {"sound": sound}}))
+    };
+    let p = with(true);
+    assert_eq!((p.len(), &p[0]["problem"]), (1, &json!("sound_not_heard")));
+    assert_eq!(
+        (&p[0]["screen"], &p[0]["source"], &p[0]["missing_samples"]),
+        (&json!("DP-1"), &json!("BOOTH (Clip)"), &json!(240_000))
+    );
+    assert_eq!(p[0]["latency_ms"], json!(36));
+    assert!(with(false).is_empty());
+}
+
+/// A wall's source whose site clock is wrong is a problem that names it, and an event when
+/// that begins and when it is over; a feed that is lost says nothing of its clock.
+#[test]
+fn a_source_whose_clock_is_wrong_is_a_problem_and_an_event() {
+    let status = |state, off: Option<f64>| Status {
+        state,
+        stats: Stats {
+            sync: Some(idn_display_proto::proto::SyncStats {
+                source_clock_off_ms: off,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let problems = |off| {
+        size_and_drop_problems(&json!({"id": "DP-1", "feed": "BOOTH (Program)",
+            "status": {"state": "playing"},
+            "stats": serde_json::to_value(status(State::Playing, off).stats).unwrap()}))
+    };
+    let p = problems(Some(1_000.0));
+    assert_eq!(p.len(), 1);
+    assert_eq!(p[0]["problem"], "source_clock_wrong");
+    assert_eq!(
+        (
+            &p[0]["screen"],
+            &p[0]["source"],
+            &p[0]["off_ms"],
+            &p[0]["way"]
+        ),
+        (
+            &json!("DP-1"),
+            &json!("BOOTH (Program)"),
+            &json!(1_000.0),
+            &json!("behind")
+        )
+    );
+    assert_eq!(problems(Some(-300.0))[0]["way"], "ahead");
+    // Set right, and watched until it is believed: told as that.
+    assert!(p[0].get("looks_right").is_none());
+    let watched = size_and_drop_problems(&json!({"id": "DP-1", "feed": "BOOTH (Program)",
+        "status": {"state": "playing"},
+        "stats": {"sync": {"source_clock_off_ms": 0.0, "source_clock_looks_right": true}}}));
+    assert_eq!(watched[0]["problem"], "source_clock_wrong");
+    assert_eq!(watched[0]["looks_right"], true);
+    assert_eq!(
+        watched[0]["text"],
+        "DP-1: BOOTH (Program): its clock looks right again; it is watched for a while before \
+         it is believed, and shown by its clock as measured until then"
+    );
+    assert!(problems(None).is_empty());
+    let events = |was: &Status, now: &Status| transitions(was, now, "BOOTH (Program)");
+    let (right, wrong) = (
+        status(State::Playing, None),
+        status(State::Playing, Some(1_000.0)),
+    );
+    let e = events(&right, &wrong);
+    assert_eq!((e.len(), e[0].0), (1, "source_clock_wrong"));
+    assert_eq!(e[0].1["off_ms"], 1_000.0);
+    assert!(events(&wrong, &wrong).is_empty(), "said once");
+    let e = events(&wrong, &right);
+    assert_eq!((e.len(), e[0].0), (1, "source_clock_wrong"));
+    assert_eq!(e[0].1["over"], true);
+    let lost = events(&wrong, &status(State::Lost, None));
+    assert!(lost.iter().all(|(e, _)| *e != "source_clock_wrong"));
 }
 
 /// A screen whose process keeps stopping before its window is up waits 3 s, then twice as

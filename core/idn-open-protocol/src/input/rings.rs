@@ -211,6 +211,7 @@ impl Worker {
             timecode: snd.timecode,
             timestamp: snd.timestamp,
             metadata: crate::ext::join_metadata(list_meta, snd.metadata.as_deref()),
+            account: snd.account,
         };
         if self.session.source.last_video.is_none() {
             self.session.source.last_via = "machine"; // sound only
@@ -219,13 +220,9 @@ impl Worker {
         self.stat(|s| s.audio += 1);
         self.queue.via.add("audio", "machine");
         let ts = ah.timestamp;
-        let ev = InputEvent::Audio(AudioIn::pooled(
-            ah,
-            channels,
-            "machine",
-            received,
-            &self.sound.pool,
-        ));
+        let mut block = AudioIn::pooled(ah, channels, "machine", received, &self.sound.pool);
+        block.trip = Some(Trip::HERE);
+        let ev = InputEvent::Audio(block);
         self.present(ev, false, ts, None, 0, received);
     }
 

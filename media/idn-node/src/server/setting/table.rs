@@ -1033,6 +1033,7 @@ pub(crate) static ROWS: &[Row] = &[
             ("apps-mixer", "apps.mixer"),
             ("apps-display", "apps.display"),
             ("apps-display-boot", "apps.display_boot"),
+            ("apps-restart-window", "apps.restart_window"),
         ],
         json: Some("apps"),
         toml: Some("apps"),

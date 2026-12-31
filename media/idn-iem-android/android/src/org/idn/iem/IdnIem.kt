@@ -51,10 +51,19 @@ data class IdnIemConfig(
      * tunnel that encrypts; else a desk that isn't this machine is refused.
      */
     val plain: Boolean = false,
-    /** The jitter buffer: where it starts and its bounds (ms); null: the library's. */
+    /**
+     * What is allowed for the network in the first seconds (ms), a frame of 5 ms counted in.
+     * After them it is learned. Null: the library's (15).
+     */
     val bufferMs: Double? = null,
-    val minBufferMs: Double? = null,
-    val maxBufferMs: Double? = null,
+    /**
+     * How long the network is waited for: "auto", as learned; "ceiling", the same but never
+     * longer than [netWaitMs]; "fixed", always exactly [netWaitMs]. What comes later is
+     * covered. Null: the library's ("ceiling").
+     */
+    val netWait: String? = null,
+    /** The figure for [netWait] "ceiling" and "fixed" (ms, 0 to 1000); null: 95. */
+    val netWaitMs: Int? = null,
     /** How long a connect may take in all (ms); null: 5 s. */
     val connectTimeoutMs: Long? = null,
 ) {
@@ -69,8 +78,8 @@ data class IdnIemConfig(
         machine?.let { j.put("machine", it) }
         if (plain) j.put("plain", true)
         bufferMs?.let { j.put("buffer_ms", it) }
-        minBufferMs?.let { j.put("min_buffer_ms", it) }
-        maxBufferMs?.let { j.put("max_buffer_ms", it) }
+        netWait?.let { j.put("net_wait", it) }
+        netWaitMs?.let { j.put("net_wait_ms", it) }
         connectTimeoutMs?.let { j.put("connect_timeout_ms", it) }
         return j.toString()
     }
@@ -162,8 +171,8 @@ class IdnIem private constructor(
 
     /**
      * For an app with its own audio output instead of [play]: fills [buf] with [frames]
-     * frames of the mix, stereo interleaved float at 48 kHz, from the output's callback
-     * (its pace is the jitter buffer's clock). Returns the frames written.
+     * frames of the mix, stereo interleaved float at 48 kHz, from the output's callback, at
+     * its pace: what is heard [setOutputLatencyMs] from now. Returns the frames written.
      */
     fun render(buf: FloatArray, frames: Int = buf.size / 2): Int = call { nativeRender(it, buf, frames) }
 
@@ -188,7 +197,9 @@ class IdnIem private constructor(
 
     /** How it goes: connected, transport, buffer_ms, loss_pct, latency_ms, playing, … While
      *  the phone's sound output is lost, `error` says why (`playing` stays true: it is
-     *  opened again as soon as it can be). */
+     *  opened again as soon as it can be). `clock` is `"not_believed"` while the desk's
+     *  clock can't be right (`clock_off_ms`: how old its times are, less than 0: ahead;
+     *  `way_or_clock_ms`, if there: it may be a network slower than that instead). */
     fun status(): JSONObject = JSONObject(call { nativeStatus(it) } ?: "{}")
 
     /** The desk's and the phone's own meters (on after [setMeters]`(true)`). */
@@ -217,7 +228,8 @@ class IdnIem private constructor(
 
     fun setTransport(t: IdnIemTransport) = call { nativeSetTransport(it, t.code) }
 
-    /** With [render]: the app's output latency (ms), counted in the status's latency. */
+    /** With [render]: how long after a call what it fills is heard (ms). Said before the first
+     *  call, and again when it changes; counted in the status's latency. */
     fun setOutputLatencyMs(ms: Float) = call { nativeSetOutputLatencyMs(it, ms) }
 
     /**

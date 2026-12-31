@@ -14,8 +14,7 @@ pub fn pin_own_module() {
 #[cfg(windows)]
 fn pin() {
     use windows_sys::Win32::System::LibraryLoader::{
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN,
-        GetModuleHandleExW,
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW,
     };
     let mut h = std::ptr::null_mut();
     // SAFETY: an address in this module and a handle to fill (a pinned module's handle
@@ -35,7 +34,10 @@ fn pin() {
     // is the loader's own string, valid while the library is loaded (it stays).
     unsafe {
         let mut info: libc::Dl_info = std::mem::zeroed();
-        if libc::dladdr(pin_own_module as *const () as *const libc::c_void, &mut info) == 0
+        if libc::dladdr(
+            pin_own_module as *const () as *const libc::c_void,
+            &mut info,
+        ) == 0
             || info.dli_fname.is_null()
         {
             return;

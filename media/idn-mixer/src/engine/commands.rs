@@ -42,6 +42,21 @@ impl Console {
             return Err("input: the desk input, from 1".into());
         }
         typed::parse(cmd, v)?;
+        // A press turns over what it finds: done on the settings it is put in force on, so
+        // of two at once each counts.
+        let press = cmd == "press" && self.joins(cmd, v);
+        if let Some(done) = self.step(cmd, v) {
+            return done;
+        } else if press && !together::stepping(&self.shared) {
+            let (done, failed) = self.together(|| self.command(cmd, v));
+            return done.and(failed.into_iter().next().map_or(Ok(()), |(_, e)| Err(e)));
+        }
+        let _apart = self.apart(cmd, v)?;
+        self.command_now(cmd, v)
+    }
+
+    /// [`Self::command`]'s work, `v` parsed as its typed form.
+    pub(super) fn command_now(&self, cmd: &str, v: &Value) -> Result<(), String> {
         let name = || v["name"].as_str().unwrap_or("").to_owned();
         // Everything but the addressing is the patch.
         let patch = |skip: &str| {
@@ -94,7 +109,7 @@ impl Console {
                 None => Err("button: 1 to 8".into()),
             },
             "press" => match num("button") {
-                Some(k) => self.press(k),
+                Some(k) => self.press_now(k),
                 None => Err("button: 1 to 8".into()),
             },
             "clear_solo" => self.clear_solo(),
@@ -366,19 +381,31 @@ pub(super) fn starters_list() -> Value {
 
 impl Console {
     /// Applies starter `name`: its commands over the desk as it is (the patch, levels and
-    /// snapshots stay). The first refused stops it, saying which.
+    /// snapshots stay), as one change. The first refused stops it, saying which; those
+    /// before it are done.
     pub fn starter(&self, name: &str) -> Result<(), String> {
         let all: Value = serde_json::from_str(STARTERS).map_err(|e| e.to_string())?;
         let s = all
             .as_array()
             .and_then(|a| a.iter().find(|x| x["name"] == name))
             .ok_or(format!("no starter {name:?}"))?;
-        for (k, cmd) in s["commands"].as_array().into_iter().flatten().enumerate() {
-            let what = cmd[0].as_str().unwrap_or("");
-            self.command(what, &cmd[1])
-                .map_err(|e| format!("starter {name:?}, step {} ({what}): {e}", k + 1))?;
+        let said = |k: usize, e: String| {
+            let what = s["commands"][k][0].as_str().unwrap_or("");
+            format!("starter {name:?}, step {} ({what}): {e}", k + 1)
+        };
+        let (done, failed) = self.together(|| {
+            let steps = s["commands"].as_array().into_iter().flatten();
+            for (k, cmd) in steps.enumerate() {
+                self.counted();
+                self.command(cmd[0].as_str().unwrap_or(""), &cmd[1])
+                    .map_err(|e| said(k, e))?;
+            }
+            Ok(())
+        });
+        match failed.into_iter().next() {
+            Some((k, e)) => Err(said(k, e)),
+            None => done,
         }
-        Ok(())
     }
 }
 

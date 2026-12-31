@@ -34,6 +34,606 @@ people who integrate against the crate. Newest first.
   out.frame_rate = (30000, 1001);
   ```
 
+## [v0.4.58-Beta93] — 2026-12-31 (pre-release)
+
+### Removed and changed — breaking for hosts and integrators
+
+Everything here needs a change in a host program, a client of an API or a script, or changes what it
+reads. What to do instead follows each.
+
+- **The old sound path is gone.** `idn_open_protocol::audio::{Mixer, Lane, LaneConfig, LaneStats,
+  LaneLock, LaneCost, RoutedLanes, Follow}`, `block_due`, `block_due_said`, `site_paced`, `site_stamp`,
+  `node::clock::our_clock_mark`, `AudioReceiver::{attach_mixer, lanes_from}`, `RoutedBlock::path`,
+  `idn_common::net::Path::start_ms`, and `idn_audio`'s `Lane`, `LaneMaker`, `Playback::{lane,
+  lane_adaptive, lane_at, lanes, mixer}`, `PlaybackConfig::max_correction_ppm`, `BEEP_LATENCY_MS`.
+  Instead: play by sample number (`Playback::timed`, `Playback::receiver`, `idn_audio::timed_recv` and
+  `timed_pull`, or `idn_sound` itself), and read `AudioReceiver::{playouts_from, need_from}`.
+  `PlaybackStats` is a struct of its own (`device`, `device_rate`, `device_channels`, `device_block`,
+  `frames_out`, `errors`, `target_ms`). `Identifier::act` takes the sound as `Option<(&Receiver,
+  u16)>`. `Aes67Sender::lane_stats` is gone: read `Aes67Sender::playout`.
+- **Routes' `lock` and `cost` are gone** from the Node's and the Site Manager's status (and
+  `node::routing::{with_lock, lock_from, with_cost, cost_from}`, the desk's `RouteLock` and
+  `RouteCost`): read each route's `playout`.
+- **State fields that only the old path filled are gone**, not left null: `fill_ms`, `underruns`,
+  `held_silent`, `jitter_ms`, `adaptive` and the rest of a buffer's figures in the desk's and the
+  switcher's sound and card states; the switcher's `audio.routed_lanes` and `late_sound_lost_ms`; a
+  display's `stats.sound` has no `by_time`, `late_ms`, `lock` or `cost` (Rust:
+  `SoundStats`). Instead: the desk's `lanes` and the switcher's `audio.lane` (delay, `missing_samples`),
+  and a route's `playout`.
+- **The desk has no clock setting.** `desk {clock, clock_device}` is refused (`desk: no such field
+  "clock"`), the state's `clock` is `{source}` only (no `chosen`, `device`, `ppm`), the event and problem
+  `clock_device_missing` is gone, as are `Settings::{clock, clock_device}`, the typed command's two
+  arguments, `desk::{CLOCKS, MAX_CLOCK_DEVICE}` and `audio::pace::{Arrivals, Pacer::set_device}`. Old
+  desk files load without the two keys. Take them out of scripts and panels: the site clock leads,
+  else the input card, else the machine's own clock.
+- **Desk options and host settings**: `idn mixer --latency` and `ConsoleConfig::{latency_ms, adaptive}`
+  are gone (the desk finds its delays; `net_wait` sets by hand how long it waits for a network source).
+  `idn audio recv --no-correction` is gone (nothing to turn off).
+- **In-ears**: the receiver's `min_buffer_ms` (C: in `config_json`, where it is now ignored; Kotlin:
+  `minBufferMs`) and the counters `drops` and `held` are gone. Use `buffer_ms` and `net_wait`; a
+  quiet network needs no least buffer.
+- **In-ears: `max_buffer_ms` is now `net_wait` and `net_wait_ms`** (Rust `Config::max_buffer_ms` →
+  `Config::net_wait`; C: in `config_json`, where the old key is now ignored; Kotlin `maxBufferMs` →
+  `netWait`, `netWaitMs`). `max_buffer_ms: N` is `"net_wait": "ceiling", "net_wait_ms": N − 5` (no frame
+  is counted in any more; 1000 at the most). Nothing to do where it wasn't set.
+- **`idn-voice-audio`**: `Jitter`, `Policy`, `Pop`, `Gap`, `Talker`, `TalkerPolicy`, `Limiter` and
+  `Resampler` are gone. Use `idn_voice_audio::timed`, and `idn_sound::last` for a limiter.
+- **The environment switches `IDN_LANE_BETWEEN` and `IDN_LANE_THROUGH` are gone.** Remove them.
+- **`idn_mixer::desk::Desk` errors and buffers**: `start_round_trip` gives `NoRoundTrip` instead of a
+  `String` (put it in words yourself); `learn_start` and `learn_stop` give `&'static str`;
+  `denoisers_needed` and `fx_needed`, and the types `DenoiserNeed` and `MadeDenoiser`, are gone:
+  `Desk::needed` gives a `Needed`, and `Prepared::make(settings, hz, needed)` (it took the outputs and
+  the two lists) makes ahead what a change needs.
+- **The desk's last stage is on by default.** Nothing leaves a desk output above −1 dBFS any more, and
+  every desk output is 1 ms later: `latency.last_stage_ms` in the state, counted in `total_ms`. For
+  the outputs as they were: `desk {"last_stage": {"on": false}}`; to keep the ceiling without the
+  delay: `{"look_ahead_ms": 0}`, where a peak over it is bent. Rust: `Settings::last_stage`,
+  `desk::LastStage`.
+- **A switcher whose process is killed counts as crashed**, and goes back on air, with its streams and
+  recordings, when it is started again within 10 minutes (it started black). A script or a host that
+  ends it for good stops it properly: `Service::close` or `stop`, the switcher turned off in the Node,
+  or SIGTERM or Ctrl+C to one that no program of IDN's runs. Not at all:
+  `SwitcherConfig::crash_within` zero.
+- **`idn audio recv` and `mic`: the default buffers are gone, and `--latency` is the whole delay.** The
+  buffers were 60 ms (`recv`), 10 (`--low-latency` and `--routable`), 2 (`--ultra-low`) and 30 (`mic`);
+  now the delay is what the path needs, with a margin unless the lowest is asked for. `--latency MS`,
+  and a latency the site sets for the receiver, was the buffer alone; it is now the time from the
+  source's card to this one's output, kept exactly. A figure that did as a buffer can be too short: the
+  route's `playout` says so (`too_short`, `needs_ms`). Raise it, or leave it out.
+- **`idn-asio` and `idn-audio-plugins` are each built in a cargo run of their own** (`cargo build -p
+  idn-asio --lib`, then `-p idn-audio-plugins --lib`), and left out of a `--workspace` build. They take
+  `idn-audio` without its feature `cards`, and cargo gives every crate of one run the features any of
+  them asks for: built with the others they carry the sound card code too.
+- **`Aes67Receiver::start`'s callback takes one `Received`** (`block`, `timestamp`, `on_site_clock`, and
+  the new `account`) instead of three arguments: `|r| …(r.block, r.timestamp, r.on_site_clock)`.
+- **New fields in structs and variants you may write out in full**: `api::AudioOptions::account`,
+  `media::AudioHeader::account`, `SwitcherConfig::crash_within`, the switcher's
+  `Command::Recordings {start_again}`, the desk's `Settings` (`last_stage`, `level_ramp_ms`, `net_wait`,
+  `net_wait_ms`, `net_kept_days`, `clock_restarted_keep_s`, `sound_missing_clear_s`,
+  `record_buffer_s`, `record_late_s`, `record_late_clear_s`, `plugins_over_share`, `iem_frame_ms`) and
+  the same in `DeskPatch`, `record::Setup::buffer_s`. End a literal with
+  `..Default::default()` (a header: `account: None`; `Command::Recordings`: `start_again: None`), and a
+  pattern with `..`.
+- **`idn_mixer::card`**: `CardOutLane` and `CardTime` are gone, and `Cards::start` takes `(input, output,
+  Sizes {block, rate}, DeskCards)`: no mixer, lane or latency.
+- **`idn_switcher::card`**: `CardIn` has no `lane`, and `CardIn::start` takes a `Takes` in its place, a
+  closure that is given each block's rate and its two sides. `CardOut::lane` is gone: hand it the sound
+  with `CardOut::play(account, channels)`.
+- **`audio::pace::Pacer::{device, ppm}` are gone**, with the clock that followed a device: `source` and
+  `source_name` say what it follows.
+- **In-ears: the output's latency decides when the sound is played.** `set_output_latency_ms` (C:
+  `idn_iem_set_output_latency_ms`; Kotlin: `setOutputLatencyMs`) was only a figure for the status. Set it
+  before the first `render`, and again when it changes: without it the sound is late by that much.
+  Rust: `receiver::jitter` and `Receiver::last_frame` are gone, with nothing in their place.
+- **`idn_plugin_kit::routed::{LATENCY_MS, LOW_LATENCY_MS}` and
+  `idn_audio_plugins::engine::RETURN_LATENCY_MS` are gone**: there is no fixed buffer, the delay is what
+  the path needs. Read the route's `playout`.
+- **`SyncConfig` has the field `trust`**: build it with `SyncConfig::new`.
+- **The switcher's typed `Command::Audio` has the fields `net_wait` and `net_wait_ms`.**
+- **A display's `Audio` settings (Rust, `idn-display-proto`) have the fields `net_wait` and
+  `net_wait_ms`, and `SoundStats` has `net_ms`, `net_learned_ms`, `wait_set_ms`, `wait_needs_ms` and
+  `missing_samples`**: end a literal
+  with `..Default::default()`, or use `SoundStats::of`.
+- **`SoundStats` also has `off_pictures_ms` and `apart`, both `SyncStats` (`idn-display-proto` and
+  `idn_open_protocol::sync`) `source_clock_looks_right`, `idn_audio::timed_desk::NetState`
+  `clock_looks_right`, `idn_sound::together::Settings` `wall_off_ns`, `far_off_ns`, `far_for_ns`,
+  `apart_ns` and `apart_for_ns`**,
+  and the trait `idn_sound::together::SoundEnd` the method `group_anew`.
+- **New fields: `SoundStats::not_heard`, `idn_sound::delay::LearnSettings::most_ns` and
+  `HoldSettings::most_ns`**: end a literal with `..Default::default()`.
+- **`idn_asio::Config` has the field `latency_by_hand`.**
+- **`idn-audio` with `default-features = false`** no longer opens sound cards: add `features =
+  ["cards"]`.
+- **The switcher's host ships `idn-codec`** for file and list inputs and for pictures, or sets
+  `ServiceConfig::clips_in_process` (the two entries under Changed).
+
+### Added
+
+- **The wait for the network can be set by hand** on the desk, the switcher, displays, `idn audio recv`
+  and `mic`, and the in-ear receivers. (The ASIO driver, the network audio device `idn-aoip`, the audio
+  plug-ins, `idn-plugin-kit` and the AES67 sender learn a wait too, but have no such setting: theirs is
+  always `auto`. Voice has the least and the most of its channel instead.) One setting with
+  three modes, `net_wait`, and its figure `net_wait_ms` (0 to 1000 ms): `auto` waits as long as the
+  arrivals have shown to be needed; `ceiling` does the same but never longer than the figure; `fixed`
+  waits exactly the figure from the first block on, and never grows or falls. Sound that comes later is
+  missing where it would have played, and counted. The desk (`desk {…}`), the switcher (`audio {…}`),
+  displays (`settings`' `audio {…}`, picture and sound together), `idn audio recv` and `mic`
+  (`--net-wait`, `--net-wait-ms`) and the in-ear receivers (their configuration; `idn iem listen
+  --net-wait`). The default is `auto`, as before; the in-ears' is a ceiling of 95 ms, as before. Each
+  one's state has `net_ms`, what is waited now, and `net_learned_ms`, what it would wait by itself, which
+  is learned in every mode. `null` for either is unchanged, on the desk and the switcher; `--net-wait
+  auto` with a figure is refused. Rust: `idn_sound::delay::NetWait`, `NetIn::set_wait`,
+  `DeskCards::set_net_wait`, `TimedIn::set_wait`, `ReceiveSettings::net_wait`,
+  `Switcher::{audio_net_wait, net_wait}`.
+- **A wait set too short is named as the reason.** Where `net_wait` is `ceiling` or `fixed` and a source
+  needs more, its state has `wait_set_ms` and `wait_needs_ms` (the desk's `lanes`, the switcher's
+  `audio.lane.sources`, a display's `stats.sound`), left out while it is enough. The desk's problem
+  `sound_missing` has them too, and says it: "The wait for the network (net_wait) is set to 5 ms, this
+  source needs 18 ms". The switcher and displays have no problem for missing sound. Rust:
+  `idn_sound::delay::too_short_ms`, `NetState::wait_too_short`, `SoundStats::{wait_set_ms,
+  wait_needs_ms}`.
+- **Desk: missing sound, a clock started again and refused priority are told.** New events and problems:
+  `sound_missing` (sound of a source that is sending was not there when it was to play: which source and
+  how much; over after `desk {"sound_missing_clear_s": 60}` without more, 5 to 3600), `clock_restarted`
+  (the thread of the desk's clock stopped on an error and was started again; a problem for `desk
+  {"clock_restarted_keep_s": 600}` after the last time, 10 to 86400) and `realtime_refused` (the system
+  refused that thread real-time priority; the text says what to do; over once it is given).
+- **Desk: a route's `playout` in the typed routing.** `RoutingView`'s routes have `playout`, a
+  `node::routing::RoutePlayout`, as the JSON does. Rust: `RoutePlayout::from_json`.
+- **Desk: a change of the mix begins at a sample.** Every fader, mute, pan, send, trim, bus level,
+  matrix source, dim and mono goes to its new value by the sample, over `desk {"level_ramp_ms": ms}`
+  (2 by default, 0.5 to 100) or a recall's own fade, the same at every block size (it was rounded
+  up to whole blocks: 2.7 ms at 128 samples, 5.3 at 256). A group or an FX return taken out of the
+  main mix fades too. Rust: `Settings::level_ramp_ms`; `Desk::set_shared_at` begins a change at a
+  numbered sample still to come, `Desk::next_sample` and `Seen::next_sample` say how far the desk is.
+  A change made meanwhile leaves one that waits to its sample (`Room::then`, `Desk::timeline_into`).
+- **Video walls: a source whose site clock is wrong is shown, and in step.** A source that names the
+  site clock but has it wrong raised the group's delay by the error, made it all that much later, or
+  the wall stood still, or each screen showed its pictures at once for itself. The answers to the pings
+  say what its clock is: off by more than 20 ms and what the measurement can err by, for a second (a
+  quarter where it is ahead), it is presented by its measured clock, on every screen alike, until it
+  was right for 10 s. A screen whose own clock is wrong is put right the same way. New event and
+  problem of the display `source_clock_wrong` (`{screen, source, label, off_ms, way}`), and
+  `stats.sync.source_clock_off_ms`. Settings: `IDN_SYNC_CLOCK_EARLY_MOST_MS`,
+  `IDN_SYNC_CLOCK_EARLY_FOR_MS`, `IDN_SYNC_CLOCK_LATE_FOR_MS`, `IDN_SYNC_CLOCK_RIGHT_FOR_S`. Rust:
+  `sync::SyncTrust`, `SyncConfig::{trust, with_trust}`, `SyncStats::source_clock_off_us`. Until the
+  first answer, for 5 s at most, what is late by such a clock isn't counted, and a need that turns out
+  to have been the clock's is taken back: the group's delay is not held for it. (`SyncConfig`
+  has a new field: see the breaking changes above.)
+- **Display: sound that is far from its pictures is told.** The state's `stats.sound.off_pictures_ms` is
+  how long after its pictures a screen's sound is heard, and more than 80 ms for 5 s is the new problem
+  `sound_apart` (`IDN_DISPLAY_APART_MS`, `IDN_DISPLAY_APART_S`). Rust: `Together::apart`,
+  `SoundStats::beside_pictures`.
+- **A source that arrives and is not heard is told.** Where for 3 s nearly all of a source's sound was
+  missing when it was due, though its blocks came, displays and the switcher have the problem
+  `sound_not_heard`, with `stats.sound.not_heard` and `audio.lane.sources[].not_heard` in their states
+  (on the desk `sound_missing` says it, as before). Rust: `idn_sound::unheard`.
+- **The display service says its screens' delays too.** With `IDN_SOUND_STATUS_FAST` the line each
+  second came only from `idn-display` started by hand; the service read its screens' and kept them to
+  itself. They now go to the service's error output, and so into the Node's log where that runs it.
+- **A clock that was wrong and looks right again is told as that.** Until it was believed again
+  `source_clock_wrong` said for about 10 s that the clock was wrong by 0 ms. On displays, the desk and
+  the switcher it now says that the clock looks right and is being watched, with the field
+  `looks_right`, and so does `clock_here_wrong`. In the states: `stats.sync.source_clock_looks_right`, and
+  `clock_looks_right` beside `clock_off_ms`. Rust: `NetIn::clock_looks_right`.
+- **Switcher: after a crash, what was on air and what ran come back by themselves.** Program, preview,
+  fade to black and the mixes are put back, and each stream and recording is started again (a recording
+  in a new file), for a crash at most 10 minutes ago. New events `back_on_air`, `stream_started_again`,
+  `recording_started_again` and `start_again_failed` (a problem while it is tried again), and
+  `not_back_on_air` after several crashes in a row; `recordings {"start_again": false}` leaves the streams
+  and recordings stopped (spec/extensions/idn-switcher.md §S.40).
+- **Node: restarts are counted and crashes are told.** Each program's `restarts`, `crashes`,
+  `restarts_in_window`, `crashes_in_window`, `last_exit` and `last_ran_s` are in the status, events
+  `service_crashed` and `service_restarted` say each one, and the window is the setting
+  `apps-restart-window` (3600 s, 60 to 86400). `GET /api/v1/faults` and `faults` in the status are what is
+  wrong on the machine now, all programs' problems in one list.
+- **Switcher: one stream or recording that waits to be started again after a crash can be let go.**
+  `start_again_cancel {"waiting": n}`, `n` from its problem `start_again_failed`, which says so; the
+  others are still tried. One started by hand in its place (the same address, saved destination, or
+  the same picture recorded) lets it go too: before, both ran. Rust: `Command::StartAgainCancel`.
+- **Switcher: what isn't brought back after a crash is said**: `not_back_on_air` and
+  `start_again_failed` also when it ended too long ago. When the computer's clock isn't set (the
+  switcher last ran at a time still to come), all comes back, with the new event `clock_not_set`.
+  A bus whose input is gone is named in the event's `missing`, and with the program's gone the event is
+  `not_back_on_air`: before, it said "back on air" with the program empty, or nothing at all.
+- **Switcher: a host can decide itself what comes back after a crash.** `recordings {"back_on_air":
+  false}` turns off what was on air, as `start_again` does the streams and recordings (both on by default,
+  as before). What isn't brought back (turned off, too long ago, or after several crashes in a row)
+  is told by one event `was_running` and listed in the state's `was_running`, with when it last ran and the
+  command that starts it, no stream's address in it; `put_back {on_air?, runs?}` does what would have been
+  done by itself, for all of it or a part, `put_back_cancel` lets it go. What is started, by hand too, is no
+  longer listed; the rest stays, for as long as the automatic return would try, and over another crash or
+  restart too. Rust: `Command::{PutBack, PutBackCancel}`,
+  `RecordingSettings::back_on_air`, `SwitcherState::was_running`.
+- **Switcher: the outputs' last stage can be set.** `last_stage {on?, ceiling?, look_ahead_ms?,
+  release?}` (on, −1 dBFS, 1 ms, 120 ms by default), a value out of range is refused, and it is kept
+  over a restart. Rust: `LastStage`, `Command::LastStage`.
+- **Desk: the length of the in-ear frames can be set.** `desk {"iem_frame_ms": ms}`: 2.5, 5, 10 or 20
+  ms (5 by default). Rust: `IemConfig::frame_ms`, `Settings::iem_frame_ms`.
+- **`idn audio recv`, `recv --routable` and `mic` play by sample number**: every source that numbers
+  its samples is played by them, routed ones too, and a change of source or route is cross-faded. The
+  delay is automatic (what the path needs and a margin measured on the machine, at most
+  `--margin-most`, 10 ms), the lowest (`--low-latency`, `--ultra-low`), or exactly the one set
+  (`--latency`, `receiver_latency`), from the source's card to this one's output. Each route's
+  `playout` in the Node's and the Site Manager's status has the delay played and needed, whether a set
+  one is too short, and what was missing. Rust: `idn_audio::timed_recv`, `idn_audio::card_margin`,
+  `Playback::receiver`, `node::routing::{DelayMode, RoutePlayout}`,
+  `AudioReceiver::{playouts_from, need_from}`.
+- **Desk: a network source's delay is remembered over a restart.** A
+  source heard again begins with the delay its path needed, instead of clicking its way up to it; the
+  delay still falls when the network is better now and rises at once when it is worse. The state's `lanes`
+  have `learned_from_kept_ms` when a source began so; `desk {"net_kept_days": 30}` is how long one that
+  isn't heard is remembered. Routable receivers do the same. Rust: `idn_audio::kept_delays`,
+  `DeskCards::{set_kept, learned}`, `Receiver::{set_kept, learned}`, `NetState::learned_from_kept_ms`,
+  `Settings::net_kept_days`, `idn_sound::delay::Remembered`.
+- **Switcher: whose clock is wrong.** New event and problem
+  `source_clock_wrong`, as a desk's; the state's `audio.lane.sources` has how each source's clock is
+  taken (`clock`, `clock_off_ms`, `late_least_ms`, `clock_left_out`).
+- **Switcher: more is told of its sound.** New events and problems
+  `clock_here_wrong` (all sources are off by the same: it is this machine's clock, as a desk says it) and
+  `voices_left_out` (more than 32 sources in one sound; those that sound stay), and the event
+  `clock_changed`. The state's `audio.lane` has `clock {kind, changes, step_ms}`, `sent_late` and
+  `sent_late_worst_ms` (sound handed on late; the limit is `IDN_SWITCHER_SEND_LATE_MS`, 10 ms),
+  `voices_left_out` and `voices_most`; a source's `clock` can be `carried`. Rust: `idn_audio::timed::at`.
+- **Rust: `idn_sound::needs::Needs`** (a path's need and `taken_anew`, told to the playing thread in the
+  right order), `NetIn::here`, `CardOut::delay_anew`, `ring::Reader::first`, `Conceal::process_due`;
+  `ends::Steps` is public; `idn_audio::timed::TimedIn::{taken_anew, clock_wrong}`.
+- **Desk: a strip whose plugins are late is a problem of its own.** `plugins_late` (event and problem)
+  names the strip and its plugin that takes the most time once three blocks played without the strip's
+  plugins, and is over by itself after 10 s without another. Such blocks were only counted
+  (`late_blocks` in `plugins.strips`).
+- **Android display: picture and sound by one delay.** A feed's share one delay, off a wall too, where
+  pictures were shown as they came and the sound was only buffered. Each sample is played by its
+  number, the output's latency is asked of Android at every block, missing sound is covered and
+  counted, and the engine's last stage is under it. `IdnConfig.screenMs` (or `IDN_DISPLAY_SCREEN_MS`):
+  what the TV itself takes to show a picture (0). Rust: `idn_sound::together` (the desktop display's
+  too), `idn_audio::aaudio`, `TimedIn::missing_samples`, `TimedOut::card_fault`.
+- **Plugin kit (IDN Routed Audio): each transmitter at its own delay**, played by sample number, with
+  its `playout` in the Node's status and the engine's last stage under all of them. The kit links
+  `idn-audio` without `cards`. Low latency is the lowest delay the path allows, with no margin (it was
+  30 ms of buffer instead of 60).
+- **ASIO driver, network audio device (`idn-aoip`) and IDN Return play by sample number**: routed
+  sound, each transmitter at its own delay, with its `playout` in the Node's status. The delay is what
+  the path needs, or exactly the site's figure for the receiver, to the moment the program is given the
+  sound (driver), the receiving devices play it (network device) or the host takes it (IDN Return). A
+  late wake-up of the driver's or the device's thread no longer moves the sound. The driver's
+  `latency_ms`, where `asio.json` has it, is exactly the delay, the program's buffer included, and the
+  input latency told to the program is the delay played. All three link `idn-audio` without `cards`.
+  Rust: `idn_audio::timed_pull` (a routed receiver whose blocks somebody else asks for).
+- **Desk: what each plugin costs.** The state's `plugins.strips` has each plugin's mean and worst time
+  a block (`block_us`, `block_worst_us`) and the blocks it alone took more than a share of
+  (`over_share`; the share is `desk {"plugins_over_share": 0.5}`), with each strip's sum and late blocks;
+  `plugins_load_pct` is beside `dsp_load_pct`. The problem and event `overloaded` names the up to three
+  plugins that take the most time (`plugins`). The desk still switches nothing off by itself. Rust:
+  `Settings::plugins_over_share`, `idn_plugin_host::protocol::{PluginCost, ChainCost}`.
+- **Rust: `Desk::inputs_silent` and `Desk::outputs_silent`**: every input, or all the desk puts out
+  (outputs, buses, the IEM flow's channels), exactly silent for 10 s.
+- **Sound that does not number its samples is counted where it is received**, on the desk, in `idn
+  audio recv`, `recv --routable`, `mic` and `aes67 send`, in the ASIO driver, the AoIP bridge, the
+  plug-ins and `idn-plugin-kit`, and is played by that count: a hole in its stamps of more than 20 ms
+  is counted in, a jump of more than 1 s begins the count anew. A host's own feeds into the desk
+  (`feed`) are played the same way; the state's `lanes` have them with `feed` and `engine` true. Rust:
+  `idn_sound::counted::{Counted, CountSettings, stamp_of}`, `DeskCards::{unnumbered_arrived,
+  set_count_gap}`, `idn_audio::timed_desk::Unnumbered`. A sender that was held up and then sends all
+  it has loses nothing by it: such a hole is not counted in, or taken back out once its sound comes.
+  On a display and in the switcher a source connected to again with sound missing is counted anew
+  (`Counted::another_connection`). Such sources are allowed 10 ms at first (for a minute), and a single late send of up to 50 ms is
+  covered at once and for a minute: `idn_sound::delay::{LearnSettings::counted, CountedLearn}`,
+  `idn_sound::time::Clock::Counted`.
+- **AES67 output by sample number**: each packet carries the samples of its own number less
+  `--latency`, exactly, so sound on the site clock at the stream's rate goes out unchanged to the bit.
+  When the site's clock gets another leader the sound goes on, with what was learned of its way.
+  The status line of `aes67 send` has the delay played and needed, whether the latency is too short,
+  and what was missing. Rust: `Aes67Sender::{push_numbered, playout}`.
+- **Voice: talkers that come too late are counted.** A talker whose packets keep coming later than the
+  most its channel allows for stays at that most; the client's `stats` count such talkers (`at_most`).
+  Rust: `idn_voice_client::Stats::at_most`, `idn_voice_audio::timed::TalkIn::at_most`.
+
+### Changed
+
+- **One sound path in every program: the sound engine** (`idn-sound`). Desk, switcher, receivers and
+  senders on a sound card, displays, in-ears and Voice place each sample by its number and play it at
+  its time plus one stated delay; the old buffers that learned how much to hold by running dry are
+  gone, with every program's own jitter buffer and rate converter. The identify beeps, `Playback::push`,
+  the display's sound card and the switcher's cards play by it too. Each transmitter has a delay of its
+  own (on handsets and in `voice-out`, each talker). The desk and the switcher tell the site how each
+  route is played (`playout`), and the desk what it needs, and it follows the site's floor. The desk's
+  `latency.input_ms` is 0 while nothing comes in. In-ears take
+  `iem_frame_ms` 2.5, 5, 10 or 20. Rust: `DeskCards::{follow_floor, need_ms, playout}`,
+  `ReceiverOut::begin_anew`, `Playback::clock`, `idn_audio::places::Places`.
+- **A source whose clock is wrong is found sooner and by more signs.** A source that names this
+  machine's clock is no longer believed when it is far off, when its numbers slide against this
+  machine's clock (from 10 parts in a million, by 1 ms or more over 3 s), when all of its sound lies
+  more than 2 ms ahead, or when all of it for 4 s is older than the connection's round trip, a block
+  and 5 ms together (50 ms where no round trip is known). A jump of its numbers of 20 ms or more is
+  first played by the count of its samples until the new numbers have shown what they are worth. It is
+  believed again after 10 s right. Sound that keeps arriving after its place raises the delay at once
+  instead of being missed until it is learned. Each block is handed on with its connection's round
+  trip. A desk's `source_clock_wrong` rounds its figure (to 10 ms above 100) and repeats it until it has
+  moved, and where no round trip is known says that the way may take longer instead (field
+  `allowed_ms`). A source that was wrong and is set is at its usual delay within about a second.
+  Rust: `idn_sound::ends::TrustSettings`, `idn_sound::time::Trip`, `AudioIn::trip`,
+  `NetIn::{round_trip, follow_trip, way_or_clock_ns}`, `NetState::way_or_clock_ms`.
+- **A desk that ran for more than a minute is started again with no wait** when it ends, by the Node and
+  by a session agent alike.
+- **Media connections keep a floor under their sending window** (10 full packets,
+  `IDN_MEDIA_WINDOW_PACKETS`). A small steady stream that had lost packets could be left with two, and
+  its sound came late. `IDN_MEDIA_ACK_MS` asks a receiver to hold acknowledgements back less.
+- **Desk: a recording, a soundcheck and the track player never hold up its blocks.** The clock's
+  thread waits for none of the locks of theirs that a state read, a command, a disk's writer or
+  reader can hold: a soundcheck or a track held for a moment plays on without a gap, and a recording that can't keep up loses its own
+  blocks only (`record`'s `dropped_blocks`). The state's `slow_blocks_by` has a fourth cause,
+  `plugins`: the wait for the plugin host's results. Rust: `Recorder::intake`, `Soundcheck::feed`,
+  `Player::feed`, `idn_sound::pass`.
+- **AES67 output: `packets` counts packets sent**, not those the system refused, and `late` counts each
+  time the sender fell behind once, not every packet it then sent at once. The `late` of a stall is so
+  much smaller than before.
+- **`idn-audio` without sound cards.** All that opens cards is behind the new feature `cards`, which
+  `asio` (the default) and `jack` bring.
+- **Switcher: a file that crashes its decoder no longer ends the switcher. Breaking for hosts.** Each
+  `file` and `list` input is now played by a program of its own, `idn-codec clip-player`, started again
+  when it dies; after 3 deaths within 60 s the file is marked bad and not played until it changes or is
+  started by hand. New event and problem `clip_player_failed`, `player_failed` in the state's `media`,
+  `ServiceConfig::{clips_in_process, bad_clip}`, `--clips-in-process`, `--bad-clip`,
+  `--bad-clip-within`. The player of a clip is started again at once, at its place. Only the
+  file's own fault marks it: players of several inputs that ended together count once
+  (`--bad-clip-together`), one stopped from outside doesn't count, and the last try is decoded in
+  software, as the file is from then on until it or the graphics driver changes. A player in which
+  anything hangs for 5 s, a decoder or the graphics driver too, is ended and counted (`--clip-silent`);
+  one that waits for its file or for the machine's Node says so and isn't, nor is one that reads through a
+  large file to a place in it. A list goes on for 10 minutes without an item whose player the system
+  kills three times in a row (memory). One that crashes or hangs as
+  it opens the graphics device is followed at once by one that decodes in software. `restart` by hand
+  replaces the player of a file that stands still. A host of the switcher ships `idn-codec` in its programs folder, or sets
+  `clips_in_process`. The cost: one copy more of each picture, and pictures decoded on the GPU don't
+  stay there (docs/MEDIA-API.md §3).
+- **Switcher: a picture that crashes its decoder no longer ends the switcher either. Breaking for
+  hosts.** Stills, slides, titles' pictures and filters' masks are each read by `idn-codec picture`,
+  a program of their own, by the same rule as clips, and at most 120 million pixels, 512 MB and 20 s
+  for reading and 20 s more for decoding (a slow disk, share or server isn't held against the file)
+  (`ServiceConfig::pictures`, `--picture-megapixels`, `--picture-mb`, `--picture-wait`). New event and
+  problem `picture_failed`. A host ships `idn-codec` for its pictures too, or sets `clips_in_process`.
+  Files marked bad stay so over a restart of the switcher, and a clip that had ended shows its last
+  picture again after its player died. Rust: `idn_ffmpeg::player::{read_picture, picture_answer,
+  PictureAsk, PictureStage}`.
+- **Rust: players told from outside.** `idn_common::supervisor`: `ChildSpec::{talks, silent_most,
+  ready_within}`, `Kept::{tell, ready, renew}`, `Keeper::{tell, renew, wont_end}`.
+  `Input::source_ended`: an application that ran the source's program says that it ended, and the input looks for it again at once.
+  `idn_ffmpeg::player`: `PlayerConfig::start_at`, `ListConfig::{first, refused, software}`,
+  `ListPlayer::{open_told, set_refused}`, `Command`, `Report`, `Watch`, `Look`, `Playing`;
+  `Ffmpeg::probe_decoders`.
+- **Desk: a desk nothing goes through no longer warns that it is late.** The event `behind` and the
+  problems and events `clock_held` and `overloaded` came whatever the desk did, on an idle one too. While
+  every input and all the desk puts out have been exactly silent for 10 s and no recording or export
+  runs, they are only counted in the state, whether or not a sound card is open or somebody receives the
+  silence. One going on as the desk becomes idle is ended at once (`now` false, `over`).
+- **Windows: every sound thread asks for the multimedia scheduler's "Pro Audio" class** (the desk's
+  clock and its plugin host's threads too, which only had time-critical priority); time-critical stays
+  the fallback. A desk's clock that goes back to normal priority gives its place in the class back.
+- **A tapped input's recording lines up with the program's** (`Switcher::tap_input`): each picture is
+  stamped with the program frame's moment and each piece of sound with the number of that sample. Where
+  the program shows the input through a scene or a virtual shot, which is drawn ahead of the frame that
+  shows it, the program's file can be 1–2 pictures behind the input's own.
+
+### Fixed
+
+- **Desk: a recording whose disk can't keep up is said.** Blocks lost to a slow disk were only counted
+  in the state's `record.dropped_blocks`, and no problem was shown. The new event and problem
+  `recorder_late` (a warning; `folder`, `path`, `dropped_blocks`, `new`, `lag_s`) comes with the first
+  block lost, or once the recording is more than `desk {"record_late_s": 2}` behind (0.5 to 30); it is
+  `over` after `{"record_late_clear_s": 30}` without either (5 to 3600). How much sound can wait for the
+  disk is a setting too, `{"record_buffer_s": 4}` (1 to 30, from the next recording; 192 kB of memory a
+  second and channel at 48 kHz). The state's `record` has `lag_s`, how far the writing is behind now.
+  Rust: `Recorder::{dropped_blocks, lag_s, buffer_s}`, `record::Setup::buffer_s`.
+- **Desk: `/record/stop` over OSC no longer holds up the messages after it** while the recording's files
+  are finished, which on a disk that doesn't answer took 20 s. How it went is the event
+  `record_finished`, as with `record_stop {"wait": false}`.
+- **Pictures and sound are back much sooner after a source's program was killed or crashed.** An input
+  on an IDN link waited out the link's idle timeout (6 to 7 s) when the program was back on the same
+  port before the input had asked there, and looked for it only a second after the loss when it came
+  back on another. Now a link that has heard nothing for 0.5 s sends the source something to
+  acknowledge, and 0.3 s later (or three round trips) asks its port and looks at its announcements:
+  refused, answered by another run of the program, or newly announced by one, the dead session ends at
+  once, and the input connects where the source is announced without waiting for its next look. A port
+  that never answered TCP is not believed when it refuses, nor an announcement that was there before
+  the silence: a short stall ends no session. With no answer of any kind
+  (a cable out) the session ends after 3 s without a datagram (was 6 s). A source that seldom sends is
+  not cut: it acknowledges. Settings: `IDN_SOURCE_ASK_MS` (500), `IDN_SOURCE_GONE_MS` (3000). Outputs
+  and `idn send` say in discovery which run of the program announces them: the token `idnrun/` with 8
+  hex digits, at the end of the extension list (`Source::idn_ext`), another one after each start.
+- **Switcher: a source that is received is no longer reported as gone.** Ten seconds after the start the
+  problem and event `gone` ("isn't on the network any more") came for an input that was connected and
+  played, when its source was not in the list of the network's sources, or was there in other capitals
+  than the input names it (`d (Desk)` for `D (Desk)`: the host is announced in capitals, and a source is
+  found by its name in any case). Now names are compared in any case, and `gone` needs the input to be
+  disconnected as well; it is over once the input is connected or the source listed again.
+- **A file player's pictures and sound are stamped with the moment they were due** (`FilePlayer`,
+  `idn-codec play`, a switcher's clips). They were stamped as they were sent: a picture that came late out
+  of the decoder, by up to four of them, was that much later than its sound for every receiver and in
+  every recording, and no figure showed it. Both now go by the file's one timeline, so the pair is
+  exact however late either is sent, over seeks, loops and pauses. A receiver sees such a picture as a
+  late one and allows for it.
+- **Synced displays: the first pictures of a session are shown in order.** Until the first ping is
+  answered pictures and sound wait from their arrival. What was still held so when the source's clock
+  became known stayed there, later than its own moment by the time it took to arrive, and what followed
+  was shown and heard before it. It now goes to its own moment with the rest.
+- **Sound was silent while the IDN Node locked again.** When a machine's Node was started again, or lost
+  its lock, the programs on the machine fell back to the machine's own clock until the Node was locked,
+  some ten seconds, and a source without numbers (a clip) was silent all that time. The last usable
+  clock now stays in force, run on by the machine's steady clock, until the Node says another usable one
+  or that it has none (`off`): `node::clock::{sound_clock, usable_mapping, site_now, grandmaster,
+  on_our_clock}` go on by it, `status()` says what the Node says. `site_usable_mapping` and
+  `ptp_grandmaster` do so for 30 s. The Node's log line for a lost lock says so. A Node that a
+  product runs in its own process (`idn_node::host`) can be stopped and started again the same way:
+  `node::clock::clear_here` leaves the last usable clock in force for 10 minutes (`LET_GO`), where
+  `site_now()` was `None` at once; `status()` is `None` as before. The state says which clock is gone
+  by: `clock_in_use` (`site`, `held`, `own` or `none`) and `clock_held_s` in a display's `stats` and in
+  the switcher's state, `clock.in_use` and `clock.held_s` in the desk's (`node::clock::in_use`).
+- **Another leader of the site's clock, or a clock that is set, leaves no wait behind.** A source placed
+  by its arrivals is placed anew by another clock after two blocks of it, also where that shows nearly
+  the same time: the step was learned as lateness and waited for, for 15 minutes. Where the same clock is
+  set ahead, what was learned until the source is found again is forgotten, and the wait with it. One
+  moment by another clock no longer begins a card's playing end, or the delay of a display's pictures and
+  sound, anew: the sound and the pictures go on. A clock that is set back no longer keeps a display's
+  sound out of its group with the pictures until it is past its old time.
+- **Sound goes on while machines have different names for the site's clock.** When the site gets another
+  leader, its machines hear of it up to some 13 s apart, and an AES67 stream says it later still. A source
+  placed by its numbers was then placed by its arrivals, and its first tenth of a second lost. Its numbers
+  are now gone by for up to 30 s more (`TrustSettings::carry_ns`), as long as they go on and its sound is as
+  old as it was; what was learned of its way is kept. After that it is placed by its arrivals from where it
+  is. A clock with another time begins the source anew, as before. What an AES67 receiver or a card holds
+  back stays in the account meanwhile.
+- **A session that began before the site's clock was heard could stay silent.** A machine reads its own
+  clock until its Node tells the site's. If that came just after a source without numbers (a clip) had
+  begun, the step from the one to the other, decades, was taken for one block's lateness, and the sound
+  waited for it until the feed was taken again, on displays and wherever sound from the network is
+  played. On a screen by itself the pictures waited for that sound: they stood still for two seconds and
+  stayed as far behind. Nothing is learned now from a block at a time that cannot be, and pictures don't
+  follow a sound's delay that is no wait (`together::Settings::most_ahead_ns`, 10 s); if time goes on
+  from there, the source is taken anew by the new clock and heard again in a fraction of a second. And
+  whatever the cause, no lateness, need or delay longer than the sound's rings hold is learned or gone to
+  (`LearnSettings::most_ns`, `HoldSettings::most_ns`), and times and delays too large for a figure are
+  held at its largest, not cut.
+- **A route added or removed while a transmitter plays is not heard in the channels that stay.** The
+  sound of each channel is kept by the transmitter's number of it, not by its place in the block, on
+  receivers, the desk, displays and the AES67 sender. A channel that leaves fades out over 2.5 ms (in
+  an in-ear mix it glides over 5 ms).
+- **Switcher: a change of the machine's clock is no longer heard.** When
+  the site's clock got another master, or was set, every source was emptied and begun anew: the program,
+  its recordings and the monitor had a hole of a tenth of a second or more. Now the sound goes on without
+  a break, and the numbers of all outputs take one step at the same sample. Nor does a slow picture count
+  as lateness of the network's any more, or a pause of the frame clock shift a frame's sound; and the
+  thread that sends the sound asks for real-time priority.
+- **Low-delay noise suppression keeps the lowest tones of held notes without a learned room.** They went
+  down after 3 to 7 s, by up to 18 dB on a note with almost no vibrato and by 24 dB on the lowest
+  notes, and so did a low note already sounding when it was switched on. Notes and chords of three from
+  80 Hz to 2 kHz now stay within 1 dB for as long as they are held. Steady noise goes down as before.
+  **Changed for hum in a room that isn't learned:** of the low tones there from the start only those on
+  multiples of 50 or 60 Hz count as hum; a fan's or motor's own low tone at another frequency now
+  stays, as it could be a note. Learn the room (`denoise_learn`) and it goes. The delay stays 5.3 ms.
+- **Low-delay noise suppression keeps the quiet high harmonics of held notes without a learned room.**
+  Where a pad's, an organ's or a voice's upper octaves were only 7 to 10 dB over the noise they were taken for
+  noise after 2 to 4 s and went down by 11 to 24 dB: the note got duller. They now go down by 1 to
+  3 dB (about 4 dB high up in a voice with a wide vibrato), however long they are held. Noise goes down as far as before, a room that gets louder is followed as soon, and with a learned
+  room nothing changes. Rust: `idn_dsp::low_delay::{Holding, LowDelay::set_holding}`.
+- **In-ears, and sources on another clock: a busy network second no longer makes the sound jump.** When every packet of a second came a few ms later, that was taken for a new
+  clock: the sound moved at once, moved back when the network was quiet again, and what had been learned
+  was forgotten. It is now lateness: the delay learns it and stays. A clock that is really set is still
+  followed within a second or so. Rust: `idn_sound::fit::{NetworkFit, FitSettings::over_network}`.
+- **In-ears: a desk with a wrong clock is heard.** Only a program that uses `idn_iem::play` while it is
+  connected to the Node, or gives a site clock itself (`Receiver::set_site_clock`), could meet this:
+  phones and `idn iem listen` go by when the sound arrives. There, a desk whose time was 95 to
+  200 ms old was believed: every frame came later than the in-ears wait (95 ms at the most by default)
+  and nothing was heard, for good. With a lower ceiling or a fixed `net_wait` a few ms were enough. The
+  desk's clock is now judged by the rules the desk, the switcher and displays use (the session's round
+  trip, a clock ahead, one that slides), and its times are never gone by where every frame would come
+  too late: the sound is then placed by when it arrives. A desk's clock that is set by some
+  milliseconds, back or on, no longer leaves a gap. The status says it: `clock` (`"measured"`,
+  `"estimated"`, `"not_believed"`), `clock_off_ms` and `way_or_clock_ms` (Rust `Status`, the C and
+  Android JSON), and `idn iem listen` always prints `clock`. New for other receivers in Rust:
+  `idn_sound::ends::SoundJudge`.
+- **In-ears: a lost packet is covered by the codec also when the phone is busy.** The cover is made up to 1 ms before it is needed, with no more delay; a packet that
+  still comes in time is heard itself.
+- **Voice: a link that stands still again and again is learned.** With a stall of 100 ms every 400 ms
+  the delay never grew, and speech could have a gap at every one. It now covers them after the first
+  few, or stays at the channel's most and says so (`at_most`, above).
+- **Desk: `overloaded` gives the desk's own reason.** It read as if the three plugins with the largest
+  mean time were to blame, though they run in a program of their own, which a block waits for no longer
+  than a quarter of its time. The new field `why` (`work`, `not_run`, `waited`, `skipped`) and the text
+  say what made the blocks late, `slow_blocks_by` has the counts, and the plugins are named beside it as
+  using processor time too.
+- **Switcher: it comes back on air when the program that ran it crashed or was updated.** On Linux the
+  switcher is told to end as its agent ends, and took that for a stop: it started black, its streams and
+  recordings gone. Only a stop somebody asked for counts as one now: the service closed or dropped by its
+  host, the switcher turned off in the Node, or a signal to a switcher that no program of IDN's runs. A
+  restart of the computer or a log-off isn't one: within 10 minutes the switcher comes back as it was.
+  Rust: `idn_common::supervisor::stop_was_asked`; new variable `IDN_STOP_WORD`, set by IDN itself.
+- **Switcher: what is on air is kept at each cut**, by a thread of its own: a crash just after a cut
+  brought back the picture before it.
+- **Switcher: a stream started by hand while it was being started again no longer runs twice**, one just
+  started is no longer left out of what comes back after a crash, and a disk that doesn't answer no
+  longer holds up the starting of other streams and recordings.
+- **Desk: the event `behind` says how late the desk really was.** `lasted_ms` was the time between two
+  looks of the watch, so one block 8 ms late read "behind real time for 1005 ms". It is now how far the
+  desk fell behind: the latest block of each time behind in the episode, added up. The text says it:
+  "3 blocks late in the last episode, the worst 8.3 ms, 14.1 ms behind in all". New in the stop event:
+  `blocks`, how many were late.
+- **The machine link no longer panics when the system refuses it a new thread** (a container at its
+  task limit). The refusal is logged, and what needed the thread fails or is tried again as after any
+  other error: the link reconnects with its usual waits, a request or a command is answered with an
+  error, and the site's settings, addresses and revocation list are handed over or kept once a thread
+  starts. The lookup of the Site Manager's host name is covered too.
+- **A network link that was never up is no longer warned about.** The Site Manager tells
+  `link_down` only for a link it has seen up since it began to watch the machine (a spare port
+  or an unused wireless card is no warning). It remembers this while it runs: after its restart a
+  link must be seen up once before its going down is told.
+- **No count of repeated events is lost.** The same event about the same thing is still written to
+  the log once a minute at most, but a run of repeats that simply stops is now told on a line of
+  its own when the minute is over, and what was held back about a thing is written before a later
+  line about it, so the log ends on how things are. `repeats` says how many more events a line
+  stands for than the one it shows: lines and `repeats` add up to the events.
+- **Recording and streams: sound that begins before the first picture is in its place from the
+  start.** Its time before the file's beginning was taken as the beginning, so all the sound lay that
+  much late (32 ms for 33 ms) and was brought back by 1 ms a second. What lies before the first picture
+  is now left out and the rest keeps its place.
+- **Recording and streams: sound that arrives late no longer ends up a few ms early in the file.** A
+  file that had to begin without its first sound packet began on a picture between two packets, and the
+  sound was then moved to the beginning (4 to 7 ms early, for good). It now begins on the packet's edge.
+- **Switcher: no hole in the program's sound when its frame clock takes up the site clock.** The frame
+  after the change is due up to a frame later, once; it carried its usual share of sound, so 0 to 33 ms
+  were missing against the timecodes. It now carries the sound of that time too.
+- **Windows: a program the Node turns off is asked to stop first**, as on Linux, and ended only when it
+  hasn't within 2 s. It was ended at once: a switcher turned off on air would have taken that for a
+  crash and come back on air, with its streams, when started again within 10 minutes; a desk's last
+  changes and an output's goodbye to receivers were lost. New: `IDN_STOP_WAIT_MS` (2000, 100 to 60000;
+  on every system): longer for a switcher that finishes long recordings as it is turned off. Rust:
+  `idn_common::ask_stop`; `shutdown::install` listens for it.
+- **Windows' low-latency mode: a card's lost sound is noticed.** A buffer that ran empty is counted, said
+  in the log and in the card's status, and a card that went and came back is timed anew on the sound
+  engine. The delay stated there has the period that Windows itself holds, too.
+- **Windows and macOS: two programs on one machine know that they share its clock** without a site clock, as on Linux: no converter between them. Rust: `idn_common::clock_mark`.
+- **Windows: the desk's `clock_held` says on which CPU** (`last_cpu`, `worst_cpu`).
+- **Rust: `TappedFrame::timestamp` says which clock it follows** (documentation).
+- **Recording and streams: one wrong sample number no longer ends the sound.** A block numbered seconds ahead made everything after it count as already
+  written, so the rest of a recording was silent. It now costs that block only, counted in
+  `sound_left_out` of the switcher's `streams`. Numbers that stay elsewhere for 250 ms (the site option
+  `gateway.sound_step_ms`) are followed, with silence for that time, counted in `sound_moved`. Rust:
+  `StreamSettings::sound_step`, `DestinationStatus::{sound_left_out, sound_moved}`.
+- **Display: the picture no longer stands still when a long delay is asked for.** With more than 24 pictures waiting the oldest was thrown away, so at 60 pictures a
+  second and a delay of 1 s none was ever shown. Every picture is now shown, before its sound where there is no
+  room to wait so long. How long pictures are to wait, how long they can, and how many were shown
+  early is in the state's `stats.waits`. New: `IDN_DISPLAY_WAIT_MS` (2000) and `IDN_DISPLAY_WAIT_MB`
+  (512). Rust: `Stats::waits`, `WaitStats`. A wait more than 100 ms longer than what is needed for 3 s
+  is let go of at once, by picture and sound (`Settings::{far_off_ns, far_for_ns}` of
+  `idn_sound::together`).
+- **Video walls: nothing is seen or heard when a source's wrong clock is put right.** For 2 to 3 s its
+  pictures and sound were still timed by the old error: shown too late by it, and then on top of those
+  that followed, or dropped. The jump of the time stamps is now seen at the first picture and the first
+  block of sound, both go on at their moments, and the clock is measured again at once (a ping every
+  200 ms). What waits for its moment moves whenever the measured clock does.
+- **Video walls: a source that was silent while its clock was set back no longer makes the wall late.** A
+  source that names the site clock and was ahead of it, or one timed by its measured clock, can be
+  silent until its clock is again where it was. Its time stamps then show no jump, and what the
+  clock had been ahead by was taken for lateness: the wall's delay rose by it (by 500 ms at most from
+  screens without credentials) and began to come down only 40 s later. Lateness now counts only
+  once the answers to the pings agree with it. New in a screen's state: `stats.sync.need_ms`, what that
+  screen needs of the wall's `delay_ms`. Rust: `SyncStats::need_ms` of `idn-display-proto`.
+- **Video walls: a screen's sound no longer stays late after its wall was late for a moment.** When the
+  wall's delay fell, its pictures went back at once, but the sound kept the longer delay for half a
+  minute and then came back by 1 ms a second: a wall that was a second late once had its sound late for
+  many minutes. The same happened at every start, by the difference between the delay a wall begins with
+  and the one it needs (about 65 ms). The sound now goes back with the pictures, with one cross-fade, when
+  it is left more than 5 ms late, also by what only the sound card's first second asked for. A card that
+  comes to hold its sound longer no longer raises the delay by that where there is room for it, and a
+  sender that stamps some blocks late no longer holds all of them back. Rust: `TimedIn::group_anew`,
+  `CardOut::{delay_at_once, follow_group}`, `Player::at_once`, `Stamps::taken`.
+- **Display: a source whose clock is wrong no longer has its picture and sound apart.** Its sound was played by when it arrived, its pictures still by their wrong
+  stamps. Both now go by the same judgement, a source without sound is judged by the same limits, and
+  what the pictures' delay had learned from the wrong clock is dropped once it is right again. Rust:
+  `idn_sound::ends::{Judge, NetIn::here}`, `Group::begin_anew`, `idn_audio::timed::TimedIn::how_taken`.
+- **A file that can't be decoded for a transcript or `listen` is refused as `unsupported`, and the
+  error names the file, not its path.**
+
 ## [v0.4.57-Beta92] — 2026-12-28 (pre-release)
 
 ### Added

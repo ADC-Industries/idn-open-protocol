@@ -6,14 +6,13 @@ use super::*;
 /// (with automatic parking a recalled snapshot showed as changed at once).
 pub(super) fn keep_parking(s: &mut Settings, desk: &Settings) {
     s.auto_park = desk.auto_park;
+    s.last_stage = desk.last_stage;
     s.block = desk.block;
     s.rate = desk.rate;
     s.x32 = desk.x32.clone();
-    // The clock too (R.26): the desk's, not taken from snapshots.
-    s.clock = desk.clock.clone();
-    s.clock_device = desk.clock_device.clone();
     s.iem_control = desk.iem_control;
     s.iem_meter_hz = desk.iem_meter_hz;
+    s.iem_frame_ms = desk.iem_frame_ms;
     // The track player's patch too (§M.32).
     s.player_patch = desk.player_patch.clone();
     // The recorder's format and place too (§M.34).
@@ -26,15 +25,30 @@ pub(super) fn keep_parking(s: &mut Settings, desk: &Settings) {
     s.osc_client_keep_s = desk.osc_client_keep_s;
     // How late a block may start before the desk counts itself behind.
     s.behind_ms = desk.behind_ms;
+    // How long a level takes to a new value.
+    s.level_ramp_ms = desk.level_ramp_ms;
+    // How long a network source's sound is waited for.
+    (s.net_wait, s.net_wait_ms) = (desk.net_wait.clone(), desk.net_wait_ms);
+    // For how long a network source's delay is remembered.
+    s.net_kept_days = desk.net_kept_days;
     // How often its clock may be woken late before that is a problem.
     s.clock_held_max = desk.clock_held_max;
+    // How long its clock started again, and a source's missing sound, stay problems.
+    s.clock_restarted_keep_s = desk.clock_restarted_keep_s;
+    s.sound_missing_clear_s = desk.sound_missing_clear_s;
     // The most silence a recording has for one gap.
     s.record_gap_max_s = desk.record_gap_max_s;
+    // How much of one can wait for its disk, and when one that is behind is a problem.
+    s.record_buffer_s = desk.record_buffer_s;
+    s.record_late_s = desk.record_late_s;
+    s.record_late_clear_s = desk.record_late_clear_s;
     // Whether a strip plays without a plugin that can't be loaded.
     s.plugins_run_without_failed = desk.plugins_run_without_failed;
     // Whether and when silent strips' plugins sleep.
     s.plugins_sleep = desk.plugins_sleep;
     s.plugins_sleep_after_s = desk.plugins_sleep_after_s;
+    // The share of a block one plugin may take before it is counted.
+    s.plugins_over_share = desk.plugins_over_share;
     // The output endpoints too: the desk's (an endpoint edited showed the snapshot changed).
     s.endpoints = desk.endpoints.clone();
     // The IEM mixes and marks: the desk's, unless the snapshot holds them (§M.26).

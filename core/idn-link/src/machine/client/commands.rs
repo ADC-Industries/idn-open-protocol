@@ -162,9 +162,9 @@ impl LinkClient {
         // Claimed and answered on disk off the runtime's threads: each is a commit, and a
         // slow disk held up the pings and the serving.
         let me = self.clone();
-        let claim = tokio::task::spawn_blocking(move || me.0.outbox.claim(&id))
+        let claim = crate::blocking::run("claiming a command", move || me.0.outbox.claim(&id))
             .await
-            .unwrap_or_else(|e| Err(err(e)));
+            .and_then(|r| r);
         let a = match claim {
             Ok(crate::store::Claim::Answered(st, p)) => (st, p),
             Ok(crate::store::Claim::CutShort) => {
@@ -183,9 +183,12 @@ impl LinkClient {
                     // kept, a passing full queue was its answer for good).
                     Err(a) => {
                         let me = self.clone();
-                        let gone = tokio::task::spawn_blocking(move || me.0.outbox.unclaim(&id))
+                        let gone =
+                            crate::blocking::run("letting a command's claim go", move || {
+                                me.0.outbox.unclaim(&id)
+                            })
                             .await
-                            .unwrap_or_else(|e| Err(err(e)));
+                            .and_then(|r| r);
                         if let Err(e) = gone {
                             idn_open_protocol::log::log(&format!(
                                 "link: command {} ({}): its claim wasn't let go: {e}",
@@ -200,10 +203,11 @@ impl LinkClient {
                 // Not kept: a resend of this command finds it claimed but unanswered (cut
                 // short), and isn't run again.
                 let (me, kept) = (self.clone(), a.clone());
-                let kept =
-                    tokio::task::spawn_blocking(move || me.0.outbox.answered(&id, kept.0, &kept.1))
-                        .await
-                        .unwrap_or_else(|e| Err(err(e)));
+                let kept = crate::blocking::run("keeping a command's answer", move || {
+                    me.0.outbox.answered(&id, kept.0, &kept.1)
+                })
+                .await
+                .and_then(|r| r);
                 if let Err(e) = kept {
                     idn_open_protocol::log::log(&format!(
                         "link: command {} ({}): its answer wasn't kept: {e}",

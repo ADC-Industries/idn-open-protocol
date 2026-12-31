@@ -52,6 +52,20 @@ pub(crate) struct Work {
     state: Arc<State>,
     /// Whether the device delivers faster than its rate, and the waits holding it there.
     pacer: Pacer,
+    /// The sound engine's taking end and where its blocks go, when the capture runs on
+    /// it: the rate conversion, the servo and the timecodes above are then not used.
+    timed: Option<(idn_sound::ends::CardIn, super::TimedSink)>,
+    /// The card leads the timeline while there is no site clock: its own count numbers
+    /// its sound then.
+    lead: Option<idn_sound::lead::Lead>,
+    /// How long before the call a card's block ended, as the card says (sound engine).
+    input_delay_ns: i64,
+    /// What of it is always there, on the site clock.
+    held: crate::held::Held,
+    /// The device's rate, for the same.
+    timed_rate: u32,
+    /// The device's errors as last seen here (sound engine): a new one is lost frames.
+    faults: u64,
 }
 
 impl Work {
@@ -87,7 +101,56 @@ impl Work {
             pool: idn_open_protocol::api::SamplePool::new(8 * send_ch.max(1)),
             sink,
             state,
+            timed: None,
+            lead: None,
+            input_delay_ns: 0,
+            held: Default::default(),
+            timed_rate: 0,
+            faults: 0,
         }
+    }
+
+    /// The capture runs on the sound engine's taking end from here on, for a device of
+    /// `dev_rate`.
+    pub(crate) fn timed(&mut self, dev_rate: u32, sink: super::TimedSink) -> std::io::Result<()> {
+        let card = idn_sound::ends::CardIn::new(
+            idn_sound::play::Edge::Foreign,
+            dev_rate,
+            self.out_rate,
+            self.planar.len(),
+            Default::default(),
+            Default::default(),
+        )
+        .ok_or_else(|| {
+            std::io::Error::other(format!(
+                "no conversion from {dev_rate} Hz to {} Hz",
+                self.out_rate
+            ))
+        })?;
+        crate::timed::name_machine_clock();
+        // Room for the card's blocks, made here: its callback takes no memory.
+        let room = crate::timed::ROOM_FRAMES;
+        for p in &mut self.planar {
+            p.reserve(room);
+        }
+        self.conv.reserve(room * self.dev_ch.max(1));
+        for b in &mut self.block.channels {
+            self.pool.refill(b, room, |v| v.fill(0.0));
+        }
+        self.timed = Some((card, sink));
+        self.timed_rate = dev_rate;
+        Ok(())
+    }
+
+    /// The card leads from here on (after [`timed`](Self::timed)), if it runs at the
+    /// rate its sound goes out at: `mark` names its clock.
+    pub(crate) fn leads(&mut self, dev_rate: u32, mark: u64) {
+        if dev_rate != self.out_rate || self.timed.is_none() {
+            return;
+        }
+        let (lead, led) = idn_sound::lead::Lead::new(dev_rate, mark, Default::default());
+        crate::timed::set_led(Some(led), lead.clock());
+        self.lead = Some(lead);
     }
 
     /// The device's own clock calls [`feed`](Self::feed) (an ASIO driver's buffer switch,
@@ -95,6 +158,27 @@ impl Work {
     /// (A wait held up the driver, and what it plays with it.)
     pub(crate) fn never_waits(&mut self) {
         self.pacer.waits = false;
+    }
+
+    /// [`feed`](Self::feed) for a card's callback: `info` says when the block's first
+    /// frame was at the card, so the sound engine numbers the block by that and not by
+    /// the time of the call.
+    pub(crate) fn feed_from<T: cpal::SizedSample + 'static>(
+        &mut self,
+        data: &[T],
+        info: &cpal::InputCallbackInfo,
+    ) where
+        f32: cpal::FromSample<T>,
+    {
+        if self.timed.is_some() {
+            let t = info.timestamp();
+            let since_first = t.callback.duration_since(t.capture).as_nanos() as i64;
+            let frames = (data.len() / self.dev_ch.max(1)) as i64;
+            let block = frames * 1_000_000_000 / i64::from(self.timed_rate.max(1));
+            // (A card that says nothing gives the same instant twice: no delay then.)
+            self.input_delay_ns = (since_first - block).clamp(0, 500_000_000);
+        }
+        self.feed(data);
     }
 
     pub(crate) fn feed<T: cpal::SizedSample + 'static>(&mut self, data: &[T])
@@ -146,6 +230,77 @@ impl Work {
         }
         for p in &mut self.planar {
             p.resize(frames, 0.0); // channels the device lacks: silence
+        }
+        if self.timed.is_some() {
+            let faults = self.state.live.errors.load(Ordering::Relaxed);
+            if faults != self.faults {
+                // The card lost frames: its count no longer stands where the fits have
+                // it.
+                self.faults = faults;
+                if let Some((card, _)) = &mut self.timed {
+                    card.card_fault();
+                }
+                if let Some(lead) = &mut self.lead {
+                    lead.card_fault();
+                }
+            }
+        }
+        // The card that leads counts every block, also while a site clock leads instead.
+        let led = self.lead.as_mut().map(|lead| {
+            let at = idn_open_protocol::ptp::mono_ns() - self.input_delay_ns;
+            (lead.block(frames, i128::from(at)), lead.clock())
+        });
+        if let (Some((first, clock)), Some((_, sink)), false) =
+            (led, &mut self.timed, crate::timed::site_leads())
+        {
+            // Its own count is the timeline: no fit and no converter. The block waited
+            // to fill, and for as long as the card says it holds its input.
+            let added = frames as i64 * 1_000_000_000 / i64::from(self.timed_rate.max(1))
+                + self.input_delay_ns;
+            let account = idn_sound::time::Account::taken(first, self.out_rate, clock)
+                .after(added.clamp(0, i64::from(u32::MAX)) as u32);
+            let block = &mut self.block;
+            block.sample_rate = self.out_rate;
+            block
+                .channels
+                .resize_with(self.planar.len(), Default::default);
+            for (b, row) in block.channels.iter_mut().zip(&self.planar) {
+                self.pool.refill(b, row.len(), |v| v.copy_from_slice(row));
+            }
+            let l = &self.state.live;
+            l.blocks_out.fetch_add(1, Ordering::Relaxed);
+            sink(block, account, Duration::from_nanos(added.max(0) as u64));
+            l.frames_in.fetch_add(frames as u64, Ordering::Relaxed);
+            l.correction_ppm.store(0f64.to_bits(), Ordering::Relaxed);
+            return;
+        }
+        if let Some((card, sink)) = &mut self.timed {
+            // Numbered by when the block's last frame was at the card: the time of this
+            // call, less the card's own delay where it says one.
+            let (now, clock) = crate::timed::now();
+            let at = now - i128::from(self.input_delay_ns);
+            if let Some((account, rows)) = card.block(&self.planar, at, clock) {
+                let block = &mut self.block;
+                block.sample_rate = self.out_rate;
+                block.channels.resize_with(rows.len(), Default::default);
+                for (b, row) in block.channels.iter_mut().zip(rows) {
+                    self.pool.refill(b, row.len(), |v| v.copy_from_slice(row));
+                }
+                let age = (now - account.taken_at()).clamp(0, 1_000_000_000) as u64;
+                // (Numbered by when it was at the card: what the card held it for since then
+                // was added to it.)
+                let account = self.held.on(account, now, clock, self.input_delay_ns);
+                self.state.live.blocks_out.fetch_add(1, Ordering::Relaxed);
+                sink(block, account, Duration::from_nanos(age));
+            }
+            let l = &self.state.live;
+            l.frames_in.fetch_add(frames as u64, Ordering::Relaxed);
+            l.correction_ppm
+                .store((-card.drift_ppm()).to_bits(), Ordering::Relaxed);
+            // (Each new start of the numbering after the first is a break in it.)
+            l.resyncs
+                .store(card.starts().saturating_sub(1), Ordering::Relaxed);
+            return;
         }
         self.rate.push(&self.planar);
         let (out_rate, mut produced, mut block_n) = (self.out_rate, 0u64, 0usize);
@@ -221,6 +376,15 @@ impl Work {
             .store(self.servo.ppm().to_bits(), Ordering::Relaxed);
         l.lead_ms
             .store(self.servo.lead_ms().to_bits(), Ordering::Relaxed);
+    }
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        // A card that led no longer does.
+        if let Some(lead) = &self.lead {
+            crate::timed::set_led(None, lead.clock());
+        }
     }
 }
 

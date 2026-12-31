@@ -519,6 +519,8 @@ fn run_services(
     // The Site Manager's folder (§N.12).
     let site_manager_dir = core.site_manager_dir();
     let mut sup = Supervisor::idn()
+        // The desk (in a network device's rings here): back with no wait after a crash.
+        .at_once("mixer")
         .env("IDN_NODE", endpoint)
         .env("IDN_SITE_MANAGER_DIR", &site_manager_dir.to_string_lossy())
         // IDN Data's panel opens only with a token from this Node's.
@@ -596,7 +598,9 @@ fn run_services(
                 .collect();
             said = want.clone();
         }
+        sup.set_window(settings.apps.window());
         sup.supervise(&want.values().cloned().collect::<Vec<_>>());
+        tell_restarts(core, &mut sup, &want, &labels);
         // Awake while any service or router runs, here or in someone's session (unless
         // turned off).
         let busy = settings.keep_awake
@@ -615,9 +619,32 @@ fn run_services(
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
+            // (A program that ended is seen, and started when due, between the looks.)
+            sup.tend();
+            tell_restarts(core, &mut sup, &want, &labels);
         }
     }
     sup.stop_all();
+}
+
+/// Tells each restart of the services run here since the last look: a line in the Node's
+/// log and a typed event. `want`: the services by id, `labels` what they are called.
+fn tell_restarts(
+    core: &NodeCore,
+    sup: &mut crate::supervisor::Supervisor,
+    want: &std::collections::BTreeMap<String, Vec<String>>,
+    labels: &std::collections::BTreeMap<String, String>,
+) {
+    for t in sup.take_told() {
+        let id = want
+            .iter()
+            .find(|(_, a)| **a == t.args)
+            .map_or_else(|| t.args.join(" "), |(id, _)| id.clone());
+        let title = labels.get(&id).unwrap_or(&id);
+        let e = idn_node_support::bridges::restart_event(&id, title, &t);
+        core.log(&e.text);
+        core.problem_events.emit(e.name, e.level, &e.text, e.fields);
+    }
 }
 
 /// How a program hosting the Node starts it ([`start`]).
@@ -854,6 +881,12 @@ impl Handle {
         problems_now(&self.core)
     }
 
+    /// What is wrong on the machine now, in one list: every connected program's (the desk's,
+    /// the switcher's) and the Node's own; errors first, of a level the oldest first.
+    pub fn faults(&self) -> crate::panel_state::Faults {
+        self.core.faults()
+    }
+
     /// The programs that told the Node where their log is: each one's name and log file.
     pub fn program_logs(&self) -> Vec<(String, PathBuf)> {
         self.core.program_logs()
@@ -938,7 +971,8 @@ impl Handle {
 
     /// The site clock as the Node keeps it (state, lock, grandmaster, offset, the mapping
     /// to site time); the same reaches `idn_open_protocol::node::clock` in this process
-    /// (`site_now`, `status`), for the host's own senders and receivers.
+    /// (`site_now`, `status`), for the host's own senders and receivers. They go on by it
+    /// when this Node is stopped and started again (`idn_open_protocol::node::clock::clear_here`).
     pub fn clock(&self) -> idn_open_protocol::node::clock::ClockInfo {
         idn_open_protocol::node::clock::ClockInfo::from_element(&self.core.clock_element())
     }
@@ -1476,11 +1510,8 @@ mod stop_tests {
             assert_eq!(core.node_services_reported(), 0, "run {runs}");
             let up = idn_common::supervisor::BridgeState {
                 up: true,
-                restarts: 0,
                 for_s: 1,
-                line: String::new(),
-                gave_up: false,
-                again_in_s: None,
+                ..Default::default()
             };
             core.set_node_services([("a".to_owned(), up)].into());
             assert_eq!(core.node_services_reported(), 1);

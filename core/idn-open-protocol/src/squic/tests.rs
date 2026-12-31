@@ -251,7 +251,8 @@ fn a_newer_connection_replaces_an_idle_one_not_the_sessions() {
 /// side's credentials: the sender may go inline.
 #[test]
 fn a_refused_connection_allows_the_fallback() {
-    let key = Creds::Passphrase(crate::secure::SiteKey::from_passphrase("a full house here").unwrap());
+    let key =
+        Creds::Passphrase(crate::secure::SiteKey::from_passphrase("a full house here").unwrap());
     let endpoint = {
         let _g = runtime().enter();
         quinn::Endpoint::server(

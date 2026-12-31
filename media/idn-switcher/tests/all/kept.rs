@@ -24,6 +24,8 @@ fn start(dir: &std::path::Path, name: &str) -> std::sync::Arc<Service> {
         rate: Some(48_000),
         machine_rate: None,
         recordings: None,
+        clips_in_process: true,
+        ..Default::default()
     })
     .expect("it starts")
 }
@@ -133,7 +135,8 @@ fn layers_multiview_and_kept_inputs_are_kept_between_runs() {
 }
 
 /// The program's settings come back at every start; what was on air doesn't, but after a
-/// restart the switcher made itself, and then once.
+/// restart the switcher made itself, and then once. What ended too long ago for that stays
+/// off air and is offered to the host, in the state and, for a next crash, in the file.
 #[test]
 fn the_programs_settings_come_back_and_what_was_on_air_only_after_its_own_restart() {
     let dir = idn_common::testing::TempDir::new("idn-switcher-kept-program");
@@ -177,7 +180,7 @@ fn the_programs_settings_come_back_and_what_was_on_air_only_after_its_own_restar
     cmd(
         "audio",
         json!({"source": {"input": mic}, "gain_db": -6.0, "delay_ms": 120, "denoise": true,
-            "take_feed": true}),
+            "take_feed": true, "net_wait": "fixed", "net_wait_ms": 40}),
     );
     cmd(
         "captions",
@@ -185,6 +188,11 @@ fn the_programs_settings_come_back_and_what_was_on_air_only_after_its_own_restar
     );
     stop(svc);
     assert_eq!(read("on-air.json"), Value::Null, "an ordinary stop");
+    let kept = &read("program.json")["audio"];
+    assert_eq!(
+        (&kept["net_wait"], &kept["net_wait_ms"]),
+        (&json!("fixed"), &json!(40))
+    );
     let check = |st: &Value| {
         let sting = &st["stingers"][1];
         assert_eq!(label(st, &sting["input"]), "Clip", "{sting}");
@@ -207,6 +215,10 @@ fn the_programs_settings_come_back_and_what_was_on_air_only_after_its_own_restar
             (&a["denoise"], &a["take_feed"]),
             (&json!(true), &json!(true))
         );
+        assert_eq!(
+            (&a["net_wait"], &a["net_wait_ms"]),
+            (&json!("fixed"), &json!(40))
+        );
         let c = &st["captions"];
         assert_eq!(
             (&c["on"], &c["clear_after"], &c["from"]),
@@ -214,7 +226,8 @@ fn the_programs_settings_come_back_and_what_was_on_air_only_after_its_own_restar
             "{c}"
         );
     };
-    let buses = |st: &Value| (label(st, &st["program"]), label(st, &st["preview"]));
+    let buses_of = |st: &Value, of: &Value| (label(st, &of["program"]), label(st, &of["preview"]));
+    let buses = |st: &Value| buses_of(st, st);
     let svc = start(&dir, "KeptProgram2");
     let st = svc.state();
     check(&st);
@@ -248,19 +261,37 @@ fn the_programs_settings_come_back_and_what_was_on_air_only_after_its_own_restar
         (&json!(true), &json!(1.0))
     );
     stop(svc);
-    // Once: the start after is an ordinary one, and so is one long after a restart that
-    // never came up.
+    // Once: the start after is an ordinary one.
     assert_eq!(read("on-air.json"), Value::Null);
     let svc = start(&dir, "KeptProgram4");
     assert_eq!(buses(&svc.state()), (Value::Null, Value::Null));
+    assert!(svc.state()["was_running"].is_null());
     stop(svc);
+    // Long after it ended: black too, with nothing on air by itself, and offered.
     leave(now - 3600);
     let svc = start(&dir, "KeptProgram5");
     let st = svc.state();
     assert_eq!(buses(&st), (Value::Null, Value::Null));
     assert_eq!(st["ftb"]["on"], false);
-    assert_eq!(read("on-air.json"), Value::Null);
+    let was = &st["was_running"]["on_air"];
+    assert_eq!(buses_of(&st, was), (json!("On"), json!("Next")));
+    assert_eq!(was["why"], "too_long_ago");
+    // The file has that alone: nothing is on air now. (The whole of it, so nothing else is in
+    // it: no address either.)
+    let kept = read("on-air.json");
+    let (at, since) = (&kept["at"], &kept["offered"]["since"]);
+    for time in [at, since] {
+        let time = time.as_u64().unwrap();
+        assert!((now..now + 120).contains(&time), "of this start: {kept}");
+    }
+    let was = json!({"program": uid("On"), "preview": uid("Next"), "ftb": true});
+    let offered = json!({"was": was, "why": "too_long_ago", "ran_at": now - 3600, "since": since});
+    assert_eq!(
+        kept,
+        json!({"v": 1, "at": at, "returns": 0, "offered": offered})
+    );
     stop(svc);
+    assert_eq!(read("on-air.json"), Value::Null, "an ordinary stop");
 }
 
 /// A saved setting whose input isn't here stays saved until it comes back or something else
@@ -293,4 +324,48 @@ fn a_program_setting_whose_input_is_missing_stays_saved() {
     assert_eq!(v["captions"]["on"], true);
     assert_eq!(v["stingers"][0]["input"], gone, "kept: {v}");
     assert_eq!(v["audio"]["source"], "none", "set since: {v}");
+}
+
+/// The last stage is set a part at a time, refused out of its ranges, shown in the state and
+/// kept over a restart.
+#[test]
+fn the_last_stage_is_set_refused_out_of_range_and_kept() {
+    let dir = idn_common::testing::TempDir::new("idn-switcher-kept-last-stage");
+    let kept = || -> Value {
+        let file = std::fs::read(dir.join("program.json")).unwrap();
+        serde_json::from_slice::<Value>(&file).unwrap()["audio"]["last_stage"].clone()
+    };
+    let shown = |svc: &Service, want: &Value| {
+        assert_eq!(&svc.state()["audio"]["last_stage"], want);
+    };
+    let svc = start(&dir, "KeptLastStage");
+    svc.command(
+        "last_stage",
+        &json!({"ceiling": -3.0, "look_ahead_ms": 2.0}),
+    )
+    .unwrap();
+    let want = json!({"on": true, "ceiling": -3.0, "look_ahead_ms": 2.0, "release": 120.0});
+    shown(&svc, &want);
+    for (body, why) in [
+        (json!({"ceiling": 1.0}), "ceiling: -24 to 0 dBFS"),
+        (json!({"look_ahead_ms": 11.0}), "look_ahead_ms: 0 to 10 ms"),
+        // (The good value beside a refused one is not taken either.)
+        (
+            json!({"on": false, "release": 5.0}),
+            "release: 10 to 2000 ms",
+        ),
+    ] {
+        let e = svc.command("last_stage", &body).unwrap_err();
+        assert_eq!(e, why, "{body}");
+    }
+    svc.close(Duration::from_secs(1));
+    assert_eq!(kept(), want);
+    // Given back at the start: a part set then goes over the saved values.
+    let svc = start(&dir, "KeptLastStage2");
+    svc.command("last_stage", &json!({"release": 300.0}))
+        .unwrap();
+    let want = json!({"on": true, "ceiling": -3.0, "look_ahead_ms": 2.0, "release": 300.0});
+    shown(&svc, &want);
+    svc.close(Duration::from_secs(1));
+    assert_eq!(kept(), want);
 }

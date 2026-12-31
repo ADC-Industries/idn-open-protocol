@@ -13,20 +13,20 @@ default = ["receiver", "talkback"]
 # The phone mixing library (`receiver`, idn-iem.md §I.8) and its C ABI (`ffi`): what
 # an Android or iOS app embeds. Pure Rust beside libopus (rustls with ring for the
 # desk's HTTPS port, tungstenite for its push channel).
-receiver = ["dep:serde_json", "dep:rustls", "dep:idn-pin", "dep:tungstenite", "dep:socket2"]
+receiver = ["dep:serde_json", "dep:rustls", "dep:idn-pin", "dep:tungstenite", "dep:socket2", "dep:idn-sound"]
 # Talkback through IDN Voice (idn-iem.md §I.8.5): the phone signs in to the site's Voice
 # server with a site token and talks in a talkback channel (idn-voice-client's connection
 # and Opus); its C ABI beside the receiver's.
 talkback = ["receiver", "dep:idn-voice-client"]
 # Playing a mix through the system's sound card with cpal:
 # Linux, Windows, macOS (Android and iOS apps use their own audio output and
-# `Receiver::render`).
+# `Receiver::render_timed`).
 play = ["receiver", "dep:cpal", "dep:idn-audio", "dep:idn-common"]
 
 [dependencies]
 # Opus (libopus 1.6 built from its bundled source with CMake, BSD-3-Clause: no system
 # library, and the same build for Android and iOS; pinned there, the coding being part of
-# the wire format) and the small resampler: shared with IDN Voice's client.
+# the wire format): shared with IDN Voice's client.
 idn-voice-audio = { path = "../../core/idn-voice-audio" }
 # The packets' tags (HMAC-SHA-256), at the desk and at the phone.
 ring = "0.17"
@@ -43,7 +43,9 @@ socket2 = { version = "0.6.5", optional = true }
 cpal = { version = "0.18", optional = true }
 # Sound cards found by the name every IDN program takes (`play` only: no phone builds it).
 idn-audio = { path = "../idn-audio", optional = true }
-# The card's callback thread made real-time (`play` only).
+# The sound engine (plain Rust, no dependency): the receiver's buffer, mix and playing.
+idn-sound = { path = "../../core/idn-sound", optional = true }
+# The card's callback thread made real-time, and its switch (`play` only).
 idn-common = { path = "../../core/idn-common", optional = true }
 
 [dev-dependencies]
@@ -53,4 +55,3 @@ idn-common = { path = "../../core/idn-common" }
 idn-mixer = { path = "../idn-mixer" }
 idn-open-protocol = { path = "../../core/idn-open-protocol" }
 idn-web = { path = "../../core/idn-web" }
-libc = "0.2.191"

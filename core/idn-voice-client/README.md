@@ -20,7 +20,7 @@ trucks that change networks all day); any native app can use it.
   of the talk's length (its channel's `frame_ms` in the channel list, else `hello`'s:
   20 ms, 10 ms in the `low` and `datagram` modes; the server's `talking` confirms it),
   codes Opus (mono, 24 kbit/s, in-band FEC), sends only while talking,
-  keeps a jitter buffer per talker, decodes packets of either length (each by its own
+  plays each talker at a delay of its own, decodes packets of either length (each by its own
   duration), conceals losses and mixes, at 48 kHz mono.
 - **Latency modes** (each channel's `latency` in the channel list, else the site's, from
   `hello` and `settings` messages; a talk to a person, a call and an all-call have the
@@ -34,7 +34,7 @@ trucks that change networks all day); any native app can use it.
   and no resend: a packet that can't go now, or made while the QUIC link is down, is
   dropped, counted. A session on the WebSocket keeps the reliable way (held through a
   dead zone) on a `datagram` site too. Datagrams from the server are taken in always on
-  QUIC; the jitter buffer treats a gap as loss.
+  QUIC; a gap in them is concealed as loss.
 - **App data**: small texts between the app and the site's program: see "App data" below.
 - **Talk only** (a phone's talkback): see "A talk-only app" below.
 - **Everything else** (channels, talk, messages, SOS, calls, drivers) as commands and
@@ -49,10 +49,14 @@ its connection's reader and writer, QUIC), and at most two more briefly for name
 lookups. Nothing runs on the app's threads but the calls themselves.
 
 - Every function may be called from any thread, together.
-- `pull_speaker` is for the audio output thread: it decodes and mixes there (one Opus
-  decoder per talker heard), and never waits for another thread or the network. While
-  another thread keeps the speaker (a busy machine set it aside), the sound fades out and
-  then goes on from where it was; `stats` counts it (`speaker_held`).
+- `pull_speaker` is for the audio output thread: it plays and mixes there (packets are
+  decoded on the library's threads as they come), and never waits for another thread or the
+  network. While another thread keeps the speaker (a busy machine set it aside), the sound
+  fades out and then goes on where it would be by now; `stats` counts it (`speaker_held`).
+  An app that knows how long its output holds the sound says so with each pull
+  (`pull_speaker_i16_at`): it is part of the delay in `stats` (`target_ms`, `buffered_ms`).
+  `stats` also says how many talkers' packets come later than the most their channel allows
+  for (`at_most`).
 - `push_mic` is for the recording thread: it codes there (about 1 ms of a small core per
   20 ms) and queues the packet; it never waits for the network.
 - **Events** come on the library's threads, one at a time. Hand them to the app's own
@@ -194,6 +198,8 @@ int32_t idn_voice_push_mic_i16(const IdnVoiceClient *client, const int16_t *pcm,
                                size_t samples, uint32_t rate);
 int32_t idn_voice_pull_speaker_i16(const IdnVoiceClient *client, int16_t *out,
                                    size_t samples);
+int32_t idn_voice_pull_speaker_i16_at(const IdnVoiceClient *client, int16_t *out,
+                                      size_t samples, float output_ms);
 int32_t idn_voice_network_changed(const IdnVoiceClient *client);
 int64_t idn_voice_channel_id(const IdnVoiceClient *client, const char *name);
 char *idn_voice_stats_json(const IdnVoiceClient *client);
@@ -279,7 +285,8 @@ JNIEXPORT jlong JNICALL Java_..._connect(JNIEnv *env, jobject self, jbyteArray c
 }
 // pullSpeaker: GetShortArrayElements / ReleaseShortArrayElements (or a direct ByteBuffer
 // and GetDirectBufferAddress) around idn_voice_pull_speaker_i16, from the Oboe/AAudio
-// callback. close: idn_voice_close(h), then DeleteGlobalRef the listener.
+// callback (idn_voice_pull_speaker_i16_at where the stream's timestamp says how long until
+// the block is heard). close: idn_voice_close(h), then DeleteGlobalRef the listener.
 ```
 
 - **Detach every thread you attach**, as the sketch does (`pthread_key_create` with a
@@ -486,17 +493,16 @@ A truck drives into a dead zone while its driver talks. Nothing of the talk is l
 From `hello`'s `link` block (the configuration's values until the first `hello`):
 `ping_s` (pings), `idle_timeout_s` (a silent link is dead; QUIC's idle timeout too),
 `link_connect_ms` (also how long a ping may go unanswered), `link_retry_s`, `link_keepalive_ms`, `quic` (where the link is, or
-off), and the jitter
-buffer's `jitter_start_ms`/`jitter_max_ms` (each channel's own winning; 10 ms at the
-least). App data's `data_max_bytes` and `data_piece_bytes`
+off), and `jitter_start_ms`/`jitter_max_ms`, what is allowed for the network at first and at
+most (each channel's own winning; 10 ms at the least). App data's `data_max_bytes` and `data_piece_bytes`
 (16384 and 4096 where not told). From `hello` and `settings`: `latency` and `frame_ms`. Fixed in the
-library: Opus at 24 kbit/s with FEC; the buffer grows by a stall's length (100 ms at
-most a stall), shrinks 4 ms a second while steady and halfway back to its start after a
-talk, jumps a gap that a reliable link will never fill (one concealment, from the next
-frame's FEC), takes a replay counting from 0 again as a new stream, compares `seq` as
-serial numbers (it may wrap), and catches up on a backlog by skipping silence and
-playing at up to 1.25×. At most 32 talkers' streams are decoded at once (the one quiet
-longest goes).
+library: Opus at 24 kbit/s with FEC; the delay follows how late packets come (what is
+learned of it is let go again once the link is steady); a missing packet is made up at its
+playing time (from the next one's FEC, else by Opus's concealment for up to 60 ms, then the
+sound fades out until there is more); a replay counting from 0 again is a new stream, `seq`
+is compared as serial numbers (it may wrap); and a backlog is caught up on by skipping
+silence and playing at up to 1.25×. At most 32 talkers' streams are decoded at once (the
+one quiet longest goes).
 
 ## Example: a command-line handset
 
@@ -521,7 +527,7 @@ the loudness heard each second, and `stats()` every 5 s. `q` and Enter signs off
 
 ## Tests
 
-`cargo nextest run -p idn-voice-client`: framing, the jitter buffer, the configuration,
+`cargo nextest run -p idn-voice-client`: framing, the talkers played, the configuration,
 Opus, the C ABI; against the real Voice server in-process over the WebSocket (two
 handsets: one talks, the other hears it, level, pitch and delay checked; a link cut and
 resumed with `have`, the missed sound played; a talker whose link is cut talking on,

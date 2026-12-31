@@ -15,22 +15,37 @@
 //! it needs isn't up) is tried again after [`RESTART_FIRST`]; status 5 ("can't run here")
 //! gives up for [`NOT_HERE_WAIT`]; [`AGAIN_NOW`] starts it again at once; any other end
 //! waits, [`RESTART_FIRST`] doubling to [`RESTART_MOST`] while it keeps ending within
-//! [`QUICK_FAILURE`] of its start. Each program's output is read a line at a time (the
+//! [`QUICK_FAILURE`] of its start. A program marked to come back at once
+//! ([`Supervisor::at_once`]) is started again with no wait when it ends after running longer
+//! than [`RAN_WELL`] ([`Supervisor::ran_well_after`]). Each program's output is read a line at a time (the
 //! last line kept, its error output logged), and a program stopped is asked first
-//! (SIGTERM on Unix; its input closed, for one that says goodbye) and killed
-//! [`STOP_WAIT`] later.
+//! (its input closed, for one that says goodbye; then SIGTERM on Unix, on Windows the event
+//! `idn_common::ask_stop` that the program listens for) and killed [`STOP_WAIT`] later
+//! (`IDN_STOP_WAIT_MS`). Such an end is no restart: none is kept or told.
+//!
+//! A [`Supervisor`]'s program can tell a stop somebody asked for ([`stop_was_asked`]) from
+//! any other end. Only the stop of one no longer wanted ([`Supervisor::supervise`]) is such:
+//! not [`Supervisor::stop_all`] or the supervisor dropped (whoever runs it ends, perhaps to
+//! start again), nor the end of a child whose parent died.
+//!
+//! Each program's last restarts are kept ([`Restart`]: when, how it ended, how long it had
+//! run, whether it crashed or asked for it), so that how many there were lately can be said
+//! ([`BridgeState`]), and a [`Supervisor`] hands each one out once for its owner to tell
+//! ([`Supervisor::take_told`]).
 
 mod keeper;
 mod spawn;
+mod word;
 
 pub use keeper::{ChildSpec, Event, Keeper, Kept};
 #[cfg(windows)]
 pub use spawn::{CREATE_NO_WINDOW, in_job};
 pub use spawn::{only_given_idn_env, scrub_secrets, spawn_owned};
+pub use word::stop_was_asked;
 
 use crate::backoff::Backoff;
 use crate::sync::LockOk as _;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -49,6 +64,9 @@ pub const NOT_RUNNING: i32 = 3;
 /// A program that ends within this of its start failed to start (the back-off grows);
 /// one that ran longer ran (the back-off starts again).
 pub const QUICK_FAILURE: Duration = Duration::from_secs(15);
+/// A program marked [`Supervisor::at_once`] that ran longer than this is started again
+/// with no wait, unless [`Supervisor::ran_well_after`] says otherwise.
+pub const RAN_WELL: Duration = Duration::from_secs(60);
 /// The first wait before a program is started again, doubling to [`RESTART_MOST`].
 pub const RESTART_FIRST: Duration = Duration::from_secs(5);
 pub const RESTART_MOST: Duration = Duration::from_secs(60);
@@ -57,12 +75,78 @@ pub const RESTART_MOST: Duration = Duration::from_secs(60);
 pub const NOT_HERE_WAIT: Duration = Duration::from_secs(60);
 /// A program that couldn't be started at all (not there) is tried again this often.
 pub const NOT_STARTED_WAIT: Duration = Duration::from_secs(60);
-/// A program asked to stop is killed if it hasn't ended within this.
+/// A program asked to stop is killed if it hasn't ended within this, unless
+/// `IDN_STOP_WAIT_MS` says otherwise.
 pub const STOP_WAIT: Duration = Duration::from_secs(2);
+/// The least and the most `IDN_STOP_WAIT_MS` can set.
+const STOP_WAIT_LEAST: Duration = Duration::from_millis(100);
+const STOP_WAIT_MOST: Duration = Duration::from_secs(60);
+/// A program that can't be asked (on Windows: it doesn't listen, not being one of IDN's, or
+/// not far enough into its start) is killed after this, or [`STOP_WAIT`] where that is less.
+const LISTENS_WITHIN: Duration = Duration::from_millis(500);
+/// The restarts kept of each program: an hour's of one that keeps crashing, each a
+/// [`RESTART_MOST`] after the one before.
+pub const RESTARTS_KEPT: usize = 64;
+/// How far back a state counts restarts, unless [`Supervisor::set_window`] says otherwise.
+pub const RESTART_WINDOW: Duration = Duration::from_secs(3600);
+/// Restarts waiting to be told at most (an owner that never asks): the newest kept.
+const UNTOLD_MOST: usize = 256;
 /// The longest line of a program's output kept (the rest of a longer one dropped).
 const LINE_MAX: usize = 4096;
 /// The last line, as kept for the state, at most this many characters.
 const LAST_LINE_CHARS: usize = 300;
+
+/// Why a program that is started again had ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    /// By itself, with a failure: a signal, or a status that isn't one of the others.
+    Crashed,
+    /// It asked to be started again ([`AGAIN_NOW`]).
+    Asked,
+    /// Something it needs isn't up ([`NOT_RUNNING`]).
+    NotRunning,
+    /// By itself, with no failure (status 0).
+    Done,
+}
+
+/// One end of a program that is started again after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Restart {
+    /// When it ended.
+    pub at: Instant,
+    /// Its exit status, or the signal that ended it (Unix); neither: not known.
+    pub code: Option<i32>,
+    pub signal: Option<i32>,
+    /// How long it had run.
+    pub ran: Duration,
+    pub why: Why,
+}
+
+impl Restart {
+    /// How it ended, in words: `status 1`, `signal 11`.
+    pub fn exit(&self) -> String {
+        match (self.code, self.signal) {
+            (_, Some(s)) => format!("signal {s}"),
+            // (Windows gives a fault as a status: 0xc0000005.)
+            (Some(c), None) if c < 0 => format!("status {c:#x}"),
+            (Some(c), None) => format!("status {c}"),
+            (None, None) => "a status not known".to_owned(),
+        }
+    }
+}
+
+/// The signal that ended a program, where there are signals.
+fn signal_of(status: &std::process::ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        std::os::unix::process::ExitStatusExt::signal(status)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        None
+    }
+}
 
 /// A program's starts and ends: the waits between them, by the rules above.
 #[derive(Debug)]
@@ -70,8 +154,16 @@ struct Runs {
     backoff: Backoff,
     /// When it last asked to be started again at once ([`AGAIN_NOW`]).
     again_at: Option<Instant>,
+    /// Marked to come back at once: after running longer than this, it does.
+    at_once_after: Option<Duration>,
     /// Times it was started again.
     restarts: u32,
+    /// Of those, the times it had crashed.
+    crashes: u32,
+    /// The last [`RESTARTS_KEPT`] of them, oldest first.
+    recent: VecDeque<Restart>,
+    /// The newest hasn't been told yet.
+    untold: bool,
     /// It ended with status 5 and waits [`NOT_HERE_WAIT`].
     gave_up: bool,
 }
@@ -81,9 +173,56 @@ impl Runs {
         Runs {
             backoff: Backoff::new(RESTART_FIRST, RESTART_MOST),
             again_at: None,
+            at_once_after: None,
             restarts: 0,
+            crashes: 0,
+            recent: VecDeque::new(),
+            untold: false,
             gave_up: false,
         }
+    }
+
+    /// Keeps a restart. Full, the oldest that waited for something else goes first: a
+    /// program tried every few seconds while what it needs is away doesn't push out its
+    /// crashes. Of such tries in a row only the first is one to tell.
+    fn keep(&mut self, r: Restart) {
+        self.restarts += 1;
+        self.crashes += u32::from(r.why == Why::Crashed);
+        self.untold =
+            r.why != Why::NotRunning || self.recent.back().is_none_or(|b| b.why != Why::NotRunning);
+        if self.recent.len() >= RESTARTS_KEPT {
+            let waited = self.recent.iter().position(|x| x.why == Why::NotRunning);
+            self.recent.remove(waited.unwrap_or(0));
+        }
+        self.recent.push_back(r);
+    }
+
+    /// The signal that ended it, for the end just given to [`Runs::ended`] (one by a signal
+    /// has no status, and is always kept).
+    fn ended_by_signal(&mut self, signal: Option<i32>) {
+        if signal.is_some()
+            && let Some(r) = self.recent.back_mut()
+        {
+            r.signal = signal;
+        }
+    }
+
+    /// The restarts kept that are no older than `window` at `now`.
+    fn within(&self, window: Duration, now: Instant) -> impl Iterator<Item = &Restart> {
+        self.recent
+            .iter()
+            .filter(move |r| now.saturating_duration_since(r.at) <= window)
+    }
+
+    /// How many times it was started again within `window` ([`RESTARTS_KEPT`] at most).
+    fn restarts_within(&self, window: Duration, now: Instant) -> u32 {
+        u32::try_from(self.within(window, now).count()).unwrap_or(u32::MAX)
+    }
+
+    /// Of those, the crashes.
+    fn crashes_within(&self, window: Duration, now: Instant) -> u32 {
+        let crashed = |r: &&Restart| r.why == Why::Crashed;
+        u32::try_from(self.within(window, now).filter(crashed).count()).unwrap_or(u32::MAX)
     }
 
     /// It ended with `code` after running `ran` (`ran_well`: it said it worked, whatever
@@ -99,7 +238,18 @@ impl Runs {
             self.gave_up = true;
             return NOT_HERE_WAIT;
         }
-        self.restarts += 1;
+        self.keep(Restart {
+            at: now,
+            code,
+            signal: None,
+            ran,
+            why: match code {
+                Some(AGAIN_NOW) => Why::Asked,
+                Some(NOT_RUNNING) => Why::NotRunning,
+                Some(0) => Why::Done,
+                _ => Why::Crashed,
+            },
+        });
         if ran_well || ran > QUICK_FAILURE {
             self.backoff.reset();
         }
@@ -117,6 +267,12 @@ impl Runs {
         if code == Some(NOT_RUNNING) {
             return RESTART_FIRST;
         }
+        // Marked, and it had run well: no wait. (Its back-off was just started again, so
+        // one that ends soon after waits from [`RESTART_FIRST`].)
+        if self.at_once_after.is_some_and(|t| ran > t) {
+            self.backoff.reset();
+            return Duration::ZERO;
+        }
         self.backoff.next()
     }
 
@@ -127,7 +283,7 @@ impl Runs {
 }
 
 /// How a kept program (a bridge, a [`Keeper`]'s) is doing, for a panel (§N.14.4).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BridgeState {
     /// Running now (else waiting to be started again).
     pub up: bool,
@@ -141,6 +297,45 @@ pub struct BridgeState {
     pub gave_up: bool,
     /// Not running: in how many seconds it is started again.
     pub again_in_s: Option<u64>,
+    /// Of `restarts`, the times it had crashed.
+    pub crashes: u32,
+    /// The restarts, and the crashes among them, of the last `window_s` seconds
+    /// ([`RESTARTS_KEPT`] at most).
+    pub restarts_in_window: u32,
+    pub crashes_in_window: u32,
+    pub window_s: u64,
+    /// How it last ended (`status 1`, `signal 11`), and how long it had run then, seconds;
+    /// `None`: it hasn't been started again yet.
+    pub last_exit: Option<String>,
+    pub last_ran_s: Option<u64>,
+}
+
+impl BridgeState {
+    /// With what `runs` says of its restarts within `window`.
+    fn with_runs(mut self, runs: &Runs, window: Duration, now: Instant) -> BridgeState {
+        self.restarts = runs.restarts;
+        self.crashes = runs.crashes;
+        self.restarts_in_window = runs.restarts_within(window, now);
+        self.crashes_in_window = runs.crashes_within(window, now);
+        self.window_s = window.as_secs();
+        self.last_exit = runs.recent.back().map(Restart::exit);
+        self.last_ran_s = runs.recent.back().map(|r| r.ran.as_secs());
+        self
+    }
+}
+
+/// A restart to tell ([`Supervisor::take_told`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Told {
+    /// The program's arguments.
+    pub args: Vec<String>,
+    pub restart: Restart,
+    /// How long after its end it is started again.
+    pub again_in: Duration,
+    /// Its restarts, and the crashes among them, within `window`, this one with them.
+    pub restarts_in_window: u32,
+    pub crashes_in_window: u32,
+    pub window: Duration,
 }
 
 /// Reads a program's output to its end, a line at a time (bytes that aren't UTF-8
@@ -198,6 +393,8 @@ fn last_line(l: &str) -> String {
 
 struct Bridge {
     child: Option<Child>,
+    /// What tells that child that its stop was asked for.
+    word: Option<word::Word>,
     /// When to start it (again).
     next: Instant,
     /// When it was started, or (not running) when it stopped.
@@ -218,8 +415,16 @@ pub struct Supervisor {
     before: Vec<String>,
     running: BTreeMap<Vec<String>, Bridge>,
     env: Vec<(String, String)>,
+    /// The programs marked to come back at once, by their first argument.
+    at_once: Vec<String>,
+    /// How long one of them must have run for that.
+    ran_well: Duration,
     /// Where the programs' error output goes, a line at a time (else nowhere).
     log: Option<LogLine>,
+    /// How far back the states count restarts.
+    window: Duration,
+    /// The restarts not told yet, oldest first.
+    told: VecDeque<Told>,
 }
 
 impl Supervisor {
@@ -230,7 +435,11 @@ impl Supervisor {
             before: Vec::new(),
             running: BTreeMap::new(),
             env: Vec::new(),
+            at_once: Vec::new(),
+            ran_well: RAN_WELL,
             log: None,
+            window: RESTART_WINDOW,
+            told: VecDeque::new(),
         }
     }
 
@@ -262,6 +471,36 @@ impl Supervisor {
         self
     }
 
+    /// Marks the programs whose first argument is `name` (`mixer`: the desk) to be
+    /// started again with no wait when they end after running longer than
+    /// [`RAN_WELL`]. (No wait: at the next look, [`Supervisor::tend`].)
+    pub fn at_once(mut self, name: &str) -> Supervisor {
+        self.at_once.push(name.to_owned());
+        self
+    }
+
+    /// How long a program marked [`Supervisor::at_once`] must have run to be started
+    /// again with no wait ([`RAN_WELL`] unless set). Before [`Supervisor::supervise`]:
+    /// programs already wanted keep theirs.
+    pub fn ran_well_after(mut self, t: Duration) -> Supervisor {
+        self.ran_well = t;
+        self
+    }
+
+    /// How far back [`BridgeState`] and [`Told`] count restarts ([`RESTART_WINDOW`] unless
+    /// set).
+    pub fn set_window(&mut self, window: Duration) {
+        self.window = window;
+    }
+
+    /// The restarts since the last call, oldest first, each given once: every crash, every
+    /// one asked for, and of a program waiting for something that isn't up only the first
+    /// in a row (it is tried every few seconds). To be asked after each
+    /// [`Supervisor::supervise`] and [`Supervisor::tend`].
+    pub fn take_told(&mut self) -> Vec<Told> {
+        self.told.drain(..).collect()
+    }
+
     /// `idn` (`idn.exe`) in IDN's programs folder ([`crate::paths::programs_dir`]: next
     /// to this program unless an embedder set it).
     pub fn idn_next_to_me() -> PathBuf {
@@ -273,23 +512,36 @@ impl Supervisor {
     /// starts the missing, starts again those that stopped (by the module's rules; one
     /// that can't run here, status 5, waits a minute, or until it is wanted anew). Those no
     /// longer wanted are stopped together, waited for before any is started: [`STOP_WAIT`]
-    /// at most, however many.
+    /// at most, however many. They are told that somebody asked for it ([`stop_was_asked`]).
     pub fn supervise(&mut self, want: &[Vec<String>]) {
-        let mut dropped = Vec::new();
+        let (mut dropped, mut words) = (Vec::new(), Vec::new());
         self.running.retain(|args, b| {
             let keep = want.contains(args);
-            if !keep {
-                dropped.extend(b.child.take());
+            if !keep && let Some(child) = b.child.take() {
+                // (Said before any is asked to stop.)
+                if let Some(mut word) = b.word.take() {
+                    word.say();
+                    words.push(word);
+                }
+                dropped.push(child);
             }
             keep
         });
         stop_many(dropped);
+        // (There until they have ended.)
+        drop(words);
         for args in want {
+            let mut runs = Runs::new();
+            runs.at_once_after = args
+                .first()
+                .is_some_and(|a| self.at_once.contains(a))
+                .then_some(self.ran_well);
             self.running.entry(args.clone()).or_insert(Bridge {
                 child: None,
+                word: None,
                 next: Instant::now(),
                 started: Instant::now(),
-                runs: Runs::new(),
+                runs,
                 line: Arc::default(),
             });
         }
@@ -303,11 +555,27 @@ impl Supervisor {
             if let Some(c) = b.child.as_mut()
                 && let Ok(Some(status)) = c.try_wait()
             {
-                b.child = None;
+                (b.child, b.word) = (None, None);
                 let wait = b.runs.ended(status.code(), b.started.elapsed(), false, now);
+                b.runs.ended_by_signal(signal_of(&status));
                 b.next = now + wait;
                 // From here: how long since it stopped.
                 b.started = now;
+                if std::mem::take(&mut b.runs.untold)
+                    && let Some(r) = b.runs.recent.back()
+                {
+                    if self.told.len() >= UNTOLD_MOST {
+                        self.told.pop_front();
+                    }
+                    self.told.push_back(Told {
+                        args: args.clone(),
+                        restart: r.clone(),
+                        again_in: wait,
+                        restarts_in_window: b.runs.restarts_within(self.window, now),
+                        crashes_in_window: b.runs.crashes_within(self.window, now),
+                        window: self.window,
+                    });
+                }
             }
             if b.child.is_none() && now >= b.next {
                 b.runs.starting();
@@ -320,6 +588,8 @@ impl Supervisor {
                 cmd.envs(self.env.iter().map(|(k, v)| (k, v)));
                 // It knows it is looked after: ending with AGAIN_NOW starts it again.
                 cmd.env("IDN_SUPERVISED", "1");
+                let word = word::Word::new();
+                cmd.env(word::VARIABLE, word.file());
                 match spawn_owned(&mut cmd) {
                     Ok(mut c) => {
                         b.started = now;
@@ -338,7 +608,7 @@ impl Supervisor {
                                 }
                             });
                         }
-                        b.child = Some(c);
+                        (b.child, b.word) = (Some(c), Some(word));
                     }
                     Err(e) => {
                         *b.line.lock_ok() = format!("can't start {}: {e}", self.program.display());
@@ -361,20 +631,24 @@ impl Supervisor {
     /// How the bridge run with `args` is doing, if it is wanted.
     pub fn state(&self, args: &[String]) -> Option<BridgeState> {
         let b = self.running.get(args)?;
-        Some(BridgeState {
+        let now = Instant::now();
+        let st = BridgeState {
             up: b.child.is_some(),
-            restarts: b.runs.restarts,
             for_s: b.started.elapsed().as_secs(),
             line: b.line.lock_ok().clone(),
             gave_up: b.runs.gave_up,
             again_in_s: b
                 .child
                 .is_none()
-                .then(|| b.next.saturating_duration_since(Instant::now()).as_secs()),
-        })
+                .then(|| b.next.saturating_duration_since(now).as_secs()),
+            ..Default::default()
+        };
+        Some(st.with_runs(&b.runs, self.window, now))
     }
 
-    /// Stops them all (log-off, the end).
+    /// Stops them all, as this program ends (log-off, an update) or no longer runs them here:
+    /// nobody asked for the stop of any one of them, and none is told so
+    /// ([`stop_was_asked`]). For good: [`supervise`](Self::supervise) with none wanted.
     pub fn stop_all(&mut self) {
         let children = std::mem::take(&mut self.running)
             .into_values()
@@ -384,31 +658,83 @@ impl Supervisor {
     }
 }
 
-/// Asks every child to end (SIGTERM on Unix, so it can remove what it made: a virtual
-/// sound device), then waits for them together (up to [`STOP_WAIT`] in all), then ends
-/// any still running: one after another, each could take [`STOP_WAIT`].
-#[cfg_attr(windows, allow(unused_mut))]
-fn stop_many(mut children: Vec<Child>) {
+/// Asks every child to end ([`ask_to_stop`], so it can remove what it made: a virtual sound
+/// device, finish its recordings' files), then waits for them
+/// together (up to [`STOP_WAIT`] in all), then ends any still running: one after another,
+/// each could take [`STOP_WAIT`].
+fn stop_many(children: Vec<Child>) {
+    let mut left: Vec<(Child, bool)> = children
+        .into_iter()
+        .map(|c| {
+            let asked = ask_to_stop(&c);
+            (c, asked)
+        })
+        .collect();
+    let (from, limit) = (Instant::now(), stop_wait());
+    while !left.is_empty() {
+        let waited = from.elapsed();
+        left.retain_mut(|(c, asked)| {
+            if matches!(c.try_wait(), Ok(Some(_))) {
+                return false;
+            }
+            if waited_enough(*asked, waited, limit) {
+                let _ = c.kill();
+                let _ = c.wait();
+                return false;
+            }
+            // (One just started may listen a moment later.)
+            *asked = *asked || ask_to_stop(c);
+            true
+        });
+        if !left.is_empty() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// Asks the child `c`, which hasn't been waited for, to end; whether it could be asked.
+fn ask_to_stop(c: &Child) -> bool {
     #[cfg(unix)]
     {
-        for c in &children {
-            // SAFETY: signals our own child, which hasn't been waited for (its id is live).
-            unsafe {
-                libc::kill(c.id() as libc::pid_t, libc::SIGTERM);
-            }
+        // SAFETY: signals our own child, which hasn't been waited for (its id is live).
+        unsafe {
+            libc::kill(c.id() as libc::pid_t, libc::SIGTERM);
         }
-        let until = Instant::now() + STOP_WAIT;
-        while Instant::now() < until && !children.is_empty() {
-            children.retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_))));
-            if !children.is_empty() {
-                std::thread::sleep(Duration::from_millis(50));
-            }
+        true
+    }
+    #[cfg(windows)]
+    {
+        crate::ask_stop::ask(c.id())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = c;
+        false
+    }
+}
+
+/// Whether a program being stopped is ended now, `waited` after the stop began: one that was
+/// `asked` gets the `limit`, one that couldn't be only [`LISTENS_WITHIN`] of it.
+fn waited_enough(asked: bool, waited: Duration, limit: Duration) -> bool {
+    waited
+        >= if asked {
+            limit
+        } else {
+            limit.min(LISTENS_WITHIN)
         }
-    }
-    for mut c in children {
-        let _ = c.kill();
-        let _ = c.wait();
-    }
+}
+
+/// How long a program asked to stop may take: [`STOP_WAIT`], or `IDN_STOP_WAIT_MS`.
+fn stop_wait() -> Duration {
+    stop_wait_of(crate::switches::value("IDN_STOP_WAIT_MS").as_deref())
+}
+
+/// [`stop_wait`] with `set` as the switch: within its bounds; not a number, as unset.
+fn stop_wait_of(set: Option<&str>) -> Duration {
+    set.and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(STOP_WAIT, |ms| {
+            Duration::from_millis(ms).clamp(STOP_WAIT_LEAST, STOP_WAIT_MOST)
+        })
 }
 
 impl Drop for Supervisor {
@@ -486,6 +812,91 @@ mod tests {
         assert_eq!(u.line, "no sound server");
     }
 
+    /// The wait for a program asked to stop is the setting's, within its bounds; one that
+    /// couldn't be asked isn't waited for as long.
+    #[test]
+    fn the_wait_for_a_stop_has_bounds() {
+        let ms = Duration::from_millis;
+        assert_eq!(stop_wait_of(None), STOP_WAIT);
+        assert_eq!(stop_wait_of(Some("soon")), STOP_WAIT);
+        assert_eq!(stop_wait_of(Some(" 7000 ")), ms(7000));
+        assert_eq!(stop_wait_of(Some("0")), STOP_WAIT_LEAST);
+        assert_eq!(stop_wait_of(Some("99999999")), STOP_WAIT_MOST);
+        for (asked, waited, limit, ended) in [
+            (true, 0, 2000, false),
+            (true, 1999, 2000, false),
+            (true, 2000, 2000, true),
+            (false, 499, 2000, false),
+            (false, 500, 2000, true),
+            (false, 99, 100, false),
+            (false, 100, 100, true),
+        ] {
+            let got = waited_enough(asked, ms(waited), ms(limit));
+            assert_eq!(got, ended, "{asked} {waited} {limit}");
+        }
+    }
+
+    /// A program stopped because it is no longer wanted ends the way it does when asked
+    /// (here: it removes its file), and its end is no restart and no crash to tell; one that
+    /// crashed before is told as that.
+    #[test]
+    fn a_stop_asked_for_is_no_crash() {
+        let d = crate::testing::TempDir::new("supervisor-asked");
+        let mark = d.join("running");
+        let script = format!(
+            "trap 'rm -f {0}; exit 1' TERM; echo > {0}; while :; do sleep 0.05; done",
+            mark.display()
+        );
+        let wanted = vec!["-c".to_owned(), script];
+        let crashes = vec!["-c".to_owned(), "exit 1".to_owned()];
+        let mut s = Supervisor::new("/bin/sh".into());
+        s.supervise(&[wanted.clone(), crashes.clone()]);
+        let within = Duration::from_secs(10);
+        assert!(crate::testing::wait_until(within, || mark.exists()));
+        assert!(crate::testing::wait_until(within, || {
+            s.tend();
+            s.state(&crashes).is_some_and(|c| !c.up)
+        }));
+        assert_eq!(s.state(&wanted).unwrap().last_exit, None);
+        s.supervise(std::slice::from_ref(&crashes));
+        assert!(!mark.exists(), "asked, it cleaned up");
+        assert!(s.state(&wanted).is_none());
+        s.tend();
+        let told = s.take_told();
+        assert!(told.iter().all(|t| t.args == crashes), "{told:?}");
+        assert_eq!(told[0].restart.why, Why::Crashed);
+    }
+
+    /// Only a program that is no longer wanted is told that its stop was asked for, before it
+    /// is asked to stop; not one whose supervisor ends.
+    #[test]
+    fn only_the_stop_of_one_not_wanted_is_asked_for() {
+        let d = crate::testing::TempDir::new("supervisor-word");
+        let (ready, said) = (d.join("ready"), d.join("said"));
+        let script = format!(
+            "trap 'if [ -e \"$IDN_STOP_WORD\" ]; then echo asked; else echo ended; fi > {}; \
+             exit 0' TERM; echo > {}; while :; do sleep 0.05; done",
+            said.display(),
+            ready.display()
+        );
+        let args = vec!["-c".to_owned(), script];
+        for (wanted_no_more, says) in [(true, "asked"), (false, "ended")] {
+            let mut s = Supervisor::new("/bin/sh".into());
+            s.supervise(std::slice::from_ref(&args));
+            crate::testing::wait_for("its start", Duration::from_secs(20), || ready.exists());
+            let word = s.running[&args].word.as_ref().unwrap().file().to_owned();
+            assert!(!word.exists());
+            if wanted_no_more {
+                s.supervise(&[]);
+            } else {
+                drop(s);
+            }
+            assert_eq!(std::fs::read_to_string(&said).unwrap().trim(), says);
+            assert!(!word.exists(), "gone with the program");
+            std::fs::remove_file(&ready).unwrap();
+        }
+    }
+
     /// The wait after each ending, by the module's rules.
     #[test]
     fn each_ending_has_its_wait() {
@@ -524,6 +935,154 @@ mod tests {
         assert_eq!(r.restarts, restarts);
         r.starting();
         assert!(!r.gave_up);
+    }
+
+    /// The restarts are kept with how each came about: a failure or a signal is a crash; one
+    /// asked for, one waiting for something and one that was done are not. Counted by when
+    /// they were.
+    #[test]
+    fn restarts_are_kept_with_when_and_why() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let ran = Duration::from_secs(90);
+        let mut r = Runs::new();
+        for (code, s) in [
+            (Some(1), 0),
+            (Some(AGAIN_NOW), 100),
+            (Some(NOT_RUNNING), 200),
+            (Some(0), 300),
+            (None, 400),
+        ] {
+            r.ended(code, ran, false, at(s));
+        }
+        r.ended_by_signal(Some(11));
+        let why: Vec<Why> = r.recent.iter().map(|x| x.why).collect();
+        assert_eq!(
+            why,
+            [
+                Why::Crashed,
+                Why::Asked,
+                Why::NotRunning,
+                Why::Done,
+                Why::Crashed
+            ]
+        );
+        assert_eq!((r.restarts, r.crashes), (5, 2));
+        let within = |s: u64, now: u64| {
+            let w = Duration::from_secs(s);
+            (r.restarts_within(w, at(now)), r.crashes_within(w, at(now)))
+        };
+        assert_eq!(within(3600, 400), (5, 2));
+        assert_eq!(within(300, 400), (4, 1));
+        assert_eq!(within(300, 700), (1, 1));
+        assert_eq!(within(300, 701), (0, 0));
+        let st = BridgeState::default().with_runs(&r, Duration::from_secs(300), at(401));
+        assert_eq!((st.restarts, st.crashes), (5, 2));
+        assert_eq!((st.restarts_in_window, st.crashes_in_window), (3, 1));
+        assert_eq!(st.window_s, 300);
+        assert_eq!(st.last_exit.as_deref(), Some("signal 11"));
+        assert_eq!(st.last_ran_s, Some(90));
+        assert_eq!(r.recent[0].exit(), "status 1");
+        // "Can't run here" is no restart.
+        r.ended(Some(NOT_HERE), ran, false, at(500));
+        assert_eq!((r.restarts, r.recent.len()), (5, 5));
+    }
+
+    /// A program tried every few seconds while what it needs is away: its tries in a row
+    /// are told once, and don't push its crashes out of those kept.
+    #[test]
+    fn waiting_for_something_hides_no_crash() {
+        let start = Instant::now();
+        let ran = Duration::from_secs(1);
+        let mut r = Runs::new();
+        r.ended(Some(1), ran, false, start);
+        assert!(std::mem::take(&mut r.untold));
+        let mut told = 0;
+        for n in 1..=200u64 {
+            let now = start + Duration::from_secs(5 * n);
+            r.ended(Some(NOT_RUNNING), ran, false, now);
+            told += u32::from(std::mem::take(&mut r.untold));
+        }
+        assert_eq!(told, 1);
+        assert_eq!(r.recent.len(), RESTARTS_KEPT);
+        let now = start + Duration::from_secs(1000);
+        assert_eq!(r.crashes_within(RESTART_WINDOW, now), 1);
+        r.ended(Some(1), ran, false, now);
+        assert!(r.untold);
+        // Crashes alone: the oldest goes.
+        for _ in 0..RESTARTS_KEPT * 2 {
+            r.ended(Some(1), ran, false, now);
+        }
+        assert_eq!(r.recent.len(), RESTARTS_KEPT);
+        assert_eq!(r.crashes, 2 + 2 * RESTARTS_KEPT as u32);
+    }
+
+    /// A program that ended by a signal is handed out to be told once, with how it ended
+    /// and how many times that was; one stopped as it is no longer wanted isn't.
+    #[test]
+    fn each_crash_is_told_once() {
+        let mut s = Supervisor::new("/bin/sh".into());
+        s.set_window(Duration::from_secs(120));
+        let args = vec!["-c".to_owned(), "kill -9 $$".to_owned()];
+        let long = vec!["-c".to_owned(), "exec sleep 30".to_owned()];
+        s.supervise(&[args.clone(), long]);
+        let mut told = Vec::new();
+        crate::testing::wait_for("the crash told", Duration::from_secs(20), || {
+            s.tend();
+            told.extend(s.take_told());
+            !told.is_empty()
+        });
+        let t = &told[0];
+        assert_eq!((&t.args, t.restart.why), (&args, Why::Crashed));
+        assert_eq!(t.restart.exit(), "signal 9");
+        assert_eq!(t.again_in, RESTART_FIRST);
+        assert_eq!((t.restarts_in_window, t.crashes_in_window), (1, 1));
+        assert_eq!(t.window, Duration::from_secs(120));
+        s.tend();
+        s.supervise(&[]);
+        assert!(s.take_told().is_empty());
+    }
+
+    /// One marked to come back at once, after it ran ten minutes: no wait; ending again
+    /// within seconds, the first wait, doubling. An unmarked one waits as before, and
+    /// "can't run here" is the same for both.
+    #[test]
+    fn a_marked_program_that_ran_well_comes_back_at_once() {
+        let now = Instant::now();
+        let long = Duration::from_secs(600);
+        let quick = Duration::from_secs(2);
+        let mut r = Runs::new();
+        r.at_once_after = Some(RAN_WELL);
+        assert_eq!(r.ended(None, long, false, now), Duration::ZERO);
+        assert_eq!(r.ended(None, quick, false, now), RESTART_FIRST);
+        assert_eq!(r.ended(Some(1), quick, false, now), RESTART_FIRST * 2);
+        assert_eq!(r.ended(Some(1), long, false, now), Duration::ZERO);
+        assert_eq!(r.ended(Some(1), quick, false, now), RESTART_FIRST);
+        assert_eq!(r.restarts, 5);
+        // Longer than a quick failure but not yet well: the usual first wait.
+        assert_eq!(r.ended(Some(1), RAN_WELL, false, now), RESTART_FIRST);
+        assert_eq!(r.ended(Some(NOT_RUNNING), long, false, now), RESTART_FIRST);
+        assert_eq!(r.ended(Some(NOT_HERE), long, false, now), NOT_HERE_WAIT);
+        assert!(r.gave_up);
+
+        let mut r = Runs::new();
+        assert_eq!(r.ended(None, long, false, now), RESTART_FIRST);
+        assert_eq!(r.ended(None, quick, false, now), RESTART_FIRST * 2);
+        assert_eq!(r.ended(Some(NOT_HERE), long, false, now), NOT_HERE_WAIT);
+    }
+
+    /// The mark goes by the program's first argument, with the time set.
+    #[test]
+    fn the_mark_is_by_the_programs_name() {
+        let t = Duration::from_secs(7);
+        let mut s = Supervisor::new("/nonexistent/idn".into())
+            .at_once("mixer")
+            .ran_well_after(t);
+        let desk = vec!["mixer".to_owned(), "--name".to_owned()];
+        let other = vec!["switcher".to_owned()];
+        s.supervise(&[desk.clone(), other.clone()]);
+        assert_eq!(s.running[&desk].runs.at_once_after, Some(t));
+        assert_eq!(s.running[&other].runs.at_once_after, None);
     }
 
     /// A program that ended is really run again, not only counted as restarted.

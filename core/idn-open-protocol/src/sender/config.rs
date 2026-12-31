@@ -21,6 +21,9 @@ pub struct MediaFrame {
     pub timestamp: i64,
     /// Per-frame metadata XML, if any.
     pub metadata: Option<String>,
+    /// Where `audio` lies on the sample timeline, if known: sent to receivers that take
+    /// it (`audio-account/1`).
+    pub account: Option<idn_sound::time::Account>,
     /// Send as two fields (even lines, then odd lines) instead of one progressive frame.
     pub interlaced: bool,
     /// Pre-encoded NDI|HX video (chapter 7): (FourCC, keyframe, compressed packet). When
@@ -65,6 +68,7 @@ impl Default for MediaFrame {
             timecode: 0,
             timestamp: 0,
             metadata: None,
+            account: None,
             interlaced: false,
             hx_video: None,
             hx_audio: None,

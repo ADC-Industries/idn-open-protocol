@@ -20,18 +20,25 @@ RUSTFLAGS+=" --remap-path-prefix=/cargo-home/registry/src=/cargo --remap-path-pr
 # Not here: the OBS plugin (it links each system's own OBS and FFmpeg).
 # The Site Manager (and the Node that runs one) with the Postgres store (idn-store.md
 # §ST.10): a site may keep it in an application's database.
-REST=(--workspace "${GPU_EXCLUDES[@]}" "${OBS_EXCLUDES[@]}" --features idn-site-manager/postgres)
+REST=(--workspace "${GPU_EXCLUDES[@]}" "${OBS_EXCLUDES[@]}" "${CARDLESS_EXCLUDES[@]}"
+  --features idn-site-manager/postgres)
 GPU=("${GPU_ARGS[@]}")
 cargo build --locked --release "${REST[@]}"
 cargo build --locked --release "${GPU[@]}"
+# The ASIO driver and the audio plugin, one run each: without sound card code, which the
+# runs above turn on in idn-audio for every program in them.
+for crate in "${CARDLESS_CRATES[@]}"; do
+  cargo build --locked --release -p "$crate" --lib
+done
+cards_absent --locked
 # The lab's tools (the handoff), with the same packages and features as above, so only
 # they are compiled; one that doesn't build is left out, not the build.
-cargo build --locked --release "${REST[@]}" --example avsync --example stream_log \
-  --example beep_offset --example audio_chain --example mqtt --example mqtt_watch \
+cargo build --locked --release "${REST[@]}" --example avsync --example lab_avsync --example stream_log \
+  --example beep_offset --example mqtt --example mqtt_watch \
   --example modbus_sim --example hosted_link --example hosted_site --example site_viewer --example handset \
-  --example sm_library || echo "lab tools: some left out" >&2
+  --example sm_library --example desk_bench || echo "lab tools: some left out" >&2
 cargo build --locked --release "${GPU[@]}" --example va_gpu_check --example decode_bench \
-  --example compose_bench || echo "lab tools (GPU): some left out" >&2
+  --example compose_bench --example gateway_feed || echo "lab tools (GPU): some left out" >&2
 cargo build --locked --release -p idn-open-protocol --features gpu --example gpu_recv \
   || echo "lab tools: gpu_recv left out" >&2
 # The helper host (the Node, the switcher and the display in one program), in a run of
@@ -55,6 +62,14 @@ rm -f /target/release/idn-node-transcripts
   || echo "lab tools: idn-node-transcripts left out" >&2
 cargo build --locked --release -p idn-node --features odbc --bin idn-node
 cargo build --locked --release -p idn-node --features capture --bin idn-session
+# Neither of the two libraries loads the system's sound card libraries.
+for lib in libidn_asio.so libidn_audio_plugins.so; do
+  headers="$(objdump -p "/target/release/$lib")"
+  if grep -E 'NEEDED +lib(asound|jack)' <<<"$headers" >&2; then
+    echo "$lib: linked with sound card libraries" >&2
+    exit 1
+  fi
+done
 # What the programs need of the system, by Debian's names (Ubuntu's renamed libraries
 # provide them): dpkg-shlibdeps over our programs. Not over FFmpeg's libraries: BtbN's
 # need only glibc 2.28, but call a few of its private resolver functions, for which dpkg

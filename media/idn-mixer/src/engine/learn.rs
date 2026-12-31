@@ -4,7 +4,7 @@
 
 use super::typed::LearnStep;
 use super::*;
-use crate::desk::{LearnStrip, NoisePrint, named_bus};
+use crate::desk::{LearnRoom, LearnStrip, NoisePrint, named_bus};
 use serde::Deserialize as _;
 
 impl Console {
@@ -29,18 +29,41 @@ impl Console {
                 if sh.clock_beat.started() && !sh.clock_beat.alive(Duration::from_secs(1)) {
                     return Err("noise learning: the desk's clock isn't running".into());
                 }
-                sh.desk.lock_ok().learn_start(strip)?;
+                let start = Ask::LearnStart {
+                    strip,
+                    told: Ok(()),
+                };
+                if let Ask::LearnStart { told, .. } = asks::ask(sh, start)? {
+                    told?;
+                }
                 self.changed();
                 Ok(())
             }
-            LearnStep::Stop => self.edit(false, |s| {
-                let to = print_of(s, strip)?;
-                *to = sh.desk.lock_ok().learn_stop(strip)?;
-                Ok(())
-            }),
+            LearnStep::Stop => {
+                // (Kept: the desk gives it once, and the change may be made once more.)
+                let mut learned = None;
+                self.edit(false, |s| {
+                    let to = print_of(s, strip)?;
+                    if learned.is_none() {
+                        let stop = Ask::LearnStop {
+                            strip,
+                            room: LearnRoom::new(sh.rate),
+                            told: Ok(()),
+                        };
+                        if let Ask::LearnStop { room, told, .. } = asks::ask(sh, stop)? {
+                            told?;
+                            learned = Some(room.print());
+                        }
+                    }
+                    if let Some(print) = &learned {
+                        to.clone_from(print);
+                    }
+                    Ok(())
+                })
+            }
             LearnStep::Clear => self.edit(false, |s| {
                 *print_of(s, strip)? = NoisePrint::default();
-                sh.desk.lock_ok().learn_cancel(strip);
+                asks::put(sh, || Ask::LearnCancel(strip));
                 Ok(())
             }),
         }

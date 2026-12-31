@@ -97,6 +97,12 @@ fn services_switch_off_and_on_and_report_their_state() {
                     .with_attr("up", "true")
                     .with_attr("restarts", "2")
                     .with_attr("for_s", "7")
+                    .with_attr("crashes", "1")
+                    .with_attr("restarts_in_window", "2")
+                    .with_attr("crashes_in_window", "1")
+                    .with_attr("window_s", "3600")
+                    .with_attr("last_exit", "signal 11")
+                    .with_attr("last_ran_s", "42")
                     .with_attr("line", "30.0 fps"),
             ),
         )
@@ -105,6 +111,15 @@ fn services_switch_off_and_on_and_report_their_state() {
     assert_eq!(
         (x.attr("state"), x.attr("restarts"), x.attr("line")),
         (Some("running"), Some("2"), Some("30.0 fps"))
+    );
+    assert_eq!(
+        (
+            x.attr("crashes_in_window"),
+            x.attr("window_s"),
+            x.attr("last_exit"),
+            x.attr("last_ran_s")
+        ),
+        (Some("1"), Some("3600"), Some("signal 11"), Some("42"))
     );
     // A newer runner (another log-in) runs them, then stops them for the session now in
     // front and says so: the first runner's states are shown again.

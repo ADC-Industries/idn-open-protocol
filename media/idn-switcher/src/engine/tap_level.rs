@@ -2,7 +2,7 @@
 //! all of them, or fewer while the machine can't keep up. A picture left out is left out before it
 //! is read back or converted; the sound and the time go on, so the file keeps its timing.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// A recording takes every picture this long after it began, whatever its level: its file
@@ -39,6 +39,8 @@ pub(super) struct TapState {
     skipped: AtomicU64,
     /// Its input has had a picture for it.
     pictured: AtomicBool,
+    /// Pictures handed to its worker that it hasn't taken yet.
+    waiting: AtomicUsize,
 }
 
 impl TapState {
@@ -59,6 +61,21 @@ impl TapState {
     /// Whether its input had one yet.
     pub(super) fn pictured(&self) -> bool {
         self.pictured.load(Ordering::Relaxed)
+    }
+
+    /// One goes to its worker.
+    pub(super) fn hand(&self) {
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Its worker has taken one, or there was no place for the one just handed.
+    pub(super) fn taken(&self) {
+        self.waiting.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// How many wait for its worker.
+    pub(super) fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::Relaxed)
     }
 
     /// One left out.

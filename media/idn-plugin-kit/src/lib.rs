@@ -44,7 +44,7 @@ pub enum Level {
 #[derive(Debug, Clone, Copy)]
 pub struct Host {
     /// The host's short name: the default receiver and output names ("OBS", "OBS
-    /// Camera 1"), the routed receiver's mixer, and the log's wording.
+    /// Camera 1") and the log's wording.
     pub name: &'static str,
     /// The program's name the IDN Node is told ("OBS Studio").
     pub app: &'static str,

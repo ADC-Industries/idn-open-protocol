@@ -1084,6 +1084,20 @@ impl Node {
         .map(drop)
     }
 
+    /// What is wrong now in `program` (`desk`, `switcher`: a process may run several), its
+    /// whole list, each time it changes and now and then besides (§N.41.3): each
+    /// `{"problem", "level", "text", "since"}`, `since` in Unix seconds. The Node keeps the
+    /// last one while this program is connected, and gives the machine's in one list.
+    /// Engines send it through `idn_web::problems::LogForward`.
+    pub fn faults(&self, program: &str, faults: &[serde_json::Value]) -> io::Result<()> {
+        self.request(
+            Element::new("faults")
+                .with_attr("program", program)
+                .with_text(&serde_json::Value::from(faults).to_string()),
+        )
+        .map(drop)
+    }
+
     /// Tells the Node this program runs an output or an input named `name` (shown in its
     /// panel). Unregistered when the returned value is dropped or the program ends.
     pub fn register(&self, kind: &str, name: &str, port: Option<u16>) -> io::Result<Registration> {

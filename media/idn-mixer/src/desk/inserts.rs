@@ -135,11 +135,13 @@ impl Desk {
         rings: &mut Rings,
     ) -> OldHosts {
         let old = std::mem::replace(&mut self.inserts.plugins, plugins);
-        self.inserts.chains = if self.inserts.plugins.is_some() {
-            bounded_latency(chains, self.hz)
+        // (The list there was, and one not taken, go with the rings: freed by the caller.)
+        if self.inserts.plugins.is_some() {
+            let chains = bounded_latency(chains, self.hz);
+            rings.maps[0] = std::mem::replace(&mut self.inserts.chains, chains);
         } else {
-            BTreeMap::new()
-        };
+            rings.maps = [std::mem::take(&mut self.inserts.chains), chains];
+        }
         self.make_room_for_chains(rings);
         OldHosts {
             _old: old,
@@ -209,14 +211,16 @@ impl Desk {
     /// longer rings are taken from `rings` (see [`Desk::set_plugins_in`]).
     pub fn set_chains_in(&mut self, chains: BTreeMap<u32, u32>, rings: &mut Rings) {
         if self.inserts.plugins.is_some() {
-            self.inserts.chains = bounded_latency(chains, self.hz);
+            let chains = bounded_latency(chains, self.hz);
+            rings.maps[0] = std::mem::replace(&mut self.inserts.chains, chains);
             self.make_room_for_chains(rings);
+        } else {
+            rings.maps[1] = chains;
         }
     }
 
-    /// The line-up delays' room (their rings from `rings`) and the bus stages' buffers for
-    /// the chains now, with the chains set (the clock thread made them, and grew them, as it came to
-    /// them). As much as each will delay by, no more.
+    /// The line-up delays' room for the chains now (their rings from `rings`), with the
+    /// chains set. As much as each will delay by, no more.
     fn make_room_for_chains(&mut self, rings: &mut Rings) {
         let block = self.block;
         // The channels' stage: each its chain's latency, or the rest of the longest.
@@ -242,13 +246,7 @@ impl Desk {
         // plugins now set to start afresh, as the channels'.
         let (groups, mains, last) = stage_strips();
         if let Some(longest) = stage_longest(&groups, &self.inserts.chains).map(|l| l as usize) {
-            stage_room(
-                &mut self.lineup.group_stage,
-                groups.len(),
-                block,
-                longest,
-                rings,
-            );
+            stage_room(&mut self.lineup.group_stage, longest, rings);
             let lag = block + longest;
             self.lineup.lag_sums.reserve(lag, rings);
             self.lineup.lag_stream_sums.reserve(lag, rings);
@@ -257,13 +255,7 @@ impl Desk {
             stage_rest(&mut self.lineup.group_stage);
         }
         if let Some(longest) = stage_longest(&mains, &self.inserts.chains).map(|l| l as usize) {
-            stage_room(
-                &mut self.lineup.bus_stage,
-                mains.len(),
-                block,
-                longest,
-                rings,
-            );
+            stage_room(&mut self.lineup.bus_stage, longest, rings);
             let lag = block + longest;
             self.lineup.lag_groups.reserve(lag, rings);
             self.lineup.lag_fx.reserve(lag, rings);
@@ -272,13 +264,7 @@ impl Desk {
             stage_rest(&mut self.lineup.bus_stage);
         }
         if let Some(longest) = stage_longest(&last, &self.inserts.chains).map(|l| l as usize) {
-            stage_room(
-                &mut self.lineup.out_stage,
-                last.len(),
-                block,
-                longest,
-                rings,
-            );
+            stage_room(&mut self.lineup.out_stage, longest, rings);
             let lag = block + longest;
             for l in [
                 &mut self.lineup.lag_rest,
@@ -294,18 +280,9 @@ impl Desk {
         // A block's buffer for each chain to the plugins, and room in the list of those
         // expected back (the clock thread made and grew them at a chain's first block; bug
         // run 2026-12).
-        let chains = self.inserts.chains.len();
-        while self.inserts.outgoing.len() < chains {
-            self.inserts.outgoing.push(ChainAudio {
-                chain: 0,
-                channels: 0,
-                frames: 0,
-                data: Vec::with_capacity(2 * block),
-            });
-        }
-        self.inserts
-            .expect
-            .reserve(chains.saturating_sub(self.inserts.expect.len()));
+        let x = &mut self.inserts;
+        let lists = (&mut x.outgoing, &mut x.expect);
+        rings.chain_room(lists, x.chains.len(), 2 * block);
         self.said
             .put_plugin_latency(self.plugin_latency(), self.stage_latency(0..MAIN_CHAIN));
     }

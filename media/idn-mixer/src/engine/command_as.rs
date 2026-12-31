@@ -32,6 +32,7 @@ impl Console {
     /// scope ([`Console::permits`]: read-only, one bus); their front checks that first
     /// for its own answer (HTTP's 403).
     pub fn command_as(&self, who: &idn_web::Who, cmd: &str, v: &Value) -> Result<(), String> {
+        let _apart = self.apart(cmd, v)?;
         let done = if let Err(e) = self.permits(who, cmd, v) {
             Err(e)
         } else if cmd == "iem_playing" {
@@ -48,6 +49,9 @@ impl Console {
         } else {
             self.command(cmd, v)
         };
+        if done.is_ok() && self.audited_later(who, cmd, v) {
+            return done;
+        }
         self.audit
             .record(who, cmd, v, done.as_ref().err().map(String::as_str));
         done
@@ -67,6 +71,7 @@ impl Console {
         cmd: &str,
         v: &Value,
     ) -> Result<Value, String> {
+        let _apart = self.apart(cmd, v)?;
         if markers::is_marker_command(cmd) {
             let done = self
                 .permits(who, cmd, v)

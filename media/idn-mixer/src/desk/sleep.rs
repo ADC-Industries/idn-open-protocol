@@ -27,6 +27,24 @@ struct Sleeper {
     asleep: bool,
 }
 
+/// The chains that may sleep, made ready for [`Desk::swap_sleepers`].
+#[derive(Default)]
+pub struct Sleepers(BTreeMap<u32, Sleeper>);
+
+impl Sleepers {
+    /// Those of `tails`: each with how long its plugins sound on after their input, samples.
+    pub fn new(tails: &BTreeMap<u32, u32>) -> Sleepers {
+        let made = |(&id, &tail): (&u32, &u32)| {
+            let c = Sleeper {
+                tail,
+                ..Sleeper::default()
+            };
+            (id, c)
+        };
+        Sleepers(tails.iter().map(made).collect())
+    }
+}
+
 /// The chains that may sleep, and when they do.
 #[derive(Default)]
 pub(super) struct Sleep {
@@ -87,21 +105,41 @@ impl Desk {
     /// sound on after it, samples; the others always run. Those in `changed` (a plugin or a
     /// setting of it) run again from the next block, and sleep once silent as long as before.
     pub fn set_sleepers(&mut self, tails: &BTreeMap<u32, u32>, changed: &BTreeSet<u32>) {
+        self.swap_sleepers(&mut Sleepers::new(tails), changed);
+    }
+
+    /// [`Desk::set_sleepers`], the list made before (nothing is allocated or freed here):
+    /// the one it had comes back in its place.
+    pub fn swap_sleepers(&mut self, made: &mut Sleepers, changed: &BTreeSet<u32>) {
         let chains = &mut self.inserts.sleep.chains;
-        chains.retain(|id, _| tails.contains_key(id) && !changed.contains(id));
-        for (&id, &tail) in tails {
-            chains.entry(id).or_default().tail = tail;
+        for (id, new) in &mut made.0 {
+            if let Some(&old) = chains.get(id).filter(|_| !changed.contains(id)) {
+                *new = Sleeper {
+                    tail: new.tail,
+                    ..old
+                };
+            }
         }
+        std::mem::swap(chains, &mut made.0);
     }
 
     /// The chains asleep now.
     pub fn sleeping(&self) -> Vec<u32> {
+        let mut asleep = Vec::new();
+        self.sleeping_into(&mut asleep);
+        asleep
+    }
+
+    /// [`Desk::sleeping`] into a list made before.
+    pub fn sleeping_into(&self, asleep: &mut Vec<u32>) {
         let x = &self.inserts;
-        x.sleep
-            .chains
-            .iter()
-            .filter(|(id, c)| c.asleep && x.chains.contains_key(*id))
-            .map(|(&id, _)| id)
-            .collect()
+        asleep.clear();
+        asleep.extend(
+            x.sleep
+                .chains
+                .iter()
+                .filter(|(id, c)| c.asleep && x.chains.contains_key(*id))
+                .map(|(&id, _)| id),
+        );
     }
 }

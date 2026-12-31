@@ -657,10 +657,12 @@ where
         time_ms: wire::now_ms(),
     };
     let (folder2, info2, tmp2) = (folder.clone(), info.clone(), tmp.clone());
-    tokio::task::spawn_blocking(move || folder2.put(&tmp2, &info2))
-        .await
-        .map_err(|e| Refused::Io(io::Error::other(e)))?
-        .map_err(Refused::Io)?;
+    crate::blocking::run("keeping a received file", move || {
+        folder2.put(&tmp2, &info2)
+    })
+    .await
+    .map_err(Refused::Io)?
+    .map_err(Refused::Io)?;
     scrap.0 = None;
     Ok(info)
 }
@@ -1051,9 +1053,8 @@ async fn fetch_once(
     send.set_priority(PRIORITY);
     // What is held, and of which version (off the runtime: the disk may be slow).
     let p = part.to_path_buf();
-    let (mut held_version, held) = tokio::task::spawn_blocking(move || held(&p))
-        .await
-        .map_err(io::Error::other)?;
+    let (mut held_version, held) =
+        crate::blocking::run("reading what a fetch holds", move || held(&p)).await?;
     let ask = Ask {
         id: id.to_owned(),
         offset: held,
@@ -1096,9 +1097,7 @@ async fn fetch_once(
     }
     // (Off the runtime: a store's room may be a walk of its folder.)
     let (b, n) = (budget.clone(), file.size - from);
-    let hold = tokio::task::spawn_blocking(move || b.hold(n))
-        .await
-        .map_err(io::Error::other)?;
+    let hold = crate::blocking::run("reserving room for a fetch", move || b.hold(n)).await?;
     let Some(mut hold) = hold else {
         return Err(io::Error::new(
             io::ErrorKind::StorageFull,
@@ -1107,26 +1106,24 @@ async fn fetch_once(
     };
     if held_version.as_deref() != Some(file.version.as_str()) {
         let (p, sha) = (part.to_path_buf(), file.version.clone());
-        tokio::task::spawn_blocking(move || -> io::Result<()> {
+        crate::blocking::run("noting a fetch's version", move || -> io::Result<()> {
             if let Some(d) = p.parent() {
                 std::fs::create_dir_all(d)?;
             }
             idn_common::fsutil::write_atomic(&version_path(&p), sha.as_bytes())
         })
-        .await
-        .map_err(io::Error::other)??;
+        .await??;
     }
     // Checked as it comes; what was held from before, read back first.
     let mut body = Body::new(&file);
     if from > 0 {
         let p = part.to_path_buf();
-        let (b, read) = tokio::task::spawn_blocking(move || {
+        let (b, read) = crate::blocking::run("reading back a part fetched", move || {
             let mut b = body;
             let r = pass_held(&p, from, &mut b);
             (b, r)
         })
-        .await
-        .map_err(io::Error::other)?;
+        .await?;
         body = b;
         read?;
         if body.have() != from {

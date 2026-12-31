@@ -462,6 +462,7 @@ impl Encoding {
                 timecode: f.timecode,
                 timestamp: f.timestamp,
                 metadata: f.metadata.clone(),
+                account: f.account,
                 hx_video: Some((self.fourcc, c.keyframe, packet)),
                 ..Default::default()
             }),
@@ -667,6 +668,8 @@ impl Encoding {
                     width: w,
                     height: h,
                     frame_rate: rate,
+                    // (The sound's: none when it goes on its own.)
+                    account: f.account.filter(|_| !sound.is_empty()),
                     audio: sound,
                     sample_rate: f.sample_rate,
                     timecode,
@@ -687,6 +690,7 @@ impl Encoding {
                     sample_rate: f.sample_rate,
                     timecode: f.timecode,
                     timestamp: f.timestamp,
+                    account: f.account,
                     ..Default::default()
                 }),
             );

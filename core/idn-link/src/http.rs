@@ -159,7 +159,7 @@ pub fn serve(
                 )
             } else {
                 let req = to_request(head, body);
-                match tokio::task::spawn_blocking(move || handler(req)).await {
+                match crate::blocking::run("answering a request", move || handler(req)).await {
                     Ok(r) => r,
                     Err(_) => Response::json_err("500 Internal Server Error", "the API failed"),
                 }

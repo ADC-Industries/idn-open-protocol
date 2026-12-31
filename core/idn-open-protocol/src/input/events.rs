@@ -92,6 +92,15 @@ pub struct AudioIn {
     pub header: AudioHeader,
     /// Planar 32-bit float samples, one `Vec` per channel, nominally −1.0..1.0.
     pub channels: Vec<Vec<f32>>,
+    /// Where the block's first sample lies on the sample timeline, and what has been added
+    /// to the sound since it was taken, when the source says so (`audio-account/1`).
+    pub account: Option<idn_sound::time::Account>,
+    /// The round trip of the connection it came over, as last measured
+    /// ([`InputStats::rtt_ms`]): sound can't have taken longer one way, so a block that is
+    /// always older than that by its account was numbered by a wrong clock
+    /// (`idn_sound::ends::NetIn::follow_trip`). None at all from this machine. `None`: not
+    /// measured on this connection, or the source doesn't answer (`stats/1`).
+    pub trip: Option<idn_sound::time::Trip>,
     /// How it arrived (as [`VideoIn::via`]).
     pub via: &'static str,
     /// When it arrived here.
@@ -120,7 +129,8 @@ impl Drop for AudioIn {
 }
 
 impl AudioIn {
-    /// A block with buffers of its own, not synced.
+    /// A block with buffers of its own, not synced; its account is the header's, and no
+    /// round trip is known.
     pub fn new(
         header: AudioHeader,
         channels: Vec<Vec<f32>>,
@@ -128,6 +138,8 @@ impl AudioIn {
         received: Instant,
     ) -> AudioIn {
         AudioIn {
+            account: header.account,
+            trip: None,
             header,
             channels,
             via,
@@ -365,6 +377,7 @@ mod sound_pool_tests {
             timecode: 0,
             timestamp: 0,
             metadata: None,
+            account: None,
         }
     }
 

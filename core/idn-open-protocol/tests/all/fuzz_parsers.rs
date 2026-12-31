@@ -290,6 +290,11 @@ fn frames_and_media_headers_mutated_never_panic() {
         timecode: 0,
         timestamp: 0,
         metadata: None,
+        account: Some(idn_sound::time::Account::taken(
+            96_000,
+            48_000,
+            idn_sound::time::Clock::Site(7),
+        )),
     };
     let ahe = ah.encode();
     let frame = Frame::text(1, 0, r#"<ndi_identify name="x"/>"#).encode();

@@ -15,6 +15,7 @@ impl Play {
         {
             d.drain();
             loop {
+                steps::step();
                 let (frame, ts, gpu) = match d.receive_owned() {
                     Ok(Some(x)) => x,
                     Ok(None) => break,

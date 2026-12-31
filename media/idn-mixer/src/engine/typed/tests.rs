@@ -393,10 +393,9 @@ fn samples() -> Vec<Command> {
             x32: Some(X32Patch {
                 address: Some("auto".into()),
             }),
-            clock: Some("device".into()),
-            clock_device: Some("STAGE (Desk A)".into()),
             iem_control: Some(true),
             iem_meter_hz: Some(10),
+            iem_frame_ms: Some(5.0),
             feedback: Some(FeedbackPatch {
                 notch_db: Some(6.0),
                 notch_hold_s: Some(0.0),
@@ -408,11 +407,18 @@ fn samples() -> Vec<Command> {
             edit_cut_fade_ms: Some(10),
             osc_client_keep_s: Some(600),
             behind_ms: Some(2.5),
+            level_ramp_ms: Some(5.0),
             clock_held_max: Some(10),
+            clock_restarted_keep_s: Some(120),
+            sound_missing_clear_s: Some(30),
             record_gap_max_s: Some(120),
+            record_buffer_s: Some(10),
+            record_late_s: Some(5.0),
+            record_late_clear_s: Some(60),
             plugins_run_without_failed: Some(true),
             plugins_sleep: Some(false),
             plugins_sleep_after_s: Some(20.0),
+            plugins_over_share: Some(0.25),
             ..Default::default()
         }),
         Command::Preamp {
@@ -857,25 +863,23 @@ fn the_typed_meters_tell_the_channels_and_the_readings_apart() {
 
 #[test]
 fn the_typed_routing_reads_the_matrix() {
-    use idn_open_protocol::node::routing::{matrix_json, with_lock};
+    use idn_open_protocol::node::routing::{DelayMode, RoutePlayout, matrix_json, with_playout};
     use idn_open_protocol::xml::Element;
-    let lock = idn_open_protocol::audio::LaneLock {
-        through: true,
-        fixed_ms: 2.0,
-        ppm: 0.0,
-        ended: "",
-        stopped: false,
+    let route = Element::new("route")
+        .with_attr("ch", "3")
+        .with_attr("tx", "STAGE (Stage box)")
+        .with_attr("tx_ch", "0")
+        .with_attr("state", "playing")
+        .with_attr("sig", "1")
+        .with_attr("via", "multicast");
+    let playout = RoutePlayout {
+        mode: DelayMode::Set(8),
+        delay_ms: 8.0,
+        needs_ms: 9.25,
+        missing_samples: 960,
+        ..Default::default()
     };
-    let route = with_lock(
-        Element::new("route")
-            .with_attr("ch", "3")
-            .with_attr("tx", "STAGE (Stage box)")
-            .with_attr("tx_ch", "0")
-            .with_attr("state", "playing")
-            .with_attr("sig", "1")
-            .with_attr("via", "multicast"),
-        &lock,
-    );
+    let route = with_playout(route, &playout);
     let status = Element::new("status")
         .with_child(
             Element::new("audio_tx")
@@ -924,14 +928,15 @@ fn the_typed_routing_reads_the_matrix() {
     assert!(r.signal);
     assert_eq!(r.via.as_deref(), Some("network"));
     assert_eq!(r.cast.as_deref(), Some("multicast"));
-    assert_eq!(r.lock.as_ref().map(|l| l.state.as_str()), Some("locked"));
-    assert_eq!(r.cost, None);
+    // Its playout as the Node's own type, and in the JSON again as it was.
+    assert_eq!(r.playout, Some(playout));
+    assert_eq!(serde_json::to_value(r).unwrap()["playout"], playout.json());
     let idle = &rx.routes[1];
     assert_eq!(
         (idle.ch, idle.signal, idle.via.as_deref()),
         (Some(4), false, None)
     );
-    assert_eq!(idle.lock, None);
+    assert_eq!(idle.playout, None);
     assert_eq!(v.network[0].channels, Some(16));
     assert_eq!(v.network[1].channels, None);
 }

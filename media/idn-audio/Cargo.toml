@@ -12,21 +12,26 @@ publish = false
 idn-open-protocol = { path = "../../core/idn-open-protocol" }
 # Sound cards: WASAPI on Windows, CoreAudio on macOS, ALSA on Linux (JACK and ASIO
 # behind features).
-cpal = "0.18"
+cpal = { version = "0.18", optional = true }
 idn-dsp = { path = "../../core/idn-dsp" }
+# The sound engine: sample numbers, the timed ring, the delay decision.
+idn-sound = { path = "../../core/idn-sound" }
 # Real-time priority for the audio threads (Windows' low-latency mode).
 idn-common = { path = "../../core/idn-common" }
 # ASIO's interface (IDN's own, from cwASIO's MIT headers; no Steinberg SDK).
-idn-asio-abi = { path = "../../core/idn-asio-abi" }
-
-# One program's sound on Linux: PipeWire's graph as `pw-dump` prints it.
-[target.'cfg(target_os = "linux")'.dependencies]
+idn-asio-abi = { path = "../../core/idn-asio-abi", optional = true }
+# What is kept of sources' delays; and one program's sound on Linux: PipeWire's graph as
+# `pw-dump` prints it.
 serde_json = "1"
+
+# Android's own sound output (AAudio; MIT OR Apache-2.0).
+[target.'cfg(target_os = "android")'.dependencies]
+ndk = { version = "0.9", default-features = false, features = ["audio", "api-level-33"] }
 
 # One program's sound (WASAPI process loopback), which cpal doesn't offer. The version cpal
 # and wgpu already bring.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62.2", features = [
+windows = { version = "0.62.2", optional = true, features = [
     "Win32_Foundation", "Win32_Media_Audio", "Win32_Security", "Win32_System_Com",
     "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Threading",
     "Win32_System_Diagnostics_ToolHelp",
@@ -34,10 +39,10 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 # Its `implement` macro (the activation's completion handler) names windows-core.
-windows-core = "0.62.2"
+windows-core = { version = "0.62.2", optional = true }
 # Windows' low-latency shared mode (IAudioClient3), which cpal doesn't offer. MIT; on the
 # same windows version.
-wasapi = "0.28"
+wasapi = { version = "0.28", optional = true }
 
 [features]
 # ASIO sound cards on Windows and Linux (`IDN_AUDIO_HOST=asio`), on by default: IDN's own
@@ -46,6 +51,26 @@ wasapi = "0.28"
 # (/etc/cwASIO). No Steinberg SDK at build or run time. On other targets
 # the feature compiles nothing.
 default = ["asio"]
-asio = ["cpal/custom"]
+asio = ["cards", "cpal/custom"]
 # JACK on Linux (needs libjack's development files).
-jack = ["cpal/jack"]
+jack = ["cards", "cpal/jack"]
+# The sound cards themselves. Without it: the sound engine's ends for a program that has
+# an output of its own (Android's libraries, a host's plugin): nothing of cpal, WASAPI,
+# ASIO or JACK is built.
+cards = ["dep:cpal", "dep:idn-asio-abi", "dep:windows", "dep:windows-core", "dep:wasapi"]
+
+# These open cards, or use what is only there with them.
+[[test]]
+name = "all"
+path = "tests/all/main.rs"
+required-features = ["cards"]
+
+[[test]]
+name = "no_alloc"
+path = "tests/no_alloc.rs"
+required-features = ["cards"]
+
+[[example]]
+name = "capture-check"
+path = "examples/capture-check.rs"
+required-features = ["cards"]

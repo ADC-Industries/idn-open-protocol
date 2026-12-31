@@ -29,8 +29,7 @@ pub struct Link {
     pub mac: Option<[u8; 6]>,
 }
 
-/// What lies between this machine and another (roadmap R.30): where a receiver starts its
-/// latency before it has measured the path.
+/// What lies between this machine and another (roadmap R.30).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Path {
     /// The other end is this machine.
@@ -46,18 +45,6 @@ pub enum Path {
 }
 
 impl Path {
-    /// The latency a receiver starts at on this path, ms (it then adapts to what it
-    /// measures): this machine 5, wired 10, Wi-Fi 40, a tunnel 60, unknown 20.
-    pub fn start_ms(self) -> u32 {
-        match self {
-            Path::Local => 5,
-            Path::Wired => 10,
-            Path::Wireless => 40,
-            Path::Tunnel => 60,
-            Path::Unknown => 20,
-        }
-    }
-
     /// Its name, for logs and states.
     pub fn name(self) -> &'static str {
         match self {
@@ -799,10 +786,6 @@ mod tests {
             Path::Tunnel
         );
         assert_eq!(path_with(ip([8, 8, 8, 8]), &links, |_| None), Path::Unknown);
-        assert_eq!(
-            (Path::Wired.start_ms(), Path::Wireless.start_ms()),
-            (10, 40)
-        );
         // This machine's own route to itself.
         assert_eq!(super::path_to(ip([127, 0, 0, 1])), Path::Local);
     }

@@ -1,6 +1,6 @@
 //! `idn audio aes67 list|recv|send` (spec/extensions/idn-aes67.md).
 
-use super::{finish, level};
+use super::finish;
 use crate::aes67::{
     Aes67Receiver, Aes67Sender, Announced, RecvConfig, SapListener, Sdp, SendConfig, local_address,
     receiver_socket,
@@ -8,6 +8,8 @@ use crate::aes67::{
 use idn_open_protocol::api::{AudioOptions, Output, OutputConfig, Publisher, PublisherConfig};
 use idn_open_protocol::input::{Input, InputConfig, InputEvent};
 use idn_open_protocol::secure::SecureConfig;
+use idn_sound::counted::stamp_of;
+use idn_sound::time::Account;
 use std::io;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -296,12 +298,14 @@ fn find_stream(what: &str, iface: Ipv4Addr) -> (Sdp, Option<Heard>) {
 
 /// How a block of a stream goes out, its first sample taken at `ts`. On our grandmaster
 /// (`on_site_clock`) its blocks are cut by the site clock (idn-clock.md §C.3); else its
-/// timestamps run on the stream's own clock and say nothing of the site's.
-fn stamped(ts: i64, on_site_clock: bool) -> AudioOptions {
+/// timestamps run on the stream's own clock and say nothing of the site's. `account` is
+/// its place on the sample timeline.
+fn stamped(ts: i64, on_site_clock: bool, account: Account) -> AudioOptions {
     AudioOptions {
         timestamp: Some(ts),
         paced_by_site: on_site_clock,
         own_clock: !on_site_clock,
+        account: Some(account),
         ..Default::default()
     }
 }
@@ -321,8 +325,14 @@ fn start_receiver(
         jitter_ms: jitter,
         block_ms: if low_latency { 2 } else { 10 },
     };
-    let rx = Aes67Receiver::start(&cfg, move |block, ts, on_site_clock| {
-        let _ = o.send_audio(block, stamped(ts, on_site_clock));
+    // What the stream's buffer holds back, and a little for its way here, is in the account:
+    // whoever receives this from here knows only the way from here.
+    let most_ns = i64::from(jitter) * 1_000_000 + 5_000_000;
+    let mut held = crate::held::Held::default();
+    let rx = Aes67Receiver::start(&cfg, move |r| {
+        let (now, clock) = crate::timed::now();
+        let account = held.on(r.account, now, clock, most_ns);
+        let _ = o.send_audio(r.block, stamped(r.timestamp, r.on_site_clock, account));
     })
     .unwrap_or_else(|e| fail(format!("receiving {}:{}: {e}", sdp.group, sdp.port)));
     println!(
@@ -539,13 +549,8 @@ fn send(
                     a.header.sample_rate,
                     a.share_channels(),
                 );
-                tx.push(
-                    &block,
-                    idn_open_protocol::audio::site_time(
-                        a.header.timestamp,
-                        a.header.metadata.as_deref(),
-                    ),
-                );
+                let stamp = stamp_of(a.header.timestamp);
+                tx.push_numbered(&block, a.account.as_ref(), stamp, a.trip);
             }
             // Said, so a source that refuses this machine isn't silence unexplained.
             Some(InputEvent::State(st)) => println!("{source:?}: {st:?}"),
@@ -612,24 +617,25 @@ fn follow_site_clock(tx: &mut Aes67Sender, sdp_file: &Option<String>) {
     }
 }
 
-/// The sender's line every 10 s: packets, skips, its clock and its lane.
+/// The sender's line every 10 s: packets, skips, late packets and refused sends, its
+/// clock, and how its sound is played.
 #[inline]
 fn say_send_status(tx: &Aes67Sender, start: Instant) {
-    let (st, l) = (tx.stats(), tx.lane_stats());
+    let st = tx.stats();
+    let sound = tx.sound_line();
     println!(
-        "{:4.0} s: {} packets, {} skips, timed by {}; {}, correction {:+.1} ppm, underruns {}, pauses {}",
+        "{:4.0} s: {} packets, {} skips, {} late (worst {:.1} ms), {} send errors, timed by {}; {sound}",
         start.elapsed().as_secs_f64(),
         st.packets,
         st.skips,
+        st.late,
+        st.worst_late_us as f64 / 1000.0,
+        st.send_errors,
         if st.ptp {
             "the site clock (PTP)"
         } else {
             "this machine's clock"
         },
-        level(&l),
-        l.correction_ppm,
-        l.underruns,
-        l.pauses,
     );
 }
 
@@ -667,15 +673,19 @@ mod tests {
         assert!(may_move(&mut refused, &sdp(1), t + TRY_AGAIN, || Ok(())));
     }
 
-    /// A stream's timestamps are given as site time only while its clock is the site's.
+    /// A stream's timestamps are given as site time only while its clock is the site's. Its
+    /// account goes along as it is.
     #[test]
     fn a_stream_on_its_own_clock_is_not_site_time() {
-        let site = stamped(7, true);
+        let account = Account::taken(96, 48_000, idn_sound::time::Clock::Own(3));
+        let site = stamped(7, true, account);
         assert_eq!(
             (site.timestamp, site.paced_by_site, site.own_clock),
             (Some(7), true, false)
         );
-        let own = stamped(7, false);
+        assert_eq!(site.account, Some(account));
+        let own = stamped(7, false, account);
+        assert_eq!(own.account, Some(account));
         assert_eq!(
             (own.timestamp, own.paced_by_site, own.own_clock),
             (Some(7), false, true)

@@ -266,12 +266,15 @@ fn run_outside(program: &str, before: &[&str], skip: usize) -> ExitCode {
         eprintln!("idn: {}: {e}", path.display());
         ExitCode::from(127)
     }
-    // Windows: the program in a job of this process's, so it ends with it (
-    // the Node's supervisor kills `idn.exe` to stop or restart a service; the program it
-    // ran, idn-aoip.exe among them, lived on holding its ports, and the new one failed).
+    // Windows: the program in a job of this process's, so it ends with it (one the
+    // supervisor had to kill left the program it ran, idn-aoip.exe among them, holding its
+    // ports, and the new one failed).
     #[cfg(windows)]
     let status = cmd.spawn().and_then(|mut c| {
         idn_common::supervisor::in_job(&c);
+        // The Node's supervisor asks `idn.exe` to stop: the program it runs is the one to
+        // hear it, and this one ends after it.
+        idn_common::ask_stop::pass_on(c.id());
         // Ctrl+C reaches the program too (one console): it stops itself and finishes
         // (`idn codec record`/`convert` remove their partial file); this launcher ending
         // first would end it at once, through the job.

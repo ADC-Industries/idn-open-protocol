@@ -15,6 +15,9 @@ idn-common = { path = "../../core/idn-common" }
 idn-open-protocol = { path = "../../core/idn-open-protocol", features = ["gpu"] }
 # Compressed video (NDI|HX cameras, codec/1) decoded and encoded through FFmpeg.
 idn-ffmpeg = { path = "../../core/idn-ffmpeg", features = ["gpu"] }
+# Routed sound played by its numbers on the sound engine (no sound cards here).
+idn-audio = { path = "../idn-audio", default-features = false }
+idn-sound = { path = "../../core/idn-sound" }
 # SpeedHQ's inverse DCT on the GPU, the samples read back for the host.
 idn-shq-gpu = { path = "../../core/idn-shq-gpu" }
 # The plugin's one GPU device (MIT OR Apache-2.0).

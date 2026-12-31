@@ -288,10 +288,12 @@ build_windows() {
   unstamp "$w"; unstamp "$w8"
   # (The runs themselves: scripts/programs.sh, shared with prune-target.sh.)
   windows_builds windows_build "$K"
+  # The ASIO driver and the audio plugin carry no sound card code.
+  cards_absent --target x86_64-pc-windows-gnu
   # A Windows lab round: the timing tools and the MQTT client too (as the Linux handoff's).
   if [ "$LAB" = windows ]; then
     windows_build pkg-tools cargo build --release --target x86_64-pc-windows-gnu -p idn-open-protocol \
-      --example avsync --example stream_log --example beep_offset --example audio_chain || true
+      --example avsync --example stream_log --example beep_offset || true
     windows_build pkg-tools cargo build --release --target x86_64-pc-windows-gnu -p idn-mqtt --example mqtt || true
     windows_build pkg-tools cargo build --release --target x86_64-pc-windows-gnu -p idn-node \
       --example mqtt_watch --example modbus_sim || true
@@ -331,7 +333,7 @@ handoff_linux() {
   cp "$LB/libidn_audio_plugins.so" "$H/IDN.clap"
   mkdir -p "$H/IDN.vst3/Contents/x86_64-linux"
   cp "$LB/libidn_audio_plugins.so" "$H/IDN.vst3/Contents/x86_64-linux/IDN.so"
-  for x in decode_bench compose_bench avsync stream_log beep_offset audio_chain gpu_recv; do
+  for x in decode_bench compose_bench gateway_feed avsync lab_avsync stream_log beep_offset gpu_recv desk_bench; do
     if [ -f "$LB/examples/$x" ]; then cp "$LB/examples/$x" "$H/"; else echo "package.sh: $x didn't build (left out)" >&2; fi
   done
   for x in mqtt va_gpu_check mqtt_watch modbus_sim hosted_link hosted_site site_viewer helper_host handset library_lab sm_library; do

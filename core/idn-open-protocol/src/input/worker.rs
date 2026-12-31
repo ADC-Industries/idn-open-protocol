@@ -178,7 +178,7 @@ impl Worker {
     }
 
     /// A command of the application: noted, and sent to the source where it is told.
-    fn on_command(&mut self, c: Command, retry_at: &mut Option<Instant>) {
+    pub(super) fn on_command(&mut self, c: Command, retry_at: &mut Option<Instant>) {
         let is_metadata = matches!(c, Command::Metadata(_));
         let Some((k, xml)) = self.message_for(c, retry_at) else {
             return;
@@ -228,6 +228,14 @@ impl Worker {
             }
             Command::Coefficients(on) => {
                 self.cfg.coefficients = on;
+                return None;
+            }
+            Command::SourceEnded => {
+                if !self.conns.is_empty() {
+                    self.end_session();
+                    // (Lost like any other: the loop says so and looks for it again.)
+                    self.pending_lost = Some("the program sending it ended".into());
+                }
                 return None;
             }
             #[cfg(feature = "gpu")]
@@ -345,6 +353,10 @@ impl Worker {
                 self.collect_ahead(false);
                 Next::Again
             }
+            Ok(Incoming::Announced(a)) => {
+                self.on_announced(a);
+                Next::Again
+            }
             Ok(Incoming::Machine(epoch, sound, seq)) => {
                 if !sound {
                     self.tx.video_waiting.fetch_sub(1, Ordering::Relaxed);
@@ -388,6 +400,7 @@ impl Worker {
             return false;
         }
         self.finding.lost_at = Some(Instant::now());
+        self.watch_announcements();
         *retry_at = Some(Instant::now() + Duration::from_secs(1));
         // Closed before any media, several times running: the source is refusing
         // us (it holds a refused connection about 2 s first, §E.8.5). Back off
@@ -526,13 +539,14 @@ impl Worker {
             Incoming::Quic(QEvent::Closed(a, r)) => self
                 .quic_closed(a, &r)
                 .map_or(Arrived::Nothing, Arrived::Lost),
-            Incoming::Gone(c, heard) => self
-                .source_gone(c, heard)
+            Incoming::AtPort(c, heard, said) => self
+                .port_said(c, heard, said)
                 .map_or(Arrived::Nothing, Arrived::Lost),
             // Dealt with where they arrive ([`Self::next_message`]).
             Incoming::Resolved(_)
             | Incoming::Upgrade(..)
             | Incoming::Decoded
+            | Incoming::Announced(_)
             | Incoming::RouterLook(_)
             | Incoming::Machine(..) => Arrived::Nothing,
         }
@@ -575,18 +589,6 @@ impl Worker {
             }
         }
         None
-    }
-
-    /// Nothing listens on the source's port any more, asked for control connection `c` as
-    /// its link had heard `heard`. Returns `Some(reason)` when that is still the session and
-    /// the link still silent: the session ends, not left to the idle timeout.
-    fn source_gone(&mut self, c: u32, heard: u64) -> Option<String> {
-        let now = self.session.link.as_ref().map(|l| l.heard());
-        if c != self.active || now != Some(heard) {
-            return None;
-        }
-        self.end_session();
-        Some("the source's program is gone (nothing listens on its port)".into())
     }
 
     /// A sender's QUIC media connection.

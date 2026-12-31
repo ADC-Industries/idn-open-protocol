@@ -7,8 +7,6 @@ use super::*;
 pub const HPF_DEFAULT: f32 = 80.0;
 /// A low-pass switched on with no frequency used before (Hz).
 pub const LPF_DEFAULT: f32 = 12_000.0;
-/// The clocks the desk may follow ([`Settings::clock`]).
-pub const CLOCKS: [&str; 5] = ["auto", "card", "site", "own", "device"];
 /// The recorder's track formats ([`Settings::record_format`]), the default first.
 pub const RECORD_FORMATS: [&str; 2] = ["float32", "pcm24"];
 /// The places new recordings go ([`Settings::recordings_place`]), the default first.
@@ -32,16 +30,63 @@ pub const BEHIND_MS: f32 = 5.0;
 pub const BEHIND_MS_MIN: f32 = 0.5;
 /// The largest [`Settings::behind_ms`], milliseconds (where the clock skips ahead).
 pub const BEHIND_MS_MAX: f32 = 50.0;
+/// How long a level takes to a new value by default ([`Settings::level_ramp_ms`]),
+/// milliseconds.
+pub const LEVEL_RAMP_MS: f32 = 2.0;
+/// The shortest [`Settings::level_ramp_ms`], milliseconds (shorter clicks).
+pub const LEVEL_RAMP_MS_MIN: f32 = 0.5;
+/// The longest [`Settings::level_ramp_ms`], milliseconds.
+pub const LEVEL_RAMP_MS_MAX: f32 = 100.0;
+/// For how many days a network source's delay is remembered by default
+/// ([`Settings::net_kept_days`]).
+pub const NET_KEPT_DAYS: u32 = 30;
+/// The most days (the least is 0: none is remembered).
+pub const NET_KEPT_DAYS_MAX: u32 = 365;
 /// How many times a minute the desk's clock may be woken more than a block late before that
 /// is a problem, by default ([`Settings::clock_held_max`]).
 pub const CLOCK_HELD_MAX: u32 = 3;
 /// The largest [`Settings::clock_held_max`] (the smallest is 0: a problem at the first).
 pub const CLOCK_HELD_LIMIT: u32 = 600;
+/// How long the desk's clock started again stays a problem by default
+/// ([`Settings::clock_restarted_keep_s`]), seconds.
+pub const CLOCK_RESTARTED_KEEP_S: u64 = 600;
+/// The shortest, seconds.
+pub const CLOCK_RESTARTED_KEEP_MIN_S: u64 = 10;
+/// The longest, seconds (a day).
+pub const CLOCK_RESTARTED_KEEP_MAX_S: u64 = 86_400;
+/// How long a source's missing sound stays a problem by default
+/// ([`Settings::sound_missing_clear_s`]), seconds.
+pub const SOUND_MISSING_CLEAR_S: u64 = 60;
+/// The shortest, seconds.
+pub const SOUND_MISSING_CLEAR_MIN_S: u64 = 5;
+/// The longest, seconds (an hour).
+pub const SOUND_MISSING_CLEAR_MAX_S: u64 = 3600;
 /// The most silence a recording has written for one gap by default
 /// ([`Settings::record_gap_max_s`]), seconds.
 pub const RECORD_GAP_MAX_S: u64 = 60;
 /// The largest [`Settings::record_gap_max_s`], seconds (the smallest is 1).
 pub const RECORD_GAP_LIMIT_S: u64 = 3600;
+/// How much sound of a recording can wait for its disk by default
+/// ([`Settings::record_buffer_s`]), seconds.
+pub const RECORD_BUFFER_S: u64 = 4;
+/// The largest [`Settings::record_buffer_s`], seconds (the smallest is 1): 185 MB for 32
+/// channels at 48 kHz.
+pub const RECORD_BUFFER_MAX_S: u64 = 30;
+/// How far a recording may be behind before that is a problem, by default
+/// ([`Settings::record_late_s`]), seconds: half of what can wait for its disk, so it is told
+/// before sound is lost.
+pub const RECORD_LATE_S: f32 = 2.0;
+/// The least, seconds.
+pub const RECORD_LATE_MIN_S: f32 = 0.5;
+/// The most, seconds: as much as can wait at most.
+pub const RECORD_LATE_MAX_S: f32 = 30.0;
+/// How long a recording's disk must keep up before that problem is over, by default
+/// ([`Settings::record_late_clear_s`]), seconds.
+pub const RECORD_LATE_CLEAR_S: u64 = 30;
+/// The shortest, seconds.
+pub const RECORD_LATE_CLEAR_MIN_S: u64 = 5;
+/// The longest, seconds (an hour).
+pub const RECORD_LATE_CLEAR_MAX_S: u64 = 3600;
 /// How long a strip is silent before its plugins sleep by default
 /// ([`Settings::plugins_sleep_after_s`]), seconds.
 pub const PLUGINS_SLEEP_AFTER_S: f32 = 10.0;
@@ -49,9 +94,11 @@ pub const PLUGINS_SLEEP_AFTER_S: f32 = 10.0;
 pub const PLUGINS_SLEEP_MIN_S: f32 = 1.0;
 /// The largest [`Settings::plugins_sleep_after_s`], seconds.
 pub const PLUGINS_SLEEP_MAX_S: f32 = 3600.0;
-/// The longest [`Settings::clock_device`] (a transmitter's name, `HOST (name)`), in
-/// characters.
-pub const MAX_CLOCK_DEVICE: usize = 256;
+/// The share of a block's time past which a block of one plugin is counted by default
+/// ([`Settings::plugins_over_share`]).
+pub const PLUGINS_OVER_SHARE: f32 = 0.5;
+/// The smallest [`Settings::plugins_over_share`] (the largest is 1: the whole block).
+pub const PLUGINS_OVER_SHARE_MIN: f32 = 0.05;
 
 /// Whether `id` is an output endpoint id as `endpoint_add` makes them: `e` and a number.
 pub fn is_endpoint_id(id: &str) -> bool {
@@ -201,6 +248,11 @@ pub fn named_bus(v: &serde_json::Value) -> Result<usize, String> {
 }
 
 impl Settings {
+    /// [`Settings::net_wait`] and its figure, as the sound engine takes them.
+    pub fn network_wait(&self) -> NetWait {
+        NetWait::of(&self.net_wait, self.net_wait_ms).unwrap_or_default()
+    }
+
     /// The channel whose settings channel `i` (from 0) plays with: a linked pair's first
     /// for its second, else itself.
     pub fn lead_of(&self, i: usize) -> usize {
@@ -310,8 +362,6 @@ impl Settings {
                 ..Default::default()
             },
             endpoints: Vec::new(),
-            clock: "auto".into(),
-            clock_device: String::new(),
             solo_afl: false,
             auto_park: false,
             block: default_block(),
@@ -320,6 +370,7 @@ impl Settings {
             iem_mixes: Vec::new(),
             iem_control: false,
             iem_meter_hz: crate::iem::METER_HZ,
+            iem_frame_ms: None,
             includes_iem: false,
             feedback: Default::default(),
             player_patch: BTreeMap::new(),
@@ -329,11 +380,21 @@ impl Settings {
             edit_cut_fade_ms: crate::record::edit::play::CUT_FADE_MS,
             osc_client_keep_s: OSC_CLIENT_KEEP_S,
             behind_ms: BEHIND_MS,
+            level_ramp_ms: LEVEL_RAMP_MS,
+            net_wait: NetWait::Auto.name().into(),
+            net_wait_ms: NetWait::USUAL_MS,
+            net_kept_days: NET_KEPT_DAYS,
             clock_held_max: CLOCK_HELD_MAX,
+            clock_restarted_keep_s: CLOCK_RESTARTED_KEEP_S,
+            sound_missing_clear_s: SOUND_MISSING_CLEAR_S,
             record_gap_max_s: RECORD_GAP_MAX_S,
+            record_buffer_s: RECORD_BUFFER_S,
+            record_late_s: RECORD_LATE_S,
+            record_late_clear_s: RECORD_LATE_CLEAR_S,
             plugins_run_without_failed: false,
             plugins_sleep: true,
             plugins_sleep_after_s: PLUGINS_SLEEP_AFTER_S,
+            plugins_over_share: PLUGINS_OVER_SHARE,
             // The buses of before 2026-11-08 on the first outputs as they were; those
             // added since (aux 9–16, matrix 5–8, FX 5–8) on none: outputs left free for a
             // switcher's feed or a patch (a new desk had none free).
@@ -349,6 +410,7 @@ impl Settings {
                 .collect(),
             afv: Afv::default(),
             output_delay: vec![0.0; OUTPUTS],
+            last_stage: LastStage::default(),
         }
     }
 
@@ -447,6 +509,7 @@ impl Settings {
             d.release = d.release.clamp(10.0, 10_000.0);
         }
         self.afv.off = fader(self.afv.off).min(0.0);
+        self.last_stage = self.last_stage.held();
         self.output_delay.resize(outputs, 0.0);
         for d in &mut self.output_delay {
             *d = if d.is_finite() {
@@ -499,21 +562,8 @@ impl Settings {
             b.effect = std::mem::take(&mut b.effect).bounded();
             b.geq = std::mem::take(&mut b.geq).bounded();
         }
-        self.clock_device = self.clock_device.trim().to_owned();
-        // A name no transmitter has (control characters, too long; a file edited by
-        // hand): none.
-        if self.clock_device.chars().count() > MAX_CLOCK_DEVICE
-            || self.clock_device.chars().any(char::is_control)
-        {
-            self.clock_device.clear();
-        }
         self.normalise_endpoint_ids();
         self.feedback = self.feedback.bounded();
-        if !CLOCKS.contains(&self.clock.as_str())
-            || (self.clock == "device" && self.clock_device.is_empty())
-        {
-            self.clock = "auto".into();
-        }
         if !RECORD_FORMATS.contains(&self.record_format.as_str()) {
             self.record_format = RECORD_FORMATS[0].into();
         }
@@ -530,13 +580,45 @@ impl Settings {
         } else {
             BEHIND_MS
         };
+        self.level_ramp_ms = if self.level_ramp_ms.is_finite() {
+            self.level_ramp_ms
+                .clamp(LEVEL_RAMP_MS_MIN, LEVEL_RAMP_MS_MAX)
+        } else {
+            LEVEL_RAMP_MS
+        };
+        self.net_wait_ms = self.net_wait_ms.min(NetWait::MOST_MS);
+        if !NetWait::MODES.contains(&self.net_wait.as_str()) {
+            self.net_wait = NetWait::Auto.name().into();
+        }
+        self.net_kept_days = self.net_kept_days.min(NET_KEPT_DAYS_MAX);
         self.clock_held_max = self.clock_held_max.min(CLOCK_HELD_LIMIT);
+        self.clock_restarted_keep_s = self
+            .clock_restarted_keep_s
+            .clamp(CLOCK_RESTARTED_KEEP_MIN_S, CLOCK_RESTARTED_KEEP_MAX_S);
+        self.sound_missing_clear_s = self
+            .sound_missing_clear_s
+            .clamp(SOUND_MISSING_CLEAR_MIN_S, SOUND_MISSING_CLEAR_MAX_S);
         self.record_gap_max_s = self.record_gap_max_s.clamp(1, RECORD_GAP_LIMIT_S);
+        self.record_buffer_s = self.record_buffer_s.clamp(1, RECORD_BUFFER_MAX_S);
+        self.record_late_s = if self.record_late_s.is_finite() {
+            self.record_late_s
+                .clamp(RECORD_LATE_MIN_S, RECORD_LATE_MAX_S)
+        } else {
+            RECORD_LATE_S
+        };
+        self.record_late_clear_s = self
+            .record_late_clear_s
+            .clamp(RECORD_LATE_CLEAR_MIN_S, RECORD_LATE_CLEAR_MAX_S);
         self.plugins_sleep_after_s = if self.plugins_sleep_after_s.is_finite() {
             self.plugins_sleep_after_s
                 .clamp(PLUGINS_SLEEP_MIN_S, PLUGINS_SLEEP_MAX_S)
         } else {
             PLUGINS_SLEEP_AFTER_S
+        };
+        self.plugins_over_share = if self.plugins_over_share.is_finite() {
+            self.plugins_over_share.clamp(PLUGINS_OVER_SHARE_MIN, 1.0)
+        } else {
+            PLUGINS_OVER_SHARE
         };
         for d in &mut self.dca {
             d.fader = fader(d.fader);
@@ -579,6 +661,10 @@ impl Settings {
         self.outputs.extend((have..outputs).map(default_patch));
         crate::iem::normalise(&mut self.iem_mixes, n);
         self.iem_meter_hz = crate::iem::meter_hz_allowed(self.iem_meter_hz);
+        // (One a file has that there isn't: none said.)
+        self.iem_frame_ms = self
+            .iem_frame_ms
+            .filter(|ms| crate::iem::FRAME_MS_ALLOWED.contains(ms));
         self
     }
 

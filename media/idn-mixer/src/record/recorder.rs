@@ -1,6 +1,7 @@
 //! Recording: the [`Recorder`], its writer thread, and the recordings being made here.
 
 use super::*;
+use idn_sound::pass::Pass;
 
 /// A recording's set-up beyond its tracks: its format, the desk's name and its settings.
 #[derive(Debug, Clone, Default)]
@@ -14,14 +15,18 @@ pub struct Setup {
     /// `None`: [`RECORD_GAP_MAX_S`](crate::desk::RECORD_GAP_MAX_S)): a longer one ends the
     /// recording ([`Recorder::lost`]).
     pub gap_max_s: Option<u64>,
+    /// How much sound can wait for the disk, seconds (the desk's `record_buffer_s`; `None`:
+    /// [`RECORD_BUFFER_S`](crate::desk::RECORD_BUFFER_S)): what comes while that is full is
+    /// dropped, counted, with silence in its place.
+    pub buffer_s: Option<u64>,
     /// Other folders of recordings the new one's name must be free in too: a recording is
     /// asked for by its folder's name, whichever place it is in.
     pub others: Vec<PathBuf>,
     /// The folder's files are made by the writer as it starts, not by
     /// [`Recorder::start_with`]: that one answers once the folder is there, and what the desk
-    /// plays from then on waits for its files (4 s of it at most, as with a disk that stalls
-    /// later). Files that can't be made end the recording as an error while it runs does
-    /// ([`Recorder::failure`]), and its stop takes the folder away.
+    /// plays from then on waits for its files ([`Setup::buffer_s`] of it at most, as with a
+    /// disk that stalls later). Files that can't be made end the recording as an error while
+    /// it runs does ([`Recorder::failure`]), and its stop takes the folder away.
     pub later: bool,
 }
 
@@ -89,30 +94,13 @@ pub struct Recorder {
     pub(super) started: Instant,
     pub(super) rate: u32,
     pub(super) format: Format,
-    pub(super) tx: Option<SyncSender<Queued>>,
-    /// Blocks' buffers the writer is done with, filled again by [`push`](Self::push): no
-    /// allocation per block on the desk's clock.
-    pub(super) spare: Receiver<Vec<Vec<f32>>>,
+    /// Where the desk's clock puts its blocks.
+    pub(super) intake: Arc<Intake>,
     pub(super) frames: Arc<AtomicU64>,
-    /// Frames handed to the writer (blocks dropped not counted): the sample the files are
-    /// at once it has written them, where a marker placed now goes.
-    pub(super) queued: AtomicU64,
     /// The site time of the first sample, ns ([`NO_TIME`]: none, or not yet).
     pub(super) site_start: Arc<AtomicI64>,
     /// Its markers (§M.13).
     pub markers: Arc<markers::Store>,
-    pub(super) dropped: Arc<AtomicU64>,
-    /// Samples lost since the last block queued (blocks dropped here, blocks the clock
-    /// skipped): written as silence ahead of the next block, so what follows stays where
-    /// it was played.
-    pub(super) owed: AtomicU64,
-    /// `queued` and `owed` together, as one number for whoever asks where the recording is
-    /// (read apart, a look between the two changes of one block stepped back).
-    pub(super) at: AtomicU64,
-    /// The most samples owed for one gap, and whether one was longer: nothing more is
-    /// taken, and the writer ends once it has written what is queued.
-    pub(super) gap_max: u64,
-    pub(super) over: Arc<AtomicBool>,
     /// All the samples written as silence for lost ones.
     pub(super) filled: Arc<AtomicU64>,
     pub(super) error: Arc<Mutex<Option<Failure>>>,
@@ -127,10 +115,47 @@ pub struct Recorder {
     pub(super) beat: Arc<AtomicU64>,
     /// The longest a stop waits for a writer that does nothing ([`DISK_WAIT`]).
     pub(super) disk_wait: Duration,
+    /// How much sound can wait for the disk, seconds.
+    buffer_s: u64,
     /// Its files couldn't be made ([`Setup::later`]): nothing of it is kept.
     pub(super) unmade: Arc<AtomicBool>,
     /// The writer, giving back the tracks' peaks to be finished.
     pub(super) thread: Option<std::thread::JoinHandle<PeaksOut>>,
+}
+
+/// A recording's end on the desk's clock ([`Recorder::intake`]), which puts each block here:
+/// all it does is try, count and go on, whatever the writer, its disk or a status does.
+pub struct Intake {
+    /// Blocks on their way to the writer, and their buffers back from it to be filled
+    /// again: no allocation per block on the desk's clock.
+    pub(super) blocks: Pass<Queued>,
+    pub(super) spare: Pass<Vec<Vec<f32>>>,
+    /// Each track's desk input (from 0) and channel (from 1).
+    tracks: Vec<(usize, usize)>,
+    rate: u32,
+    /// Frames handed to the writer (blocks dropped not counted): the sample the files are
+    /// at once it has written them, where a marker placed now goes.
+    queued: AtomicU64,
+    site_start: Arc<AtomicI64>,
+    dropped: AtomicU64,
+    /// Samples lost since the last block queued (blocks dropped here, blocks the clock
+    /// skipped): written as silence ahead of the next block, so what follows stays where
+    /// it was played.
+    owed: AtomicU64,
+    /// `queued` and `owed` together, as one number for whoever asks where the recording is
+    /// (read apart, a look between the two changes of one block stepped back).
+    at: AtomicU64,
+    /// The most samples owed for one gap, and whether one was longer: nothing more is
+    /// taken, and the writer ends once it has written what is queued.
+    gap_max: u64,
+    over: Arc<AtomicBool>,
+    /// The writer ended ([`Recorder`]'s).
+    ended: Arc<AtomicBool>,
+    /// A gap too long ended it, not said yet ([`Intake::tell_cut`]): its samples, and when
+    /// on this machine's monotonic clock, ns.
+    cut: AtomicBool,
+    cut_gap: AtomicU64,
+    cut_at: AtomicI64,
 }
 
 /// The longest a stop waits for a disk that takes nothing more: a slow one that goes on
@@ -290,11 +315,13 @@ impl Recorder {
             true => Err(make),
             false => Ok(make()?),
         };
-        // 4 s of blocks waiting at most, whatever their size (the disk stalling that long
+        // So many blocks waiting at most, whatever their size (the disk stalling that long
         // drops blocks, counted, rather than holding up the desk).
-        let depth = (4 * rate as usize / block.max(1)).max(64);
-        let (tx, rx) = sync_channel::<Queued>(depth);
-        let (back, spare) = sync_channel::<Vec<Vec<f32>>>(depth);
+        let buffer_s = setup.buffer_s.unwrap_or(crate::desk::RECORD_BUFFER_S);
+        let depth = usize::try_from(buffer_s.saturating_mul(u64::from(rate))).unwrap_or(usize::MAX)
+            / block.max(1);
+        let depth = depth.max(64);
+        let spare = Pass::new(depth);
         // Blocks made here, ahead, as many as can wait: the clock thread only ever takes a
         // spare (made on it while none had come back yet, 64 against a queue of 1500; a bug
         // round).
@@ -303,7 +330,7 @@ impl Recorder {
             let b = (0..tracks.len())
                 .map(|_| Vec::with_capacity(block))
                 .collect();
-            let _ = back.try_send(b);
+            let _ = spare.give(b);
         }
         let frames = Arc::new(AtomicU64::new(0));
         let error = Arc::new(Mutex::new(None));
@@ -311,8 +338,29 @@ impl Recorder {
         let ended_at = Arc::new(OnceLock::new());
         let filled = Arc::new(AtomicU64::new(0));
         let over = Arc::new(AtomicBool::new(false));
+        let intake = Arc::new(Intake {
+            blocks: Pass::new(depth),
+            spare,
+            tracks: tracks.iter().map(|t| (t.input, t.channel)).collect(),
+            rate,
+            queued: AtomicU64::new(0),
+            site_start: site_start.clone(),
+            dropped: AtomicU64::new(0),
+            owed: AtomicU64::new(0),
+            at: AtomicU64::new(0),
+            gap_max: setup
+                .gap_max_s
+                .unwrap_or(crate::desk::RECORD_GAP_MAX_S)
+                .saturating_mul(u64::from(rate)),
+            over: over.clone(),
+            ended: ended.clone(),
+            cut: AtomicBool::new(false),
+            cut_gap: AtomicU64::new(0),
+            cut_at: AtomicI64::new(0),
+        });
+        let from_clock = intake.clone();
         let (fr, er, en, format) = (frames.clone(), error.clone(), ended.clone(), setup.format);
-        let (fi, ov, at) = (filled.clone(), over.clone(), ended_at.clone());
+        let (fi, at) = (filled.clone(), ended_at.clone());
         let (tail, beat) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         let (ta, be) = (tail.clone(), beat.clone());
         let unmade = Arc::new(AtomicBool::new(false));
@@ -343,14 +391,14 @@ impl Recorder {
                     failing: None,
                 };
                 write_loop(
-                    rx,
-                    back,
+                    (&from_clock.blocks, &from_clock.spare),
                     files,
                     (&fr, &fi, &ta, &be),
                     &er,
-                    (&en, &ov, &at),
+                    (&en, &over, &at),
                     Some(note_start),
                 );
+                from_clock.tell_cut(&mut er.lock_ok(), &at);
                 peaks
             })?;
         Ok(Recorder {
@@ -360,19 +408,9 @@ impl Recorder {
             started: Instant::now(),
             rate,
             format: setup.format,
-            tx: Some(tx),
-            spare,
+            intake,
             frames,
-            queued: AtomicU64::new(0),
             site_start,
-            dropped: Arc::new(AtomicU64::new(0)),
-            owed: AtomicU64::new(0),
-            at: AtomicU64::new(0),
-            gap_max: setup
-                .gap_max_s
-                .unwrap_or(crate::desk::RECORD_GAP_MAX_S)
-                .saturating_mul(u64::from(rate)),
-            over,
             filled,
             error,
             ended,
@@ -380,145 +418,66 @@ impl Recorder {
             tail,
             beat,
             disk_wait: DISK_WAIT,
+            buffer_s,
             unmade,
             thread: Some(thread),
         })
     }
 
-    /// This block of the desk's inputs: the recorded ones' samples queued for the writer.
+    /// Its end on the desk's clock, which that thread keeps for as long as it records
+    /// (nothing it does there waits for what is done with the recorder here).
+    pub fn intake(&self) -> Arc<Intake> {
+        self.intake.clone()
+    }
+
+    /// [`Intake::push`].
     pub fn push(&self, inputs: &[Vec<f32>]) {
-        self.push_except(inputs, &[], None);
+        self.intake.push(inputs);
     }
 
-    /// [`Recorder::push`], silence written for the channels marked in `quiet` (by channel,
-    /// from 0): those for the musicians' ears only (§M.32) never reach a recording.
-    /// `due`: the moment the block was due on this machine's monotonic clock, its first
-    /// sample's, which the recording's start is told by (`None`: a block just captured,
-    /// whose last sample is now).
+    /// [`Intake::push_except`].
     pub fn push_except(&self, inputs: &[Vec<f32>], quiet: &[bool], due: Option<i64>) {
-        let Some(tx) = &self.tx else { return };
-        // The writer gone (it stopped at an error): nothing more taken, filled or freed on
-        // the clock (each block freed one of the spares it had given
-        // back, until none was left). None spare: every block is waiting for the writer
-        // (the queue full), so this one is dropped, counted, as a full queue drops it
-        // (nothing made on the clock thread).
-        if self.ended.load(Ordering::Acquire) || self.over.load(Ordering::Acquire) {
-            return;
-        }
-        let n = inputs.first().map_or(0, Vec::len);
-        let mut block = match self.spare.try_recv() {
-            Ok(b) => b,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
-                self.lost(n as u64);
-                return;
-            }
-        };
-        block.resize_with(self.tracks.len(), Vec::new);
-        for (b, t) in block.iter_mut().zip(&self.tracks) {
-            b.clear();
-            match inputs.get(t.input) {
-                Some(_) if quiet.get(t.channel.wrapping_sub(1)) == Some(&true) => {
-                    b.resize(n, 0.0);
-                }
-                Some(v) => b.extend_from_slice(v),
-                None => {}
-            }
-        }
-        let n = block.first().map_or(0, Vec::len) as u64;
-        if self.queued.load(Ordering::Relaxed) == 0 {
-            // The first block: the site time of its first sample. A block of the desk's
-            // clock is due when that clock reaches the block's first frame (the moment its
-            // inputs are taken for and its outputs are stamped with), so `due` is that
-            // moment as it is, nothing taken off. Without it the block is one captured up
-            // to now: its first sample came a block ago.
-            let clock = idn_open_protocol::node::clock::usable_mapping;
-            let ns = match due {
-                Some(mono) => clock().map(|m| m.site(mono)),
-                None => idn_open_protocol::node::clock::site_now()
-                    .map(|t| t - i128::from(n) * 1_000_000_000 / i128::from(self.rate.max(1))),
-            }
-            .map(|t| t.clamp(i128::from(i64::MIN) + 1, i128::from(i64::MAX)) as i64);
-            self.site_start
-                .store(ns.unwrap_or(NO_TIME), Ordering::Release);
-        }
-        let gap = self.owed.swap(0, Ordering::Relaxed);
-        match tx.try_send(Queued { gap, block }) {
-            Ok(()) => {
-                self.queued.fetch_add(gap + n, Ordering::Relaxed);
-            }
-            Err(TrySendError::Full(_)) => {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
-                self.owed.fetch_add(gap, Ordering::Relaxed);
-                self.lost(n);
-            }
-            Err(TrySendError::Disconnected(_)) => {}
-        }
-        self.note_place();
+        self.intake.push_except(inputs, quiet, due);
     }
 
-    /// Where the recording is, for its readers: what is queued and what is owed (silence
-    /// that goes ahead of the next block).
-    fn note_place(&self) {
-        let at = self.queued.load(Ordering::Relaxed) + self.owed.load(Ordering::Relaxed);
-        self.at.store(at, Ordering::Relaxed);
-    }
-
-    /// `frames` samples that never came (blocks the desk's clock skipped after a stall,
-    /// a block dropped here): silence takes their place ahead of the next block, so the
-    /// recording stays in time with pictures and with other recordings. Before its first
-    /// block there is nothing to keep in time: the recording starts with that block.
-    ///
-    /// More than [`Setup::gap_max_s`] lost in one go (a machine that slept, where its
-    /// monotonic clock counts the sleep; a disk that hung) ends the recording there, its
-    /// error saying so: hours of silence on every track could fill the disk. What came
-    /// before is kept, its files finished; [`stop`](Self::stop) is still to be called.
+    /// [`Intake::lost`].
     pub fn lost(&self, frames: u64) {
-        if self.queued.load(Ordering::Relaxed) == 0 || self.over.load(Ordering::Acquire) {
-            return;
-        }
-        let gap = self.owed.load(Ordering::Relaxed).saturating_add(frames);
-        if gap <= self.gap_max {
-            self.owed.store(gap, Ordering::Relaxed);
-            self.note_place();
-            return;
-        }
-        self.owed.store(0, Ordering::Relaxed);
-        self.note_place();
-        let rate = f64::from(self.rate.max(1));
-        let why = format!(
-            "ended at {:.1} s: {:.1} s of sound was lost in one go (the machine slept, or \
-             the desk or its disk hung), more than the {} s of silence written for a gap \
-             (record_gap_max_s)",
-            self.position() as f64 / rate,
-            gap as f64 / rate,
-            self.gap_max / u64::from(self.rate.max(1)),
-        );
-        {
-            // An error the writer went on after is said with it; the one that ended the
-            // writer stays.
-            let mut error = self.error.lock_ok();
-            if !self.ended.load(Ordering::Acquire) {
-                let before = error.take();
-                *error = Some(Failure::new(Cause::GapTooLong, why).after(before));
-            }
-        }
-        let _ = self.ended_at.set(Instant::now());
-        self.over.store(true, Ordering::Release);
+        self.intake.lost(frames);
     }
 
-    /// The sample the recording is at: the frames handed to its writer and those lost
-    /// since (dropped with its queue full, skipped by the clock), which are written as
-    /// silence ahead of the next block. A marker placed now goes here. (The queued ones
-    /// alone stood still for as long as blocks were dropped: seconds behind a slow disk,
-    /// and a marker set then was that much too early.)
+    /// [`Intake::resumed`].
+    pub fn resumed(&self, expected: i64, due: i64) {
+        self.intake.resumed(expected, due);
+    }
+
+    /// [`Intake::position`].
     pub fn position(&self) -> u64 {
-        self.at.load(Ordering::Relaxed)
+        self.intake.position()
     }
 
     pub fn rate(&self) -> u32 {
         self.rate
+    }
+
+    /// The blocks dropped so far, their disk too slow for them: silence in their place.
+    pub fn dropped_blocks(&self) -> u64 {
+        self.intake.dropped.load(Ordering::Relaxed)
+    }
+
+    /// How much sound can wait for its disk, seconds ([`Setup::buffer_s`]).
+    pub fn buffer_s(&self) -> u64 {
+        self.buffer_s
+    }
+
+    /// How far its writer is behind the desk's clock, seconds: the sound that waits for the
+    /// disk, and what was lost behind it. 0 once it takes no more.
+    pub fn lag_s(&self) -> f64 {
+        if !self.writing() {
+            return 0.0;
+        }
+        // (The written ones first: the other only grows meanwhile.)
+        let frames = self.frames.load(Ordering::Relaxed);
+        self.position().saturating_sub(frames) as f64 / f64::from(self.rate.max(1))
     }
 
     /// The site time of its first sample, ns (TAI since the PTP epoch): `None` when the
@@ -538,15 +497,18 @@ impl Recorder {
 
     /// [`error`](Self::error) with the word a program goes by.
     pub fn failure(&self) -> Option<Failure> {
-        self.error.lock_ok().clone()
+        let mut error = self.error.lock_ok();
+        self.intake.tell_cut(&mut error, &self.ended_at);
+        error.clone()
     }
 
     /// Whether it still takes sound: not ended at an error, nor at a gap too long.
     pub fn writing(&self) -> bool {
-        !self.ended.load(Ordering::Acquire) && !self.over.load(Ordering::Acquire)
+        !self.ended.load(Ordering::Acquire) && !self.intake.over.load(Ordering::Acquire)
     }
 
-    /// Where it is: its folder, length, size, blocks dropped and any error. `seconds` and
+    /// Where it is: its folder, length, size, blocks dropped, how far its writer is behind
+    /// (`lag_s`) and any error. `seconds` and
     /// `bytes` are what its writer has given the files while it goes on (up to
     /// two seconds of it may be on its way to the disk); after an error, what every
     /// track's files hold. `running_s` ends with it.
@@ -560,6 +522,7 @@ impl Recorder {
     pub fn status_later(&self) -> impl FnOnce() -> Value + use<> {
         // (Before the numbers: those of one that ended are its last.)
         let ended = !self.writing();
+        let failure = self.failure();
         let frames = self.frames.load(Ordering::Relaxed);
         let position = self.position();
         let dir = self.dir.clone();
@@ -568,9 +531,8 @@ impl Recorder {
         let running_s = until.saturating_duration_since(self.started).as_secs_f64();
         let bytes = frames * self.format.bytes() * self.tracks.len() as u64;
         let (format, tracks) = (self.format.name(), self.tracks.len());
-        let dropped = self.dropped.load(Ordering::Relaxed);
+        let (dropped, lag_s) = (self.dropped_blocks(), self.lag_s());
         let filled = self.filled.load(Ordering::Relaxed);
-        let failure = self.failure();
         let start_site_ns = self.start_site_ns();
         let markers = self.markers.clone();
         move || {
@@ -585,6 +547,7 @@ impl Recorder {
                 "format": format,
                 "tracks": tracks,
                 "dropped_blocks": dropped,
+                "lag_s": lag_s,
                 "silence_s": filled as f64 / rate,
                 "code": failure.as_ref().map(|f| f.code.as_str()),
                 "error": failure.map(|f| f.text),
@@ -637,17 +600,18 @@ impl Recorder {
     /// them: the file ended short by them). `None`: its disk takes nothing more, and the
     /// writer was left to it (a stop waited for ever, and the desk's close with it).
     pub(super) fn finish(&mut self) -> Option<PeaksOut> {
-        if let Some(tx) = self.tx.take() {
-            let _ = self.ended_at.set(Instant::now());
-            let gap = self.owed.swap(0, Ordering::Relaxed);
-            if gap > 0 && !self.ended.load(Ordering::Acquire) {
-                self.tail.store(gap, Ordering::Release);
-                self.queued.fetch_add(gap, Ordering::Relaxed);
-            }
-            self.note_place();
-            // (The writer ends once it has written what is queued, then the tail.)
-            drop(tx);
+        // (A gap that ended it is said first: it ended then, not now.)
+        self.intake
+            .tell_cut(&mut self.error.lock_ok(), &self.ended_at);
+        let _ = self.ended_at.set(Instant::now());
+        let gap = self.intake.owed.swap(0, Ordering::Relaxed);
+        if gap > 0 && !self.ended.load(Ordering::Acquire) {
+            self.tail.store(gap, Ordering::Release);
+            self.intake.queued.fetch_add(gap, Ordering::Relaxed);
         }
+        self.intake.note_place();
+        // (The writer ends once it has written what is queued, then the tail.)
+        self.intake.blocks.close();
         let Some(t) = self.thread.take() else {
             return Some(PeaksOut::new());
         };
@@ -734,6 +698,160 @@ impl Recorder {
             });
         }
         Ok((outs, pk))
+    }
+}
+
+impl Intake {
+    /// This block of the desk's inputs: the recorded ones' samples queued for the writer.
+    pub fn push(&self, inputs: &[Vec<f32>]) {
+        self.push_except(inputs, &[], None);
+    }
+
+    /// [`Intake::push`], silence written for the channels marked in `quiet` (by channel,
+    /// from 0): those for the musicians' ears only (§M.32) never reach a recording.
+    /// `due`: the moment the block was due on this machine's monotonic clock, its first
+    /// sample's, which the recording's start is told by (`None`: a block just captured,
+    /// whose last sample is now).
+    pub fn push_except(&self, inputs: &[Vec<f32>], quiet: &[bool], due: Option<i64>) {
+        // The writer gone (it stopped at an error): nothing more taken, filled or freed on
+        // the clock (each block freed one of the spares it had given
+        // back, until none was left). None spare: every block is waiting for the writer
+        // (the queue full), so this one is dropped, counted, as a full queue drops it
+        // (nothing made on the clock thread).
+        if self.ended.load(Ordering::Acquire) || self.over.load(Ordering::Acquire) {
+            return;
+        }
+        let n = inputs.first().map_or(0, Vec::len);
+        let Some(mut block) = self.spare.take() else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            self.lost(n as u64);
+            return;
+        };
+        block.resize_with(self.tracks.len(), Vec::new);
+        for (b, &(input, channel)) in block.iter_mut().zip(&self.tracks) {
+            b.clear();
+            match inputs.get(input) {
+                Some(_) if quiet.get(channel.wrapping_sub(1)) == Some(&true) => {
+                    b.resize(n, 0.0);
+                }
+                Some(v) => b.extend_from_slice(v),
+                None => {}
+            }
+        }
+        let n = block.first().map_or(0, Vec::len) as u64;
+        if self.queued.load(Ordering::Relaxed) == 0 {
+            // The first block: the site time of its first sample. A block of the desk's
+            // clock is due when that clock reaches the block's first frame (the moment its
+            // inputs are taken for and its outputs are stamped with), so `due` is that
+            // moment as it is, nothing taken off. Without it the block is one captured up
+            // to now: its first sample came a block ago.
+            let clock = idn_open_protocol::node::clock::usable_mapping;
+            let ns = match due {
+                Some(mono) => clock().map(|m| m.site(mono)),
+                None => idn_open_protocol::node::clock::site_now()
+                    .map(|t| t - i128::from(n) * 1_000_000_000 / i128::from(self.rate.max(1))),
+            }
+            .map(|t| t.clamp(i128::from(i64::MIN) + 1, i128::from(i64::MAX)) as i64);
+            self.site_start
+                .store(ns.unwrap_or(NO_TIME), Ordering::Release);
+        }
+        let gap = self.owed.swap(0, Ordering::Relaxed);
+        match self.blocks.give(Queued { gap, block }) {
+            Ok(()) => {
+                self.queued.fetch_add(gap + n, Ordering::Relaxed);
+            }
+            Err(Queued { block, .. }) => {
+                // (Its buffer back, not freed here.)
+                let _ = self.spare.give(block);
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                self.owed.fetch_add(gap, Ordering::Relaxed);
+                self.lost(n);
+            }
+        }
+        self.note_place();
+    }
+
+    /// Where the recording is, for its readers: what is queued and what is owed (silence
+    /// that goes ahead of the next block).
+    fn note_place(&self) {
+        let at = self.queued.load(Ordering::Relaxed) + self.owed.load(Ordering::Relaxed);
+        self.at.store(at, Ordering::Relaxed);
+    }
+
+    /// `frames` samples that never came (blocks the desk's clock skipped after a stall,
+    /// a block dropped here): silence takes their place ahead of the next block, so the
+    /// recording stays in time with pictures and with other recordings. Before its first
+    /// block there is nothing to keep in time: the recording starts with that block.
+    ///
+    /// More than [`Setup::gap_max_s`] lost in one go (a machine that slept, where its
+    /// monotonic clock counts the sleep; a disk that hung) ends the recording there, its
+    /// error saying so: hours of silence on every track could fill the disk. What came
+    /// before is kept, its files finished; [`Recorder::stop`] is still to be called.
+    pub fn lost(&self, frames: u64) {
+        if self.queued.load(Ordering::Relaxed) == 0 || self.over.load(Ordering::Acquire) {
+            return;
+        }
+        let gap = self.owed.load(Ordering::Relaxed).saturating_add(frames);
+        if gap <= self.gap_max {
+            self.owed.store(gap, Ordering::Relaxed);
+            self.note_place();
+            return;
+        }
+        self.owed.store(0, Ordering::Relaxed);
+        self.note_place();
+        // (Said by whoever asks: words are made, and the error's lock taken, off the
+        // clock. One the writer had ended before keeps its own error.)
+        if !self.ended.load(Ordering::Acquire) {
+            self.cut_gap.store(gap, Ordering::Relaxed);
+            self.cut_at
+                .store(idn_open_protocol::ptp::mono_ns(), Ordering::Relaxed);
+            self.cut.store(true, Ordering::Release);
+        }
+        self.over.store(true, Ordering::Release);
+    }
+
+    /// The desk's clock runs again after it stopped on an error: its blocks go on at `due`,
+    /// where the next one was due at `expected` (both on this machine's monotonic clock,
+    /// ns). What went by between them is [`lost`](Self::lost).
+    pub fn resumed(&self, expected: i64, due: i64) {
+        let gap = u128::from(due.saturating_sub(expected).max(0).unsigned_abs());
+        // (To the nearest sample.)
+        let samples = (gap * u128::from(self.rate) + 500_000_000) / 1_000_000_000;
+        if samples > 0 {
+            self.lost(u64::try_from(samples).unwrap_or(u64::MAX));
+        }
+    }
+
+    /// The sample the recording is at: the frames handed to its writer and those lost
+    /// since (dropped with its queue full, skipped by the clock), which are written as
+    /// silence ahead of the next block. A marker placed now goes here. (The queued ones
+    /// alone stood still for as long as blocks were dropped: seconds behind a slow disk,
+    /// and a marker set then was that much too early.)
+    pub fn position(&self) -> u64 {
+        self.at.load(Ordering::Relaxed)
+    }
+
+    /// A gap too long said once, where nobody waits: into `error`, with the one the writer
+    /// went on after, and when into `ended_at`.
+    fn tell_cut(&self, error: &mut Option<Failure>, ended_at: &OnceLock<Instant>) {
+        if !self.cut.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let rate = f64::from(self.rate.max(1));
+        let why = format!(
+            "ended at {:.1} s: {:.1} s of sound was lost in one go (the machine slept, or \
+             the desk or its disk hung), more than the {} s of silence written for a gap \
+             (record_gap_max_s)",
+            self.position() as f64 / rate,
+            self.cut_gap.load(Ordering::Relaxed) as f64 / rate,
+            self.gap_max / u64::from(self.rate.max(1)),
+        );
+        let before = error.take();
+        *error = Some(Failure::new(Cause::GapTooLong, why).after(before));
+        let now = Instant::now();
+        let ago = idn_open_protocol::ptp::mono_ns() - self.cut_at.load(Ordering::Relaxed);
+        let at = now.checked_sub(Duration::from_nanos(ago.max(0).unsigned_abs()));
+        let _ = ended_at.set(at.unwrap_or(now));
     }
 }
 
@@ -846,6 +964,32 @@ impl Files<'_> {
     }
 }
 
+/// How often the writer looks for its next block: nobody wakes it.
+const QUEUE_LOOK: Duration = Duration::from_millis(5);
+
+/// The next block in `queue`, waited for `within` this long (disconnected: closed, and all
+/// of it taken).
+fn next_queued(
+    queue: &Pass<Queued>,
+    within: Duration,
+) -> Result<Queued, std::sync::mpsc::RecvTimeoutError> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let until = Instant::now() + within;
+    loop {
+        if let Some(q) = queue.take() {
+            return Ok(q);
+        }
+        if queue.over() {
+            return Err(RecvTimeoutError::Disconnected);
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(RecvTimeoutError::Timeout);
+        }
+        std::thread::sleep(left.min(QUEUE_LOOK));
+    }
+}
+
 /// The writer: blocks to their files (and each track's peaks), each file's header brought
 /// up to date and the file synced every 2 s, a new part near 4 GB; `first` once the first
 /// block is written. It ends when the recording is stopped (then `tail`, the samples lost
@@ -859,8 +1003,7 @@ impl Files<'_> {
 /// time: with all of them in a row, a disk slow to sync filled the queue of blocks behind
 /// it, and sound was lost.
 pub(super) fn write_loop(
-    rx: Receiver<Queued>,
-    back: SyncSender<Vec<Vec<f32>>>,
+    (queue, back): (&Pass<Queued>, &Pass<Vec<Vec<f32>>>),
     files: Files<'_>,
     (frames, filled, tail, beat): (&AtomicU64, &AtomicU64, &AtomicU64, &AtomicU64),
     error: &Mutex<Option<Failure>>,
@@ -886,7 +1029,7 @@ pub(super) fn write_loop(
         // (Read before the wait: nothing is queued once it is set, so a wait after that with
         // nothing in it means all is written.)
         let ending = over.load(Ordering::Acquire);
-        let queued = match rx.recv_timeout(wait.min(Duration::from_millis(500))) {
+        let queued = match next_queued(queue, wait.min(Duration::from_millis(500))) {
             Ok(b) => Some(b),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) if ending => break,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
@@ -910,7 +1053,7 @@ pub(super) fn write_loop(
             }
             filled.fetch_add(gap, Ordering::Relaxed);
             frames.fetch_add(gap + n, Ordering::Relaxed);
-            let _ = back.try_send(block);
+            let _ = back.give(block);
             if let Some(f) = first.take() {
                 f();
             }

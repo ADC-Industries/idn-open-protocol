@@ -5,10 +5,13 @@
 //! picture (idn-display.md §D.8.2). A device in its site by the link alone receives
 //! the feed off-site instead, from the Site Manager's gateway ([`crate::offsite`]).
 
+use crate::clock::mono_ns;
+use crate::decode_queue::{Ready, When};
+use crate::engine::{Block, Engine, Now};
 use crate::keepup::{DecoderLoad, KeepUp, KeepUpSettings, Memory};
 use crate::offsite::{Offsite, Watch};
 use crate::screen::{AppEvent, Screen};
-use crate::sound;
+use idn_audio::timed::TimedIn;
 use idn_common::sync::LockOk as _;
 use idn_display_proto::proto::{
     DecodeLimit, FromChild, PictureLimit, State, Stats, Status, ToChild,
@@ -16,6 +19,7 @@ use idn_display_proto::proto::{
 use idn_open_protocol::codec::Codec;
 use idn_open_protocol::input::{AudioIn, CompressedVideo, ConnectionState, Input, InputEvent};
 use idn_open_protocol::secure::SecureConfig;
+use idn_sound::together::Settings;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
@@ -33,9 +37,17 @@ use feeds::same_site;
 
 /// Where decoded pictures go: the hardware decoder on the app's Surface.
 pub trait VideoOut: Send {
-    /// One access unit, in order from a keyframe. `Ok(Some(size))` once a picture of this
-    /// size is on its way to the screen.
-    fn frame(&mut self, v: CompressedVideo) -> io::Result<()>;
+    /// One access unit, in order from a keyframe, its picture shown `at` (a stamped one
+    /// [`follow`](Self::follow)'s delay after its stamp).
+    fn frame(&mut self, v: CompressedVideo, at: When) -> io::Result<()>;
+    /// Stamped pictures are shown `delay_ns` after their stamps from now on.
+    fn follow(&mut self, delay_ns: i64) {
+        let _ = delay_ns;
+    }
+    /// The stamped pictures decoded since this was last asked.
+    fn ready(&mut self) -> Vec<Ready> {
+        Vec::new()
+    }
     /// Pictures the decoder finished since the last call: released to the screen at their
     /// moments. Called often while a feed plays. The size of the last one (as received)
     /// and the turn it is shown with (clockwise degrees), if any.
@@ -72,9 +84,10 @@ pub trait VideoOut: Send {
 
 /// Where the feed's sound goes: the device's output.
 pub trait AudioOut: Send {
-    /// One block, interleaved stereo at `rate`, to be heard at `at_ns` on the monotonic
-    /// clock (`None`: as soon as it can).
-    fn block(&mut self, stereo: &[f32], rate: u32, at_ns: Option<i64>);
+    /// Where the feed's sound goes in to be played by its numbers, the output starting for
+    /// it; what went in before is let go. Never waits for the device. `None`: there is no
+    /// output.
+    fn open(&mut self) -> Option<TimedIn>;
     /// No more sound for now (the feed stopped or changed).
     fn stop(&mut self);
 }
@@ -102,6 +115,8 @@ pub struct PlayerConfig {
     pub decode_limit: DecodeLimit,
     /// How keeping up is judged.
     pub keepup: KeepUpSettings,
+    /// How picture and sound are kept together ([`crate::engine`]).
+    pub together: Settings,
 }
 
 /// Messages from the player to whoever runs the screen: the screen protocol's
@@ -264,6 +279,8 @@ struct Run {
     cfg: PlayerConfig,
     video: Box<dyn VideoOut>,
     audio: Box<dyn AudioOut>,
+    /// Picture and sound by one delay.
+    engine: Engine,
     out: Arc<(Mutex<VecDeque<Out>>, Condvar)>,
     screen: Screen,
     /// The feed on the screen, and a new one being reached beside it.
@@ -280,7 +297,6 @@ struct Run {
     stats: Stats,
     /// Pictures received, and the bytes for the bit rate, over the last second.
     window: VecDeque<(Instant, usize)>,
-    stereo: Vec<f32>,
     stop: Arc<AtomicBool>,
     /// When the feed's last compressed picture came (the watchdog's).
     last_picture: Option<Instant>,
@@ -329,6 +345,7 @@ impl Run {
                 decode: "gpu".into(),
                 ..Default::default()
             },
+            engine: Engine::new(cfg.together),
             cfg,
             video,
             audio,
@@ -341,7 +358,6 @@ impl Run {
             retry_at: None,
             last_status: None,
             window: VecDeque::new(),
-            stereo: Vec::new(),
             stop: Arc::new(AtomicBool::new(false)),
             last_picture: None,
             speedhq_since: None,
@@ -401,8 +417,20 @@ impl Run {
                 break;
             }
         }
+        self.let_go();
+    }
+
+    /// No sound for now: the feed stopped, or its sound did.
+    fn quiet(&mut self) {
         self.audio.stop();
+        self.engine.stopped();
+    }
+
+    /// The feed on the screen goes: its decoder and its sound, and what was learned of it.
+    fn let_go(&mut self) {
         self.video.reset();
+        self.quiet();
+        self.engine.new_feed();
     }
 
     fn command(&mut self, m: ToChild) {
@@ -455,8 +483,7 @@ impl Run {
                     && v.keyframe
                 {
                     // Switch: the old feed goes, the decoder starts again on this one.
-                    self.video.reset();
-                    self.audio.stop();
+                    self.let_go();
                     self.rx = self.next.take();
                     self.handle(e);
                     break;
@@ -477,8 +504,7 @@ impl Run {
             {
                 let why = n.trouble.clone();
                 self.rx = self.next.take();
-                self.video.reset();
-                self.audio.stop();
+                self.let_go();
                 // (The feed before it is let go: its pictures missing are no reason.)
                 if let Some(why) = why {
                     self.screen.lost(&why);
@@ -491,7 +517,20 @@ impl Run {
             };
             self.handle(e);
         }
+        self.together();
         self.shown();
+    }
+
+    /// The delay picture and sound share now, told to the decoder's side, with what the
+    /// pictures that came out of it say.
+    fn together(&mut self) {
+        let now = Now::read();
+        let wait = self.screen.settings().audio.network_wait();
+        self.engine.set_net_wait(wait, &now);
+        for r in self.video.ready() {
+            self.engine.ready(&r, &now);
+        }
+        self.video.follow(self.engine.follow(&now));
     }
 
     /// The pictures the decoder put on the screen.
@@ -551,7 +590,7 @@ impl Run {
                 {
                     self.screen.received(Instant::now());
                 }
-                if let Err(e) = self.video.frame(v) {
+                if let Err(e) = self.picture(v) {
                     self.stats.decode_errors += 1;
                     self.screen.lost(&format!("decoder: {e}"));
                 }
@@ -583,12 +622,12 @@ impl Run {
                     self.direct_gone();
                 }
                 ConnectionState::Lost(reason) => {
-                    self.audio.stop();
+                    self.quiet();
                     self.screen.lost(&reason);
                 }
                 // Reaching it again after it played: gone meanwhile.
                 ConnectionState::Connecting if self.comes() => {
-                    self.audio.stop();
+                    self.quiet();
                     self.screen.lost("reconnecting");
                 }
                 ConnectionState::Connected(_) | ConnectionState::Routed { .. } => {}
@@ -598,6 +637,19 @@ impl Run {
             // is for logs.
             _ => {}
         }
+    }
+
+    /// A picture for the decoder. On a wall the wall's moment is its time; else its stamp
+    /// and the delay it shares with its sound.
+    fn picture(&mut self, v: CompressedVideo) -> io::Result<()> {
+        let at = match v.present_at {
+            Some(at) => When::At(mono_ns(at)),
+            None => {
+                let came = mono_ns(v.received);
+                When::stamped(self.engine.picture(&v, came, &Now::read()), came)
+            }
+        };
+        self.video.frame(v, at)
     }
 
     fn sound(&mut self, a: &AudioIn) {
@@ -612,10 +664,10 @@ impl Run {
                 .collect(),
             None => s.audio.channels.clone(),
         };
-        self.stereo.clear();
-        sound::stereo(&a.channels, &picked, s.audio.gain(), 0, &mut self.stereo);
-        let at = a.present_at.map(crate::clock::mono_ns);
-        self.audio.block(&self.stereo, a.header.sample_rate, at);
+        let gain = s.audio.gain();
+        let audio = &mut self.audio;
+        self.engine
+            .sound(&Block::of(a), &picked, gain, &Now::read(), || audio.open());
     }
 }
 

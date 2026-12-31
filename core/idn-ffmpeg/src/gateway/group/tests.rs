@@ -7,6 +7,7 @@ use idn_open_protocol::api::TappedFrame;
 use idn_open_protocol::codec::{Encoded, VideoEncoder};
 use idn_open_protocol::shq::{Fourcc, Plane};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 /// A 4 × 2 picture with two channels of sound and a caption byte.
@@ -550,4 +551,295 @@ fn the_sound_track_starts_with_the_first_picture() {
     for a in st.aenc.iter().chain(&st.extra) {
         assert_eq!(a.drift(at + 480), 0);
     }
+}
+
+/// Sound that began before the first picture and comes after it: what is from before the
+/// picture is left out, whole blocks of it too, and the rest is in its place from its first
+/// sample, every track's, with nothing to be brought back.
+#[test]
+fn sound_from_before_the_first_picture_is_in_its_place() {
+    let ms = 10_000i64;
+    for early in [0, 5, 10, 33, 40, 95, 150, 250] {
+        let g = testing::group(Vec::new());
+        let mut st = EncodeState::new(2);
+        let mut f = frame();
+        f.audio = Vec::new();
+        f.timestamp = 5000 * ms;
+        let now = Instant::now();
+        let t0 = st.origin(&f, false, now);
+        g.open_sound_early(&mut st, &f, t0, 48_000);
+        if st.aenc.is_none() {
+            idn_common::testing::skip("ffmpeg", "no AAC encoder in this FFmpeg");
+            return;
+        }
+        for k in 0..40 {
+            let from = k * 10 - early;
+            let at = f.timestamp + from * ms;
+            let block = TappedFrame::sound(vec![vec![0.25f32; 480]; 4], 48_000, (30, 1), at, at);
+            assert_eq!(st.origin(&block, false, now), t0);
+            let sound = g.to_48k(&mut st, &block);
+            assert!(g.encode_audio(&mut st, &block, &sound, t0, now, 48_000));
+            let end = (from + 10).max(0) * 48;
+            for a in st.aenc.iter().chain(&st.extra) {
+                assert_eq!(a.drift(end), 0, "{early} ms early, block {k}");
+            }
+            assert_eq!(st.easing.owed_us(48_000), 0);
+        }
+    }
+}
+
+/// A block of 480 samples at 48 kHz in four channels, numbered `first` at the clock's time;
+/// its own stamp says nothing.
+fn numbered_block(first: i64) -> TappedFrame {
+    use idn_sound::time::{Account, Clock};
+    TappedFrame::sound(vec![vec![0.25f32; 480]; 4], 48_000, (30, 1), 0, 0)
+        .with_account(Some(Account::taken(first, 48_000, Clock::Site(7))))
+}
+
+/// Numbered sound goes where its numbers say, every track's, whatever its stamp: a gap is
+/// filled to the sample, a block that came already is left out, and a hole too long to fill
+/// is jumped. Sound without a number after it is lined up by its stamp again.
+#[test]
+fn numbered_sound_goes_by_its_numbers() {
+    let g = testing::group(Vec::new());
+    let mut st = EncodeState::new(2);
+    // An output that starts with a sample's own moment, some 50 years after 1970.
+    let t0 = 1_600_000_000 * 10_000_000;
+    let start = super::numbered::number_at(t0, 48_000);
+    let mut at = |first: i64, end: i64| {
+        let f = numbered_block(start + first);
+        let sound = g.to_48k(&mut st, &f);
+        assert_eq!(sound.first, Some(start + first));
+        if !g.encode_audio(&mut st, &f, &sound, t0, Instant::now(), 48_000) {
+            return false;
+        }
+        for a in st.aenc.iter().chain(&st.extra) {
+            assert_eq!(a.next_in(), Some(end), "after the block at {first}");
+        }
+        true
+    };
+    if !at(0, 480) {
+        idn_common::testing::skip("ffmpeg", "no AAC encoder in this FFmpeg");
+        return;
+    }
+    at(480, 960);
+    at(960 + 77, 1_517); // 77 missing
+    at(960 + 77, 1_517); // again
+    at(1_400, 1_880); // 117 of it there
+    at(1_880 + 48_000 * 10, 1_880 + 48_000 * 10 + 480); // 10 s missing
+    let end = 1_880 + 48_000 * 10 + 480;
+    // By its stamp, 10 ms after that.
+    let stamp = t0 + (end + 480) * 10_000_000 / 48_000;
+    let plain = TappedFrame::sound(vec![vec![0.25f32; 480]; 4], 48_000, (30, 1), 0, stamp);
+    let sound = g.to_48k(&mut st, &plain);
+    assert_eq!((sound.first, sound.shift), (None, 0));
+    assert!(g.encode_audio(&mut st, &plain, &sound, t0, Instant::now(), 48_000));
+    let next = st.aenc.as_ref().and_then(|a| a.next_in()).expect("begun");
+    assert!((next - (end + 960)).abs() <= 1, "{next}");
+}
+
+/// What is wrong with a source's sound for a while: from `from` to `to` (ms since the
+/// start) its numbers are off by `number` and its stamps by `stamp` (ms).
+#[derive(Clone, Copy)]
+struct Wrong {
+    from: i64,
+    to: i64,
+    number: i64,
+    stamp: i64,
+}
+
+/// How a recording of a source goes.
+struct Taken {
+    /// The silence and holes in the sound, ms, and where the track ends.
+    missing: i64,
+    end: i64,
+    left_out: u64,
+    moved: u32,
+}
+
+/// `seconds` of a source in pretend time, blocks of 10 ms at 48 kHz and 25 pictures a second
+/// until `pictures_to` (ms). The pictures' stamps are off as `stamp` is where
+/// `pictures_too`. At each block that is written, sound and picture of one moment have one
+/// time in the output. `None`: no AAC encoder here.
+fn record(seconds: i64, pictures_to: i64, wrong: Wrong, pictures_too: bool) -> Option<Taken> {
+    use idn_sound::time::{Account, Clock};
+    let g = testing::group(Vec::new());
+    let mut st = EncodeState::new(1);
+    let base = 1_600_000_000 * 10_000_000i64;
+    let start = super::numbered::number_at(base, 48_000);
+    let zero = Instant::now();
+    let mut missing = 0;
+    let mut before: Option<i64> = None;
+    for ms in (0..seconds * 1_000).step_by(10) {
+        let now = zero + Duration::from_millis(ms as u64);
+        let is_wrong = (wrong.from..wrong.to).contains(&ms);
+        let (number, stamp) = if is_wrong {
+            (wrong.number, wrong.stamp)
+        } else {
+            (0, 0)
+        };
+        let of_pictures = base + (ms + if pictures_too { stamp } else { 0 }) * 10_000;
+        if ms % 40 == 0 && ms < pictures_to {
+            let mut f = frame();
+            (f.audio, f.frame_rate, f.timestamp) = (Vec::new(), (25, 1), of_pictures);
+            g.take_sound(&mut st, &f, true, now);
+            st.aenc.as_ref()?;
+        }
+        let at = base + (ms + stamp) * 10_000;
+        let first = start + (ms + number) * 48;
+        let f = TappedFrame::sound(vec![vec![0.25f32; 480]; 2], 48_000, (25, 1), at, at)
+            .with_account(Some(Account::taken(first, 48_000, Clock::Site(7))));
+        let Some(t0) = g.take_sound(&mut st, &f, true, now) else {
+            continue;
+        };
+        let next = st.aenc.as_ref()?.next_in()?;
+        if let Some(before) = before {
+            assert!(next > before, "at {ms} ms: nothing written");
+            missing += (next - before - 480) / 48;
+        }
+        before = Some(next);
+        // (With the pictures gone, by the origin the next one would be placed by.)
+        let pictures = if ms < pictures_to { of_pictures } else { at };
+        assert_eq!(
+            (next - 480) * 10_000_000,
+            (pictures - t0) * 48_000,
+            "at {ms} ms"
+        );
+    }
+    Some(Taken {
+        missing,
+        end: before? / 48,
+        left_out: g.sound_left_out.load(Ordering::Relaxed),
+        moved: g.sound_moved.load(Ordering::Relaxed),
+    })
+}
+
+/// One block numbered ten minutes ahead, or behind, ten seconds into a minute: that block is
+/// silence, and all the others are there; with pictures and once they stopped, and where its
+/// stamp is as wrong too.
+#[test]
+fn one_wrong_number_costs_a_recording_one_block() {
+    for number in [600_000, -600_000] {
+        for pictures_to in [60_000, 5_000] {
+            for stamp in [0, number] {
+                let wrong = Wrong {
+                    from: 10_000,
+                    to: 10_010,
+                    number,
+                    stamp,
+                };
+                let Some(got) = record(60, pictures_to, wrong, false) else {
+                    idn_common::testing::skip("ffmpeg", "no AAC encoder in this FFmpeg");
+                    return;
+                };
+                assert_eq!((got.missing, got.end), (10, 60_000), "{number}, {stamp}");
+                assert_eq!((got.left_out, got.moved), (1, 0));
+            }
+        }
+    }
+}
+
+/// Numbers that go elsewhere and stay there, back or ahead: silence for the moment it takes to
+/// believe them, then every block; and the same when they come right again. The stamps stay
+/// right.
+#[test]
+fn numbers_that_stay_elsewhere_are_followed_in_a_moment() {
+    for number in [-2_000, 2_000, 600_000] {
+        for pictures_to in [30_000, 5_000] {
+            let wrong = Wrong {
+                from: 10_000,
+                to: 20_000,
+                number,
+                stamp: 0,
+            };
+            let Some(got) = record(30, pictures_to, wrong, false) else {
+                idn_common::testing::skip("ffmpeg", "no AAC encoder in this FFmpeg");
+                return;
+            };
+            assert_eq!((got.missing, got.end), (2 * 240, 30_000), "{number}");
+            assert_eq!((got.left_out, got.moved), (2 * 24, 2), "{number}");
+        }
+    }
+}
+
+/// The source's whole clock is set back by 2 s, numbers and stamps: with pictures, which are
+/// set back too, and without, the sound goes on after the moment it takes to believe it, and
+/// the output's time is as long as what was recorded.
+#[test]
+fn a_clock_set_back_costs_the_sound_a_moment() {
+    for pictures_to in [30_000, 5_000] {
+        let wrong = Wrong {
+            from: 10_000,
+            to: 30_000,
+            number: -2_000,
+            stamp: -2_000,
+        };
+        let Some(got) = record(30, pictures_to, wrong, true) else {
+            idn_common::testing::skip("ffmpeg", "no AAC encoder in this FFmpeg");
+            return;
+        };
+        assert_eq!((got.missing, got.end), (240, 30_000), "{pictures_to}");
+        assert_eq!((got.left_out, got.moved), (24, 1));
+    }
+}
+
+/// Sound left out for its number doesn't keep the silence away that stands in for sound that
+/// doesn't come: no block of it counts as heard, and a second on, the pictures bring silence.
+#[test]
+fn silence_stands_in_for_sound_that_is_left_out() {
+    use idn_sound::time::{Account, Clock};
+    let g = testing::group(Vec::new());
+    let mut st = EncodeState::new(1);
+    let base = 1_600_000_000 * 10_000_000i64;
+    let start = super::numbered::number_at(base, 48_000);
+    let zero = Instant::now();
+    let mut f = frame();
+    (f.audio, f.timestamp) = (Vec::new(), base);
+    g.take_sound(&mut st, &f, true, zero);
+    if st.aenc.is_none() {
+        idn_common::testing::skip("ffmpeg", "no AAC encoder in this FFmpeg");
+        return;
+    }
+    let block = |st: &mut EncodeState, ms: i64, off: i64| {
+        let at = base + ms * 10_000;
+        let first = start + ms * 48 + off;
+        let f = TappedFrame::sound(vec![vec![0.25f32; 480]; 2], 48_000, (30, 1), at, at)
+            .with_account(Some(Account::taken(first, 48_000, Clock::Site(7))));
+        let now = zero + Duration::from_millis(ms as u64);
+        g.take_sound(st, &f, true, now).is_some()
+    };
+    assert!(block(&mut st, 0, 0));
+    // As if that had been two seconds ago; then numbers that are elsewhere at every block.
+    let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(2)) else {
+        return; // (The machine has only just started.)
+    };
+    st.last_audio = Some(long_ago);
+    for k in 1..=200 {
+        assert!(!block(&mut st, 10 * k, (k % 7 + 1) * 480_000));
+        if k % 4 == 0 {
+            f.timestamp = base + 10 * k * 10_000;
+            let now = zero + Duration::from_millis(10 * k as u64);
+            g.take_sound(&mut st, &f, true, now);
+        }
+    }
+    assert_eq!(st.last_audio, Some(long_ago));
+    assert_eq!(g.sound_left_out.load(Ordering::Relaxed), 200);
+    let next = st.aenc.as_ref().and_then(|a| a.next_in()).expect("begun");
+    assert!(next >= 2_000 * 48, "silence up to the picture: {next}");
+}
+
+/// A picture dropped from the queue keeps its sound's number, shared with another group or
+/// not.
+#[test]
+fn a_dropped_picture_keeps_its_sounds_number() {
+    let account = numbered_block(5).account;
+    let mut only = Arc::new(frame().with_account(account));
+    let other = only.clone();
+    let mut mine = other.clone();
+    drop_picture_keep_sound(&mut mine);
+    assert_eq!(mine.account, account);
+    drop((mine, other));
+    drop_picture_keep_sound(&mut only);
+    assert!(only.planes.is_empty());
+    assert_eq!(only.account, account);
 }

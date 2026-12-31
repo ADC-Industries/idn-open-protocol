@@ -9,7 +9,7 @@
 //! one. A reader thread renders the lanes about 2 s ahead, a block at a time (its loops,
 //! jumps, crossfades and count-in clicks done there), from the files on disk and, at each
 //! section's and track's start, from memory ([`track::Prepared`]): a jump never waits for
-//! the disk. The desk's clock takes a block each tick ([`Player::tick`]), as it takes a
+//! the disk. The desk's clock takes a block each tick ([`PlayerFeed::tick`]), as it takes a
 //! soundcheck's, nothing allocated or freed there; the fades of a pause or a stop are
 //! made there too, so they act at once. A command that changes what is already rendered
 //! cuts the queue where its change falls and renders on from there.
@@ -180,6 +180,21 @@ impl PBlock {
         self.lanes.first().map_or(0, Vec::len)
     }
 
+    /// Whether it is the block `other` is a copy of.
+    fn same(&self, other: &PBlock) -> bool {
+        self.out == other.out && self.n == other.n && self.marks[..self.n] == other.marks[..other.n]
+    }
+
+    /// Made a copy of `from` (as many lanes, each as long: nothing allocated).
+    fn copy(&mut self, from: &PBlock) {
+        for (to, from) in self.lanes.iter_mut().zip(&from.lanes) {
+            to.clear();
+            to.extend_from_slice(from);
+        }
+        (self.out, self.marks, self.n) = (from.out, from.marks, from.n);
+        (self.last, self.end) = (from.last, from.end);
+    }
+
     fn mark(&mut self, m: Mark) {
         if self.n < MARKS {
             self.marks[self.n] = m;
@@ -216,7 +231,7 @@ struct Played {
     n: usize,
 }
 
-/// What the clock and the reader share (the clock takes it once a block).
+/// What the clock and the reader share (the clock tries it once a block).
 struct Live {
     playing: bool,
     /// Waiting for a first block (a start, a track being made ready): an empty queue is
@@ -236,6 +251,36 @@ struct Live {
     ended: bool,
     wake: bool,
     stop: bool,
+}
+
+impl Live {
+    /// The next block, its fade made (`None`: not rendered in time, an underrun, counted).
+    fn next(&mut self) -> Option<PBlock> {
+        let b = self.take(true);
+        if b.is_none() && !self.awaiting {
+            self.underruns += 1;
+        }
+        b
+    }
+
+    /// The queue's first block, played; `faded`: the clock's gain goes over it.
+    fn take(&mut self, faded: bool) -> Option<PBlock> {
+        let mut b = self.queue.pop_front()?;
+        self.awaiting = false;
+        if faded {
+            ramp(self, &mut b);
+        }
+        self.played = Some(Played {
+            out: b.out,
+            marks: b.marks,
+            n: b.n,
+        });
+        if b.last {
+            self.playing = false;
+            self.ended |= b.end;
+        }
+        Some(b)
+    }
 }
 
 /// What the reader says of where the player is, for the state.
@@ -310,9 +355,108 @@ pub struct Player {
     stop: Arc<AtomicBool>,
     reader: Option<std::thread::JoinHandle<()>>,
     loader: Option<std::thread::JoinHandle<()>>,
+    /// A block's frames ([`Player::feed`] makes its room by them).
+    block: usize,
+}
+
+/// Routes a [`PlayerFeed`] has room for: a role each.
+const ROUTES: usize = 256;
+
+/// The player's end on the desk's clock ([`Player::feed`]): each block of it, never waited
+/// for.
+///
+/// What is rendered ahead is behind a lock that the reader, the commands and the state take
+/// too. The clock only tries it. So that a block it finds held is still heard, it keeps a
+/// copy of the block after the one it plays, its fade made: that one is played then, and
+/// taken from what is rendered at the next look. (Held twice in a row: silence, counted as
+/// an underrun.) All its room is made with it; whoever asked for it frees it.
+pub struct PlayerFeed {
+    inner: Arc<Inner>,
+    used: SyncSender<PBlock>,
+    /// The routes as last seen.
+    routes: Vec<Route>,
+    /// The block after the one last played, as it is heard, and the gain's step before it
+    /// (`None`: there was none).
+    ahead: PBlock,
+    ahead_step: Option<f32>,
+    /// The step the block played from the copy was made with; it is still in the queue.
+    owed: Option<f32>,
+    /// Whether a block was due next at the last look, and those that were due and silent
+    /// since: told as underruns at the next.
+    due: bool,
+    silent: u64,
+}
+
+impl PlayerFeed {
+    /// [`Player::tick`], without waiting.
+    pub fn tick<R>(&mut self, f: impl FnOnce(&[Route], Option<&[Vec<f32>]>) -> R) -> R {
+        let Some(mut g) = self.inner.live.try_lock_ok() else {
+            let step = self.ahead_step.take();
+            if step.is_some() {
+                self.owed = step;
+            } else if self.due {
+                self.silent += 1;
+            }
+            let lanes = step.is_some().then_some(self.ahead.lanes.as_slice());
+            return f(&self.routes, lanes);
+        };
+        g.underruns += std::mem::take(&mut self.silent);
+        // The one played from the copy, if it is still there (rendered anew meanwhile, it
+        // has other marks) and nothing stopped the player since.
+        if let Some(step) = self.owed.take()
+            && g.playing
+            && g.queue.front().is_some_and(|b| b.same(&self.ahead))
+        {
+            // (A fade asked for since begins with the next block, not in one heard.)
+            let faded = g.step == step;
+            if let Some(b) = g.take(faded) {
+                let _ = self.used.try_send(b);
+            }
+        }
+        if self.routes != g.routes {
+            self.routes.clear();
+            self.routes.extend_from_slice(&g.routes);
+        }
+        let block = if g.playing { g.next() } else { None };
+        let r = f(&self.routes, block.as_ref().map(|b| b.lanes.as_slice()));
+        if let Some(b) = block {
+            // (The queue has room for every block: never freed here.)
+            let _ = self.used.try_send(b);
+        }
+        self.due = g.playing && !g.awaiting;
+        self.ahead_step = None;
+        if g.playing
+            && let Some(b) = g.queue.front()
+        {
+            self.ahead.copy(b);
+            let (mut gain, mut step) = (g.gain, g.step);
+            let down = ramp_lanes(&mut gain, &mut step, &mut self.ahead.lanes);
+            // (Nothing is due after the track's last block, or one a fade ends in.)
+            self.due &= !b.last && !down;
+            self.ahead_step = Some(g.step);
+        }
+        drop(g);
+        self.inner.cv.notify_all();
+        r
+    }
 }
 
 impl Player {
+    /// Its end on the desk's clock, all its room made here. (One at a time: both would take
+    /// its blocks.)
+    pub fn feed(&self) -> PlayerFeed {
+        PlayerFeed {
+            inner: self.inner.clone(),
+            used: self.used.clone(),
+            routes: Vec::with_capacity(ROUTES),
+            ahead: PBlock::new(self.roles.lanes(), self.block),
+            ahead_step: None,
+            owed: None,
+            due: false,
+            silent: 0,
+        }
+    }
+
     /// Loads set list `cfg.tracks` (each folder read and checked now; refused with why),
     /// stopped at the first track's start; `events` takes what it says.
     pub fn open(
@@ -405,6 +549,7 @@ impl Player {
             stop,
             reader: Some(reader),
             loader: Some(loader),
+            block,
         })
     }
 
@@ -520,32 +665,13 @@ impl Player {
         self.ask(Cmd::CountIn { bars })
     }
 
-    /// The desk's clock, once a block: the block to play (`None`: paused, stopped, or not
-    /// rendered in time, an underrun, counted) with the routes, to `f`. Nothing is
+    /// Once a block, for whoever has no [`PlayerFeed`] of it: the block to play (`None`:
+    /// paused, stopped, or not rendered in time, an underrun, counted) with the routes, to
+    /// `f`. Nothing is
     /// allocated or freed here, and the reader holds this lock only for moments.
     pub fn tick<R>(&self, f: impl FnOnce(&[Route], Option<&[Vec<f32>]>) -> R) -> R {
         let mut g = self.inner.live.lock_ok();
-        let mut block = None;
-        if g.playing {
-            match g.queue.pop_front() {
-                Some(mut b) => {
-                    g.awaiting = false;
-                    ramp(&mut g, &mut b);
-                    g.played = Some(Played {
-                        out: b.out,
-                        marks: b.marks,
-                        n: b.n,
-                    });
-                    if b.last {
-                        g.playing = false;
-                        g.ended |= b.end;
-                    }
-                    block = Some(b);
-                }
-                None if g.awaiting => {}
-                None => g.underruns += 1,
-            }
-        }
+        let block = if g.playing { g.next() } else { None };
         let r = f(&g.routes, block.as_ref().map(|b| b.lanes.as_slice()));
         if let Some(b) = block {
             // (The queue has room for every block: never freed here.)
@@ -613,29 +739,35 @@ impl Player {
 /// The clock's gain over block `b`: a fade-in after a pause, a fade-out to a pause or a
 /// stop (the rest of the block silent once it is down, and the player stopped).
 fn ramp(g: &mut Live, b: &mut PBlock) {
-    let len = b.len();
-    if g.step == 0.0 && g.gain == 1.0 {
-        return;
+    if ramp_lanes(&mut g.gain, &mut g.step, &mut b.lanes) {
+        g.playing = false;
+        g.after = g.then.take();
     }
-    for k in 0..len {
-        g.gain = (g.gain + g.step).clamp(0.0, 1.0);
-        for l in &mut b.lanes {
-            l[k] *= g.gain;
+}
+
+/// `gain` going by `step` a frame over `lanes`: whether it came down to silence in them
+/// (the rest of them silent then, and the gain back at 1).
+fn ramp_lanes(gain: &mut f32, step: &mut f32, lanes: &mut [Vec<f32>]) -> bool {
+    if *step == 0.0 && *gain == 1.0 {
+        return false;
+    }
+    for k in 0..lanes.first().map_or(0, Vec::len) {
+        *gain = (*gain + *step).clamp(0.0, 1.0);
+        for l in lanes.iter_mut() {
+            l[k] *= *gain;
         }
-        if g.step > 0.0 && g.gain >= 1.0 {
-            g.step = 0.0;
+        if *step > 0.0 && *gain >= 1.0 {
+            *step = 0.0;
         }
-        if g.step < 0.0 && g.gain <= 0.0 {
-            for l in &mut b.lanes {
+        if *step < 0.0 && *gain <= 0.0 {
+            for l in lanes.iter_mut() {
                 l[k..].fill(0.0);
             }
-            g.step = 0.0;
-            g.gain = 1.0;
-            g.playing = false;
-            g.after = g.then.take();
-            break;
+            (*gain, *step) = (1.0, 0.0);
+            return true;
         }
     }
+    false
 }
 
 impl Drop for Player {

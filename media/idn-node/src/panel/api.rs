@@ -18,6 +18,10 @@ impl State {
                 v["lan"] = Value::Bool(lan);
                 Response::json(v.to_string())
             }
+            // What is wrong on the machine now, every program's in one list (§N.41.3).
+            ("GET", "/api/v1/faults") => Response::json(
+                serde_json::to_string(&self.core.faults()).unwrap_or_default(),
+            ),
             // The transmitters' levels for the matrix's meters, while it watches
             // (idn-routing.md §A.15): `{"tx": {name: [dB, …]}}`.
             ("GET", "/api/v1/levels") => Response::json(

@@ -9,8 +9,12 @@ pub struct Config {
     pub name: String,
     pub inputs: u16,
     pub outputs: u16,
-    /// Each input lane's buffer, ms (sound from the network).
+    /// The inputs' delay, ms, where it was set by hand; else what the program is told of
+    /// beside its buffer until something plays.
     pub latency_ms: u32,
+    /// Whether that figure was set by hand. The inputs' delay is then exactly it (0: the
+    /// lowest there can be); else it is found.
+    pub latency_by_hand: bool,
 }
 
 /// The driver's own instance (its registration's name): the one hosts without instances
@@ -65,6 +69,7 @@ impl Config {
             inputs: n("inputs", 16, 64) as u16,
             outputs: n("outputs", 16, 64) as u16,
             latency_ms: n("latency_ms", 10, 500) as u32,
+            latency_by_hand: [own, &v].iter().any(|x| x["latency_ms"].is_u64()),
         }
     }
 }

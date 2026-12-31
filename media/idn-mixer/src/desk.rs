@@ -4,6 +4,7 @@
 use crate::dsp::{DeEss, Dynamics, Filter, KeyFilter, Meter, Shape, SlopeFilter, db};
 use idn_iem::levels::pan_law;
 use idn_plugin_host::protocol::ChainAudio;
+use idn_sound::delay::NetWait;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -15,36 +16,43 @@ use dsp::*;
 pub use settings_of::*;
 mod roundtrip;
 mod types;
-pub use roundtrip::{RoundTrip, roundtrip_give_up_s};
+pub use roundtrip::{NoRoundTrip, RoundTrip, roundtrip_give_up_s};
 pub use types::*;
 
 mod banks;
 mod change;
 mod delay;
 mod dynamics;
+mod events;
+mod glide;
 mod inserts;
+mod last;
 mod mix;
 mod parts;
 mod processing;
 mod rings;
 mod said;
+mod seen;
 mod sleep;
 mod start;
 mod strip;
 mod suppress;
 mod taps;
-pub use change::{Prepared, Replaced};
+pub use change::{Needed, Prepared, Replaced};
+pub use events::{EVENTS, Later, Room, Timeline};
+use glide::{Glide, Level};
 pub use inserts::{Inserts, OldHosts, PluginAsk};
 use inserts::{host_key, plugin_wait, results_within};
 use parts::*;
 pub use rings::Rings;
 pub use said::Said;
+pub use seen::Seen;
+pub use sleep::Sleepers;
 use strip::{channel_fade, fresh_strip, strip_delay};
+use suppress::{DenoiserNeed, MadeDenoiser, Suppress, Want, bus_suppress};
 pub use suppress::{
-    DenoiserNeed, LearnStrip, MadeDenoiser, bus_denoise_latency, channels_denoise_latency,
-    denoise_latency,
+    LearnRoom, LearnStrip, bus_denoise_latency, channels_denoise_latency, denoise_latency,
 };
-use suppress::{Suppress, Want, bus_suppress};
 
 /// The rate when nothing says otherwise (`node::rate::DEFAULT`).
 pub const DEFAULT_RATE: f32 = 48_000.0;
@@ -254,24 +262,22 @@ struct Strip {
     /// Its noise suppression, and the delay that keeps it in line with the channels that
     /// have theirs on.
     nr: Suppress,
-    /// Gains last block (ramped from to the new ones): main L, main R, each aux's two,
-    /// each group's two.
+    /// Its gains as they play now: main L, main R, each aux's two, each group's two, each
+    /// FX bus's two, the stream bus's two; the ways of those going to another; and whether
+    /// any is.
     gains: Vec<f32>,
+    ways: Vec<Glide>,
+    moving: bool,
     /// Samples left of its fade-in after it starts (a routed input, a channel put on the
-    /// desk): the lane fades a new route in, but the channel can come on up to a routing
-    /// check later, at full level.
+    /// desk): it can come on up to a routing check after its sound began, at full level.
     fade_in: u32,
-    /// The trim (with its polarity) as it plays now, ramped to the settings (a step was a
-    /// click). `None` until the first block.
-    trim_now: Option<f32>,
+    /// The trim (with its polarity), on its way to the settings (a step was a click).
+    trim: Level,
     /// The gate's, compressor's and limiter's share of the signal: 1 on, 0 off,
     /// faded between.
     dyn_mix: [f32; 3],
-    /// Its post-fader gain as it plays now. `None` until the first block.
-    post_gain: Option<f32>,
-    /// A change made while a recall's fade runs moved its levels: they go over the short
-    /// ramp (`Desk::quick`), not the rest of the fade.
-    taken: bool,
+    /// Its post-fader gain.
+    post: Level,
 }
 
 /// The processing state of a bus (two sides).
@@ -282,13 +288,15 @@ struct BusState {
     eq_now: [Band; EQ_BANDS],
     comp: Dynamics,
     lim: Dynamics,
-    gain: f32,
-    /// The main's dim gain and mono amount (0 stereo, 1 mono) as they play now, ramped to
-    /// the settings (a 20 dB step on air clicked).
-    dim: f32,
-    mono: f32,
-    /// A matrix mix's sources' gains as they play now.
-    src_gain: [f32; MATRIX_SOURCES],
+    gain: Level,
+    /// The main's dim gain and mono amount (0 stereo, 1 mono), on their way to the settings
+    /// (a 20 dB step on air clicked).
+    dim: Level,
+    mono: Level,
+    /// A group's or an FX return's share into the main bus: 1 in, 0 not.
+    into_main: Level,
+    /// A matrix mix's sources' gains; an FX return's into the aux buses.
+    src_gain: [Level; MATRIX_SOURCES],
     /// The compressor's and limiter's share.
     dyn_mix: [f32; 2],
     /// Its two sides' noise suppression.
@@ -298,8 +306,6 @@ struct BusState {
     geq: crate::fx::GeqState,
     /// Its feedback notches (§M.31), apart from its EQ.
     notch: crate::feedback::NotchBank,
-    /// As a strip's: a change made while a recall's fade runs moved its levels.
-    taken: bool,
     /// The desk's rate, Hz: what its filters and dynamics are tuned for.
     rate: f32,
 }
@@ -402,8 +408,10 @@ pub struct Desk {
     lineup: LineUp,
     /// The desk's and its banks' rest.
     rest: Rest,
-    /// Level ramps and talkback's gain.
+    /// Talkback's gain, and a recall's fade to come.
     ramps: Ramps,
+    /// The desk's place on its sample timeline, and the changes waiting on it.
+    events: events::Events,
     /// Inputs routed and live, the output patch, the IEM flow, what is on air.
     patching: Patching,
     /// A round-trip test (§M.28.2), and whether its input was quiet a block.
@@ -539,17 +547,37 @@ impl Desk {
         self.patching.routed.resize(self.inputs, false);
     }
 
+    /// [`Desk::set_routed`] and [`Desk::set_live`] (`None`: left as it is), the lists they
+    /// replace left in their places: freed by the caller, not here. (Lists as long as the
+    /// desk has inputs take no memory here.)
+    pub fn swap_routed(&mut self, routed: &mut Option<Vec<bool>>, live: &mut Option<Vec<bool>>) {
+        if let Some(routed) = routed {
+            routed.resize(self.inputs, false);
+            std::mem::swap(&mut self.patching.routed, routed);
+        }
+        if let Some(live) = live {
+            live.resize(self.inputs, false);
+            std::mem::swap(&mut self.patching.live, live);
+        }
+    }
+
+    /// Whether each channel is in use ([`Desk::active`]), into a list made before.
+    pub fn active_into(&self, active: &mut Vec<bool>) {
+        active.clear();
+        active.extend((0..self.settings.channels.len()).map(|i| self.active(i)));
+    }
+
     /// Which desk inputs (from 0) a recording is played in place of now (none: no
     /// soundcheck). (With nothing routed to them their channels stayed parked: the
     /// soundcheck ran and nothing was heard.)
     pub fn set_played(&mut self, inputs: &[usize]) {
-        let mut played = vec![false; if inputs.is_empty() { 0 } else { self.inputs }];
-        for &i in inputs {
-            if let Some(p) = played.get_mut(i) {
-                *p = true;
-            }
-        }
-        self.patching.played = played;
+        self.swap_played(&mut inputs_marked(inputs, self.inputs));
+    }
+
+    /// [`Desk::set_played`] by a list made before ([`inputs_marked`]), the one it replaces
+    /// left in its place: freed by the caller, not here.
+    pub fn swap_played(&mut self, played: &mut Vec<bool>) {
+        std::mem::swap(&mut self.patching.played, played);
     }
 
     /// Whether channel `i` (from 0) is in use: its input is routed or a recording is played
@@ -601,6 +629,18 @@ impl Desk {
     pub fn meters(&self) -> &Meters {
         &self.metering.meters
     }
+}
+
+/// `inputs` (from 0) marked in a list of a desk's `of` inputs, for [`Desk::swap_played`]
+/// (empty for none).
+pub fn inputs_marked(inputs: &[usize], of: usize) -> Vec<bool> {
+    let mut marked = vec![false; if inputs.is_empty() { 0 } else { of }];
+    for &i in inputs {
+        if let Some(m) = marked.get_mut(i) {
+            *m = true;
+        }
+    }
+    marked
 }
 
 /// What a desk output carries (the output patch's text, [`Settings::outputs`], parsed).

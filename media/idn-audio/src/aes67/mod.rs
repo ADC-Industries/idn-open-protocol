@@ -8,7 +8,6 @@ use idn_common::sync::LockOk as _;
 // that only looks for streams needs no sound card).
 pub use idn_open_protocol::aes67::*;
 use idn_open_protocol::api::AudioBlock;
-use idn_open_protocol::audio::{Lane, LaneConfig, Mixer};
 use idn_open_protocol::ptp::{Ns, UTC_OFFSET_S};
 use std::collections::BTreeMap;
 use std::io;
@@ -120,6 +119,7 @@ fn idn_timestamp(t: Ns) -> i64 {
 
 mod receive;
 mod send;
+mod timed_send;
 pub use receive::*;
 pub use send::*;
 

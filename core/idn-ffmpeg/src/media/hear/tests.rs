@@ -144,6 +144,18 @@ fn what_has_no_sound_is_refused() {
     assert_eq!(refused(&slow).0, Code::BadRequest);
 }
 
+/// A damaged file is refused as unsupported, saying its name and nothing of where it is.
+#[test]
+fn a_damaged_file_is_unsupported_and_named_without_its_folders() {
+    let d = TempDir::new("media-hear-damaged");
+    let broken = d.join("Broken.mp3");
+    std::fs::write(&broken, [0xFF; 4000]).unwrap();
+    let e = open(&Listen::whole(&broken, RATE)).err().unwrap();
+    let said = e.to_string();
+    assert_eq!(code_of(&e), Code::Unsupported, "{said}");
+    assert!(!said.contains(&*d.path().to_string_lossy()), "{said}");
+}
+
 /// Every channel is heard, and one that speaks alone among six isn't made faint.
 #[test]
 fn every_channel_is_in_the_mix() {

@@ -14,6 +14,7 @@ use crate::index::Index;
 use idn_common::backoff::Backoff;
 use idn_common::media_worker;
 use idn_common::sync::{CondvarOk as _, LockOk as _};
+use idn_common::text::without_paths;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
@@ -376,7 +377,10 @@ fn copy_with(
     plan: &CopyPlan,
     stop: &AtomicBool,
 ) -> Result<(), CopyFailed> {
-    (tools.can_copy)().map_err(|error| CopyFailed { error, again: true })?;
+    (tools.can_copy)().map_err(|e| CopyFailed {
+        error: without_paths(&e),
+        again: true,
+    })?;
     let made = (tools.copy)(
         from,
         to,
@@ -389,12 +393,15 @@ fn copy_with(
     made.map_err(|e| {
         if not_the_files(&e) {
             CopyFailed {
-                error: e.to_string(),
+                error: without_paths(&e.to_string()),
                 again: true,
             }
         } else {
             CopyFailed {
-                error: format!("ffmpeg: {e}").chars().take(300).collect(),
+                error: without_paths(&format!("ffmpeg: {e}"))
+                    .chars()
+                    .take(300)
+                    .collect(),
                 again: may_do_later(from, to),
             }
         }

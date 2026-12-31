@@ -2,6 +2,13 @@
 //! (§M.22).
 
 use super::*;
+use idn_audio::timed_desk::Unnumbered;
+
+/// The name of the host's feed `name` among the sources the desk plays, apart from the
+/// transmitters' (and as the problems name it).
+pub(super) fn feed_key(name: &str) -> String {
+    format!("feed {name}")
+}
 
 impl Console {
     /// Brings switcher output `name` (its full source name) onto two free desk inputs, or
@@ -131,10 +138,11 @@ impl Console {
 
     /// Feeds audio this process holds straight into the desk's inputs, with no network hop
     /// and no routing matrix — program sound as a mixer channel, say. `name` identifies the
-    /// feed (reuse the same name for the same source, so its lane and drift correction
-    /// carry over); `channels` is one `Vec` of samples per channel; they land on desk
+    /// feed (reuse the same name for the same source, so what was learned of it carries
+    /// over); `channels` is one `Vec` of samples per channel; they land on desk
     /// inputs from `first` (1-based, as a channel's `source` patch counts). Call it per
-    /// block at the desk's rate. It plays by buffer level at the configured latency. A
+    /// block at the desk's rate. It plays by its count of samples, as late as its blocks are
+    /// found to come. A
     /// channel plays a fed input when its `source` points at that desk input and the
     /// channel is shown (without a Node every channel is shown by default).
     pub fn feed(
@@ -151,7 +159,7 @@ impl Console {
             return Ok(());
         }
         let last = first - 1 + channels.len();
-        let inputs = self.shared.input.channels() as usize;
+        let inputs = self.shared.said.io().0;
         if last > inputs {
             return Err(format!(
                 "the desk has {inputs} inputs; this feed reaches {last}"
@@ -160,18 +168,13 @@ impl Console {
         // (The feed's name and its map made only when new or changed: nothing allocated
         // per block. Both taken out, and pushed with the feeds let go: the state's reader
         // and the other feeds waited for the whole push.)
-        let (lane, map) = {
+        let (key, map) = {
             let mut feeds = self.shared.feeds.lock_ok();
             let f = match feeds.get_mut(name) {
                 Some(f) => f,
-                None => feeds.entry(name.to_owned()).or_insert_with(|| {
-                    let lane = self.shared.input.lane(&LaneConfig {
-                        latency_ms: self.shared.cfg.latency_ms,
-                        max_correction_ppm: 1000.0,
-                        ..Default::default()
-                    });
-                    (Arc::new(lane), Vec::new().into())
-                }),
+                None => feeds
+                    .entry(name.to_owned())
+                    .or_insert_with(|| (feed_key(name).into(), Vec::new().into())),
             };
             let at = (first - 1) as u16;
             if f.1.len() != channels.len() || f.1.first().is_some_and(|m| m.1 != at) {
@@ -181,12 +184,21 @@ impl Console {
             }
             f.clone()
         };
-        lane.push(sample_rate, channels, &map);
+        // A host gives its sound no numbers and no stamps: its samples are counted.
+        let block = Unnumbered {
+            rate: sample_rate,
+            stamp: None,
+        };
+        // (Its latency is the desk's own matter, none of the site's: no floor.)
+        self.shared
+            .card_engine
+            .unnumbered_arrived(&key, block, channels, &map, Some(0));
         Ok(())
     }
 
-    /// Drops a feed added with [`feed`](Self::feed), so its lane is freed.
+    /// Drops a feed added with [`feed`](Self::feed), so what plays it is freed.
     pub fn feed_stop(&self, name: &str) {
         self.shared.feeds.lock_ok().remove(name);
+        self.shared.card_engine.net_gone(&feed_key(name));
     }
 }

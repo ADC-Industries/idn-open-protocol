@@ -1,17 +1,15 @@
-//! A source's sound on a sound card's output. The buffering, drift correction and
-//! mixing of several sources are the library's ([`idn_open_protocol::audio`]); this opens
-//! the device and feeds its callback from a mixer.
+//! A source's sound on a sound card's output. This opens the device; what plays there is
+//! placed and mixed by the sound engine's ends ([`crate::timed`], [`crate::timed_recv`]),
+//! which the device's callback asks for each block.
 
+use crate::card_side::CardSide;
 use cpal::traits::{DeviceTrait, StreamTrait};
-use idn_open_protocol::audio::{LaneConfig, Mixer};
+use idn_common::sync::LockOk as _;
+use idn_sound::counted::Counted;
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
-
-pub use idn_open_protocol::audio::Lane;
-/// Counters and the drift correction, from [`Playback::stats`] and [`Lane::stats`].
-pub use idn_open_protocol::audio::LaneStats as PlaybackStats;
 
 /// How to play.
 #[derive(Debug, Clone)]
@@ -19,12 +17,10 @@ pub struct PlaybackConfig {
     /// The device's name or identifier ([`crate::devices`]), or the default playback
     /// device.
     pub device: Option<String>,
-    /// Sound held before the device, in milliseconds: the network's timing jitter must
-    /// fit in it. Default 60 (10 in the low-latency mode). The device is asked for a
-    /// buffer of about a quarter of it.
+    /// About how long the sound may take to be heard, in milliseconds: the device is asked
+    /// for a buffer of about a quarter of it (at least 5 ms). Default 60. (The delay sound
+    /// is played at is its receiver's: [`crate::timed_recv::DelayMode`].)
     pub latency_ms: u32,
-    /// The largest drift correction, in parts per million (0 switches it off).
-    pub max_correction_ppm: f64,
     /// The device's buffer in frames, instead of a quarter of the latency (at least
     /// 5 ms); for the ultra-low mode (idn-routing.md §A.12) on a device that keeps up.
     pub device_buffer: Option<u32>,
@@ -41,7 +37,6 @@ impl Default for PlaybackConfig {
         PlaybackConfig {
             device: None,
             latency_ms: 60,
-            max_correction_ppm: 1000.0,
             device_buffer: None,
             sample_rate: None,
             channels: None,
@@ -49,17 +44,29 @@ impl Default for PlaybackConfig {
     }
 }
 
-impl PlaybackConfig {
-    fn lane(&self) -> LaneConfig {
-        LaneConfig {
-            latency_ms: self.latency_ms,
-            max_correction_ppm: self.max_correction_ppm,
-            ..Default::default()
-        }
-    }
+/// A playback's device and what it asked for so far, from [`Playback::stats`]. How each
+/// source is played is on the state of the end that plays it
+/// ([`crate::timed_recv::Receiver::playout`], [`Playback::timed_line`]).
+#[derive(Debug, Clone, Default)]
+pub struct PlaybackStats {
+    /// The device's name.
+    pub device: String,
+    /// The rate it runs at.
+    pub device_rate: u32,
+    /// The channels it is open with.
+    pub device_channels: u16,
+    /// The largest block it asked for in the last 10 to 20 seconds, in frames (0 before the
+    /// first).
+    pub device_block: u32,
+    /// Frames it asked for (silence included).
+    pub frames_out: u64,
+    /// Errors the audio system reported.
+    pub errors: u64,
+    /// The latency asked for ([`PlaybackConfig::latency_ms`]).
+    pub target_ms: u32,
 }
 
-/// What plays the mixer: a cpal stream, or Windows' low-latency shared mode.
+/// What plays: a cpal stream, or Windows' low-latency shared mode.
 enum Out {
     Cpal {
         _s: cpal::Stream,
@@ -73,78 +80,34 @@ enum Out {
 /// A running playback; drop it to stop.
 pub struct Playback {
     _stream: Out,
-    mixer: Arc<Mixer>,
-    lane_cfg: LaneConfig,
-    /// The lane [`Playback::push`] plays on.
-    main: Lane,
+    /// What the card's callback fills first, and counts.
+    card: Arc<CardSide>,
+    /// The latency asked for, ms.
+    latency_ms: u32,
+    /// What [`Playback::push`] plays on: the engine's receiving side and the count of the
+    /// samples, made at the first block.
+    pushed: Mutex<Option<(crate::timed::TimedIn, Counted)>>,
     /// Its errors' words and its progress, for [`Playback::status`].
     health: crate::health::SharedHealth,
-}
-
-/// Makes [`Lane`]s on a playback's device, from [`Playback::lanes`]. Lanes play while the
-/// playback runs.
-#[derive(Clone)]
-pub struct LaneMaker {
-    mixer: Arc<Mixer>,
-    cfg: LaneConfig,
-}
-
-impl LaneMaker {
-    /// A new lane (see [`Playback::lane`]).
-    pub fn lane(&self) -> Lane {
-        self.mixer.lane(&self.cfg)
-    }
-
-    /// A new lane that adapts to its path (roadmap R.30), starting at `start_ms` (the
-    /// path's, [`idn_common::net::Path::start_ms`]), in line with the device's other
-    /// adapting lanes.
-    pub fn lane_adaptive(&self, start_ms: u32) -> Lane {
-        self.mixer.lane(&LaneConfig {
-            latency_ms: start_ms,
-            adaptive: true,
-            ..self.cfg.clone()
-        })
-    }
-
-    /// A new lane holding `latency_ms` whatever the playback's (not adapted): for sound
-    /// made on this machine in blocks the playback's latency may be too small for (the
-    /// identify beeps, `crate::identify`).
-    pub fn lane_at(&self, latency_ms: u32) -> Lane {
-        self.mixer.lane(&LaneConfig {
-            latency_ms,
-            adaptive: false,
-            ..self.cfg.clone()
-        })
-    }
-
-    /// The device's channel count.
-    pub fn device_channels(&self) -> u16 {
-        self.mixer.channels()
-    }
-
-    /// The mixer its lanes play on (for a receiver's sync with the site, §A.14).
-    pub fn mixer(&self) -> Arc<Mixer> {
-        self.mixer.clone()
-    }
-
-    /// The device's clock (frames played, when, its nominal rate): see
-    /// [`idn_open_protocol::audio::Mixer::clock`].
-    pub fn clock(&self) -> Option<(u64, i64, u32)> {
-        self.mixer.clock()
-    }
+    /// What plays on the sound engine's ends, shared with the card's thread.
+    timed: Arc<crate::timed::Shared>,
+    device_rate: u32,
 }
 
 impl Playback {
-    /// Opens the device and starts; sound starts once [`push`](Self::push) has filled the
-    /// buffer to its target.
+    /// Opens the device and starts it, silent until something plays: sources given to
+    /// [`receiver`](Self::receiver), or one to [`timed`](Self::timed) or
+    /// [`push`](Self::push).
     pub fn start(cfg: &PlaybackConfig) -> io::Result<Playback> {
         crate::said::ready();
         let device = crate::find_device(cfg.device.as_deref(), false)?;
         let default = device.default_output_config().map_err(crate::cpal_err)?;
         let (dev_rate, dev_ch) =
             crate::pick_format(&device, false, &default, cfg.sample_rate, cfg.channels);
-        let mixer = Mixer::new(dev_rate, dev_ch, &crate::name_of(&device));
+        let name = crate::name_of(&device);
+        let card = Arc::new(CardSide::new(dev_rate, dev_ch, &name));
         let health = crate::health::SharedHealth::default();
+        let timed = Arc::new(crate::timed::Shared::default());
         // A device buffer of about a quarter of the latency: ALSA otherwise opens some
         // devices with their largest (hundreds of ms), which the latency can't cover. At
         // least 5 ms: at 10 ms latency a 2.5 ms one (120 frames) underran about 30 times a
@@ -176,28 +139,32 @@ impl Playback {
                         .as_deref()
                         .map(|_| crate::name_of(&device))
                         .as_deref(),
-                    mixer.clone(),
+                    card.clone(),
+                    timed.clone(),
                     want,
                     {
-                        let (mixer, health) = (mixer.clone(), health.clone());
+                        let (card, health, timed) = (card.clone(), health.clone(), timed.clone());
                         move |why| {
-                            mixer.note_error();
+                            card.note_error();
+                            timed.card_fault();
                             health.error(why);
+                        }
+                    },
+                    {
+                        let (card, timed) = (card.clone(), timed.clone());
+                        let ran_empty = crate::said::RanEmpty::new(health.clone());
+                        move || {
+                            card.note_error();
+                            timed.card_fault();
+                            ran_empty.tell();
                         }
                     },
                 )
             });
             match low {
                 Ok(l) => {
-                    let lane_cfg = cfg.lane();
-                    let main = mixer.lane(&lane_cfg);
-                    return Ok(Playback {
-                        _stream: Out::Low { _l: l },
-                        mixer,
-                        lane_cfg,
-                        main,
-                        health,
-                    });
+                    let out = Out::Low { _l: l };
+                    return Ok(Self::running(out, card, cfg.latency_ms, health, timed));
                 }
                 Err(e) => idn_open_protocol::log::log(&format!(
                     "audio playback: {e}; using the shared engine"
@@ -231,7 +198,7 @@ impl Playback {
                     " (a {n}-frame device buffer: if these keep coming, a larger --device-buffer)"
                 )
             });
-            let (err_mixer, err_health) = (mixer.clone(), health.clone());
+            let (err_card, err_health) = (card.clone(), health.clone());
             let faults = crate::said::Faults::new(
                 "audio playback",
                 (frames, dev_rate),
@@ -239,15 +206,23 @@ impl Playback {
                 timing.clone(),
                 move |e| err_health.error_of(e),
             );
+            let err_timed = timed.clone();
             let on_err = move |e: cpal::Error| {
-                err_mixer.note_error();
+                err_card.note_error();
+                err_timed.card_fault();
                 faults.tell(e);
             };
             let r = match fmt {
-                cpal::SampleFormat::I16 => build::<i16>(&device, config, &mixer, &timing, on_err),
-                cpal::SampleFormat::I32 => build::<i32>(&device, config, &mixer, &timing, on_err),
-                cpal::SampleFormat::U16 => build::<u16>(&device, config, &mixer, &timing, on_err),
-                _ => build::<f32>(&device, config, &mixer, &timing, on_err),
+                cpal::SampleFormat::I16 => {
+                    build::<i16>(&device, config, &card, &timed, &timing, on_err)
+                }
+                cpal::SampleFormat::I32 => {
+                    build::<i32>(&device, config, &card, &timed, &timing, on_err)
+                }
+                cpal::SampleFormat::U16 => {
+                    build::<u16>(&device, config, &card, &timed, &timing, on_err)
+                }
+                _ => build::<f32>(&device, config, &card, &timed, &timing, on_err),
             };
             match r {
                 Ok(s) => {
@@ -266,88 +241,143 @@ impl Playback {
         // (An attempt given up on that ended later isn't this stream's end.)
         health.clear_ended();
         stream.play().map_err(crate::cpal_err)?;
-        let lane_cfg = cfg.lane();
-        let main = mixer.lane(&lane_cfg);
-        Ok(Playback {
-            _stream: Out::Cpal { _s: stream },
-            mixer,
-            lane_cfg,
-            main,
+        let out = Out::Cpal { _s: stream };
+        Ok(Self::running(out, card, cfg.latency_ms, health, timed))
+    }
+
+    /// The playback of the stream `out`, which plays what `card` and `timed` give it.
+    fn running(
+        out: Out,
+        card: Arc<CardSide>,
+        latency_ms: u32,
+        health: crate::health::SharedHealth,
+        timed: Arc<crate::timed::Shared>,
+    ) -> Playback {
+        Playback {
+            _stream: out,
+            pushed: Mutex::default(),
+            device_rate: card.rate(),
+            card,
+            latency_ms,
             health,
-        })
+            timed,
+        }
+    }
+
+    /// The receiving side of the sound engine's playing end on this device: blocks that
+    /// arrive with an account (`AudioIn::account`) go in there, and are played by their
+    /// numbers, however the device was opened.
+    pub fn timed(&self) -> crate::timed::TimedIn {
+        crate::timed::TimedIn::new(self.timed.clone(), self.device_rate, self.device_channels())
+    }
+
+    /// This device as a receiver's on the sound engine (`crate::timed_recv`): blocks that
+    /// arrive with an account go in there, from any number of sources, each played by its
+    /// numbers at a delay of its own. Once for each playback started: a second one is not
+    /// played.
+    pub fn receiver(
+        &self,
+        settings: crate::timed_recv::ReceiveSettings,
+    ) -> crate::timed_recv::Receiver {
+        let (receiver, out) =
+            crate::timed_recv::ends(self.device_rate, self.device_channels(), settings);
+        self.timed.play_receiver(out);
+        receiver
+    }
+
+    /// What plays by [`timed`](Self::timed) or [`push`](Self::push), for a status line.
+    /// `None` while nothing does.
+    pub fn timed_line(&self) -> Option<String> {
+        self.timed.line()
     }
 
     /// Queues a block of planar f32 sound (an `AudioIn`'s `channels` at its
     /// `header.sample_rate`). Channels map one to one onto the device's; a mono source
-    /// plays on the first two. Never blocks for long.
+    /// plays on the first two. Never blocks for long. (It takes the place of
+    /// [`timed`](Self::timed): one of the two, not both.)
     pub fn push(&self, sample_rate: u32, channels: &[Vec<f32>]) {
-        self.main.push_all(sample_rate, channels);
+        self.push_timed(sample_rate, channels, None);
     }
 
     /// [`push`](Self::push) with the block's site time (`idn_open_protocol::audio::
-    /// site_time`): played by time while this machine's site clock is usable and the
-    /// source is on the same grandmaster (spec/extensions/idn-clock.md §C.4).
+    /// site_time`). When its samples are played says a count of them, held to that time or to
+    /// when they arrive (`idn_sound::counted`).
     pub fn push_timed(&self, sample_rate: u32, channels: &[Vec<f32>], site_ns: Option<i128>) {
-        self.main.push_timed(sample_rate, channels, None, site_ns);
+        let (now, clock) = crate::timed::now();
+        let len = channels.iter().map(Vec::len).min().unwrap_or(0);
+        let mut pushed = self.pushed.lock_ok();
+        let (sound, counted) = pushed.get_or_insert_with(|| (self.timed(), Counted::default()));
+        let account = counted.account(site_ns, sample_rate, len, now);
+        sound.arrived_at(&account, channels, now, clock);
     }
 
     /// How long after the device asks for a block it is heard (its buffer and output
-    /// latency, from its callback timestamps; zero until the first). A lane's
-    /// [`latency`](idn_open_protocol::audio::mixer::Lane::latency) and
-    /// [`heard_at`](idn_open_protocol::audio::mixer::Lane::heard_at) count it in: when a
-    /// sample pushed now is heard.
+    /// latency, from its callback timestamps; zero until the first).
     pub fn output_delay(&self) -> std::time::Duration {
-        self.mixer.output_delay()
+        self.card.output_delay()
+    }
+
+    /// The device's clock as its callbacks show it: frames played, when the last were asked
+    /// for (`idn_open_protocol::ptp::mono_ns`), and its nominal rate. `None` before the
+    /// first.
+    pub fn clock(&self) -> Option<(u64, i64, u32)> {
+        self.card.clock()
     }
 
     /// The device's health: running, failing (recent errors) or lost (it stopped taking
     /// sound), with why.
     pub fn status(&self) -> crate::DeviceStatus {
-        self.health.status(
-            self.mixer.clock().map_or(0, |c| c.0),
-            self.mixer.errors(),
-            None,
-        )
+        self.health
+            .status(self.card.frames(), self.card.errors(), None)
     }
 
     /// Calls `f` from a thread of its own with the status at once and at each change of
     /// state (polled every 250 ms), until this playback is dropped: to reopen a device
     /// that was lost, and show why.
     pub fn on_status(&self, f: impl Fn(&crate::DeviceStatus) + Send + 'static) {
-        let (health, mixer) = (Arc::downgrade(&self.health), self.mixer.clone());
+        let (health, card) = (Arc::downgrade(&self.health), self.card.clone());
         crate::health::watch(
             move || {
                 let h = health.upgrade()?;
-                Some(h.status(mixer.clock().map_or(0, |c| c.0), mixer.errors(), None))
+                Some(h.status(card.frames(), card.errors(), None))
             },
             f,
         );
     }
 
-    /// Counters and the drift correction (of what [`push`](Self::push) plays).
+    /// The device's own figures and the latency asked for.
     pub fn stats(&self) -> PlaybackStats {
-        self.main.stats()
-    }
-
-    /// A new lane for another source on this device (audio routing): its own buffer and
-    /// servo at this playback's latency.
-    pub fn lane(&self) -> Lane {
-        self.lanes().lane()
-    }
-
-    /// Makes lanes on this device from any thread (the playback itself stays where it
-    /// was started: some audio systems tie the device stream to its thread).
-    pub fn lanes(&self) -> LaneMaker {
-        LaneMaker {
-            mixer: self.mixer.clone(),
-            cfg: self.lane_cfg.clone(),
+        PlaybackStats {
+            device: self.card.name().to_owned(),
+            device_rate: self.card.rate(),
+            device_channels: self.card.channels(),
+            device_block: self.card.block(),
+            frames_out: self.card.frames(),
+            errors: self.card.errors(),
+            target_ms: self.latency_ms,
         }
     }
 
     /// The device's channel count.
     pub fn device_channels(&self) -> u16 {
-        self.mixer.channels()
+        self.card.channels()
     }
+}
+
+/// Whether a device's buffer of `buffer` frames ran empty: nothing was `queued` in it when it
+/// was filled again, `since` after it was last filled, and by then all it held was played. (One
+/// found empty sooner had its last frames just taken, and nothing is lost yet.)
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn ran_empty(queued: usize, since: std::time::Duration, buffer: u32, rate: u32) -> bool {
+    queued == 0 && since.as_secs_f64() * f64::from(rate) >= f64::from(buffer)
+}
+
+/// How long after it is written a block is heard, in nanoseconds, where the system's own
+/// mixing takes a `period` at a time out of the device's buffer: after what is `queued` there,
+/// and the period taken last, which is being played.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn heard_in_ns(queued: usize, period: u32, rate: u32) -> i64 {
+    (queued as i64 + i64::from(period)) * 1_000_000_000 / i64::from(rate.max(1))
 }
 
 /// The callbacks' timing since the last device error: the longest wait between two and
@@ -478,11 +508,10 @@ impl Called {
         if thread != self.thread {
             self.thread = thread;
             self.last = None;
-            if new {
-                idn_common::rt::flush_denormals();
-            }
             if new && idn_common::switches::on("IDN_CARD_REALTIME") {
-                idn_common::rt::audio_this_thread_from_callback();
+                idn_common::rt::sound_thread(idn_common::rt::Ask::Card);
+            } else if new {
+                idn_common::rt::flush_denormals();
             }
         }
         let now = Instant::now();
@@ -500,29 +529,35 @@ impl Called {
     }
 }
 
-/// The output stream, its callback pulling from the mixer in the device's sample format.
+/// The output stream, its callback pulling from `card` and `timed` in the device's sample
+/// format.
 fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
-    mixer: &Arc<Mixer>,
+    card: &Arc<CardSide>,
+    timed: &Arc<crate::timed::Shared>,
     timing: &Arc<Timing>,
     on_err: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<cpal::Stream, cpal::Error> {
-    let mixer = mixer.clone();
+    let card = card.clone();
+    let mut timed = crate::timed::TimedOut::new(timed.clone());
     let mut called = Called::new(timing, config.sample_rate);
     let channels = usize::from(config.channels.max(1));
-    // The callback's own mixing buffer, so it doesn't allocate after the first block.
-    let mut mix: Vec<f32> = Vec::new();
+    // The callback's own mixing buffer, its room made here, so the callback takes no memory.
+    let mut mix: Vec<f32> = Vec::with_capacity(crate::timed::ROOM_FRAMES * channels);
     device.build_output_stream::<T, _, _>(
         config,
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
-            // How long after this callback its block is heard: lanes playing by time
-            // count it in (spec/extensions/idn-clock.md §C.4).
+            // How long after this callback its block is heard: what is played by its
+            // numbers counts it in.
             let began = called.begin(data.len() / channels);
             let ts = info.timestamp();
-            mixer.set_output_delay(ts.playback.duration_since(ts.callback));
+            let latency = ts.playback.duration_since(ts.callback);
+            card.set_output_delay(latency);
             mix.resize(data.len(), 0.0);
-            mixer.fill(&mut mix);
+            card.fill(&mut mix);
+            let latency_ns = latency.as_nanos().min(1_000_000_000) as i64;
+            timed.add(&mut mix, channels, latency_ns);
             for (d, s) in data.iter_mut().zip(&mix) {
                 *d = T::from_sample(*s);
             }
@@ -537,6 +572,21 @@ fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// A buffer found empty has lost sound only once the time it held is over; when a block
+    /// is heard follows from what is still in it.
+    #[test]
+    fn an_empty_buffer_is_a_fault_when_its_time_is_over() {
+        let ms = Duration::from_millis;
+        // 480 frames: 10 ms.
+        assert!(!ran_empty(0, ms(9), 480, 48_000));
+        assert!(ran_empty(0, ms(11), 480, 48_000));
+        assert!(!ran_empty(1, ms(30), 480, 48_000), "still playing");
+        assert_eq!(heard_in_ns(0, 480, 48_000), 10_000_000);
+        // Called a period (10 ms) late, a period less is in it: heard at the same moment.
+        let (on_time, late) = (heard_in_ns(480, 480, 48_000), heard_in_ns(0, 480, 48_000));
+        assert_eq!(on_time, late + 10_000_000);
+    }
 
     /// Another thread calling (a driver run again) starts the waits' count afresh; the same
     /// one goes on.

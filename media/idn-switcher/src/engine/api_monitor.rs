@@ -1,6 +1,7 @@
 //! The switcher's API for the monitor, sound, meters, the multiview and captions.
 
 use super::*;
+use idn_sound::delay::NetWait;
 
 impl Switcher {
     /// The monitor (§S.24): what the operator hears, as streamed — the stream's sound,
@@ -63,8 +64,8 @@ impl Switcher {
             // leaves the old one playing and the state naming it.
             let new = match device {
                 Some(d) => {
-                    // The frame clock gives it a frame's sound at a time: a frame and 20 ms
-                    // against the clock's jitter.
+                    // (Its buffer is about a quarter of this: some 9 ms at 60 pictures a
+                    // second, 13 at 30.)
                     let (num, den) = self.shared.cfg.fps;
                     let frame_ms = 1000 * den.max(1) / num.max(1);
                     Some(crate::card::CardOut::start(d, frame_ms + 20)?)
@@ -173,10 +174,14 @@ impl Switcher {
         #[cfg(feature = "card")]
         let _change = self.shared.sound.card_change.lock_ok();
         #[cfg(feature = "card")]
+        let open = |device, first| {
+            crate::card::CardIn::start(device, first, Timed::card_in(&self.shared.sound.timed))
+        };
+        #[cfg(feature = "card")]
         let leaves_card = !matches!(source, AudioSource::Card { .. });
         #[cfg(feature = "card")]
         if !leaves_card {
-            self.program_card(&source, delay, crate::card::CardIn::start)?;
+            self.program_card(&source, open)?;
         }
         #[cfg(not(feature = "card"))]
         if let AudioSource::Card { .. } = source {
@@ -192,7 +197,7 @@ impl Switcher {
         #[cfg(feature = "card")]
         if leaves_card {
             self.card_left();
-            self.program_card(&AudioSource::None, delay, crate::card::CardIn::start)?;
+            self.program_card(&AudioSource::None, open)?;
         }
         Ok(())
     }
@@ -210,35 +215,21 @@ impl Switcher {
         }
     }
 
-    /// The program's sound card as `source` needs it: opened with `open`, its delay
-    /// changed, or closed. The card's own lock is taken only to look and to swap, never
-    /// while a card opens or closes: the state reads the card's, and a card that hung on
-    /// opening held it up for every client. The caller holds `sound.card_change`.
+    /// The program's sound card as `source` needs it: opened with `open`, or closed. The
+    /// card's own lock is taken only to look and to swap, never while a card opens or
+    /// closes: the state reads the card's, and a card that hung on opening held it up for
+    /// every client. The caller holds `sound.card_change`.
     #[cfg(feature = "card")]
     pub(super) fn program_card(
         &self,
         source: &AudioSource,
-        delay: u32,
-        open: impl Fn(
-            Option<String>,
-            u16,
-            idn_open_protocol::audio::Lane,
-        ) -> Result<crate::card::CardIn, String>,
+        open: impl Fn(Option<String>, u16) -> Result<crate::card::CardIn, String>,
     ) -> Result<(), String> {
         let card = &self.shared.sound.card;
         let AudioSource::Card { device, first } = source else {
             let old = card.lock_ok().take();
             drop(old);
             return Ok(());
-        };
-        let latency = SOUND_BUFFER_MS + delay;
-        let lane = |latency_ms| {
-            self.shared.sound.mixer.lane(&LaneConfig {
-                latency_ms,
-                max_correction_ppm: 1000.0,
-                keep_start_level: true,
-                ..Default::default()
-            })
         };
         // The new card opens before the old one stops: one that won't open (unplugged,
         // busy) leaves the working one playing and the state naming it. Another pair of
@@ -250,23 +241,21 @@ impl Switcher {
                 && c.device == *device
                 && c.first == *first
             {
-                // The same card: only its delay changes.
-                c.lane.set_latency(latency);
                 return Ok(());
             }
             now.take_if(|c| c.device == *device)
         };
         // (Closed here, with the lock free.)
-        let before = same.map(|c| (c.device.clone(), c.first, c.lane.latency_ms()));
-        match open(device.clone(), *first, lane(latency)) {
+        let before = same.map(|c| (c.device.clone(), c.first));
+        match open(device.clone(), *first) {
             Ok(new) => {
                 let old = card.lock_ok().replace(new);
                 drop(old);
                 Ok(())
             }
             Err(e) => {
-                if let Some((d, f, ms)) = before {
-                    let back = open(d, f, lane(ms)).ok();
+                if let Some((d, f)) = before {
+                    let back = open(d, f).ok();
                     *card.lock_ok() = back;
                 }
                 Err(e)
@@ -285,13 +274,32 @@ impl Switcher {
 
     /// Noise suppression on the stream's sound (an RNNoise-class network, shared with the
     /// mixer): steady noise out of a camera or room mic, speech kept. Adds 20 ms, which
-    /// the sound's stamps account for (it stays in sync); the sound dips for 20 ms as it
-    /// comes on (`idn-dsp`, in every build).
+    /// the sound's stamps account for (it stays in sync); it is heard once it has settled,
+    /// the sound as it was until then (`idn-dsp`, in every build).
     pub fn audio_denoise(&self, on: bool) -> Result<(), String> {
         self.edit(|s| {
             s.audio_denoise = on;
             Ok(())
         })
+    }
+
+    /// How long a source's network may make the program's sound wait, as a desk's:
+    /// `"auto"` (the default), as long as it needs; `"ceiling"`, the same but no longer than
+    /// `ms`; `"fixed"`, exactly `ms`. `ms`: 0 to [`NetWait::MOST_MS`] (not used by
+    /// `"auto"`). Sound that comes later than that is missing, and the others don't wait
+    /// for it.
+    pub fn audio_net_wait(&self, mode: &str, ms: u32) -> Result<(), String> {
+        let wait = NetWait::of(mode, ms)?;
+        self.edit(|s| {
+            s.net_wait = (wait.name(), ms);
+            self.shared.sound.timed.set_net_wait(wait);
+            Ok(())
+        })
+    }
+
+    /// [`audio_net_wait`](Self::audio_net_wait) as it is set: the mode and its figure, ms.
+    pub fn net_wait(&self) -> (&'static str, u32) {
+        self.shared.state.lock_ok().net_wait
     }
 
     /// The sound's levels (§S.24): each input's own, the stream's as it goes out and the

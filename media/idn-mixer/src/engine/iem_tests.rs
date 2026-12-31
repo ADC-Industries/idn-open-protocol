@@ -10,9 +10,6 @@ fn console(name: &str, f: impl FnOnce(&mut ConsoleConfig)) -> Arc<Console> {
         channels: 4,
         inputs: 4,
         mdns: Some(false),
-        // (A roomy buffer: the test's feed is paced by sleeps.)
-        latency_ms: 60,
-        adaptive: false,
         iem: crate::iem::IemConfig {
             port: Some(0),
             ..Default::default()
@@ -201,7 +198,9 @@ impl Phone {
     }
 }
 
-/// Each channel's frames decoded in order (a missing frame concealed).
+/// Each channel's frames decoded in order: the sound of those that came. (A missing one is
+/// concealed for the decoder's sake and left out: how many come is looked at apart, and the
+/// silence of a desk that stood still says nothing of a channel's level.)
 fn decode(packets: &[wire::Audio]) -> BTreeMap<u16, Vec<f32>> {
     let mut frames: BTreeMap<u16, BTreeMap<u32, Vec<u8>>> = BTreeMap::new();
     for p in packets {
@@ -219,10 +218,11 @@ fn decode(packets: &[wire::Audio]) -> BTreeMap<u16, Vec<f32>> {
             let mut out = Vec::new();
             let (first, last) = (*f.keys().next().unwrap(), *f.keys().last().unwrap());
             for seq in first..=last {
-                let pcm = d
-                    .decode(f.get(&seq).map(Vec::as_slice), idn_iem::FRAME_SAMPLES)
-                    .unwrap();
-                out.extend_from_slice(pcm);
+                let came = f.get(&seq).map(Vec::as_slice);
+                let pcm = d.decode(came, idn_iem::FRAME_SAMPLES).unwrap();
+                if came.is_some() {
+                    out.extend_from_slice(pcm);
+                }
             }
             (id, out)
         })
@@ -231,6 +231,23 @@ fn decode(packets: &[wire::Audio]) -> BTreeMap<u16, Vec<f32>> {
 
 fn rms(x: &[f32]) -> f32 {
     (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt()
+}
+
+/// How the desk ran and what came in, for a failure's text: whether sound was missing before
+/// the flow took it.
+fn how_it_ran(c: &Console) -> String {
+    let s = c.state();
+    let of = |k: &str| format!("{k}: {}", s[k]);
+    [
+        "samples_run",
+        "late_blocks",
+        "slow_blocks",
+        "behind",
+        "clock_held",
+        "lanes",
+    ]
+    .map(of)
+    .join(", ")
 }
 
 /// The last `secs` of a channel's sound.
@@ -275,9 +292,28 @@ fn marked_channels_go_out_before_their_faders() {
     });
     let phone = Phone::new(&c, 11);
     assert_eq!(phone.subscribe(wire::WANT_UNICAST, "").status, Status::Ok);
-    let got = phone.audio(Duration::from_millis(1200));
-    // (Most of 1.2 s of them, on a machine busy with other tests too.)
-    assert!(got.len() > 100, "{} packets", got.len());
+    // Half a second of them. (On a machine busy with other tests the desk's clock itself
+    // stands still for part of the time: they take as long as they take.)
+    let sh = &c.shared;
+    let ran = || {
+        let dropped = sh.iem.dropped.load(Ordering::Relaxed) * sh.said.block() as u64;
+        sh.behind.samples_run().saturating_sub(dropped)
+    };
+    let (before, mut got) = (ran(), Vec::new());
+    let end = Instant::now() + Duration::from_secs(8);
+    while got.len() <= 100 && Instant::now() < end {
+        got.extend(phone.audio(Duration::from_millis(300)));
+    }
+    let ran = ran().saturating_sub(before);
+    assert!(got.len() > 100, "{} packets, {ran} samples", got.len());
+    // What the desk did run went out. (Each time it stood still may cost two frames.)
+    assert!(
+        got.len() as u64 * 240 > ran / 2,
+        "{} packets of {ran} samples; left out {}, dropped {}",
+        got.len(),
+        sh.late.load(Ordering::Relaxed),
+        sh.iem.dropped.load(Ordering::Relaxed)
+    );
     for p in &got {
         assert_eq!(p.flow, c.iem_description()["flow"].as_u64().unwrap() as u32);
         assert_eq!(p.layout, layout);
@@ -290,7 +326,8 @@ fn marked_channels_go_out_before_their_faders() {
     let loud = rms(tail(&decode(&got)[&1], 0.5));
     assert!(
         loud > 0.08,
-        "fader off and muted, the IEM flow still has it: {loud}"
+        "fader off and muted, the IEM flow still has it: {loud}; {}",
+        how_it_ran(&c)
     );
     // Its processing: 12 dB less trim, a quarter of the level.
     c.channel(1, &json!({"trim": -12.0})).unwrap();
@@ -1279,6 +1316,31 @@ fn a_client_may_have_only_what_changes_of_the_state() {
         assert!(Instant::now() < end);
     }
     stop.store(true, Ordering::Relaxed);
+}
+
+/// The length of the phones' frames: the link's own until the desk says one
+/// (`iem_frame_ms`), which the phones' description then gives; a length there isn't is
+/// refused.
+#[test]
+fn the_phones_frame_length_is_a_desk_setting() {
+    let c = console("IEM frame test", |_| {});
+    assert_eq!(c.settings().iem_frame_ms, None);
+    assert_eq!(c.shared.iem.frame_samples(), 240);
+    for ms in [0.0, 3.0, 40.0] {
+        assert_eq!(
+            c.desk(&json!({"iem_frame_ms": ms})).unwrap_err(),
+            "iem_frame_ms: 2.5, 5, 10 or 20",
+            "{ms}"
+        );
+    }
+    assert!(c.desk(&json!({"iem_frame_ms": "5"})).is_err());
+    c.desk(&json!({"iem_frame_ms": 5})).unwrap();
+    assert_eq!(c.settings().iem_frame_ms, Some(5.0));
+    for (ms, samples) in [(2.5, 120), (10.0, 480), (20.0, 960), (5.0, 240)] {
+        c.desk(&json!({"iem_frame_ms": ms})).unwrap();
+        assert_eq!(c.settings().iem_frame_ms, Some(ms));
+        assert_eq!(c.shared.iem.frame_samples(), samples);
+    }
 }
 
 /// A phone sending a message every 15 ms (each makes its channel look between ticks)

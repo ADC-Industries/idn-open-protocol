@@ -31,6 +31,9 @@ enum Line {
 enum Told {
     /// A device's error, with the callbacks' longest wait and longest run (µs).
     Fault(Arc<Faults>, cpal::Error, (u64, u64)),
+    /// A device's buffer ran empty, found here and not told by the audio system.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Empty(Arc<RanEmpty>),
     /// A capture's rate judged; whether its blocks are held to the rate from here.
     Rate(Arc<State>, Verdict, bool),
 }
@@ -88,6 +91,10 @@ fn take(t: Told) {
             (f.note)(&e);
             say_often(&f.often, f.line(&e, timing), "errors");
         }
+        Told::Empty(e) => {
+            e.health.error(RAN_EMPTY.to_owned());
+            say_often(&e.often, format!("audio playback: {RAN_EMPTY}"), "errors");
+        }
         Told::Rate(state, v, held) => say(format!("audio capture: {}", state.rate_judged(v, held))),
     }
 }
@@ -107,6 +114,31 @@ fn write(lines: &Receiver<Line>, log: impl Fn(&str)) {
                 t.lock_ok().log(&l, what);
             }
         }
+    }
+}
+
+/// What is said of a device's buffer that ran empty.
+const RAN_EMPTY: &str = "the device's buffer ran empty (its thread was kept from running)";
+
+/// A playing device's times without sound where the audio system tells of none (Windows'
+/// low-latency mode), handed over by the thread that fills it.
+pub(crate) struct RanEmpty {
+    health: crate::health::SharedHealth,
+    often: Often,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl RanEmpty {
+    pub(crate) fn new(health: crate::health::SharedHealth) -> Arc<RanEmpty> {
+        Arc::new(RanEmpty {
+            health,
+            often: Arc::new(Mutex::new(Throttle::new(ERROR_LINES))),
+        })
+    }
+
+    /// It ran empty, from the stream's own thread: allocates nothing, never waits.
+    pub(crate) fn tell(self: &Arc<Self>) {
+        give(TOLD.get(), Told::Empty(self.clone()));
     }
 }
 

@@ -52,6 +52,7 @@ impl Command {
         "stinger",
         "ftb",
         "audio",
+        "last_stage",
         "monitor",
         "monitor_solo",
         "screen",
@@ -90,6 +91,9 @@ impl Command {
         "mix_transition",
         "stream_pause",
         "stream_remove",
+        "start_again_cancel",
+        "put_back",
+        "put_back_cancel",
     ];
 
     /// The command's whole JSON: `{"cmd": name, "body": {...}}`.

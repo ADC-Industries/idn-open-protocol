@@ -380,8 +380,9 @@ const COMMANDS: &[Entry] = &[
     Entry::operator("mix_cut", Service::cmd_mix_cut).in_cues(),
     Entry::operator("mix_auto", Service::cmd_mix_auto).in_cues(),
     Entry::operator("mix_transition", Service::cmd_mix_transition).in_cues(),
-    // The program's sound and the monitor (sound.rs).
+    // The program's sound, the outputs' last stage and the monitor (sound.rs).
     Entry::operator("audio", Service::cmd_audio).in_cues(),
+    Entry::operator("last_stage", Service::cmd_last_stage).in_cues(),
     Entry::operator("monitor", Service::cmd_monitor).in_cues(),
     Entry::operator("monitor_solo", Service::cmd_monitor_solo).in_cues(),
     // What leaves the switcher: screens, the format, streams, destinations, recordings
@@ -396,6 +397,9 @@ const COMMANDS: &[Entry] = &[
     Entry::operator("recordings", Service::cmd_recordings_place).in_cues(),
     Entry::operator("stream_pause", Service::cmd_stream_pause).in_cues(),
     Entry::operator("stream_remove", Service::cmd_stream_remove).in_cues(),
+    Entry::operator("start_again_cancel", Service::cmd_start_again_cancel).in_cues(),
+    Entry::operator("put_back", Service::cmd_put_back).in_cues(),
+    Entry::operator("put_back_cancel", Service::cmd_put_back_cancel).in_cues(),
     // A masked address whole, for an administrator (address.rs).
     Entry::admin("address_whole", Service::cmd_address_whole),
     // Setups, the show and its cues, Planning Center (cues.rs).

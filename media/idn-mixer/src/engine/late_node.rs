@@ -2,7 +2,7 @@
 //! receiver, as its Node hadn't answered, gives them the Node's encryption, and takes the
 //! rest of the Node's as at a start: its inputs from the routing matrix, the site's tokens,
 //! its events' way to the Site Manager. (The site's clock comes with the connection to the
-//! Node, for the whole program: the desk's clock looks for it each second.)
+//! Node, for the whole program: each block of the desk is timed by it once it is there.)
 
 use super::*;
 use idn_open_protocol::secure::SecureConfig;
@@ -98,9 +98,9 @@ impl Console {
     /// in; it is the Node's routable receiver, its inputs coming from the routing matrix; the
     /// site's tokens are taken ([`token_check`](Self::token_check)); its events and folders
     /// are told through the Node. Its clock follows the site's within about a second of the
-    /// Node's being usable, as the desk's `clock` setting says. The machine's sound rate and
-    /// the interface of the IEM flow's multicast copy come with the next start. An offline desk
-    /// takes the encryption and the tokens only. Any other desk stays as it is.
+    /// Node's being usable. The machine's sound rate and the interface of the IEM flow's
+    /// multicast copy come with the next start. An offline desk takes the encryption and the
+    /// tokens only. Any other desk stays as it is.
     ///
     /// When something can't be taken (an output, or the Node has another receiver of the
     /// desk's name) the rest is, and the desk goes on waiting: call this again later (the first
@@ -181,7 +181,7 @@ impl Console {
             return Ok(());
         }
         let sh = &self.shared;
-        if let Some(r) = startup::router(sh, &sh.input, sh.said.io().0)? {
+        if let Some(r) = startup::router(sh, sh.said.io().0)? {
             let _ = self.router.set(r);
         }
         Ok(())
@@ -301,8 +301,8 @@ mod tests {
         .unwrap();
         let active = || -> Vec<bool> {
             update_routed(&c.shared);
-            let d = c.shared.desk.lock_ok();
-            (0..6).map(|i| d.active(i)).collect()
+            let seen = crate::engine::asks::seen(&c.shared);
+            (0..6).map(|i| seen.active(i)).collect()
         };
         assert_eq!(active(), [false; 6]);
         c.channel(1, &json!({"shown": true})).unwrap();

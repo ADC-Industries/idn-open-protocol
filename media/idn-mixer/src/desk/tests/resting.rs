@@ -30,6 +30,87 @@ fn a_silent_desk_rests_and_wakes_at_once() {
     assert_eq!(d.rest.quiet_blocks, 0);
 }
 
+/// The inputs are silent after 10 s of exact silence, a setting changed meanwhile or not; a
+/// sample on any of them ends it.
+#[test]
+fn inputs_are_silent_after_ten_seconds_of_silence() {
+    let mut d = Desk::new(4);
+    let silence = |_| vec![vec![0.0; BLOCK]; 4];
+    assert!(!d.inputs_silent(), "not known yet");
+    run(&mut d, REST_AFTER as usize - 1, silence);
+    let mut s = d.settings().clone();
+    s.channels[0].fader = -10.0;
+    d.set(s, false);
+    assert!(!d.inputs_silent());
+    run(&mut d, 1, silence);
+    assert!(d.inputs_silent());
+    let mut one = silence(0);
+    one[3][5] = 1e-6;
+    run(&mut d, 1, |_| one.clone());
+    assert!(!d.inputs_silent());
+}
+
+/// A plugin host whose plugins sound by themselves while `on`, whatever they are given.
+#[derive(Default)]
+struct Sounding {
+    on: std::sync::atomic::AtomicBool,
+    given: std::sync::Mutex<BTreeMap<u64, Vec<ChainAudio>>>,
+}
+
+impl Inserts for Sounding {
+    fn submit(&self, seq: u64, chains: &[ChainAudio]) {
+        self.given.lock_ok().insert(seq, chains.to_vec());
+    }
+
+    fn take(&self, seq: u64, _wait: Duration) -> Option<Vec<ChainAudio>> {
+        let mut chains = self.given.lock_ok().remove(&seq)?;
+        if self.on.load(std::sync::atomic::Ordering::Relaxed) {
+            for v in chains
+                .iter_mut()
+                .flat_map(|c| c.data.chunks_mut(32).step_by(2))
+            {
+                v.fill(0.25);
+            }
+        }
+        Some(chains)
+    }
+}
+
+/// What a desk puts out is silent after 10 s of exact silence with plugins on it too, and a
+/// setting changed meanwhile; a plugin that sounds by itself is sound, on an output or only
+/// in the IEM flow, with every input silent.
+#[test]
+fn outputs_are_silent_with_silent_plugins_and_not_with_sounding_ones() {
+    use std::sync::atomic::Ordering;
+    let silence = |_| vec![vec![0.0; BLOCK]; 4];
+    let long = REST_AFTER as usize + 2000;
+    for (mute, iem) in [(false, false), (true, true), (true, false)] {
+        let mut d = Desk::new(4);
+        let mut s = d.settings().clone();
+        s.channels[0].mute = mute;
+        s.channels[0].iem = iem;
+        d.set(s, false);
+        run(&mut d, 100, silence);
+        let host = Arc::new(Sounding::default());
+        let _ = d.set_plugins(Some(host.clone()), BTreeMap::from([(channel_chain(0), 0)]));
+        run(&mut d, REST_AFTER as usize / 2, silence);
+        assert!(!d.outputs_silent(), "not long enough");
+        let mut s = d.settings().clone();
+        s.channels[1].fader = -10.0;
+        d.set(s, false);
+        run(&mut d, long, silence);
+        assert!(d.inputs_silent() && d.outputs_silent(), "{mute} {iem}");
+        host.on.store(true, Ordering::Relaxed);
+        run(&mut d, 5, silence);
+        assert!(d.inputs_silent());
+        // (Muted and not in the flow, nobody gets it.)
+        assert_eq!(d.outputs_silent(), mute && !iem, "{mute} {iem}");
+        host.on.store(false, Ordering::Relaxed);
+        run(&mut d, long, silence);
+        assert!(d.outputs_silent(), "{mute} {iem}: over");
+    }
+}
+
 /// Banks of four (§M.24): channels 5–8 silent rest while 1–4 play; a sample into one of
 /// them wakes its bank in the same block, at full level (it rested silent: nothing to fade).
 #[test]

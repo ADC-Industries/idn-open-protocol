@@ -1,6 +1,6 @@
 [package]
 name = "idn-voice-client"
-description = "IDN Voice's client library for handset apps (such as a fleet app on Android for the Inrico B01): the link over QUIC with WebSocket fallback, resume, Opus, the jitter buffer; a Rust API and a C ABI"
+description = "IDN Voice's client library for handset apps (such as a fleet app on Android for the Inrico B01): the link over QUIC with WebSocket fallback, resume, Opus, the talkers played; a Rust API and a C ABI"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
 version.workspace = true
@@ -18,8 +18,8 @@ publish = false
 [dependencies]
 # Locks, the back-off, host:port reading: shared with the rest of IDN.
 idn-common = { path = "../idn-common", features = ["tokio"] }
-# Opus, the jitter buffer, a talker's playing, the sound frame's header, the microphone's
-# resampler: shared with idn-iem and the Voice programs (libopus 1.6, bundled, pinned).
+# Opus, a talker's playing, the sound frame's header, the microphone's converter: shared
+# with idn-iem and the Voice programs (libopus 1.6, bundled, pinned).
 idn-voice-audio = { path = "../idn-voice-audio", features = ["link"] }
 # QUIC (IDN's link, ALPN idn-voice/1) as idn-open-protocol uses it.
 quinn = { version = "0.11", default-features = false, features = ["rustls", "ring", "runtime-tokio"] }

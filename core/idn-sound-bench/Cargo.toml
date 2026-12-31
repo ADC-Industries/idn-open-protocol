@@ -1,0 +1,16 @@
+[package]
+name = "idn-sound-bench"
+description = "A bench for IDN's sound paths: pretend time, simulated sound cards and networks, and measurements of delay, line-up, steps and converter quality"
+license = "MIT OR Apache-2.0"
+authors = ["ADC Industries"]
+version.workspace = true
+edition = "2024"
+# Never published to crates.io.
+publish = false
+
+# The bench itself is plain Rust with no dependency, so anything may be put on it. What
+# it measures comes in as a dev-dependency, for the tests and examples only.
+[dependencies]
+
+[dev-dependencies]
+idn-open-protocol = { path = "../idn-open-protocol" }

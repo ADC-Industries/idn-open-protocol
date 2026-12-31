@@ -106,6 +106,21 @@ impl Desk {
         self.patching.iem.len()
     }
 
+    /// Whether the last block's IEM channels, as [`iem_tap`](Self::iem_tap) gives them, are
+    /// exactly silent, on a desk that isn't at rest.
+    pub(super) fn iem_silent(&self) -> bool {
+        let quiet_tb = self
+            .patching
+            .iem_talkback
+            .filter(|_| !self.settings.talkback.on);
+        self.patching
+            .iem
+            .iter()
+            .filter(|&&i| quiet_tb != Some(i) && self.active(i))
+            .filter_map(|&i| self.chans.pre.get(i))
+            .all(|p| p.iter().all(|&v| v == 0.0))
+    }
+
     /// The last block's IEM channels (§M.26): each after its processing and inserts,
     /// before its fader, mute and automix (the talkback's tap), into `out` (one buffer a
     /// channel, kept between calls). Which channels they are.

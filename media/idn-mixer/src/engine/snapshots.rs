@@ -162,7 +162,7 @@ impl Console {
             // The fade set in this change's turn: set before it, another recall's change
             // could take it.
             if let Some(f) = scope.fade_s {
-                self.shared.desk.lock_ok().next_fade(f);
+                asks::put(&self.shared, || Ask::Fade(f));
             }
             *cur = recalled(&s, cur, scope);
             Ok(())

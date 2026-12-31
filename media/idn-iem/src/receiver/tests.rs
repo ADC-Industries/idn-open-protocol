@@ -20,6 +20,25 @@ fn configs_from_json() {
     assert!(Config::from_json(&json!({"desk": "x", "machine": 1})).is_err());
     assert_eq!((c.buffer_ms, c.udp_port), (20.0, Some(29224)));
     assert!(Config::from_json(&json!({"desk": "x", "transport": "radio"})).is_err());
+    // The wait for the network: a mode and a figure, each with its own when not given.
+    let wait = |mode: Value, ms: Value| {
+        let v = json!({"desk": "x", "net_wait": mode, "net_wait_ms": ms});
+        Config::from_json(&v).map(|c| c.net_wait)
+    };
+    let usual = wait(Value::Null, Value::Null).unwrap();
+    assert_eq!(usual, NetWait::Ceiling(95_000_000));
+    assert_eq!(
+        wait(json!("fixed"), json!(12)).unwrap(),
+        NetWait::Fixed(12_000_000)
+    );
+    assert_eq!(wait(json!("auto"), Value::Null).unwrap(), NetWait::Auto);
+    assert_eq!(
+        wait(Value::Null, json!(30)).unwrap(),
+        NetWait::Ceiling(30_000_000)
+    );
+    assert!(wait(json!("never"), Value::Null).is_err());
+    assert!(wait(json!("fixed"), json!(1001)).is_err());
+    assert!(wait(json!("fixed"), json!(-1)).is_err());
     assert!(Config::from_json(&json!({})).is_err());
 }
 
@@ -251,16 +270,8 @@ fn bare(desk: &UdpSocket) -> Receiver {
             flow_key: wire::Key::new([2; 32]),
         }),
         compiled: Mutex::default(),
-        compiled_version: AtomicU64::new(0),
-        handover: Mutex::default(),
-        jitter: Mutex::new(Jitter::new(
-            5.0,
-            cfg.buffer_ms,
-            cfg.min_buffer_ms,
-            cfg.max_buffer_ms,
-        )),
-        held: AtomicU64::new(0),
-        engine: Mutex::new(Engine::new()),
+        timed: timed::Timed::new(timed::TimedSettings::of(&cfg)).unwrap(),
+        site_clock: Mutex::new(None),
         events: Mutex::default(),
         events_cv: Condvar::new(),
         callback: Mutex::default(),
@@ -329,27 +340,18 @@ fn an_output_taking_no_sound_is_told() {
     assert_eq!(rx.output_stopped(), why());
 }
 
-/// The sound output never waits for the jitter buffer: with another thread at it, the
-/// frame is concealed and counted (silence, not counted, while nothing plays).
+/// The sound output never waits for the threads that take packets: with one of them at the
+/// flow, a block is filled all the same.
 #[test]
-fn a_held_buffer_never_holds_the_output_up() {
+fn packets_being_taken_never_hold_the_output_up() {
     let desk = UdpSocket::bind("127.0.0.1:0").unwrap();
     let rx = bare(&desk);
     let mut out = vec![1.0f32; 2 * crate::FRAME_SAMPLES];
-    let held = rx.core.jitter.lock_ok();
+    let taking = rx.core.timed.input.lock_ok();
     rx.render(&mut out);
+    drop(taking);
     assert!(out.iter().all(|&v| v == 0.0));
-    assert_eq!(rx.core.held.load(Ordering::Relaxed), 0);
-    // As while a flow plays.
-    rx.core.engine.lock_ok().silent = false;
-    rx.render(&mut out);
-    rx.render(&mut out);
-    drop(held);
-    assert_eq!(rx.status().counters.held, 2);
-    assert_eq!(rx.status().to_json()["counters"]["held"], 2);
-    // Free again: asked as ever (nothing came yet).
-    rx.render(&mut out);
-    assert_eq!(rx.status().counters.held, 2);
+    assert_eq!(rx.output_stopped(), None);
 }
 
 /// Errors of the sound output that it plays on after are counted, not said as its loss.
@@ -362,6 +364,33 @@ fn output_errors_are_counted() {
     let s = rx.status();
     assert_eq!((s.output_errors, s.error.as_deref()), (1, None));
     assert_eq!(s.to_json()["output_errors"], 1);
+}
+
+/// The status has a word for the desk's clock: none before its first frame, and with a frame
+/// that no common clock says the time of, that its time is worked out.
+#[test]
+fn the_status_says_how_the_desk_s_clock_is_taken() {
+    let desk = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let rx = bare(&desk);
+    let said = || {
+        let json = rx.status().to_json();
+        assert!(json["clock_off_ms"].is_null() && json["way_or_clock_ms"].is_null());
+        json["clock"].clone()
+    };
+    assert_eq!(said(), "");
+    let frame = wire::Audio {
+        flow: 7,
+        layout: 1,
+        seq: 1,
+        time: 0,
+        frame_samples: 240,
+        part: 0,
+        parts: 1,
+        flags: 0,
+        entries: Vec::new(),
+    };
+    rx.core.timed.input.lock_ok().arrived(&frame, 0, None);
+    assert_eq!(said(), "estimated");
 }
 
 /// Tries that keep failing wait longer each time, up to a limit; one that works starts
@@ -773,7 +802,8 @@ fn sound_without_the_key_is_dropped() {
     let rx = bare(&desk);
     let core = &rx.core;
     let (key, flow_key) = (wire::Key::new([1; 32]), wire::Key::new([2; 32]));
-    let packets = || core.jitter.lock_ok().counters.packets;
+    let counters = || core.timed.figures().2;
+    let packets = || counters().packets;
     core.packet(&sound(100).sealed(&key), false);
     assert_eq!(packets(), 0, "nothing before the desk's first answer");
     core.tick();
@@ -782,7 +812,7 @@ fn sound_without_the_key_is_dropped() {
     core.packet(&sound(100).sealed(&key), false);
     core.packet(&sound(101).sealed(&flow_key), true);
     assert_eq!(packets(), 2);
-    let before = core.jitter.lock_ok().counters;
+    let before = counters();
     let other = wire::Key::new([3; 32]);
     for (b, mcast) in [
         (sound(102).to_bytes(), false),
@@ -795,7 +825,7 @@ fn sound_without_the_key_is_dropped() {
     ] {
         core.packet(&b, mcast);
     }
-    assert_eq!(core.jitter.lock_ok().counters, before);
+    assert_eq!(counters(), before);
     // The desk's own frame of that number still has its place.
     core.packet(&sound(102).sealed(&key), false);
     assert_eq!(packets(), 3);
@@ -822,12 +852,12 @@ fn packets_sent_again_are_dropped() {
     core.packet(&refusal.sealed(&key), false);
     assert_eq!(core.net.lock_ok().session, Session::Ok);
     core.packet(&sound(5000).sealed(&key), false);
-    let before = core.jitter.lock_ok().counters;
+    let before = core.timed.figures().2;
     // Seconds old, and so old that the number has gone round to look new.
     for seq in [5000 - 500, 5000u32.wrapping_add(1 << 30)] {
         core.packet(&sound(seq).sealed(&key), false);
     }
-    assert_eq!(core.jitter.lock_ok().counters, before);
+    assert_eq!(core.timed.figures().2, before);
 }
 
 /// "No such session" that nobody vouches for (a desk started again has no key of this

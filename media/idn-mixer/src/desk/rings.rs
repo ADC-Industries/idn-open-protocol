@@ -1,7 +1,7 @@
-//! Delay lines' rings made with the desk let go: when a plugin's latency grows, up to a few
-//! hundred of them are made longer, and the clock thread would wait for the desk meanwhile.
-//! The desk says what it needs ([`Desk::rings_wanted`]), they are made ([`Rings::make`]),
-//! and the change takes them in under the lock, leaving the old ones here.
+//! Delay lines' rings made off the desk's thread: when a plugin's latency grows, up to a few
+//! hundred of them are made longer; a longer delay set on a channel or an output takes one.
+//! The desk says what it needs ([`Desk::rings_wanted`], [`Desk::needed_into`]), they are made
+//! ([`Rings::make`]), and the change takes them in, leaving the old ones here.
 
 use super::*;
 
@@ -15,18 +15,41 @@ pub struct Rings {
     ready: Vec<Vec<f32>>,
     /// Replaced.
     old: Vec<Vec<f32>>,
+    /// The chains there will be, those with no buffer to the plugins yet, and that one's
+    /// samples.
+    chains: usize,
+    unsent: usize,
+    sample_room: usize,
+    /// Made for them: the buffers, and the two lists they are kept in where those have too
+    /// little room (the lists there were, afterwards).
+    sends: Vec<ChainAudio>,
+    outgoing: Vec<ChainAudio>,
+    expect: Vec<u32>,
+    /// The chains' list there was, and one that wasn't taken.
+    pub(super) maps: [BTreeMap<u32, u32>; 2],
 }
 
-/// Room for the wants of most desks, made before the desk is asked.
+/// Room for the wants of the bus stages and the delays beside them (about 300).
 const WANTS: usize = 512;
 
 impl Rings {
-    /// None yet, with room to note what the desk wants.
-    pub fn new() -> Rings {
+    /// None yet, with room to note what a desk of `channels` channels wants for its chains.
+    pub fn new(channels: usize) -> Rings {
+        // (Two lines a channel.)
+        Rings::with_room(WANTS + 2 * channels)
+    }
+
+    /// None yet, with room to note `wants` lengths.
+    pub(super) fn with_room(wants: usize) -> Rings {
         Rings {
-            wanted: Vec::with_capacity(WANTS),
+            wanted: Vec::with_capacity(wants),
             ..Rings::default()
         }
+    }
+
+    /// Nothing wanted.
+    pub(super) fn clear(&mut self) {
+        self.wanted.clear();
     }
 
     /// The rings wanted, made now: call it with the desk let go.
@@ -46,10 +69,38 @@ impl Rings {
             .collect();
         self.old = Vec::with_capacity(self.wanted.len());
         self.wanted.clear();
+        let send = |_| no_audio(self.sample_room);
+        self.sends = (0..self.unsent).map(send).collect();
+        self.outgoing = Vec::with_capacity(self.chains);
+        self.expect = Vec::with_capacity(self.chains);
+    }
+
+    /// Room for `chains` chains in the lists of their blocks to the plugins and of those
+    /// expected back, a buffer of `samples` for each: from what was made ready, else made
+    /// here.
+    pub(super) fn chain_room(
+        &mut self,
+        (outgoing, expect): (&mut Vec<ChainAudio>, &mut Vec<u32>),
+        chains: usize,
+        samples: usize,
+    ) {
+        if outgoing.capacity() < chains && self.outgoing.capacity() >= chains {
+            self.outgoing.append(outgoing);
+            std::mem::swap(outgoing, &mut self.outgoing);
+        }
+        while outgoing.len() < chains {
+            let made = self.sends.pop();
+            outgoing.push(made.unwrap_or_else(|| no_audio(samples)));
+        }
+        if expect.capacity() < chains && self.expect.capacity() >= chains {
+            self.expect.append(expect);
+            std::mem::swap(expect, &mut self.expect);
+        }
+        expect.reserve(chains.saturating_sub(expect.len()));
     }
 
     /// A ring for `d` to delay by up to `most` samples, if it has none long enough.
-    fn want(&mut self, d: &Delay, most: usize) {
+    pub(super) fn want(&mut self, d: &Delay, most: usize) {
         self.wanted.extend(d.short_for(most));
     }
 
@@ -71,11 +122,24 @@ impl Rings {
     }
 }
 
+/// A chain's block to the plugins, none yet, with room for `samples`.
+fn no_audio(samples: usize) -> ChainAudio {
+    ChainAudio {
+        chain: 0,
+        channels: 0,
+        frames: 0,
+        data: Vec::with_capacity(samples),
+    }
+}
+
 impl Desk {
     /// What [`Desk::set_plugins_in`] or [`Desk::set_chains_in`] with `chains` will need
     /// of `rings`, noted there: the desk is held for the look only.
     pub fn rings_wanted(&self, chains: &BTreeMap<u32, u32>, rings: &mut Rings) {
-        rings.wanted.clear();
+        rings.clear();
+        rings.chains = chains.len();
+        rings.unsent = chains.len().saturating_sub(self.inserts.outgoing.len());
+        rings.sample_room = 2 * self.block;
         // (At most a second, as the desk takes them: `bounded_latency`.)
         let most = |l: Option<u32>| l.map(|l| l.min(self.hz) as usize);
         let x = &self.lineup;
@@ -107,17 +171,12 @@ impl Desk {
                 ],
             ),
         ];
-        let new = Delay::new(self.hz);
         for (strips, stage, lags) in stages {
             let Some(n) = most(stage_longest(strips, chains)) else {
                 continue;
             };
             for d in stage.dry.iter().chain(&stage.delay) {
                 rings.want(d, n);
-            }
-            // (Lines the stage hasn't made yet: a dry one and a line-up one each.)
-            for _ in 0..2 * (2 * strips.len()).saturating_sub(stage.dry.len()) {
-                rings.want(&new, n);
             }
             for d in lags.iter().flat_map(|l| &l.lines) {
                 rings.want(d, self.block + n);
@@ -146,7 +205,7 @@ mod tests {
         let chains =
             |l: u32| BTreeMap::from([(1, l), (GROUP_CHAIN, l), (MAIN_CHAIN, l), (MATRIX_CHAIN, l)]);
         for (step, latency) in [10, 3000, 3000, 9000].into_iter().enumerate() {
-            let mut rings = Rings::new();
+            let mut rings = Rings::new(4);
             d.rings_wanted(&chains(latency), &mut rings);
             let wanted = rings.wanted.len();
             rings.make();
@@ -158,6 +217,12 @@ mod tests {
             assert!(rings.ready.is_empty(), "step {step}: all of them taken");
             assert_eq!(rings.old.len(), wanted, "step {step}: and no other made");
             assert_eq!(wanted == 0, step == 2, "step {step}: {wanted}");
+            assert!(
+                rings.sends.is_empty(),
+                "step {step}: a buffer a chain, taken"
+            );
+            assert_eq!(d.inserts.outgoing.len(), 4, "step {step}");
+            assert_eq!(rings.maps[0].len(), if step == 0 { 0 } else { 4 });
         }
     }
 }

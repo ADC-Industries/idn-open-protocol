@@ -33,6 +33,8 @@ idn-shq-gpu = { path = "../../core/idn-shq-gpu" }
 idn-common = { path = "../../core/idn-common" }
 # The source's sound on the display's sound card (an HDMI projector's speakers).
 idn-audio = { path = "../idn-audio" }
+# One delay for picture and sound, and the sample timeline.
+idn-sound = { path = "../../core/idn-sound" }
 # Drawing: Vulkan, DX12 or Metal (the version the switcher uses).
 wgpu = "31.0.1"
 # Windows and screens on Windows, X11, Wayland and macOS (Apache-2.0).

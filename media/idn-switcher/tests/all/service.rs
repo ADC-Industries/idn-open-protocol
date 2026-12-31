@@ -28,6 +28,8 @@ fn a_switcher_service_embedded_in_this_process() {
         rate: Some(48_000),
         machine_rate: None,
         recordings: None,
+        clips_in_process: true,
+        ..Default::default()
     })
     .expect("it starts");
     assert_eq!(svc.dir(), dir.path());
@@ -160,6 +162,8 @@ fn a_switcher_service_embedded_in_this_process() {
         rate: Some(48_000),
         machine_rate: None,
         recordings: None,
+        clips_in_process: true,
+        ..Default::default()
     })
     .expect("it starts again");
     let offset = |label: &str| {
@@ -1370,6 +1374,8 @@ fn the_state_keys_are_declared() {
         rate: Some(48_000),
         machine_rate: None,
         recordings: None,
+        clips_in_process: true,
+        ..Default::default()
     })
     .unwrap();
     // A colour, a scene with a layer and a global layer, a mix: their parts typed too.
@@ -1455,6 +1461,8 @@ fn a_services_program_recording_gets_its_pictures() {
         rate: Some(48_000),
         machine_rate: None,
         recordings: None,
+        clips_in_process: true,
+        ..Default::default()
     })
     .expect("it starts");
     svc.command("add_input", &json!({"colour": "#204080", "label": "Blue"}))
@@ -1500,6 +1508,8 @@ fn a_destination_goes_live_once() {
         rate: Some(48_000),
         machine_rate: None,
         recordings: None,
+        clips_in_process: true,
+        ..Default::default()
     })
     .expect("it starts");
     let cmd = |c: &str, v: Value| svc.command(c, &v).unwrap_or_else(|e| panic!("{c}: {e}"));
@@ -1566,6 +1576,8 @@ fn a_stop_finishes_every_recording() {
         rate: Some(48_000),
         machine_rate: None,
         recordings: None,
+        clips_in_process: true,
+        ..Default::default()
     })
     .expect("it starts");
     let cmd = |c: &str, v: Value| svc.command(c, &v).unwrap_or_else(|e| panic!("{c}: {e}"));

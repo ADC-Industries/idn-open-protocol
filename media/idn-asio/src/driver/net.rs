@@ -1,11 +1,11 @@
-//! The network side joined: the output, and with a Node the routable receiver whose lanes
-//! feed the program's inputs.
+//! The network side joined: the output, and with a Node the routable receiver that
+//! feeds the program's inputs.
 
+use super::routed::delay_mode;
 use super::{Joined, Net};
 use crate::Config;
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::{Output, OutputConfig, Publisher, PublisherConfig};
-use idn_open_protocol::audio::{Follow, LaneConfig, RoutedLanes};
 use idn_open_protocol::node::Node;
 use idn_open_protocol::node::routing::{AudioReceiver, Router, RouterConfig, RouterEvent};
 use std::sync::Arc;
@@ -40,7 +40,6 @@ impl Net {
             })
             .transpose()
             .map_err(|e| format!("IDN output: {e}"))?;
-        let (input, lanes, desk) = (&self.input, &self.lanes, &self.desk);
         let router = match (&node, c.inputs) {
             (Some(n), k) if k > 0 => {
                 let labels: Vec<String> = (1..=k).map(|i| format!("In {i}")).collect();
@@ -54,55 +53,31 @@ impl Net {
                     )
                     .map_err(|e| format!("IDN inputs: {e}"))?,
                 );
-                // Each route's lane lock to the Node, for its status and the Site Manager's.
-                RoutedLanes::report_to(lanes, &rx);
-                let (input, lanes2, latency) = (input.clone(), lanes.clone(), c.latency_ms);
-                let (desk2, target2) = (desk.clone(), self.target_ms.clone());
+                // Each route's playout to the Node, for its status and the Site Manager's,
+                // with the inputs' need to the site.
+                let routed = self.routed.clone();
+                routed.report_to(&rx);
+                let own = c.latency_by_hand.then_some(c.latency_ms);
+                let desk = self.desk.clone();
                 Some(
                     Router::start(n.clone(), rx, RouterConfig::default(), move |ev| {
                         match ev {
                             RouterEvent::Block(b) => {
-                                // Its own, unless the site sets the receiver's (§A.12).
-                                let want = b.latency_ms.unwrap_or(latency);
-                                // The desk on this machine shares the program's clock (R.26):
-                                // its sound needs only a buffer and a block of room.
-                                // (Made at the driver's own latency all the same: a lane's
-                                // first block is taken to the desk's right after.)
-                                let near = desk2.want_ms.load(Ordering::Relaxed);
-                                let held = if b.audio.via == "machine"
-                                    && near > 0
-                                    && b.latency_ms.is_none()
-                                {
-                                    want.min(near)
-                                } else {
-                                    want
-                                };
-                                RoutedLanes::play_in(&lanes2, &b, Follow::Held(held), || {
-                                    Some(input.lock_ok().lane(&LaneConfig {
-                                        latency_ms: want,
-                                        max_correction_ppm: 1000.0,
-                                        ..Default::default()
-                                    }))
-                                });
+                                // Its own delay, unless the site sets the receiver's (§A.12).
+                                routed.arrived(&b, delay_mode(b.latency_ms, own));
                                 // A transmitter on this machine (shared memory): the desk,
                                 // whose clock the program's buffers follow.
                                 if b.audio.via == "machine" {
-                                    desk2.arrived(
+                                    desk.arrived(
                                         b.tx,
                                         b.audio.channels.first().map_or(0, Vec::len),
                                         b.audio.header.sample_rate,
                                     );
                                 }
-                                // (The lanes held for the figure alone, after the push.)
-                                let target = lanes2.lock_ok().target_ms();
-                                target2.store(target, Ordering::Relaxed);
                             }
                             RouterEvent::Gone(tx) => {
-                                let mut l = lanes2.lock_ok();
-                                l.gone(tx);
-                                target2.store(l.target_ms(), Ordering::Relaxed);
-                                drop(l);
-                                desk2.gone(tx);
+                                routed.gone(tx);
+                                desk.gone(tx);
                             }
                             // Identify (not announced: this router leaves `identify` off) and later events.
                             _ => {}

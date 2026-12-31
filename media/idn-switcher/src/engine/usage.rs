@@ -30,8 +30,9 @@ pub(super) struct InputFacts {
 }
 
 impl InputFacts {
-    /// The facts of `slot` now; `network_camera`: a camera moved over its own connection.
-    fn of(slot: &Slot, network_camera: bool) -> InputFacts {
+    /// The facts of `slot` now. `held`: received for a reason that isn't in the slot (a track
+    /// of a sound-track recording, a camera moved over its own connection).
+    fn of(slot: &Slot, held: bool) -> InputFacts {
         let (follows, delay) = match slot.source() {
             Source::Ptz { camera, .. } => (Some(*camera), false),
             Source::Virtual { input, .. } => (Some(*input), false),
@@ -43,10 +44,7 @@ impl InputFacts {
             follows,
             delay,
             iso,
-            kept: iso
-                || !slot.sound.track_lanes.lock_ok().is_empty()
-                || slot.link.keep_active.load(Ordering::Relaxed)
-                || network_camera,
+            kept: iso || held || slot.link.keep_active.load(Ordering::Relaxed),
             filtered: slot.pics.filters.lock_ok().is_some(),
         }
     }
@@ -57,8 +55,8 @@ pub(super) fn facts_of(
     sh: &Shared,
     inputs: &BTreeMap<u32, Arc<Slot>>,
 ) -> BTreeMap<u32, InputFacts> {
-    // (The cameras' lock let go before any input's is taken.)
-    let cameras: BTreeSet<u32> = sh
+    // (These locks let go, one after the other, before any input's is taken.)
+    let mut held: BTreeSet<u32> = sh
         .cams
         .cameras
         .lock_ok()
@@ -66,9 +64,12 @@ pub(super) fn facts_of(
         .filter(|(_, c)| c.control == crate::ptz::Control::Network)
         .map(|(id, _)| *id)
         .collect();
+    let tracks = sh.sound.tracks.lock_ok();
+    held.extend(tracks.iter().flat_map(|r| &r.inputs));
+    drop(tracks);
     inputs
         .iter()
-        .map(|(id, slot)| (*id, InputFacts::of(slot, cameras.contains(id))))
+        .map(|(id, slot)| (*id, InputFacts::of(slot, held.contains(id))))
         .collect()
 }
 
@@ -430,6 +431,8 @@ mod tests {
             gain_db: 0.0,
             delay_ms: 0,
             audio_denoise: false,
+            last_stage: LastStage::default(),
+            net_wait: NET_WAIT,
             take_feed: false,
             triggers: Vec::new(),
             stingers: vec![None; STINGERS],

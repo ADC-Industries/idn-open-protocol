@@ -2,6 +2,7 @@
 //! status and meters.
 
 use super::*;
+pub use idn_sound::delay::NetWait;
 
 /// What can go wrong.
 #[derive(Debug, Clone, PartialEq)]
@@ -197,10 +198,14 @@ pub struct Config {
     pub multicast_wait: Duration,
     /// The interface to join the group on (`None`: the system's choice).
     pub multicast_interface: Option<Ipv4Addr>,
-    /// The jitter buffer: its start (and first target), and its bounds (ms).
+    /// What is allowed for the network in a flow's first seconds, ms, a frame of 5 ms
+    /// counted in. After them it is learned from how late packets come (a quiet network
+    /// needs none). Not used where the wait is a fixed one.
     pub buffer_ms: f32,
-    pub min_buffer_ms: f32,
-    pub max_buffer_ms: f32,
+    /// How long the network is waited for: as learned; the same with a ceiling (95 ms, if
+    /// nothing is said); or a fixed time, never more or less. No frame is counted in, and
+    /// more than 1 s counts as 1 s. What comes later is covered and counted late.
+    pub net_wait: NetWait,
     /// The desk's UDP port to use instead of the description's (a port forwarded).
     pub udp_port: Option<u16>,
     /// How long [`Receiver::connect`] may take in all: the name looked up, the flow's
@@ -223,8 +228,7 @@ impl std::fmt::Debug for Config {
             multicast_wait,
             multicast_interface,
             buffer_ms,
-            min_buffer_ms,
-            max_buffer_ms,
+            net_wait,
             udp_port,
             connect_timeout,
         } = self;
@@ -239,8 +243,7 @@ impl std::fmt::Debug for Config {
             .field("multicast_wait", multicast_wait)
             .field("multicast_interface", multicast_interface)
             .field("buffer_ms", buffer_ms)
-            .field("min_buffer_ms", min_buffer_ms)
-            .field("max_buffer_ms", max_buffer_ms)
+            .field("net_wait", net_wait)
             .field("udp_port", udp_port)
             .field("connect_timeout", connect_timeout)
             .finish()
@@ -260,8 +263,7 @@ impl Default for Config {
             multicast_wait: Duration::from_millis(1500),
             multicast_interface: None,
             buffer_ms: 15.0,
-            min_buffer_ms: 10.0,
-            max_buffer_ms: 100.0,
+            net_wait: NetWait::Ceiling(95_000_000),
             udp_port: None,
             connect_timeout: Duration::from_secs(5),
         }
@@ -270,7 +272,8 @@ impl Default for Config {
 
 impl Config {
     /// From JSON (the C ABI's): `desk`, `token`, `mix`, `transport` (`auto`, `unicast`,
-    /// `multicast`), `ca_sha256`, `machine`, `plain`, `buffer_ms`, `min_buffer_ms`, `max_buffer_ms`,
+    /// `multicast`), `ca_sha256`, `machine`, `plain`, `buffer_ms`, `net_wait`
+    /// (`auto`, `ceiling`, `fixed`) and `net_wait_ms` (its figure: 0 to 1000),
     /// `multicast_wait_ms`, `multicast_interface`, `udp_port`, `connect_timeout_ms`. A
     /// certificate to pin comes beside it ([`Trust::Certificate`]).
     pub fn from_json(v: &Value) -> Result<Config, Error> {
@@ -321,8 +324,20 @@ impl Config {
                 ),
             },
             buffer_ms: f("buffer_ms", d.buffer_ms)?,
-            min_buffer_ms: f("min_buffer_ms", d.min_buffer_ms)?,
-            max_buffer_ms: f("max_buffer_ms", d.max_buffer_ms)?,
+            net_wait: {
+                let mode = match &v["net_wait"] {
+                    Value::Null => d.net_wait.name(),
+                    x => x.as_str().ok_or_else(|| bad("net_wait"))?,
+                };
+                let ms = match &v["net_wait_ms"] {
+                    Value::Null => (d.net_wait.most_ns().unwrap_or(0) / 1_000_000) as u32,
+                    x => x
+                        .as_u64()
+                        .and_then(|ms| u32::try_from(ms).ok())
+                        .ok_or_else(|| bad("net_wait_ms"))?,
+                };
+                NetWait::of(mode, ms).map_err(Error::Config)?
+            },
             udp_port: match &v["udp_port"] {
                 Value::Null => None,
                 x => Some(
@@ -388,6 +403,29 @@ impl Event {
     }
 }
 
+/// Counters since the start.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counters {
+    /// AUDIO packets taken.
+    pub packets: u64,
+    /// Packets dropped as seen before.
+    pub duplicates: u64,
+    /// Packets not played because their frame was covered by then: they came after its time, or
+    /// after the frame behind it.
+    pub late: u64,
+    /// Frames that never came, by the numbers of later ones.
+    pub lost: u64,
+    /// Frames the codec covered (lost, late, or not to be decoded).
+    pub concealed: u64,
+    /// Times sound was missing where the codec had not covered it: the engine's own cover,
+    /// which fades to silence, took over.
+    pub underruns: u64,
+    /// Times the delay moved at once, not by a slow change of pace.
+    pub skips: u64,
+    /// Fresh starts (the desk's count jumped far).
+    pub restarts: u64,
+}
+
 /// How it goes, now.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -401,19 +439,37 @@ pub struct Status {
     /// How the audio comes now (`Unicast` or `Multicast`), and what was asked.
     pub transport: Transport,
     pub asked: Transport,
-    /// The jitter buffer: what it holds on average, and its target (ms).
+    /// How long sound waits here before the output, for the network and to be mixed and
+    /// converted: as played, and as wanted (ms).
     pub buffer_ms: f32,
     pub target_ms: f32,
+    /// What of that is waited for the network, and what would be by itself
+    /// ([`Config::net_wait`] set to learn, with no ceiling), ms.
+    pub net_ms: f32,
+    pub net_learned_ms: f32,
     /// Packets lost lately (%, about the last second).
     pub loss_pct: f32,
     /// The session's round trip (KEEPALIVE to REPLY), ms.
     pub rtt_ms: Option<f32>,
+    /// How the desk's clock is taken: `"measured"`: its frames are placed by its own times;
+    /// `"estimated"`: by when they arrive (the two machines aren't on one clock, or it isn't
+    /// known yet); `"not_believed"`: by when they arrive too, since its times can't be right;
+    /// `""` before the first.
+    pub clock: &'static str,
+    /// While its times are not believed: how old they are as a frame arrives, ms (less than
+    /// 0: they lie ahead).
+    pub clock_off_ms: Option<f32>,
+    /// Set as well where that may be the way here and not the clock: the lateness that was
+    /// allowed for, ms. The way takes longer than that, or than [`Config::net_wait`] waits.
+    pub way_or_clock_ms: Option<f32>,
     /// The desk's part of the latency (its block, its channels' noise suppression and
     /// plugins, conversion, frame, Opus look-ahead).
     pub desk_ms: f32,
-    /// The sound output's, as the app (or `play`) said it.
+    /// The sound output's: its block, and its latency as the app (or `play`) said it.
     pub output_ms: f32,
-    /// Desk to ear: the desk's part, half the round trip, the buffer and the output.
+    /// Desk to ear: the desk's part, half the round trip, the buffer and the output. (Where
+    /// the desk's times are on this machine's clock, the time on the network as it is in
+    /// place of half the round trip: [`super::Receiver::set_site_clock`].)
     pub latency_ms: f32,
     /// Channels decoded (those in the mix).
     pub channels: usize,
@@ -437,14 +493,16 @@ impl Status {
             "connected": self.connected, "session": self.session, "push": self.push,
             "transport": self.transport.name(), "asked": self.asked.name(),
             "buffer_ms": r1(self.buffer_ms), "target_ms": r1(self.target_ms),
+            "net_ms": r1(self.net_ms), "net_learned_ms": r1(self.net_learned_ms),
             "loss_pct": r1(self.loss_pct), "rtt_ms": self.rtt_ms.map(r1),
+            "clock": self.clock, "clock_off_ms": self.clock_off_ms.map(r1),
+            "way_or_clock_ms": self.way_or_clock_ms.map(r1),
             "desk_ms": r1(self.desk_ms), "output_ms": r1(self.output_ms),
             "latency_ms": r1(self.latency_ms),
             "channels": self.channels,
             "counters": {"packets": c.packets, "duplicates": c.duplicates, "late": c.late,
                          "lost": c.lost, "concealed": c.concealed, "underruns": c.underruns,
-                         "drops": c.drops, "skips": c.skips, "restarts": c.restarts,
-                         "held": c.held},
+                         "skips": c.skips, "restarts": c.restarts},
             "subscribes": self.subscribes, "output_errors": self.output_errors,
             "error": self.error, "desk": self.desk, "mix": self.mix,
         })

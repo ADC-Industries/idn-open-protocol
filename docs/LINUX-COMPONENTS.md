@@ -296,15 +296,20 @@ build below makes):
 
 The Node and the helper are built in runs of their own so the Node links no FFmpeg and the
 helper no `libodbc`; the programs that draw on the GPU are built in a run of their own
-because cargo gives every program in one run the features turned on for the others. The
-runs `in-container.sh` makes:
+because cargo gives every program in one run the features turned on for the others. For
+the same reason `libidn_asio.so` and the audio plugin, which other programs load and which
+carry no sound card code, are built one run each and left out of the others. The runs
+`in-container.sh` makes:
 
 ```sh
 cargo build --locked --release --workspace --exclude idn-switcher --exclude idn-display \
   --exclude idn-ffmpeg --exclude idn-plugin-kit --exclude idn-obs --exclude idn-obs-loader \
+  --exclude idn-asio --exclude idn-audio-plugins \
   --features idn-site-manager/postgres
 cargo build --locked --release -p idn-switcher -p idn-display -p idn-ffmpeg \
   --features idn-ffmpeg/gpu,idn-ffmpeg/sound
+cargo build --locked --release -p idn-asio --lib
+cargo build --locked --release -p idn-audio-plugins --lib
 cargo build --locked --release -p idn-node --features odbc --bin idn-node
 cargo build --locked --release -p idn-node --features capture --bin idn-session
 ```

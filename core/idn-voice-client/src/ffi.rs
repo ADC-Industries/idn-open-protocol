@@ -5,7 +5,7 @@
 //!
 //! Threads: every function may be called from any thread, at the same time as any other,
 //! except `idn_voice_close`, which must be the handle's last call (no other on it under
-//! way or after). `idn_voice_pull_speaker_i16` is for the audio output thread. The
+//! way or after). `idn_voice_pull_speaker_i16` (or `_at`) is for the audio output thread. The
 //! callback runs on the library's threads, one event at a time; it must not block, and
 //! its string is valid only during the call.
 
@@ -272,11 +272,31 @@ pub unsafe extern "C" fn idn_voice_pull_speaker_i16(
     out: *mut i16,
     samples: usize,
 ) -> i32 {
+    // SAFETY: as the caller promises.
+    unsafe { idn_voice_pull_speaker_i16_at(h, out, samples, 0.0) }
+}
+
+/// As `idn_voice_pull_speaker_i16`, with how long the app's output holds the sound:
+/// `output_ms` from this call until the first sample is heard (0 or less, or not a number:
+/// not known). `IDN_VOICE_BAD_ARGUMENT` past 10 s.
+///
+/// # Safety
+/// As `idn_voice_pull_speaker_i16`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn idn_voice_pull_speaker_i16_at(
+    h: *const IdnVoiceClient,
+    out: *mut i16,
+    samples: usize,
+    output_ms: f32,
+) -> i32 {
     guard(|| {
         // SAFETY: as the caller promises.
         let Some(c) = (unsafe { handle(h) }) else {
             return IDN_VOICE_BAD_ARGUMENT;
         };
+        if output_ms > 10_000.0 {
+            return IDN_VOICE_BAD_ARGUMENT;
+        }
         if samples == 0 {
             return IDN_VOICE_OK;
         }
@@ -285,7 +305,8 @@ pub unsafe extern "C" fn idn_voice_pull_speaker_i16(
         }
         // SAFETY: as the caller promises.
         let out = unsafe { std::slice::from_raw_parts_mut(out, samples) };
-        c.pull_speaker_i16(out);
+        // (Not a number becomes 0.)
+        c.pull_speaker_i16_at(out, (f64::from(output_ms) * 1e6) as i64);
         IDN_VOICE_OK
     })
 }
@@ -329,8 +350,8 @@ pub unsafe extern "C" fn idn_voice_channel_id(
 /// How the client is doing, as JSON (`Stats`): `{"transport": "quic"|"websocket"|null,
 /// "talking", "latency": "standard"|"low"|"datagram", "frame_ms", "streams", "packets",
 /// "buffered_ms", "target_ms", "mic_held", "mic_dropped", "lost", "stalls", "late",
-/// "duplicates", "dropped", "speaker_held", "datagrams_out", "datagrams_in"}`. Freed with
-/// `idn_voice_free_string`; null for a null handle.
+/// "duplicates", "dropped", "at_most", "speaker_held", "datagrams_out", "datagrams_in"}`.
+/// Freed with `idn_voice_free_string`; null for a null handle.
 ///
 /// # Safety
 /// `h` from `idn_voice_connect`, not closed.
@@ -358,6 +379,7 @@ pub unsafe extern "C" fn idn_voice_stats_json(h: *const IdnVoiceClient) -> *mut 
             "late": s.late,
             "duplicates": s.duplicates,
             "dropped": s.dropped,
+            "at_most": s.at_most,
             "speaker_held": s.speaker_held,
             "datagrams_out": s.datagrams_out,
             "datagrams_in": s.datagrams_in,
@@ -611,6 +633,15 @@ mod tests {
                 idn_voice_pull_speaker_i16(h, out.as_mut_ptr(), out.len()),
                 IDN_VOICE_OK
             );
+            let n = out.len();
+            for (ms, answer) in [
+                (12.5, IDN_VOICE_OK),
+                (f32::NAN, IDN_VOICE_OK),
+                (20_000.0, IDN_VOICE_BAD_ARGUMENT),
+            ] {
+                let got = idn_voice_pull_speaker_i16_at(h, out.as_mut_ptr(), n, ms);
+                assert_eq!(got, answer, "{ms} ms");
+            }
             assert_eq!(idn_voice_talk(h, 3, 0), IDN_VOICE_OK);
             assert_eq!(idn_voice_network_changed(h), IDN_VOICE_OK);
             let name = CString::new("Desk").unwrap();

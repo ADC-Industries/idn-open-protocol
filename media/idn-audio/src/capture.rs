@@ -20,6 +20,29 @@ use std::time::Duration;
 /// Where captured blocks go: the block, its timecode and the time since the last one.
 type BlockSink = Box<dyn FnMut(&mut AudioBlock, i64, Duration) + Send>;
 
+/// Where blocks numbered on the sample timeline go: the block, its account, and how long
+/// ago its first sample was taken.
+pub(crate) type TimedSink =
+    Box<dyn FnMut(&mut AudioBlock, idn_sound::time::Account, Duration) + Send>;
+
+thread_local! {
+    /// The capture being started on this thread is to lead ([`Capture::start_leading`]).
+    static LEADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A word for the leading card's clock: no other clock's, and another at every start
+/// (the card's count begins again).
+fn name_of_lead(cfg: &CaptureConfig) -> u64 {
+    let at = idn_open_protocol::ptp::mono_ns().to_le_bytes();
+    let device = cfg.device.as_deref().unwrap_or("").as_bytes();
+    // (FNV-1a: a name, not a secret.)
+    at.iter()
+        .chain(device)
+        .fold(0xCBF2_9CE4_8422_2325u64, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01B3)
+        })
+}
+
 /// How to capture.
 #[derive(Debug, Clone)]
 pub struct CaptureConfig {
@@ -255,9 +278,48 @@ impl Capture {
         cfg: &CaptureConfig,
         sink: impl FnMut(&mut AudioBlock, i64, Duration) + Send + 'static,
     ) -> io::Result<Capture> {
+        Capture::start_with(cfg, Box::new(sink), None)
+    }
+
+    /// As [`start`](Self::start) for a sound card, on the sound engine's taking end:
+    /// each block comes with its account (its place on the site's sample timeline, the
+    /// card's rate and drift already evened out) for `AudioOptions::account`, and how
+    /// long ago its first sample was taken. Not for one program's sound or a loopback.
+    pub fn start_timed(
+        cfg: &CaptureConfig,
+        sink: impl FnMut(&mut AudioBlock, idn_sound::time::Account, Duration) + Send + 'static,
+    ) -> io::Result<Capture> {
+        if cfg.app.is_some() || cfg.loopback {
+            return Err(io::Error::other(
+                "the sound engine's taking end: sound cards only",
+            ));
+        }
+        Capture::start_with(cfg, Box::new(|_, _, _| {}), Some(Box::new(sink)))
+    }
+
+    /// As [`start_timed`](Self::start_timed) for the card that leads this program's
+    /// timeline while there is no site clock (a desk's input card): its own count of
+    /// frames numbers its sound then, with no converter, and everything else in the
+    /// program is timed by it. With a site clock, and for a card that does not run at
+    /// the rate asked, as `start_timed`.
+    pub fn start_leading(
+        cfg: &CaptureConfig,
+        sink: impl FnMut(&mut AudioBlock, idn_sound::time::Account, Duration) + Send + 'static,
+    ) -> io::Result<Capture> {
+        LEADS.with(|l| l.set(true));
+        let made = Capture::start_timed(cfg, sink);
+        LEADS.with(|l| l.set(false));
+        made
+    }
+
+    fn start_with(
+        cfg: &CaptureConfig,
+        sink: BlockSink,
+        timed: Option<TimedSink>,
+    ) -> io::Result<Capture> {
         crate::said::ready();
         if let Some(app) = &cfg.app {
-            return Capture::start_app(cfg, app, Box::new(sink));
+            return Capture::start_app(cfg, app, sink);
         }
         // Linux: what the desktop plays, the default output's monitor, recorded by the
         // sound server's own tool in a child process (no device named: the computer's own
@@ -269,7 +331,7 @@ impl Capture {
                     "on Linux, loopback captures the desktop's default output; for another device capture its monitor (idn audio devices lists it)",
                 ));
             }
-            return Capture::start_desktop(cfg, Box::new(sink));
+            return Capture::start_desktop(cfg, sink);
         }
         if cfg.loopback && !cfg!(windows) {
             return Err(io::Error::other("loopback capture: Windows and Linux only"));
@@ -321,9 +383,15 @@ impl Capture {
             dev_ch as usize,
             send_ch as usize,
             out_rate,
-            Box::new(sink),
+            sink,
             state.clone(),
         );
+        if let Some(timed) = timed {
+            work.timed(dev_rate, timed)?;
+            if LEADS.with(|l| l.get()) {
+                work.leads(dev_rate, name_of_lead(cfg));
+            }
+        }
         if crate::by_asio() {
             work.never_waits();
         }
@@ -404,9 +472,9 @@ impl Capture {
             let r = match fmt {
                 cpal::SampleFormat::I16 => device.build_input_stream::<i16, _, _>(
                     config,
-                    move |d, _| {
+                    move |d, info| {
                         let began = called.begin(d.len() / ch);
-                        w.lock_ok().feed(d);
+                        w.lock_ok().feed_from(d, info);
                         called.end(began);
                     },
                     on_err,
@@ -414,9 +482,9 @@ impl Capture {
                 ),
                 cpal::SampleFormat::I32 => device.build_input_stream::<i32, _, _>(
                     config,
-                    move |d, _| {
+                    move |d, info| {
                         let began = called.begin(d.len() / ch);
-                        w.lock_ok().feed(d);
+                        w.lock_ok().feed_from(d, info);
                         called.end(began);
                     },
                     on_err,
@@ -424,9 +492,9 @@ impl Capture {
                 ),
                 cpal::SampleFormat::U16 => device.build_input_stream::<u16, _, _>(
                     config,
-                    move |d, _| {
+                    move |d, info| {
                         let began = called.begin(d.len() / ch);
-                        w.lock_ok().feed(d);
+                        w.lock_ok().feed_from(d, info);
                         called.end(began);
                     },
                     on_err,
@@ -434,9 +502,9 @@ impl Capture {
                 ),
                 _ => device.build_input_stream::<f32, _, _>(
                     config,
-                    move |d, _| {
+                    move |d, info| {
                         let began = called.begin(d.len() / ch);
-                        w.lock_ok().feed(d);
+                        w.lock_ok().feed_from(d, info);
                         called.end(began);
                     },
                     on_err,

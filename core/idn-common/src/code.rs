@@ -244,7 +244,8 @@ impl Code {
     }
 
     /// The codes a text alone tells: a missing FFmpeg program's, a missing media worker's
-    /// ([`media_worker`](crate::media_worker)) and its [`NO_SOUND`](crate::media_worker::NO_SOUND),
+    /// ([`media_worker`](crate::media_worker)) and its [`NO_SOUND`](crate::media_worker::NO_SOUND)
+    /// and [`UNREADABLE`](crate::media_worker::UNREADABLE),
     /// the media library's
     /// [`LIBRARY_AWAY`], [`LIBRARY_FOLDER_AWAY`], [`LIBRARY_UNSAVED`], [`LIBRARY_VIEWER`],
     /// [`LIBRARY_TOKEN`], [`LIBRARY_CLOSING`], [`LIBRARY_ITEM_AWAY`], [`LIBRARY_ITEM_BUSY`] and
@@ -254,7 +255,9 @@ impl Code {
             Some(Code::FfmpegNotFound)
         } else if text.contains(crate::media_worker::SAID) {
             Some(Code::NoMediaWorker)
-        } else if text.contains(crate::media_worker::NO_SOUND) {
+        } else if text.contains(crate::media_worker::NO_SOUND)
+            || text.contains(crate::media_worker::UNREADABLE)
+        {
             Some(Code::Unsupported)
         } else if [
             LIBRARY_AWAY,

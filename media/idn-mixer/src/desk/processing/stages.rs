@@ -3,6 +3,10 @@
 
 use super::*;
 
+/// The first matrix mix's and the first FX return's bus strip ([`bus_strip`]).
+const MATRIX_STRIP: usize = 1 + AUX + GROUPS;
+const FX_STRIP: usize = MATRIX_STRIP + MATRIX;
+
 // A channel's state is in parallel lists (settings, strips, signals, meters).
 #[allow(clippy::needless_range_loop)]
 impl Desk {
@@ -27,6 +31,7 @@ impl Desk {
         &mut self,
         s: &Settings,
         input: &[Vec<f32>],
+        spans: &[Span],
     ) -> (Vec<bool>, Vec<bool>) {
         let n = s.channels.len();
         // (Kept between blocks: nothing allocated per block on the clock thread.)
@@ -47,7 +52,7 @@ impl Desk {
         // Noise suppression takes time (the speech network 20 ms): while any channel runs
         // it, the others wait as long, so every channel stays in line.
         let nr_late = self.channels_late(s, |i| active[i]);
-        self.channel_inputs(input, &active, &run, nr_late);
+        self.channel_inputs(input, &active, &run, nr_late, spans);
         (active, run)
     }
 
@@ -164,10 +169,10 @@ impl Desk {
     #[inline]
     pub(super) fn channel_feeds(
         &self,
-        s: &Settings,
+        spans: &[Span],
         run: &[bool],
     ) -> ([bool; GROUPS], [bool; AUX], [bool; FX], bool) {
-        let n = s.channels.len();
+        let n = self.settings.channels.len();
         // A group, aux bus or matrix mix nothing feeds is skipped (its sum is silence): what
         // feeds them, before the channels are mixed. A send ramping out still feeds its bus
         // (it went out without its processing).
@@ -181,63 +186,60 @@ impl Desk {
             if !(run[i] || !self.rest.resting[i] && gains.iter().any(|g| *g != 0.0)) {
                 continue;
             }
-            let c = &s.channels[s.lead_of(i)];
             let ramping = |j: usize| (j..j + 2).any(|x| gains.get(x).is_some_and(|g| *g != 0.0));
-            for (k, (f, on)) in group_fed.iter_mut().zip(&c.groups).enumerate() {
-                *f |= *on || ramping(MONITOR + 2 * k);
+            for sp in spans {
+                let c = &sp.s.channels[sp.s.lead_of(i)];
+                for (k, (f, on)) in group_fed.iter_mut().zip(&c.groups).enumerate() {
+                    *f |= *on || ramping(MONITOR + 2 * k);
+                }
+                for (k, (f, sd)) in aux_fed.iter_mut().zip(&c.sends).enumerate() {
+                    *f |= sd.on || ramping(2 + 2 * k);
+                }
+                for (k, (f, sd)) in fx_fed.iter_mut().zip(&c.fx_sends).enumerate() {
+                    *f |= sd.on || ramping(MONITOR + 2 * GROUPS + 2 * k);
+                }
+                stream_fed |= c.stream.on || ramping(MONITOR + 2 * GROUPS + 2 * FX);
             }
-            for (k, (f, sd)) in aux_fed.iter_mut().zip(&c.sends).enumerate() {
-                *f |= sd.on || ramping(2 + 2 * k);
-            }
-            for (k, (f, sd)) in fx_fed.iter_mut().zip(&c.fx_sends).enumerate() {
-                *f |= sd.on || ramping(MONITOR + 2 * GROUPS + 2 * k);
-            }
-            stream_fed |= c.stream.on || ramping(MONITOR + 2 * GROUPS + 2 * FX);
         }
         (group_fed, aux_fed, fx_fed, stream_fed)
     }
 
-    /// The talkback channel into its aux buses and the main bus, and its gain carried on
-    /// to the next block.
+    /// The talkback channel into its aux buses and the main bus, its gain on its way by the
+    /// sample as every level.
     #[inline]
-    pub(super) fn talkback_to_buses(&mut self, s: &Settings, ramp: f32, quick: f32) {
-        let n = s.channels.len();
-        // Talkback: the talkback channel (after its processing, before its fader and
-        // mute) to the chosen aux buses and the main bus, faded in and out over a block.
-        let tb = &s.talkback;
-        // (A channel for the musicians' ears only reaches no bus by talkback either.)
-        let src = tb
-            .channel
-            .checked_sub(1)
-            .filter(|&c| c < n && !s.channels[s.lead_of(c)].iem_only);
-        let target = if tb.on && src.is_some() {
-            db(tb.level)
-        } else {
-            0.0
-        };
-        let talk_ramp = if self.ramps.talk_taken { quick } else { ramp };
-        if let Some(src) = src.filter(|_| target > 0.0 || self.ramps.talk > 0.0) {
-            // (Over the desk's ramp, as the faders.)
-            let step = (target - self.ramps.talk) / (self.block as f32 * talk_ramp);
+    pub(super) fn talkback_to_buses(&mut self, spans: &[Span]) {
+        self.ramps.talking = false;
+        for sp in spans {
+            let s = &*sp.s;
+            // Talkback: the talkback channel (after its processing, before its fader and
+            // mute) to the chosen aux buses and the main bus.
+            let tb = &s.talkback;
+            // (A channel for the musicians' ears only reaches no bus by talkback either.)
+            let src = tb
+                .channel
+                .checked_sub(1)
+                .filter(|&c| c < s.channels.len() && !s.channels[s.lead_of(c)].iem_only);
+            let want = if tb.on && src.is_some() {
+                db(tb.level)
+            } else {
+                0.0
+            };
+            let run = self.ramps.talk.follow(want, sp.talkback(), sp.at, sp.len());
+            let Some(src) = src.filter(|_| !run.stands_at(0.0)) else {
+                continue;
+            };
+            self.ramps.talking = true;
+            let x = &self.chans.pre[src][sp.range()];
             let dests = (0..AUX)
                 .filter(|&k| tb.aux.get(k).copied().unwrap_or(false))
                 .map(|k| 2 + 2 * k)
                 .chain(tb.main.then_some(0));
             for d in dests {
-                let mut g = self.ramps.talk;
-                for k in 0..self.block {
-                    g += step;
-                    let v = self.chans.pre[src][k] * g;
-                    self.bus.buses[d][k] += v;
-                    self.bus.buses[d + 1][k] += v;
+                for side in 0..2 {
+                    run.add(&mut self.bus.buses[d + side][sp.range()], x);
                 }
             }
         }
-        self.ramps.talk = if talk_ramp > 1.0 {
-            self.ramps.talk + (target - self.ramps.talk) / talk_ramp
-        } else {
-            target
-        };
     }
 
     /// The groups' and FX buses' EQ and dynamics (and the FX buses' built-in effects),
@@ -257,7 +259,7 @@ impl Desk {
         // the groups have plugins, the channels' own main and aux sums wait for them.
         // A group, aux bus or matrix mix nothing feeds is skipped (its sum is silence).
         for (k, f) in aux_fed.iter_mut().enumerate() {
-            *f |= self.ramps.talk > 0.0 && tb.aux.get(k).copied().unwrap_or(false);
+            *f |= self.ramps.talking && tb.aux.get(k).copied().unwrap_or(false);
         }
         for (k, g) in s.groups.iter().enumerate() {
             if group_fed[k] {
@@ -302,8 +304,7 @@ impl Desk {
         s: &Settings,
         result: &impl Fn(u32) -> Option<&'r ChainAudio>,
         late: &impl Fn(u32) -> bool,
-        ramp: f32,
-        quick: f32,
+        spans: &[Span],
     ) {
         let groups = stage_strips().0;
         let lag = run_stage(
@@ -330,22 +331,27 @@ impl Desk {
             .iter()
             .zip(self.bus.groups.iter_mut())
             .enumerate()
-            .map(|(k, (g, st))| (g, st, group_out(k)))
+            .map(|(k, (g, st))| (g, st, 1 + AUX + k))
             .chain(
                 s.fx.iter()
                     .zip(self.bus.fx.iter_mut())
                     .enumerate()
-                    .map(|(k, (f, st))| (f, st, fx_out(k))),
+                    .map(|(k, (f, st))| (f, st, FX_STRIP + k)),
             );
-        for (g, st, o) in returns {
+        for (g, st, k) in returns {
+            let o = bus_strip(k).1;
             bus_suppress(g, st, o, &mut self.bus.buses, &mut self.chans.nr_room);
-            bus_fader(g, st, o, &mut self.bus.buses, ramp, quick);
-            if g.to_main {
-                let (main, rest) = self.bus.buses.split_at_mut(2);
+            bus_fader(spans, k, st, o, &mut self.bus.buses);
+            let (main, rest) = self.bus.buses.split_at_mut(2);
+            for sp in spans {
+                let into = sp.s.bus(k).is_some_and(|b| b.to_main);
+                let want = if into { 1.0 } else { 0.0 };
+                let run = st.into_main.follow(want, sp.bus(k), sp.at, sp.len());
+                if run.stands_at(0.0) {
+                    continue;
+                }
                 for side in 0..2 {
-                    for (m, &v) in main[side].iter_mut().zip(&rest[o - 2 + side]) {
-                        *m += v;
-                    }
+                    run.add(&mut main[side][sp.range()], &rest[o - 2 + side][sp.range()]);
                 }
             }
         }
@@ -354,44 +360,38 @@ impl Desk {
     /// The FX returns' sends into the aux buses, after their faders, ramped; the aux
     /// buses they reach marked fed.
     #[inline]
-    pub(super) fn fx_aux_sends(
-        &mut self,
-        s: &Settings,
-        aux_fed: &mut [bool; AUX],
-        ramp: f32,
-        quick: f32,
-    ) {
+    pub(super) fn fx_aux_sends(&mut self, aux_fed: &mut [bool; AUX], spans: &[Span]) {
         // The FX returns' sends into the aux buses (an effect in a monitor mix), after
         // their faders, each level and on/off ramped as a matrix mix's sources are. A
         // mono aux takes both sides' mean.
-        for (k, f) in s.fx.iter().enumerate() {
-            let ramp = if self.bus.fx[k].taken { quick } else { ramp };
+        for k in 0..FX {
             let gains = &mut self.bus.fx[k].src_gain;
             let (before, from) = self.bus.buses.split_at_mut(fx_out(k));
-            let n = from[0].len().max(1) as f32;
-            for (j, sd) in f.aux_sends.iter().enumerate().take(AUX) {
-                let target = if sd.on { db(sd.level) } else { 0.0 };
-                let g0 = gains[j];
-                if g0 == 0.0 && target == 0.0 {
+            for sp in spans {
+                let Some(f) = sp.s.fx.get(k) else {
                     continue;
-                }
-                aux_fed[j] = true;
-                let step = (target - g0) / (n * ramp);
-                let mono = !s.aux[j].stereo;
-                for side in 0..2 {
-                    let mut g = g0;
-                    let to = &mut before[2 + 2 * j + side];
-                    for (i, d) in to.iter_mut().enumerate() {
-                        g += step;
-                        let v = if mono {
-                            (from[0][i] + from[1][i]) * 0.5
+                };
+                for (j, sd) in f.aux_sends.iter().enumerate().take(AUX) {
+                    let want = if sd.on { db(sd.level) } else { 0.0 };
+                    if gains[j].silent() && want == 0.0 {
+                        continue;
+                    }
+                    aux_fed[j] = true;
+                    let run = gains[j].follow(want, sp.bus(FX_STRIP + k), sp.at, sp.len());
+                    let mono = !sp.s.aux[j].stereo;
+                    let (l, r) = (&from[0][sp.range()], &from[1][sp.range()]);
+                    for side in 0..2 {
+                        let to = &mut before[2 + 2 * j + side][sp.range()];
+                        if mono {
+                            for (i, (d, (&a, &b))) in to.iter_mut().zip(l.iter().zip(r)).enumerate()
+                            {
+                                *d += (a + b) * 0.5 * run.at(i);
+                            }
                         } else {
-                            from[side][i]
-                        };
-                        *d += v * g;
+                            run.add(to, if side == 0 { l } else { r });
+                        }
                     }
                 }
-                gains[j] = if ramp > 1.0 { g0 + step * n } else { target };
             }
         }
     }
@@ -453,77 +453,50 @@ impl Desk {
     /// The main bus's noise suppression, fader, dim and mono; the aux and stream buses'
     /// noise suppression and faders.
     #[inline]
-    pub(super) fn main_aux_faders(&mut self, s: &Settings, ramp: f32, quick: f32) {
+    pub(super) fn main_aux_faders(&mut self, s: &Settings, spans: &[Span]) {
         let room = &mut self.chans.nr_room;
         bus_suppress(&s.main, &mut self.bus.main, 0, &mut self.bus.buses, room);
-        bus_fader(
-            &s.main,
-            &mut self.bus.main,
-            0,
-            &mut self.bus.buses,
-            ramp,
-            quick,
-        );
-        // Dim and mono, after the main fader, ramped as the fader is.
+        bus_fader(spans, 0, &mut self.bus.main, 0, &mut self.bus.buses);
+        // Dim and mono, after the main fader, on their way as the fader is.
         // (The dim's amount; talkback's own dim of the main while it is on, §M.28.)
-        let (dim, mono) = (
-            if s.main.dim { db(s.main.dim_db) } else { 1.0 }
-                * if s.talkback.on && s.talkback.dim_main < 0.0 {
-                    db(s.talkback.dim_main)
+        for sp in spans {
+            let (main, tb) = (&sp.s.main, &sp.s.talkback);
+            let dim = if main.dim { db(main.dim_db) } else { 1.0 }
+                * if tb.on && tb.dim_main < 0.0 {
+                    db(tb.dim_main)
                 } else {
                     1.0
-                },
-            if s.main.mono { 1.0 } else { 0.0 },
-        );
-        if dim != 1.0 || mono != 0.0 || self.bus.main.dim != 1.0 || self.bus.main.mono != 0.0 {
-            let ramp = if self.bus.main.taken { quick } else { ramp };
+                };
+            let mono = if main.mono { 1.0 } else { 0.0 };
+            let go = sp.bus(0);
+            let dim = self.bus.main.dim.follow(dim, go, sp.at, sp.len());
+            let mono = self.bus.main.mono.follow(mono, go, sp.at, sp.len());
+            if dim.stands_at(1.0) && mono.stands_at(0.0) {
+                continue;
+            }
             let (l, r) = self.bus.buses.split_at_mut(1);
-            let n = l[0].len().max(1) as f32;
-            // (As `bus_fader`: over the blocks the desk's ramp has left.)
-            let steps = n * ramp;
-            let (dg, dm) = (
-                (dim - self.bus.main.dim) / steps,
-                (mono - self.bus.main.mono) / steps,
-            );
-            let (mut g, mut m) = (self.bus.main.dim, self.bus.main.mono);
-            for (a, b) in l[0].iter_mut().zip(r[0].iter_mut()) {
-                g += dg;
-                m += dm;
+            let sides = l[0][sp.range()].iter_mut().zip(&mut r[0][sp.range()]);
+            for (k, (a, b)) in sides.enumerate() {
+                let (g, m) = (dim.at(k), mono.at(k));
                 let c = (*a + *b) * 0.5;
                 *a = (*a + (c - *a) * m) * g;
                 *b = (*b + (c - *b) * m) * g;
             }
-            let reached = ramp <= 1.0;
-            self.bus.main.dim = if reached { dim } else { g };
-            self.bus.main.mono = if reached { mono } else { m };
         }
         for (k, b) in s.aux.iter().enumerate() {
             let l = 2 + 2 * k;
             bus_suppress(b, &mut self.bus.aux[k], l, &mut self.bus.buses, room);
-            bus_fader(b, &mut self.bus.aux[k], l, &mut self.bus.buses, ramp, quick);
+            bus_fader(spans, 1 + k, &mut self.bus.aux[k], l, &mut self.bus.buses);
         }
         let stream = &mut self.bus.stream;
         bus_suppress(&s.stream, stream, STREAM, &mut self.bus.buses, room);
-        bus_fader(
-            &s.stream,
-            &mut self.bus.stream,
-            STREAM,
-            &mut self.bus.buses,
-            ramp,
-            quick,
-        );
+        bus_fader(spans, STREAM_STRIP, stream, STREAM, &mut self.bus.buses);
     }
 
     /// The matrix mixes: their sources summed at their ramped levels, their EQ and
     /// dynamics, their signals to their chains.
     #[inline]
-    pub(super) fn matrix_mixes(
-        &mut self,
-        s: &Settings,
-        out_chains: &mut Outgoing,
-        ramp: f32,
-        quick: f32,
-    ) {
+    pub(super) fn matrix_mixes(&mut self, s: &Settings, out_chains: &mut Outgoing, spans: &[Span]) {
         // The matrix mixes: their sources at their levels, then EQ and dynamics.
         for (k, m) in s.matrix.iter().enumerate() {
             let o = matrix_out(k);
@@ -532,37 +505,32 @@ impl Desk {
             // indexed past it, stopping the desk's sound.
             let (before, rest) = self.bus.buses.split_at_mut(o);
             let (dst, after) = rest.split_at_mut(2);
-            // Each source's level and on/off ramped as faders are.
-            let ramp = if self.bus.matrix[k].taken {
-                quick
-            } else {
-                ramp
-            };
+            // Each source's level and on/off on its way as a fader is.
             let gains = &mut self.bus.matrix[k].src_gain;
-            // (A source ramping out still feeds it.)
-            let fed = m.sources.iter().any(|f| f.on) || gains.iter().any(|g| *g != 0.0);
-            for (j, from) in m.sources.iter().enumerate().take(MATRIX_SOURCES) {
-                let target = if from.on { db(from.level) } else { 0.0 };
-                let g0 = gains[j];
-                if g0 == 0.0 && target == 0.0 {
+            let mut fed = false;
+            for sp in spans {
+                let Some(m) = sp.s.matrix.get(k) else {
                     continue;
-                }
-                let n = dst[0].len().max(1) as f32;
-                let step = (target - g0) / (n * ramp);
-                for side in 0..2 {
-                    let at = source_out(j) + side;
-                    let src = if at < o {
-                        &before[at]
-                    } else {
-                        &after[at - o - 2]
-                    };
-                    let mut g = g0;
-                    for (d, &v) in dst[side].iter_mut().zip(src) {
-                        g += step;
-                        *d += v * g;
+                };
+                // (A source on its way out still feeds it.)
+                fed |= m.sources.iter().any(|f| f.on) || gains.iter().any(|g| !g.silent());
+                for (j, from) in m.sources.iter().enumerate().take(MATRIX_SOURCES) {
+                    let want = if from.on { db(from.level) } else { 0.0 };
+                    if gains[j].silent() && want == 0.0 {
+                        continue;
+                    }
+                    let go = sp.bus(MATRIX_STRIP + k);
+                    let run = gains[j].follow(want, go, sp.at, sp.len());
+                    for side in 0..2 {
+                        let at = source_out(j) + side;
+                        let src = if at < o {
+                            &before[at]
+                        } else {
+                            &after[at - o - 2]
+                        };
+                        run.add(&mut dst[side][sp.range()], &src[sp.range()]);
                     }
                 }
-                gains[j] = if ramp > 1.0 { g0 + step * n } else { target };
             }
             if fed {
                 bus_dynamics(m, &mut self.bus.matrix[k], o, &mut self.bus.buses);
@@ -634,8 +602,7 @@ impl Desk {
         s: &Settings,
         result: &impl Fn(u32) -> Option<&'r ChainAudio>,
         late: &impl Fn(u32) -> bool,
-        ramp: f32,
-        quick: f32,
+        spans: &[Span],
     ) {
         // The last stage's inserts; the other buses wait for them.
         let last = stage_strips().2;
@@ -664,25 +631,12 @@ impl Desk {
         for (k, m) in s.matrix.iter().enumerate() {
             let (st, l) = (&mut self.bus.matrix[k], matrix_out(k));
             bus_suppress(m, st, l, &mut self.bus.buses, room);
-            bus_fader(
-                m,
-                &mut self.bus.matrix[k],
-                matrix_out(k),
-                &mut self.bus.buses,
-                ramp,
-                quick,
-            );
+            let st = &mut self.bus.matrix[k];
+            bus_fader(spans, MATRIX_STRIP + k, st, l, &mut self.bus.buses);
         }
         let monitor = &mut self.bus.monitor;
         bus_suppress(&s.monitor, monitor, MONITOR, &mut self.bus.buses, room);
-        bus_fader(
-            &s.monitor,
-            &mut self.bus.monitor,
-            MONITOR,
-            &mut self.bus.buses,
-            ramp,
-            quick,
-        );
+        bus_fader(spans, BUS_STRIPS - 1, monitor, MONITOR, &mut self.bus.buses);
     }
 
     /// The buses' meters: levels, gain reduction and loudness.
@@ -823,5 +777,10 @@ impl Desk {
                 d.run(dst, (ms * rate / 1000.0).round() as usize);
             }
         }
+        // Their last stage: nothing leaves above the ceiling.
+        let outputs = self.outputs.min(out.len());
+        self.patching
+            .last
+            .run(&mut out[..outputs], &mut self.metering.meters.last);
     }
 }

@@ -49,6 +49,7 @@ use crate::shq;
 use crate::transport::CONTROL_USER_TIMEOUT;
 use crate::transport::receiver::{self as trx, Endpoint, Sink};
 use idn_common::sync::LockOk as _;
+use idn_sound::time::Trip;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -85,6 +86,7 @@ pub use crate::codec::Codec;
 
 mod worker;
 
+mod announced;
 mod connect;
 mod intake;
 mod known;
@@ -368,6 +370,8 @@ pub(crate) enum Command {
     SyncSound(Option<crate::sync::SyncSound>),
     /// Ask the source to identify itself (§E.29).
     Identify(crate::ext::Identify),
+    /// The program sending the source has ended ([`Input::source_ended`]).
+    SourceEnded,
     #[cfg(feature = "gpu")]
     GpuOff,
 }
@@ -405,11 +409,11 @@ enum Incoming {
     /// (§E.26), from the watcher of the rings taken `epoch`-th (a watcher of rings since
     /// let go may still pass on what it was woken for: ignored).
     Machine(u64, bool, u64),
-    /// The source's port refused a connection while its link was silent ([`Quiet`]): the
-    /// control connection it was asked for, and what the link had heard by then.
-    ///
-    /// [`Quiet`]: session::Quiet
-    Gone(u32, u64),
+    /// What the source's port said on TCP: the control connection it was asked for, and what
+    /// the link had heard by then.
+    AtPort(u32, u64, session::AtPort),
+    /// The source as it is announced now, while it is silent or lost.
+    Announced(announced::Announced),
 }
 
 /// The rings of a source on this machine (§E.26), and their watcher (stopped when this
@@ -465,16 +469,27 @@ const ROUTER_STEADY: Duration = Duration::from_secs(10);
 /// How often a running TCP session may try to move to the link (§E.11.3).
 const UPGRADE_INTERVAL: Duration = Duration::from_secs(30);
 
-/// How long a link may be silent before its source's port is asked whether anything still
-/// listens there (§E.11.6): both ends send a keep-alive about every second, so a source
-/// that lives is heard within it.
-const LINK_QUIET: Duration = Duration::from_millis(1500);
+/// How often a link's silence is looked at.
+const LINK_LOOK: Duration = Duration::from_millis(100);
 
-/// How often a link's silence is looked at, and how often a silent source is asked.
-const LINK_LOOK: Duration = Duration::from_millis(250);
+/// How often a silent source is sent something on the link itself. More than once: what is
+/// new leaves at once, where QUIC waits longer and longer before it sends the old again, so
+/// a link that was cut for a moment is heard soon after.
+const LINK_SAY: Duration = Duration::from_millis(500);
+
+/// How long a source that lives has to acknowledge that, before its port is asked: three of
+/// the link's round trips, held between these two.
+const LINK_ANSWER: Duration = Duration::from_millis(300);
+const LINK_ANSWER_MOST: Duration = Duration::from_secs(3);
+
+/// How long after the start of a link session the source's port is asked once whether it
+/// answers TCP at all: only then does a refusal say something later.
+const LINK_PORT_CHECK: Duration = Duration::from_secs(1);
+
+/// How often a silent source's port is asked.
 const LINK_ASK: Duration = Duration::from_secs(1);
 
-/// How long a silent source has to answer (a closed port takes about 2 s to be told on
+/// How long its port has to take the connection (a closed port takes about 2 s to be told on
 /// Windows, which tries it three times).
 const LINK_ASK_TIMEOUT: Duration = Duration::from_secs(3);
 

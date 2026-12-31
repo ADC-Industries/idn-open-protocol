@@ -1,7 +1,7 @@
 //! [`LibraryServer`](super::LibraryServer)'s state, grouped by the work it is for.
 
 use super::uploads::Upload;
-use super::{Holds, KeptMeta, Prober, RESCAN_EVERY, SAVE_EVERY};
+use super::{Entry, Holds, KeptMeta, Prober, RESCAN_EVERY, SAVE_EVERY};
 use crate::proxy::make::{Copies, ThumbMaker};
 use idn_common::sync::LockOk as _;
 use serde_json::Value;
@@ -33,6 +33,29 @@ pub(crate) struct Known {
     pub(super) meta: Mutex<Option<KeptMeta>>,
 }
 
+/// A file as it was when it couldn't be read: its library path, size and time. What is
+/// remembered of it counts for the item only while its file is that one: a file renamed just
+/// before it was read is read at its new place at once.
+#[derive(Clone)]
+pub(super) struct FileThen {
+    pub(super) path: String,
+    pub(super) at: (u64, u64),
+}
+
+impl FileThen {
+    pub(super) fn of(e: &Entry) -> FileThen {
+        FileThen {
+            path: e.path.clone(),
+            at: (e.size, e.mtime),
+        }
+    }
+
+    /// Whether item `e`'s file is still that one.
+    pub(super) fn is(&self, e: &Entry) -> bool {
+        self.path == e.path && self.at == (e.size, e.mtime)
+    }
+}
+
 /// The background work: its stop, its threads, and what it changed and hasn't written.
 pub(crate) struct Work {
     pub(crate) stop: Arc<AtomicBool>,
@@ -43,10 +66,10 @@ pub(crate) struct Work {
     pub(super) follower: Mutex<Option<std::thread::JoinHandle<()>>>,
     pub(super) shares_due: AtomicBool,
     /// The thread that reads the files for their ends and SHA-256s, whether it has files to
-    /// read now, and those that couldn't be read, by item: when.
+    /// read now, and those that couldn't be read, by item: which file, and when.
     pub(super) hasher: Mutex<Option<std::thread::JoinHandle<()>>>,
     pub(super) hashing: AtomicBool,
-    pub(super) hash_failed: Mutex<BTreeMap<String, Instant>>,
+    pub(super) hash_failed: Mutex<BTreeMap<String, (FileThen, Instant)>>,
     /// The index or the facts changed in the background and aren't written yet; and
     /// when they last were.
     pub(super) index_dirty: AtomicBool,

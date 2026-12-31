@@ -153,7 +153,7 @@ impl ClockSaid {
                     format!("site clock: following {leader} now (not locked yet)")
                 }
                 (false, State::Slave { .. }) => format!(
-                    "site clock: lost its lock to {leader} (offset {off}); programs on site time wait for it"
+                    "site clock: lost its lock to {leader} (offset {off}); programs go on by the last it had until it locks again"
                 ),
                 (false, s) => format!("site clock: not usable ({})", s.name()),
             });

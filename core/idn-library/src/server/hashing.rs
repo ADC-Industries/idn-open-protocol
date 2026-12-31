@@ -7,14 +7,13 @@
 use super::*;
 use crate::index::EndsOf;
 
-/// The files whose ends couldn't be read, by item: each as it was then (its size and time),
-/// and when.
-type NoEnds = BTreeMap<String, ((u64, u64), Instant)>;
+/// The files whose ends couldn't be read, by item: each as it was then, and when.
+type NoEnds = BTreeMap<String, (FileThen, Instant)>;
 
 /// Which items wait for their files to be read whole, as it is when it is asked for.
 pub(super) struct HashWaits {
     checking: bool,
-    failed: std::collections::BTreeSet<String>,
+    failed: BTreeMap<String, FileThen>,
     /// The paths of the recordings still being written: read once they are whole.
     growing: std::collections::BTreeSet<String>,
 }
@@ -24,21 +23,22 @@ impl HashWaits {
     /// for later. What is made of its file (its facts, its thumbnail) waits for it: its
     /// bytes may say that it is another item.
     ///
-    /// Left for later: a file that couldn't be read a while ago; and, while the library's
-    /// files are checked against their items, a SHA-256 to be checked after a move. (Found
-    /// wrong one at a time, a file is given a new id before the item it is has been taken
-    /// from another.)
+    /// Left for later: a file that couldn't be read a while ago, as long as it is where and
+    /// as it was then; and, while the library's files are checked against their items, a
+    /// SHA-256 to be checked after a move. (Found wrong one at a time, a file is given a new
+    /// id before the item it is has been taken from another.)
     pub(super) fn has(&self, e: &Entry) -> bool {
+        let failed = self.failed.get(&e.id).is_some_and(|then| then.is(e));
         self.growing.contains(&e.path)
-            || e.to_hash() && !self.failed.contains(&e.id) && !(self.checking && e.sha256.is_some())
+            || e.to_hash() && !failed && !(self.checking && e.sha256.is_some())
     }
 }
 
 /// A file to be read whole.
 struct ToHash {
     id: String,
-    /// Its path in the library.
-    path: String,
+    /// Its path in the library, size and time.
+    then: FileThen,
     /// Its file on the disk.
     file: PathBuf,
     font: bool,
@@ -49,7 +49,13 @@ impl LibraryServer {
     /// the index are held.)
     pub(super) fn hash_waits(&self) -> HashWaits {
         let growing = self.index.lock_ok().growing.clone();
-        let failed = self.work.hash_failed.lock_ok().keys().cloned().collect();
+        let failed = self
+            .work
+            .hash_failed
+            .lock_ok()
+            .iter()
+            .map(|(id, (then, _))| (id.clone(), then.clone()))
+            .collect();
         HashWaits {
             checking: self.checking(),
             failed,
@@ -63,7 +69,11 @@ impl LibraryServer {
         no_ends.retain(|_, (_, at)| at.elapsed() < HASH_RETRY);
         let ix = self.index.lock_ok();
         ix.without_ends()
-            .filter(|(id, f)| no_ends.get(*id).is_none_or(|(at, _)| *at != f.at))
+            .filter(|(id, f)| {
+                no_ends
+                    .get(*id)
+                    .is_none_or(|(then, _)| then.path != f.path || then.at != f.at)
+            })
             .take(ENDS_AT_ONCE)
             .map(|(id, f)| (id.to_owned(), f))
             .collect()
@@ -75,13 +85,13 @@ impl LibraryServer {
         self.work
             .hash_failed
             .lock_ok()
-            .retain(|_, at| at.elapsed() < HASH_RETRY);
+            .retain(|_, (_, at)| at.elapsed() < HASH_RETRY);
         let waits = self.hash_waits();
         let ix = self.index.lock_ok();
         let e = ix.next_unhashed(|e| waits.has(e) && !waits.growing.contains(&e.path))?;
         Some(ToHash {
             id: e.id.clone(),
-            path: e.path.clone(),
+            then: FileThen::of(e),
             file: ix.full(&e.path).unwrap_or_default(),
             font: e.kind == "font",
         })
@@ -145,17 +155,19 @@ fn read_ends(
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        read.push((id, f.at, f.read()));
+        let ends = f.read();
         let bytes = f.at.0.min(2 * index::END_BYTES);
+        let (path, at) = (f.path, f.at);
+        read.push((id, FileThen { path, at }, ends));
         std::thread::sleep(Duration::from_secs_f64(bytes as f64 / HASH_RATE as f64));
     }
     let Some(s) = lib.upgrade() else { return };
     let mut ix = s.index.lock_ok();
-    for (id, at, ends) in read {
+    for (id, then, ends) in read {
         match ends {
-            Some(ends) => ix.set_ends(&id, at, ends),
+            Some(ends) => ix.set_ends(&id, then.at, ends),
             None => {
-                no_ends.insert(id, (at, Instant::now()));
+                no_ends.insert(id, (then, Instant::now()));
             }
         }
     }
@@ -167,7 +179,7 @@ fn read_ends(
 fn hash(lib: &Weak<LibraryServer>, stop: &AtomicBool, next: ToHash) {
     let ToHash {
         id,
-        path,
+        then,
         file,
         font,
     } = next;
@@ -183,9 +195,10 @@ fn hash(lib: &Weak<LibraryServer>, stop: &AtomicBool, next: ToHash) {
     };
     let Some(s) = lib.upgrade() else { return };
     let (Some(at), Some(sha)) = (at, sha) else {
-        // Gone (the next look at the folder removes it), out of reach or unreadable: tried
-        // again later.
-        s.work.hash_failed.lock_ok().insert(id, Instant::now());
+        // Gone (the next look at the folder removes it, or finds where it is now), out of
+        // reach or unreadable: tried again later.
+        let failed = (then, Instant::now());
+        s.work.hash_failed.lock_ok().insert(id, failed);
         return;
     };
     let mut ix = s.index.lock_ok();
@@ -193,7 +206,7 @@ fn hash(lib: &Weak<LibraryServer>, stop: &AtomicBool, next: ToHash) {
     let moved = ix
         .items
         .get(&id)
-        .is_some_and(|e| e.sha256.is_some() && e.path != path);
+        .is_some_and(|e| e.sha256.is_some() && e.path != then.path);
     if moved {
         return;
     }
@@ -276,8 +289,13 @@ mod tests {
         assert!(!w.has(&rec));
         w.checking = true;
         assert!(w.has(&new) && !w.has(&moved));
-        w.failed.insert("a".into());
+        w.failed.insert("a".into(), FileThen::of(&new));
         assert!(!w.has(&new));
+        // (Renamed or replaced since: another file to read.)
+        let (mut renamed, mut replaced) = (item("a", None, true), item("a", None, true));
+        renamed.path = "b.mp4".into();
+        replaced.size = 2;
+        assert!(w.has(&renamed) && w.has(&replaced));
     }
 
     /// An item to be checked after a move, taken for moved again while its file was read:
@@ -303,7 +321,10 @@ mod tests {
         let read = |path: &str| {
             let next = ToHash {
                 id: id.clone(),
-                path: path.into(),
+                then: FileThen {
+                    path: path.into(),
+                    at: (4, 0),
+                },
                 file: dir.join("a.mp4"),
                 font: false,
             };
@@ -312,6 +333,35 @@ mod tests {
         };
         assert!(read("before.mp4"), "still to be checked");
         assert!(!read("a.mp4"), "checked");
+    }
+
+    /// A file renamed just before it is read for its hash: it is not read again while the
+    /// library still has it at its old place, and at its new one as soon as it is found there.
+    #[test]
+    fn a_file_renamed_before_its_hash_is_read_at_its_new_place_at_once() {
+        let base = TempDir::new("lib-hash-renamed");
+        let dir = base.join("library");
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = LibraryServer::open(&dir, "Lib").unwrap();
+        // (By hand from here on.)
+        s.work.stop.store(true, Ordering::Relaxed);
+        let own = s.work.hasher.lock_ok().take().unwrap();
+        assert!(join_within(own, SOON));
+        // (Its own thread has ended: the looks below are not to be stopped.)
+        s.work.stop.store(false, Ordering::Relaxed);
+        std::fs::write(dir.join("a.mp4"), b"aaaa").unwrap();
+        s.rescan();
+        let id = s.id_of("a.mp4").unwrap();
+        let read = |next| hash(&Arc::downgrade(&s), &AtomicBool::new(false), next);
+        let next = s.hash_due().expect("a new file");
+        std::fs::rename(dir.join("a.mp4"), dir.join("b.mp4")).unwrap();
+        read(next);
+        assert!(s.hash_due().is_none(), "not there: left for later");
+        s.rescan();
+        assert_eq!(s.id_of("b.mp4").as_ref(), Some(&id));
+        read(s.hash_due().expect("found at its new place"));
+        let sha = index::sha256_of(&dir.join("b.mp4"), 0).unwrap();
+        assert_eq!(s.index.lock_ok().get(&id).unwrap().sha256, Some(sha));
     }
 
     /// The library's threads are waited for together, no longer than said: one that hangs

@@ -26,6 +26,7 @@ mod render;
 mod service;
 mod still;
 mod timing;
+mod together;
 mod vcam;
 use idn_display_proto::view;
 

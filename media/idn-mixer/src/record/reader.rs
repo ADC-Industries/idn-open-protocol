@@ -268,7 +268,7 @@ pub(super) fn read_ahead(
     loop {
         // The blocks the desk played, freed here (not on its clock thread).
         while used.try_recv().is_ok() {}
-        // (Its files looked at with the lock let go: the clock takes it each block.)
+        // (Its files looked at with the lock let go: the clock tries it each block.)
         let look = session.looking() && looked.elapsed() >= LOOK_EVERY;
         if look {
             session.look();
@@ -302,7 +302,7 @@ pub(super) fn read_ahead(
         }
         if let Some(to) = g.locate.take() {
             // The blocks dropped and the files' seeks (up to one per track) outside the
-            // lock: the desk's clock takes it each block.
+            // lock: the desk's clock tries it each block.
             let gone = std::mem::take(&mut g.queue);
             // The section loop as asked now (one the place is out of was let go).
             (plan, seen) = (g.section, g.plan);

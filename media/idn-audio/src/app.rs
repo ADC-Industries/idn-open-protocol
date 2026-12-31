@@ -224,8 +224,7 @@ pub(crate) fn start(
                 }
             };
             // (Late, its 20 ms buffer runs over; it waits for its event each round.)
-            idn_common::rt::audio_this_thread();
-            idn_common::rt::flush_denormals();
+            idn_common::rt::sound_thread(idn_common::rt::Ask::MayWait);
             // The program itself, to notice when it exits (a restarted program is a new
             // process: whoever runs this starts again and finds it).
             let program = OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok();

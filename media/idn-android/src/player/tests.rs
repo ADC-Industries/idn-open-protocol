@@ -4,7 +4,7 @@ use idn_open_protocol::input::{InputConfig, VideoHeader};
 
 struct NoVideo;
 impl VideoOut for NoVideo {
-    fn frame(&mut self, _: CompressedVideo) -> io::Result<()> {
+    fn frame(&mut self, _: CompressedVideo, _: When) -> io::Result<()> {
         Ok(())
     }
     fn poll(&mut self) -> Option<((u32, u32), u16)> {
@@ -18,7 +18,9 @@ impl VideoOut for NoVideo {
 }
 struct NoAudio;
 impl AudioOut for NoAudio {
-    fn block(&mut self, _: &[f32], _: u32, _: Option<i64>) {}
+    fn open(&mut self) -> Option<TimedIn> {
+        None
+    }
     fn stop(&mut self) {}
 }
 
@@ -34,6 +36,7 @@ fn config() -> PlayerConfig {
         fingerprint: String::new(),
         decode_limit: DecodeLimit::Auto,
         keepup: KeepUpSettings::default(),
+        together: Settings::default(),
     }
 }
 
@@ -83,7 +86,7 @@ struct Decoder {
     silent: bool,
 }
 impl VideoOut for OnSurface {
-    fn frame(&mut self, _: CompressedVideo) -> io::Result<()> {
+    fn frame(&mut self, _: CompressedVideo, _: When) -> io::Result<()> {
         let mut d = self.0.lock_ok();
         if d.surface {
             d.given += 1;

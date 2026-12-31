@@ -8,6 +8,7 @@
 //! what is there as it grows, and [`watch_following`] reads the recording desk's markers
 //! again as they change and says when the recording is finished.
 
+use super::asks::put_in_force;
 use super::{Console, ConsoleConfig, Settings, Shared, sync_plugins};
 use crate::card::CardOut;
 use crate::record::markers::{self, Marker, MarkerList};
@@ -202,20 +203,18 @@ impl Console {
             )));
         }
         if let Some(mut s) = settings {
-            // Nothing of the live desk's reach: its X32, the clock it followed, and its
-            // network endpoints (the same names would be on the network twice; this
-            // desk's own are added to it, `endpoint_add`).
+            // Nothing of the live desk's reach: its X32 and its network endpoints (the same
+            // names would be on the network twice; this desk's own are added to it,
+            // `endpoint_add`).
             s.x32 = Default::default();
-            s.clock = "own".into();
-            s.clock_device = String::new();
             s.endpoints.clear();
             s.block = sh.said.block();
             s.rate = None;
             // (Normalised before the desk is taken, the settings before freed after.)
             let (n, outputs) = sh.said.shape();
-            let s = s.normalised(n, outputs);
-            let old = sh.desk.lock_ok().set_normalised(s, false);
-            drop(old);
+            let s = Arc::new(s.normalised(n, outputs));
+            let before = sh.said.settings();
+            drop(put_in_force(sh, None, &before, s, false).map_err(bad)?);
             sync_plugins(sh, true);
             c.changed();
         }

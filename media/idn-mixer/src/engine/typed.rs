@@ -17,8 +17,8 @@ mod methods;
 pub mod views;
 pub use args::{
     AfvPatch, BusName, BusRef, DeskPatch, EditStep, FeedbackPatch, IemSendPatch, InsertOp,
-    LearnStep, NumText, Rate, RenderAsk, RouteChange, ScopeChannels, SendBus, SendBusName,
-    SnapshotScope, Strip, TalkbackPatch, Transport, X32Patch,
+    LastStagePatch, LearnStep, NumText, Rate, RenderAsk, RouteChange, ScopeChannels, SendBus,
+    SendBusName, SnapshotScope, Strip, TalkbackPatch, Transport, X32Patch,
 };
 
 /// One desk command (the body of `POST /api/v1/<cmd>`). Commands are added, so a `match` on
@@ -559,7 +559,7 @@ pub enum Command {
         #[serde(skip_serializing_if = "Option::is_none")]
         delay: Option<f64>,
     },
-    /// Changes desk-wide settings (only the keys given change; null leaves a key unchanged, but for `rate` and `clock_device`, where it clears).
+    /// Changes desk-wide settings (only the keys given change; null leaves a key unchanged, but for `rate`, where it clears).
     Desk(DeskPatch),
     /// Sets the X32 preamp behind input channel `n` (§M.23.1; at least one of the values). Not a channel setting: never saved, snapshotted or copied. Refused while the desk is locked, or when the channel's input is not an X32 USB channel carrying a preamp.
     Preamp {

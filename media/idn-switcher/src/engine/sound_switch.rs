@@ -1,12 +1,11 @@
 //! The stream's sound going from one source to another (§S.6) without a gap: what plays goes
 //! on until the new source's sound has been there for a moment, then the two crossfade, at one
-//! sample for everything that comes and goes. (A new lane is silent until it has heard its
-//! source and filled, and the old one was let go at once: 60 to 150 ms of silence.)
+//! sample for everything that comes and goes. (A new source's sound isn't there at once: let
+//! go with the change, the old one left 60 to 150 ms of silence.)
 
 use super::*;
 
-/// How long a new source has played before it is taken, ms (two frames at least): a lane
-/// that runs dry does so in its first blocks.
+/// How much sound of a new source is there before it is taken, ms.
 pub(super) const SETTLED_MS: f32 = 40.0;
 
 /// How long the sources' crossfade is, as a part of a second (10 ms).
@@ -60,12 +59,9 @@ pub(super) struct OnAir {
 }
 
 impl OnAir {
+    #[cfg(any(feature = "card", test))]
     pub(super) fn has(&self, p: Part) -> bool {
         self.parts.contains(&p)
-    }
-
-    pub(super) fn parts(&self) -> &[Part] {
-        &self.parts
     }
 
     /// Whether something is waited for.
@@ -102,24 +98,6 @@ impl OnAir {
         }
         self.coming = None;
         Some(std::mem::replace(&mut self.parts, want.to_vec()))
-    }
-}
-
-/// Adds one part's frame `x` (left and right in turn) to `mix`, on air before it (`was`) and
-/// from it on (`is`): what comes fades in and what goes fades out over the first `over`
-/// samples of each side.
-pub(super) fn add_part(mix: &mut [f32], x: &[f32], (was, is): (bool, bool), over: usize) {
-    let over = over.min(mix.len() / 2).max(1) as f32;
-    if !was && !is {
-        return;
-    }
-    for (i, (m, v)) in mix.iter_mut().zip(x).enumerate() {
-        let up = ((i / 2 + 1) as f32 / over).min(1.0);
-        *m += match (was, is) {
-            (true, true) => *v,
-            (false, _) => v * up,
-            (true, false) => v * (1.0 - up),
-        };
     }
 }
 
@@ -186,26 +164,5 @@ mod tests {
         // What plays has gone silent: nothing to keep.
         let mut air = on_a();
         assert!(air.step(&[B], FRAME, false, |_| false).is_some());
-    }
-
-    /// The crossfade is over in 10 ms, both sources at the same samples: two alike add up to
-    /// themselves throughout.
-    #[test]
-    fn sources_crossfade_at_the_same_samples() {
-        let x = vec![0.5f32; 3200];
-        let mut mix = vec![0.0; 3200];
-        add_part(&mut mix, &x, (true, false), 480);
-        assert!(mix[0] > 0.49 && mix[1] == mix[0] && mix[959] == 0.0 && mix[3199] == 0.0);
-        add_part(&mut mix, &x, (false, true), 480);
-        assert!(mix.iter().all(|v| (v - 0.5).abs() < 1e-6));
-        add_part(&mut mix, &x, (false, false), 480);
-        assert!((mix[100] - 0.5).abs() < 1e-6);
-        let mut mix = vec![0.0; 3200];
-        add_part(&mut mix, &x, (true, true), 480);
-        assert_eq!(mix, x);
-        // A frame shorter than the crossfade: over in the frame.
-        let mut mix = vec![0.0; 200];
-        add_part(&mut mix, &x, (true, false), 480);
-        assert_eq!(mix[199], 0.0);
     }
 }

@@ -100,6 +100,8 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 # The switcher's routed sound needs a Node (tests/routing.rs); without FFmpeg.
 idn-switcher = { path = "../idn-switcher", default-features = false }
 idn-mixer = { path = "../idn-mixer" }
+# What plays routed sound (tests/routing.rs).
+idn-audio = { path = "../idn-audio", default-features = false }
 # The audio plugins' engine (IDN Send / Return) (tests/routing.rs).
 idn-audio-plugins = { path = "../idn-audio-plugins" }
 idn-asio = { path = "../idn-asio" }

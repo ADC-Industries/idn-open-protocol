@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+mod after_crash;
 mod checked;
 mod commands;
 pub(crate) use commands::{ADMIN_NAMES, barred_from_cues, is_command};
@@ -244,8 +245,9 @@ pub struct Service {
     /// The settings kept for each input, each saved by a thread of its own
     /// ([`Service::keep_by_input`]).
     kept_settings: OnceLock<Vec<Arc<setups::KeptSetting>>>,
-    /// Held while destinations are started: two asks at once would both find one not
-    /// running.
+    /// Held while a stream or recording is started, by a command or again after a crash: two
+    /// asks at once would both find one not running. Taken before every other lock, for that
+    /// moment only: its file is made before ([`Streams::file_for`]), as a disk may be slow.
     starting: Mutex<()>,
     /// A cue's web request or OSC message may go to this machine
     /// ([`SwitcherConfig::local_cue_web`]).
@@ -281,6 +283,8 @@ pub struct Service {
     applying: Mutex<()>,
     /// The program's settings as kept (`program.json`).
     kept_program: kept_program::KeptProgram,
+    /// What comes back by itself after a crash: what is on air, what streams and records.
+    back: Arc<after_crash::Back>,
     streams: Arc<Streams>,
     media: Media,
     /// The streams' and media players' state as last looked at, shared by every long-poll
@@ -505,6 +509,9 @@ const SETTING_FILES: &[&str] = &[
 const SETUP_CURRENT: &str = "setup-current.txt";
 /// The setup being loaded: there only while its files take the place of the last one's.
 const SETUP_LOADING: &str = "setup-loading.txt";
+/// The files marked bad ([`crate::clips`]).
+#[cfg(feature = "ffmpeg")]
+const BAD_FILES_FILE: &str = "bad-files.json";
 /// The Planning Center personal access token (this machine only; never in the state).
 const PCO_FILE: &str = "planning-center.json";
 
@@ -535,13 +542,13 @@ struct Media {
     #[cfg(feature = "ffmpeg")]
     publishers: Mutex<Vec<Arc<idn_open_protocol::api::Publisher>>>,
     #[cfg(feature = "ffmpeg")]
-    players: Mutex<std::collections::BTreeMap<u32, (String, idn_ffmpeg::player::FilePlayer)>>,
+    players: Mutex<std::collections::BTreeMap<u32, (String, crate::clips::FilePlays)>>,
     /// The compositor's GPU: files' pictures decoded there stay there (§E.27).
     #[cfg(all(feature = "ffmpeg", feature = "gpu"))]
     gpu: Option<idn_open_protocol::gpu::GpuHandIn>,
     /// Lists (§S.18), by input: how each was made (for `sources.json`) and its player.
     #[cfg(feature = "ffmpeg")]
-    lists: Mutex<std::collections::BTreeMap<u32, (Value, idn_ffmpeg::player::ListPlayer)>>,
+    lists: Mutex<std::collections::BTreeMap<u32, (Value, crate::clips::ListPlays)>>,
     /// The switcher is told to do without the IDN Node ([`ServiceConfig::no_node`]).
     no_node: bool,
     /// Stream inputs (§S.22), by input: the address and its `idn-codec ingest`.
@@ -583,6 +590,9 @@ struct MediaFiles {
     opening: Arc<UnderWay<u32>>,
     /// The holds on the library's files the inputs are made from.
     held: held::HeldFiles,
+    /// How files and lists are played, and the files marked bad.
+    #[cfg(feature = "ffmpeg")]
+    clips: Arc<crate::clips::Clips>,
 }
 
 /// The starters built in (G6, §S.32).
@@ -620,6 +630,73 @@ pub struct ServiceConfig {
     /// the user's home. A folder of this machine, and not one the switcher's own folder is
     /// in: local files are read from it too (§S.17a).
     pub recordings: Option<std::path::PathBuf>,
+    /// File and list inputs decoded in this process (`--clips-in-process`), not by a
+    /// program of their own each, `idn-codec`. Off (the default): a file whose decoding
+    /// crashes ends its own player, and the switcher's program goes on; each picture is
+    /// copied once more, and none stays on the GPU that decoded it. On: neither, and such a
+    /// file ends the switcher; one that hangs its decoder or the graphics driver is seen by
+    /// nobody, and its input stands still until it is removed. Picture files are read likewise, by a program or here.
+    pub clips_in_process: bool,
+    /// When a file that ends its player, or the program reading it (a picture), is no longer
+    /// tried.
+    pub bad_clip: BadClip,
+    /// The largest pictures read (stills, slides, titles' pictures, masks), and how long
+    /// reading one may take.
+    pub pictures: PictureBounds,
+}
+
+/// When a file that ends the program playing it is given up: not tried again until it
+/// changes, or someone plays it by hand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BadClip {
+    /// So many players it ended (`--bad-clip`; 0: it is never given up)...
+    pub deaths: u32,
+    /// ...within this long (`--bad-clip-within`).
+    pub within: Duration,
+    /// Players of several inputs that a file ended no further apart than this count as one
+    /// (`--bad-clip-together`): it was one event that ended them all, a graphics driver
+    /// starting again, say. 0: at the same instant only.
+    pub together: Duration,
+    /// A player that says nothing for this long, not even that it is alive, hangs
+    /// (`--clip-silent`): it is ended, counted and started again. It says so only while what
+    /// plays in it gets on (decoding, the graphics driver, sending) or waits for its file. 0:
+    /// never.
+    pub silent: Duration,
+}
+
+impl Default for BadClip {
+    fn default() -> Self {
+        BadClip {
+            deaths: 3,
+            within: Duration::from_secs(60),
+            together: Duration::from_secs(2),
+            silent: Duration::from_secs(5),
+        }
+    }
+}
+
+/// The largest picture file that is read, and how long that may take: one past a size is
+/// refused before it is decoded, one that takes longer though its file was read counts as one
+/// that ended the program reading it ([`BadClip`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PictureBounds {
+    /// Width times height (`--picture-megapixels`).
+    pub pixels: u64,
+    /// The file's bytes (`--picture-mb`).
+    pub bytes: u64,
+    /// So long for its file to be read, and again for it to be decoded (`--picture-wait`).
+    pub within: Duration,
+}
+
+impl Default for PictureBounds {
+    fn default() -> Self {
+        PictureBounds {
+            // (The largest cameras' and telephones' pictures, and a wall's.)
+            pixels: 120_000_000,
+            bytes: 512 << 20,
+            within: Duration::from_secs(20),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -12,7 +12,7 @@ pub struct SyncMember {
     pub fingerprint: String,
     /// Its name.
     pub receiver: String,
-    /// What its adapting lanes need (`need_ms`), or the latency the site holds it at
+    /// What it needs (`need_ms`), or the latency the site holds it at
     /// (`latency_ms`): what the group must give it.
     pub need_ms: Option<u32>,
     /// Held at a latency the site set (it doesn't follow a floor).

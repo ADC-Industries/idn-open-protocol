@@ -132,7 +132,6 @@ impl Service {
         // Each once: a repeat started the same key or file again.
         let mut seen = std::collections::BTreeSet::new();
         ids.retain(|id| seen.insert(*id));
-        let _starting = self.starting.lock_ok();
         let list = self.destinations();
         // (The file can't be read now: not that there is no such destination.)
         self.store.known(DESTINATIONS_FILE)?;
@@ -144,33 +143,42 @@ impl Service {
             target.is_none_or(str::is_empty)
         });
         for id in ids {
-            match find(id) {
-                None => {
-                    errors.insert(id.to_owned(), json!("no such destination"));
-                }
-                Some(d) if self.streams.is_running(id, d["body"]["url"].as_str()) => {
-                    errors.insert(id.to_owned(), json!("already running"));
-                }
-                Some(d) => {
-                    let mut body = d["body"].clone();
-                    if body["name"].is_null() {
-                        body["name"] = d["name"].clone();
-                    }
-                    match self.streams.add(&self.sw, &body) {
-                        Ok(r) => {
-                            if let Some(stream) = r["id"].as_u64() {
-                                self.streams.saved.lock_ok().insert(stream, id.to_owned());
-                            }
-                            started.insert(id.to_owned(), r["id"].clone());
-                        }
-                        Err(e) => {
-                            errors.insert(id.to_owned(), json!(e));
-                        }
-                    }
-                }
-            }
+            let made = match find(id) {
+                None => Err("no such destination".to_owned()),
+                Some(d) => self.start_destination(id, d),
+            };
+            match made {
+                Ok(stream) => started.insert(id.to_owned(), stream),
+                Err(e) => errors.insert(id.to_owned(), json!(e)),
+            };
         }
         Ok(json!({"started": started, "errors": errors}))
+    }
+
+    /// The saved destination `d`, `id`, started if it doesn't run: its stream's id.
+    fn start_destination(&self, id: &str, d: &Value) -> Result<Value, String> {
+        let mut body = d["body"].clone();
+        if body["name"].is_null() {
+            body["name"] = d["name"].clone();
+        }
+        let runs = || self.streams.is_running(id, body["url"].as_str());
+        let already = || Err("already running".to_owned());
+        if runs() {
+            return already();
+        }
+        let file = self.streams.file_for(&self.sw, "stream_add", &body)?;
+        let _starting = self.starting.lock_ok();
+        // (Started meanwhile, by another ask or again after a crash.)
+        if runs() {
+            return already();
+        }
+        let r = self.streams.add(&self.sw, &body, file)?;
+        if let Some(stream) = r["id"].as_u64() {
+            let mut saved = self.streams.saved.lock_ok();
+            saved.insert(stream, id.to_owned());
+        }
+        self.note_started("stream_add", &body, &r, Some(id));
+        Ok(r["id"].clone())
     }
 
     /// The saved destination `id`'s `stream_add` body, its addresses whole. Never for the

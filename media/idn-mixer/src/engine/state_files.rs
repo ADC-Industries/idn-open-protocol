@@ -6,12 +6,13 @@ use super::*;
 use std::hash::{Hash as _, Hasher as _};
 
 /// The files looked at before they are written.
-const FILES: [&str; 5] = [
+const FILES: [&str; 6] = [
     DESK_FILE,
     SNAPSHOTS_FILE,
     SNAPSHOT_ORDER_FILE,
     PRESETS_FILE,
     SWITCHERS_FILE,
+    DELAYS_FILE,
 ];
 
 /// A file as the file system has it, looked at without reading it.

@@ -72,20 +72,9 @@ are patched by choice); route those onward the same way (stage monitors, the liv
 switcher's "routed" sound, OBS). Inputs play by site time where the site clock runs, so
 channels from different machines line up to the sample.
 
-**The desk's clock** (`desk {"clock": …}`, spec §M.22, §M.28): `auto` (its card, else
-site time, else its own timer), `card`, `site`, `own`, or `device`: an IDN audio
-transmitter the desk receives, named by its full source name in `clock_device`
-(`desk {"clock": "device", "clock_device": "FOH (Stage box)"}`). A device's clock is
-measured from its sound's arrivals (a 30 s fit that averages out the network's jitter,
-used once it spans 20 s; a card's after 5 s). Gaps are filled from the stream's
-timecode: lost or dropped blocks count as time passed, a sender's timecode re-sync or a
-jump in its timeline doesn't; a step in the device's rate clears the readings and keeps
-the last good rate meanwhile. Desks on site time share exact block edges. `device` is refused without a name, and clearing the name while
-it is chosen is refused; both are kept with the desk, not taken from snapshots. When the
-device isn't received or stops, the automatic choice stands in and the problem
-`clock_device_missing` says so after 6 s. The state's `clock {source, chosen, device,
-ppm}`: what it follows now, the choice, the named device, and the followed card's or
-device's rate against its label.
+**The desk's clock** (spec §M.22, §M.28): the site clock leads, without one the input card,
+without either this machine's clock. The state's `clock.source` says which (`site`, `card`,
+`own`). Desks on site time share exact block edges.
 
 **The desk's clock in samples, and falling behind (spec §M.39).** The state's
 `samples_run` is the sample frames the clock has run since the desk started, at its rate:
@@ -95,11 +84,20 @@ block is behind when its processing starts more than the desk's `behind_ms` (`de
 {"behind_ms": 5}`, 0.5 to 50 ms, kept with the desk) after the moment the followed clock
 reached its first frame; blocks behind one after another count once. The event `behind`
 says when the desk starts being behind (`now: true`) and when it has kept up for a second
-again (`now: false`). `clock_held {count, worst_ms, worst_cpu, last_ms, last_cpu}` counts
+again (`now: false`), with the episode's late `blocks`, the latest of them
+(`episode_worst_ms`) and how far the desk fell behind (`lasted_ms`: the latest block of each
+time behind, added up; one block 8 ms late is 8 ms, a row of them each 10 ms late 10 ms).
+`clock_held {count, worst_ms, worst_cpu, last_ms, last_cpu}` counts
 the times the clock's thread was run more than a block late because something else had its
-CPU (another program's real-time thread, or a virtual machine's host), with that CPU's
-number on Linux; the desk's log says so too, and more than `clock_held_max` a minute (`desk
-{"clock_held_max": 3}`) are the problem `clock_held`.
+CPU (another program's real-time thread, or a virtual machine's host) or the system's timer is
+coarse, with that CPU's number (Linux, Windows). `clock_timer` says how fine the timer is:
+`system` (not Windows: fine as it is), and on Windows `high_resolution` (Windows 10 1803 and
+later), or without that `1ms` or `coarse` (steps of up to 15.6 ms, by which blocks start
+late); null before the clock runs. The desk's log says so too, and more than `clock_held_max` a minute (`desk
+{"clock_held_max": 3}`) are the problem `clock_held`. While nothing goes through the desk
+these, and `overloaded`, are only counted, with no event and no problem: every input and all
+the desk puts out (outputs, buses, the IEM flow) exactly silent for 10 s, no recording and no
+export, whoever listens.
 
 **Who listens.** The state's `listeners` lists, for the desk's own output (`desk`) and each
 output endpoint (by id), every receiver connected as `{name, kind, transport}`; `kind` is
@@ -122,7 +120,7 @@ per transmitter a second. Library: `Console::identify_input`,
 ## Program
 
 ```
-idn-mixer [--name NAME] [--channels N] [--inputs N] [--outputs N] [--port N] [--latency MS]
+idn-mixer [--name NAME] [--channels N] [--inputs N] [--outputs N] [--port N]
           [--block 32|64|128|256] [--rate 44100|48000|96000] [--no-node]
           [--lan-password - | --lan-password-env VAR] [--lan-port N] [--no-lan]
           [--card-in DEVICE [--card-in-channels N] [--card-in-first CH]]
@@ -155,8 +153,9 @@ that bus alone in the state, meters, controls and push channel (spec §M.25; ano
 program, such as a video switcher's UI, running the stream's mix). OSC and the Mackie surface stay
 full control on the LAN. Every change (API, OSC, surface, cues) is written in
 `audit.jsonl` in the state directory (`GET /api/v1/audit`). Snapshots are kept in the state directory
-(`snapshots.json`). Each input's buffer is 10 ms by default (the low-latency mode); the desk
-works in blocks of 128 samples by default (2.67 ms at 48 kHz; `--block`).
+(`snapshots.json`). Each source is played by as short a delay as its path allows (the state's
+`lanes`), at least the latency the site sets for the desk's receiver; the desk works in
+blocks of 128 samples by default (2.67 ms at 48 kHz; `--block`).
 
 Each channel has input and output meters, gain reduction, fader, pan, mute and solo;
 trim, input delay, high- and low-pass, noise suppression (NR), gate, EQ, compressor,
@@ -170,9 +169,11 @@ noise by up to 24 dB: for the room. **Teach it the room before using it on music
 `"stop"`. With the room learned the noise is what it learned (a hum or whistle that was on
 too), followed up and down by 6 dB, and every other sound stays however long it is held.
 Without it, it finds the noise by itself and follows one that changes within about a second,
-and a held note with harmonics (a sung vowel, a violin, an organ chord) stays; a held sound
-with no room between its harmonics (a pad, a cymbal, applause, very many notes at once) is
-then taken for noise after 2 to 3 s and turned down by the full amount.
+and a held note or chord (a sung vowel, a violin, an organ, a pad) stays, its quiet high
+harmonics too where they are about 6 dB and more over the noise; a held sound as even as noise
+itself (a cymbal, applause, very many notes close together) is
+then taken for noise after 2 to 3 s and turned down by the full amount. Hum goes without it only
+when it is there from the start, on multiples of 50 or 60 Hz: any other low tone may be a note.
 What it learned is kept with the strip's settings (`denoise_print`). Every bus can
 have NR too: on the stream bus it cleans the stream and leaves the room as it is, that bus
 alone being later (`latency.bus_denoise_ms`). The desk tells its receivers how late each output
@@ -233,6 +234,9 @@ protocol on UDP 10023, from public documentation only.
   measured only while a phone reads them. The rate is `desk {"iem_meter_hz": n}`: 0, 1,
   2, 4, 5, 10 or 20 a second (default 10; 0 sends none to any phone). The phone's side is
   idn-iem's `Receiver::set_meters` / `meters`.
+- The frames to phones are 5 ms long by default. `desk {"iem_frame_ms": ms}` makes them 2.5,
+  5, 10 or 20 ms; a host program sets the desk's
+  starting length with `IemConfig::frame_ms`.
 - Code: `iem.rs` (mixes, the channel list), `engine/iem_link.rs` and its folder (the flow, sessions),
   `engine/iem_api.rs` (commands, description, state).
 
@@ -278,6 +282,14 @@ stays awake. An export runs every plugin throughout. `desk {"plugins_sleep": fal
 off (on by default), `{"plugins_sleep_after_s": 10}` is the time, 1 to 3600 s. The state's
 `plugins.asleep` lists the strips asleep.
 
+What each plugin costs is in the state's `plugins.strips`: its mean and worst time a block,
+and how many blocks it alone took more than half of (`desk {"plugins_over_share": 0.5}`),
+with each strip's sum and late blocks. These are elapsed times, not processor time: a plugin
+whose thread was interrupted shows a high worst time and may count as over. A strip whose
+plugins aren't done in time is the problem `plugins_late`, with its costliest plugin. When the
+desk itself can't keep up, the problem `overloaded` says why (`why`) and names the three
+plugins that take the most time beside it; nothing is switched off by itself.
+
 A plugin's own window opens on the mixer's computer with `plugin_window` (`channel` or
 `bus`, `index`, `open` true or false, absent: the other way round, and `parent`): without
 `parent` the window is its own; with `parent`, as `x11:ID` or `hwnd:ID`, it is shown
@@ -318,9 +330,12 @@ panel's do, and the strip's saved state follows. Applications built on the engin
   other one is refused). An address with no arguments is a
   query (the reply holds every value under it); `/subscribe` (renewed within 10 s)
   sends back every change made anywhere, `/subscribe "meters"` the meters too (16
-  subscribers, at most 4 of them from one address; one more is answered `/error`). One
-  packet has at most 256 messages done, for half a second at most (`/error` says how many
-  were). A locked
+  subscribers, at most 4 of them from one address; one more is answered `/error`). What
+  one packet changes is one change of the desk, from one sample; packets that come while the
+  desk is busy with one go together after it, of a setting that came again the newest value.
+  One packet has at most 256 messages done, and its commands that do more than change
+  settings (a recall, a preset) half a second at most (`/error` says what was left out).
+  Answers come once the changes are in force. A locked
   desk refuses changes and sends the control back where the desk is.
   Who is on the port (spec §M.38): `osc_clients {}` lists each sender the desk listens
   to (`{"port", "clients": [{address, port, first_heard, last_heard, ago_s, messages,
@@ -422,8 +437,8 @@ gives the routing matrix as the desk sees it:
                    "rx_kind": "desk", "machine": "HOST", "latency_ms": null,
                    "routes": [{"ch": 0, "tx": "STAGE (Box)", "tx_ch": 0,
                                "state": "connecting", "signal": false, "via": null,
-                               "cast": null, "transport": null, "lock": null,
-                               "cost": null}]}]
+                               "cast": null, "transport": null,
+                               "playout": null}]}]
   },
   "desk": {"receiver": "Mixer", "transmitter": "Mixer"},
   "network": [{"name": "STAGE (Box)", "channels": 8}]
@@ -435,8 +450,8 @@ name; `machine` beside them). `desk` names the desk's own receiver and transmitt
 them. `network` lists the network's sources by their full names, `HOST (name)`;
 `channels` is null outside a site, or for a source that isn't on a site machine. A desk
 input is free when the desk's receiver has no route on that channel. Once sound comes, a
-route says how (`via` `machine` or `network`, `cast`, `transport`), and its lane's `lock`
-and `cost` while it plays.
+route says how (`via` `machine` or `network`, `cast`, `transport`), and how
+it is played while it plays (`playout`, docs/MEDIA-API.md).
 
 The `route` command changes routes: `{receiver, changes: [{ch, tx, tx_ch}]}`.
 
@@ -457,7 +472,9 @@ The `route` command changes routes: `{receiver, changes: [{ch, tx, tx_ch}]}`.
 `record_start` / `record_stop` record each chosen channel's input as
 it comes — before any processing — to its own 32-bit float WAV, one folder a recording
 (`--recordings DIR`, default `recordings` in the state directory; embedded without one, in the desk program's folder), crash-safe to the
-last two seconds. Sound lost on the way (the desk's clock stalled, the disk too slow) is
+last two seconds. A disk that can't keep up is told by the event and problem `recorder_late`
+(the state's `record.lag_s` and `record.dropped_blocks` have the numbers); `record_buffer_s` of
+sound (4 s) can wait for it before any is lost. Sound lost on the way (the desk's clock stalled, the disk too slow) is
 written as silence, up to `record_gap_max_s` for one gap (`desk {"record_gap_max_s": 60}`,
 1 to 3600 s, from the next recording); a longer one, as after the machine slept, ends the
 recording there. So does a write that fails (a full disk, one pulled out). Either way the
@@ -507,7 +524,7 @@ one):
 | `edit`, `edit_open`, `edit_get`, `edit_undo`, `edit_redo`, `edit_history`, `edit_copy`, `edit_rename`, `edit_delete`, `edit_store` | an offline desk's edit list of the loaded recording (cuts, moves and fades, its files never changed): `{"name": "podcast"}` opens one the recording has; `{"name": "podcast", "store": "local"}` makes `edit.podcast.json` on this machine when the recording has none (`"library"`: with the recording; answered `{"made": true}`); `{}`: none, as recorded; `{"ops": [{"op": "split", "at_s": 754.0, "lanes": "all"}], "rev": 41}` is one step (answers `{"rev", "changed", "removed", "added", "markers", "places", "description"}`); `{"steps": 1}` undoes or redoes; `{"name"?, "lanes"?, "from_s"?, "to_s"?}` reads a list or a span of it; `{"from": "podcast", "to": "clip"}` copies or renames; `{"name": "clip"}` deletes one (not the one open); `{"name": "podcast", "to": "library"}` moves one with its history between this machine and the recording (`edit_store`; event `edit_stored`). See "Clip editing" below (§M.37) |
 | `render`, `render_cancel` | `{"recording": "Sunday", "from": {"marker": 1}, "to": 1800.0, "what": ["main", {"bus": 3}, "stems", "tracks"], "format": "wav" \| "mp3" \| "opus" \| "flac", "loudness": {"lufs": -16, "true_peak": -1}, "fades": {"in_s": 0.5, "out_s": 2}, "name": "Sunday sermon", "tags": {"title": "…"}, "chapters": true, "store": "local" \| "library"}` (a mixdown, faster than real time, into a new folder; `GET /api/v1/render` tells its progress, its `running.cancelling` true once it is given up, until it has ended; events `render_done` / `render_failed`; `store`: `"local"` (default), the desk's exports folder on this machine (refused when that folder is in the media library), or `"library"`, a new folder of the media library's `Exports/`, written there once (hidden until done) with its `export.json`, where the files stay on this campus, the end's `library` saying where (`folder`, `items`), refused without a library and nothing made; a track whose file isn't there is left out, the end's `missing` naming it; a `"library"` field is refused: `store` says where; every file is the range to the sample, whatever the desk's plugins and noise suppression delay; while it runs, changes of the desk and of the recording's edit lists are refused, 409; one a crash cut short is told at the desk's next start, `render_failed` with `interrupted: true` and the `folder` of what was written); `render_cancel {"id": 3}` (§M.33) |
 | `endpoint_add` on a mix | `{"name": "Remix", "bus": "main" \| 3}` (an IDN source of the main mix or a mix bus; how an offline desk is given an output on the network) |
-| `desk` (recordings) | `{"record_format": "float32" \| "pcm24", "recordings_place": "library" \| "folder", "record_gap_max_s": 60}` (`record_gap_max_s`: the most silence written for one gap, 1 to 3600 s; a longer gap ends the recording) (§M.34) |
+| `desk` (recordings) | `{"record_format": "float32" \| "pcm24", "recordings_place": "library" \| "folder", "record_gap_max_s": 60, "record_buffer_s": 4, "record_late_s": 2, "record_late_clear_s": 30}` (`record_gap_max_s`: the most silence written for one gap, 1 to 3600 s; a longer gap ends the recording; `record_buffer_s`: how much sound can wait for a slow disk, 1 to 30 s, from the next recording, 192 kB of memory a second and channel at 48 kHz; `record_late_s`: how far the writing may be behind before the problem `recorder_late`, 0.5 to 30 s; `record_late_clear_s`: how long the disk must keep up before that is over, 5 to 3600 s) (§M.34) |
 | `player_load` | `{"tracks": ["Song A", "Song B"]}` (track folders in the tracks folder, `--tracks DIR`; `[]` unloads); `GET /api/v1/tracks` lists them; refused while a soundcheck is loaded (§M.32) |
 | `player_play`, `player_pause`, `player_stop`, `player_next` | `{"track": "Song B", "section": "Chorus"}` (both optional); `player_stop {"fade_s": 0.05}`; `player_next {}` starts the next track with no gap |
 | `player_jump`, `player_loop` | `{"section": "Bridge", "now": false}` (at the next bar line, or at once); `{"section": "Chorus", "on": true}` (the section playing when none is named) |
@@ -522,8 +539,8 @@ one):
 | `loudness_reset` | `{}` (the integrated loudness starts again) |
 | `osc_clients` | `{}`: who is on the OSC port (answers `{"port", "clients", "refused"}`, see OSC above; works while locked) (§M.38) |
 | `desk` (OSC) | `{"osc_client_keep_s": 300}` (how long a sender is remembered after its last message, 10 to 86400 s; kept with the desk) (§M.38) |
-| `desk` (clock) | `{"behind_ms": 5}` (how late a block may start before the desk counts itself behind, 0.5 to 50 ms; kept with the desk) (§M.39); `{"clock_held_max": 3}` (how many times a minute the clock's thread may be run more than a block late before that is a problem, 0 to 600; kept with the desk) |
-| `desk` (plugins) | `{"plugins_run_without_failed": true}` (a strip plays with its other plugins while one can't be loaded; false by default: without any of them); `{"plugins_sleep": true, "plugins_sleep_after_s": 10}` (a silent strip's plugins stop being run after so long, 1–3600 s; on by default); all kept with the desk (§M.6) |
+| `desk` (clock) | `{"behind_ms": 5}` (how late a block may start before the desk counts itself behind, 0.5 to 50 ms; kept with the desk) (§M.39); `{"level_ramp_ms": 2}` (how long a fader, mute, pan, send, trim or bus level takes to a new value changed by hand, 0.5 to 100 ms; kept with the desk); `{"clock_held_max": 3}` (how many times a minute the clock's thread may be run more than a block late before that is a problem, 0 to 600; kept with the desk); `{"clock_restarted_keep_s": 600}` and `{"sound_missing_clear_s": 60}` (how long the problems `clock_restarted`, the clock's thread started again after an error, and `sound_missing`, a source's sound not there in time, stay after the last time: 10 to 86400 s, 5 to 3600 s; kept with the desk) |
+| `desk` (plugins) | `{"plugins_run_without_failed": true}` (a strip plays with its other plugins while one can't be loaded; false by default: without any of them); `{"plugins_sleep": true, "plugins_sleep_after_s": 10}` (a silent strip's plugins stop being run after so long, 1–3600 s; on by default); `{"plugins_over_share": 0.5}` (the share of a block one plugin may take before that is counted, 0.05 to 1); all kept with the desk (§M.6) |
 | `bus`, `group`, `matrix`, `fx` (feedback) | `{"bus": 2, "feedback": "off" \| "detect" \| "notch"}` (§M.31) |
 | `desk` (feedback) | `{"feedback": {"min_level_db": -50, "above_neighbours_db": 15, "above_average_db": 10, "harmonics_db": 25, "rise_db": 3, "persist_ms": 250, "release_ms": 1000, "notch_db": 9, "notch_max_db": 18, "notch_q": 30, "notch_hold_s": 0, "notches": 6}}` |
 | `feedback_clear` | `{}` (every bus) or a bus as `insert` names it (`{"bus": 2}`, `{"matrix": 1}`): its notches lifted, its rings ended |
@@ -646,6 +663,22 @@ plugin's parameters (`id`, `name`, `min`, `max`, `default`, `value`, `text`).
 32 channels with everything on (high-pass, gate, EQ, compressor, four sends, bus
 compressors): 0.3–0.4 ms per 2 ms block in a release build on the lab host, about 17% of
 one core.
+
+[`examples/desk_bench.rs`](examples/desk_bench.rs) measures it on a machine, at the
+machine's default block (`IDN_DESK_BLOCK`):
+
+```
+IDN_DESK_BLOCK=32 cargo run --release -p idn-mixer --example desk_bench -- [--flat] [--late-us N] [SECONDS]
+```
+
+Each block waits for its due time as the desk's clock thread does, at the priority that thread
+asks for; `--flat` runs the blocks without a pause and asks for no priority. Lines that begin
+with `#` are remarks; the rest is a table separated by spaces, times in microseconds, `n/a`
+where a figure isn't known: `mean_us`, `cpu_pct`, `p99_us`, `worst_us`, `worst_own_us` (the
+worst block without the time its thread was ready but not run), `wait_max_us` (the longest such
+time, within a block or between two), `over_budget` (blocks longer than their budget),
+`late_wakes` (more than `--late-us` late, default 50), `late_max_us`, `allocs` (per block) and,
+last, `case`, which may hold spaces. `--help` says the same.
 
 ## Next
 

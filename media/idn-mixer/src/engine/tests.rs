@@ -35,7 +35,7 @@ fn channels_park_by_hand_unless_set_to_automatic() {
 }
 
 /// In-process audio feed: desk inputs are 1-based and bounds-checked, and the same name
-/// reuses its lane.
+/// is the same source.
 #[test]
 fn feed_puts_audio_on_the_desk_inputs() {
     let c = Console::start(ConsoleConfig {
@@ -52,7 +52,7 @@ fn feed_puts_audio_on_the_desk_inputs() {
     // Beyond the desk's inputs is refused (8 inputs; from 8, two channels reach 9).
     assert!(c.feed("prog", 8, 48_000, &block).is_err());
     // A feed from input 3 is heard on channels 3 and 4 (each on its own input), not on 1
-    // and 2; the same name reuses its lane (neither was checked).
+    // and 2; the same name is the same source (neither was checked).
     let tone: Vec<f32> = (0..480).map(|k| 0.3 * (k as f32 * 0.13).sin()).collect();
     let peak_in = |ch: usize| c.meters()["ch"][ch][0].as_f64().unwrap();
     let heard = || peak_in(2) > -20.0 && peak_in(3) > -20.0;
@@ -68,7 +68,7 @@ fn feed_puts_audio_on_the_desk_inputs() {
         "{}",
         c.meters()["ch"]
     );
-    assert_eq!(c.shared.feeds.lock_ok().len(), 1, "one lane for the name");
+    assert_eq!(c.shared.feeds.lock_ok().len(), 1, "one source for the name");
     // Its map to desk inputs is kept between blocks, and follows a feed moved to others.
     let map = || c.shared.feeds.lock_ok()["prog"].1.to_vec();
     assert_eq!(map(), [(0usize, 2u16), (1, 3)]);
@@ -1108,77 +1108,26 @@ fn endpoint_names_clash_without_case_and_with_the_iem_flow() {
     assert_eq!(c.settings().endpoints.len(), 2);
 }
 
-/// The clock chosen by hand: kept, shown, refused when unknown; the
-/// desk follows it when it is there (here its own clock: no card, no site).
+/// The state says what leads the desk's blocks and which clock is known from the Node, and
+/// nothing else of a clock: none is chosen.
+/// The settings there were for that are refused by name, and change nothing.
 #[test]
-fn the_clock_can_be_chosen_by_hand() {
-    let c = Console::start(ConsoleConfig {
-        name: "Clock test".into(),
-        channels: 2,
-        mdns: Some(false),
-        ..Default::default()
-    })
-    .unwrap();
-    assert_eq!(c.state()["clock"]["chosen"], "auto");
-    c.desk(&json!({"clock": "own"})).unwrap();
-    assert_eq!(c.state()["clock"]["chosen"], "own");
-    assert!(c.desk(&json!({"clock": "atomic"})).is_err());
-    assert_eq!(c.settings().clock, "own");
-}
-
-/// The clock set to follow an IDN audio transmitter: "device" needs its name; kept and
-/// shown; not received, the desk stays on its automatic choice and says why.
-#[test]
-fn the_clock_can_follow_a_named_device() {
-    let c = Console::start(ConsoleConfig {
-        name: "Clock device test".into(),
-        channels: 2,
-        mdns: Some(false),
-        ..Default::default()
-    })
-    .unwrap();
-    let st = c.state();
-    assert_eq!(st["clock"]["device"], Value::Null);
-    assert!(st["clock"]["ppm"].is_number());
-    assert!(st["clock"].get("card_ppm").is_none());
-    // "device" without a name is refused, and changes nothing.
-    assert!(c.desk(&json!({"clock": "device"})).is_err());
-    assert_eq!(c.settings().clock, "auto");
-    assert!(c.desk(&json!({"clock_device": 5})).is_err());
-    // The name alone, then the choice; both at once too.
-    c.desk(&json!({"clock_device": " STAGE (Desk A) "}))
-        .unwrap();
-    assert_eq!(c.settings().clock_device, "STAGE (Desk A)");
-    assert_eq!(c.settings().clock, "auto");
-    c.desk(&json!({"clock": "device"})).unwrap();
-    let st = c.state();
-    assert_eq!(st["clock"]["chosen"], "device");
-    assert_eq!(st["clock"]["device"], "STAGE (Desk A)");
-    c.desk(&json!({"clock": "device", "clock_device": "STAGE (Desk B)"}))
-        .unwrap();
-    assert_eq!(c.state()["clock"]["device"], "STAGE (Desk B)");
-    // Its name taken away while chosen: refused.
-    assert!(c.desk(&json!({"clock_device": ""})).is_err());
-    assert_eq!(c.settings().clock_device, "STAGE (Desk B)");
-    // Not received here: not followed.
-    assert_ne!(c.state()["clock"]["source"], "device");
-    // Back to automatic: the name kept, null only when cleared.
-    c.desk(&json!({"clock": "auto", "clock_device": null}))
-        .unwrap();
-    assert_eq!(c.state()["clock"]["device"], Value::Null);
-}
-
-/// The clock won't follow the desk's own output, nor its IEM flow's, made or not (
-/// the IEM flow's was taken, and the desk followed itself).
-#[test]
-fn the_clock_wont_follow_the_desks_own_outputs() {
-    let c = small("Own clock");
-    let iem = c.shared.iem.full_name(&c.shared.cfg.name);
-    assert!(iem.ends_with("(Own clock IEM)"), "{iem}");
-    for own in [c.shared.out.name().to_string(), iem] {
-        let e = c.desk(&json!({"clock_device": own})).unwrap_err();
-        assert!(e.contains("its own output"), "{own}: {e}");
+fn no_clock_is_chosen() {
+    let c = small("Clock test");
+    let clock = c.state()["clock"].clone();
+    assert!(clock["source"].is_string(), "{clock}");
+    assert!(clock["in_use"].is_string(), "{clock}");
+    let keys = ["source", "in_use", "held_s"];
+    let known = |key: &String| keys.contains(&key.as_str());
+    assert!(clock.as_object().unwrap().keys().all(known), "{clock}");
+    let before = c.settings();
+    for key in ["clock", "clock_device"] {
+        assert_eq!(
+            c.command("desk", &json!({key: "own", "behind_ms": 9.0})),
+            Err(format!("desk: no such field \"{key}\""))
+        );
     }
+    assert_eq!(c.settings(), before);
 }
 
 /// `channel_reset` (§M.28): the channel as on a fresh desk, its name, colour and input kept.
@@ -1281,8 +1230,8 @@ fn the_channel_count_is_kept_for_the_next_start() {
     drop(c);
 }
 
-/// The calculated round trip in the state (§M.28.2): a block, the configured latency,
-/// output delays; no measurement yet.
+/// The calculated round trip in the state (§M.28.2): a block, output delays; no measurement
+/// yet.
 #[test]
 fn the_state_adds_up_the_desks_delays() {
     let c = small("latency");
@@ -1292,7 +1241,8 @@ fn the_state_adds_up_the_desks_delays() {
     // (The delay taken, and counted: neither was checked before.)
     assert_eq!(l["output_delay_ms"], 12.5, "{l}");
     assert!(l["block_ms"].as_f64().unwrap() > 0.0);
-    assert_eq!(l["input_ms"], 10.0);
+    // (Nothing is waited for while nothing comes in.)
+    assert_eq!(l["input_ms"], 0.0);
     assert!(l["measured"].is_null());
     let total = l["total_ms"].as_f64().unwrap();
     let sum: f64 = [
@@ -1301,11 +1251,44 @@ fn the_state_adds_up_the_desks_delays() {
         "plugins_ms",
         "denoise_ms",
         "output_delay_ms",
+        "last_stage_ms",
     ]
     .iter()
     .map(|k| l[*k].as_f64().unwrap())
     .sum();
     assert!((total - sum).abs() < 0.02, "{l}");
+}
+
+/// The inputs' delay is the longest of the sources that are heard and of the wait for the
+/// card; one that is away counts for nothing.
+#[test]
+fn the_inputs_delay_is_the_longest_that_is_heard() {
+    let source = |delay_ms: f64, away: bool| idn_audio::timed_desk::NetState {
+        source: String::new(),
+        blocks: 1,
+        delay_ms,
+        needs_ms: delay_ms,
+        net_ms: 0.0,
+        net_learned_ms: 0.0,
+        missing_samples: 0,
+        rises: 0,
+        slow_rises: 0,
+        clock_off_ms: None,
+        clock_looks_right: false,
+        way_or_clock_ms: None,
+        clock: "measured",
+        late_least_ms: None,
+        clock_left_out: 0,
+        learned_from_kept_ms: None,
+        away,
+    };
+    let ms = super::state::longest_input_ms;
+    assert_eq!(ms(&[], 0), 0.0);
+    assert_eq!(ms(&[], 1_500_000), 1.5);
+    let sources = [source(4.254, false), source(7.0, false), source(90.0, true)];
+    assert_eq!(ms(&sources, 1_500_000), 7.0);
+    assert_eq!(ms(&sources[..1], 1_500_000), 4.25);
+    assert_eq!(ms(&sources[2..], 1_500_000), 1.5);
 }
 
 /// The desk's clock in the state (§M.39): `samples_run` grows as it runs, in whole blocks;
@@ -1350,6 +1333,10 @@ fn how_often_the_clock_may_be_woken_late_is_a_setting() {
     let h = c.state()["clock_held"].clone();
     assert!(h["count"].as_u64().is_some(), "{h}");
     assert!(h["worst_ms"].as_f64().is_some(), "{h}");
+    assert!(
+        c.state().get("clock_timer").is_some(),
+        "how fine its wait is"
+    );
     assert_eq!(c.settings().clock_held_max, 3);
     c.desk(&json!({"clock_held_max": 0})).unwrap();
     assert_eq!(c.settings().clock_held_max, 0);
@@ -1359,6 +1346,33 @@ fn how_often_the_clock_may_be_woken_late_is_a_setting() {
     }
     c.desk(&json!({"clock_held_max": null})).unwrap();
     assert_eq!(c.settings().clock_held_max, 0);
+}
+
+/// How long the clock started again and a source's missing sound stay problems are
+/// settings, with their limits; a wrong value or null leaves them.
+#[test]
+fn how_long_past_faults_stay_is_a_setting() {
+    let c = small("Fault times setting test");
+    let now = |c: &Console| {
+        let s = c.settings();
+        (s.clock_restarted_keep_s, s.sound_missing_clear_s)
+    };
+    assert_eq!(now(&c), (600, 60));
+    c.desk(&json!({"clock_restarted_keep_s": 10, "sound_missing_clear_s": 3600}))
+        .unwrap();
+    assert_eq!(now(&c), (10, 3600));
+    for (key, bad) in [
+        ("clock_restarted_keep_s", json!(9)),
+        ("clock_restarted_keep_s", json!(86_401)),
+        ("sound_missing_clear_s", json!(4)),
+        ("sound_missing_clear_s", json!("60")),
+    ] {
+        let e = c.desk(&json!({key: bad})).unwrap_err();
+        assert!(e.starts_with(key), "{e}");
+    }
+    c.desk(&json!({"clock_restarted_keep_s": null, "sound_missing_clear_s": null}))
+        .unwrap();
+    assert_eq!(now(&c), (10, 3600));
 }
 
 /// The most silence a recording has for one gap: 1 to 3600 s, 60 by default; a wrong value
@@ -1374,6 +1388,43 @@ fn the_longest_gap_of_a_recording_is_a_setting() {
     }
     c.desk(&json!({"record_gap_max_s": null})).unwrap();
     assert_eq!(c.settings().record_gap_max_s, 120);
+}
+
+/// How much of a recording can wait for its disk, and when one that is behind is a problem
+/// and when that is over: settings with their limits; a wrong value or null leaves them, and
+/// the watch goes by them.
+#[test]
+fn a_recordings_slow_disk_has_settings() {
+    let c = small("Slow disk setting test");
+    let now = |c: &Console| {
+        let s = c.settings();
+        (s.record_buffer_s, s.record_late_s, s.record_late_clear_s)
+    };
+    let watched = |c: &Console| {
+        let l = problems::look(&c.shared);
+        (l.record_late_s, l.record_late_clear)
+    };
+    assert_eq!(now(&c), (4, 2.0, 30));
+    assert_eq!(watched(&c), (2.0, Duration::from_secs(30)));
+    c.desk(&json!({"record_buffer_s": 10, "record_late_s": 4.5, "record_late_clear_s": 60}))
+        .unwrap();
+    assert_eq!(now(&c), (10, 4.5, 60));
+    assert_eq!(watched(&c), (4.5, Duration::from_secs(60)));
+    for (key, bad) in [
+        ("record_buffer_s", json!(0)),
+        ("record_buffer_s", json!(31)),
+        ("record_buffer_s", json!(1.5)),
+        ("record_late_s", json!(0.4)),
+        ("record_late_s", json!(31)),
+        ("record_late_clear_s", json!(4)),
+        ("record_late_clear_s", json!("60")),
+    ] {
+        let e = c.desk(&json!({key: bad})).unwrap_err();
+        assert!(e.starts_with(&format!("{key}:")), "{e}");
+    }
+    c.desk(&json!({"record_buffer_s": null, "record_late_s": null, "record_late_clear_s": null}))
+        .unwrap();
+    assert_eq!(now(&c), (10, 4.5, 60));
 }
 
 /// Whether a strip plays without a plugin that can't be loaded: off by default, true or
@@ -1393,6 +1444,25 @@ fn running_without_a_failed_plugin_is_a_setting() {
     c.command("snapshot_recall", &json!({"name": "Before"}))
         .unwrap();
     assert!(c.settings().plugins_run_without_failed);
+}
+
+/// The share of a block one plugin may take before it is counted: 0.05 to 1, a half by
+/// default; a wrong value or null leaves it as it was.
+#[test]
+fn the_share_a_plugin_may_take_is_a_setting() {
+    let c = small("Over share test");
+    assert_eq!(c.settings().plugins_over_share, 0.5);
+    c.desk(&json!({"plugins_over_share": 0.25})).unwrap();
+    for bad in [json!(0), json!(1.5), json!("half")] {
+        let e = c.desk(&json!({"plugins_over_share": bad})).unwrap_err();
+        assert!(e.starts_with("plugins_over_share:"), "{e}");
+    }
+    c.desk(&json!({"plugins_over_share": null})).unwrap();
+    assert_eq!(c.settings().plugins_over_share, 0.25);
+    // Without plugins the state lists no strip, and there is no share to show.
+    let st = c.state();
+    assert_eq!(st["plugins"]["strips"], json!([]));
+    assert!(st["plugins"]["block_us"].is_null() && st["plugins_load_pct"].is_null());
 }
 
 /// Whether silent strips' plugins sleep, and after how long (10 s by default, 1 to 3600 s),
@@ -1427,7 +1497,7 @@ fn plugins_sleeping_is_a_setting() {
 fn a_recalls_fade_waits_for_its_turn() {
     let c = Arc::new(small("fade turn"));
     c.command("snapshot_save", &json!({"name": "A"})).unwrap();
-    let turn = c.shared.editing.lock_ok();
+    let turn = c.shared.editing.alone();
     let recall = {
         let c = c.clone();
         std::thread::spawn(move || {
@@ -1702,7 +1772,7 @@ fn a_locked_desk_still_hears_which_mix_a_phone_plays() {
 }
 
 /// The `desk` keys a null leaves as they are.
-const DESK_KEYS: [&str; 23] = [
+const DESK_KEYS: [&str; 34] = [
     "solo_afl",
     "auto_park",
     "automix",
@@ -1710,10 +1780,11 @@ const DESK_KEYS: [&str; 23] = [
     "afv",
     "block",
     "output_delay",
+    "last_stage",
     "x32",
-    "clock",
     "iem_control",
     "iem_meter_hz",
+    "iem_frame_ms",
     "feedback",
     "record_format",
     "recordings_place",
@@ -1721,28 +1792,35 @@ const DESK_KEYS: [&str; 23] = [
     "edit_cut_fade_ms",
     "osc_client_keep_s",
     "behind_ms",
+    "level_ramp_ms",
+    "net_wait",
+    "net_wait_ms",
+    "net_kept_days",
     "clock_held_max",
+    "clock_restarted_keep_s",
+    "sound_missing_clear_s",
     "record_gap_max_s",
+    "record_buffer_s",
+    "record_late_s",
+    "record_late_clear_s",
     "plugins_run_without_failed",
     "plugins_sleep",
     "plugins_sleep_after_s",
+    "plugins_over_share",
 ];
 
-/// `desk` takes null as the typed command does: unchanged for `iem_meter_hz`,
-/// `iem_control` and `clock`; `clock_device` null still clears.
+/// `desk` takes null as the typed command does: unchanged for `iem_meter_hz`
+/// and `iem_control`.
 #[test]
 fn desk_nulls_are_unchanged() {
     let c = small("Desk null test");
-    c.desk(&json!({"iem_meter_hz": 4, "iem_control": true, "clock": "own"}))
+    c.desk(&json!({"iem_meter_hz": 4, "iem_control": true}))
         .unwrap();
-    c.desk(&json!({"iem_meter_hz": null, "iem_control": null, "clock": null}))
+    c.desk(&json!({"iem_meter_hz": null, "iem_control": null}))
         .unwrap();
     let s = c.settings();
-    assert_eq!(
-        (s.iem_meter_hz, s.iem_control, s.clock.as_str()),
-        (4, true, "own")
-    );
-    // Every key as null but the two that say something by it: nothing changes.
+    assert_eq!((s.iem_meter_hz, s.iem_control), (4, true));
+    // Every key as null but the one that says something by it: nothing changes.
     let every = serde_json::to_value(typed::schema()).unwrap().to_string();
     for key in DESK_KEYS {
         assert!(every.contains(&format!("\"{key}\"")), "{key}");
@@ -1751,60 +1829,49 @@ fn desk_nulls_are_unchanged() {
     }
     assert_eq!(c.settings(), s);
     // The typed form, with those as None, runs the same.
-    let t = typed::parse(
-        "desk",
-        &json!({"iem_meter_hz": null, "iem_control": null, "clock": null}),
-    )
-    .unwrap();
+    let t = typed::parse("desk", &json!({"iem_meter_hz": null, "iem_control": null})).unwrap();
     assert!(matches!(
         t,
         typed::Command::Desk(typed::DeskPatch {
             iem_meter_hz: None,
             iem_control: None,
-            clock: None,
             ..
         })
     ));
-    c.desk(&json!({"clock_device": "STAGE (Desk A)"})).unwrap();
-    c.desk(&json!({"clock_device": null})).unwrap();
-    assert_eq!(c.settings().clock_device, "");
 }
 
-/// `clock_device`: a transmitter's name, not too long, no control characters, and not the
-/// desk's own output or one of its endpoints'.
+/// How long the network is waited for: the mode and its figure, together or one by one, the
+/// other kept; what is none is refused with what may be, and nothing changes.
 #[test]
-fn clock_device_is_checked() {
-    let c = small("Clock name test");
-    let long = "x".repeat(crate::desk::MAX_CLOCK_DEVICE + 1);
-    for bad in [long.as_str(), "STAGE\n(Desk)", "A\u{7}"] {
-        assert!(
-            c.desk(&json!({"clock_device": bad}))
-                .unwrap_err()
-                .starts_with("clock_device:"),
-            "{bad:?}"
-        );
-    }
-    c.desk(&json!({"clock_device": "x".repeat(crate::desk::MAX_CLOCK_DEVICE)}))
+fn the_wait_for_the_network_is_a_mode_and_a_figure() {
+    use idn_sound::delay::NetWait;
+    let c = small("Net wait test");
+    let wait = || c.settings().network_wait();
+    assert_eq!(wait(), NetWait::Auto);
+    c.desk(&json!({"net_wait": "fixed", "net_wait_ms": 8}))
         .unwrap();
-    c.endpoint_add(&json!({"name": "PA", "outputs": [1]}))
-        .unwrap();
-    let own = c.output().name().to_owned();
-    let endpoint = c.state()["endpoints"][0]["source"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert!(endpoint.ends_with("(Clock name test PA)"), "{endpoint}");
-    for name in [own.to_lowercase(), own, endpoint] {
-        assert_eq!(
-            c.desk(&json!({"clock_device": name})).unwrap_err(),
-            "clock_device: the desk can't follow its own output",
-            "{name}"
-        );
+    assert_eq!(wait(), NetWait::Fixed(8_000_000));
+    c.desk(&json!({"net_wait_ms": 0})).unwrap();
+    assert_eq!(wait(), NetWait::Fixed(0));
+    c.desk(&json!({"net_wait_ms": 30})).unwrap();
+    c.desk(&json!({"net_wait": "ceiling"})).unwrap();
+    assert_eq!(wait(), NetWait::Ceiling(30_000_000));
+    for (wrong, says) in [
+        (json!({"net_wait": "never"}), "\"fixed\""),
+        (json!({"net_wait": 3}), "\"fixed\""),
+        (json!({"net_wait_ms": 1_001}), "0 to 1000 ms"),
+        (json!({"net_wait_ms": -1}), "0 to 1000 ms"),
+        (
+            json!({"net_wait": "auto", "net_wait_ms": 1.5}),
+            "0 to 1000 ms",
+        ),
+    ] {
+        let e = c.desk(&wrong).unwrap_err();
+        assert!(e.contains(says), "{wrong}: {e}");
     }
-    assert_eq!(
-        c.settings().clock_device,
-        "x".repeat(crate::desk::MAX_CLOCK_DEVICE)
-    );
+    assert_eq!(wait(), NetWait::Ceiling(30_000_000));
+    c.desk(&json!({"net_wait": "auto"})).unwrap();
+    assert_eq!(wait(), NetWait::Auto);
 }
 
 /// Snapshots and presets are capped in number and name length (§M.4): a new name past
@@ -2022,8 +2089,9 @@ fn a_desk_without_its_node_takes_no_receiver() {
 }
 
 /// The desk tells its output's receivers how late its processing has each channel, and an
-/// endpoint's how late its own are; again when noise suppression on a bus changes it. The
-/// state has the same figures.
+/// endpoint's how late its own are: the last stage's look-ahead (1 ms) on every output, and
+/// a bus's noise suppression once it is on; again when either changes. The state has the
+/// same figures.
 #[test]
 fn the_desk_tells_its_receivers_how_late_its_outputs_are() {
     use idn_open_protocol::input::{Input, InputConfig, InputEvent};
@@ -2045,9 +2113,13 @@ fn the_desk_tells_its_receivers_how_late_its_outputs_are() {
     };
     let own = c.shared.out.port();
     let endpoint = c.shared.endpoints.port(&id).unwrap();
-    assert!(hears(own, "<idn_late ms=\"0,0,"));
-    assert!(hears(endpoint, "<idn_late ms=\"0\"/>"));
+    assert!(hears(own, "<idn_late ms=\"1,1,"));
+    assert!(hears(endpoint, "<idn_late ms=\"1\"/>"));
     c.command("bus", &json!({"bus": "stream", "denoise": true}))
+        .unwrap();
+    assert!(hears(own, "<idn_late ms=\"1,21,"));
+    assert!(hears(endpoint, "<idn_late ms=\"21\"/>"));
+    c.command("desk", &json!({"last_stage": {"on": false}}))
         .unwrap();
     assert!(hears(own, "<idn_late ms=\"0,20,"));
     assert!(hears(endpoint, "<idn_late ms=\"20\"/>"));
@@ -2323,8 +2395,6 @@ fn what_is_kept_with_the_desk_is_taken_from_no_snapshot() {
     // Another desk's, unlike this one in all that is kept with the desk.
     let mut other = Settings::new(2);
     other.x32.address = "192.0.2.7".into();
-    other.clock = "own".into();
-    other.clock_device = "HOST (Clock)".into();
     other.endpoints = vec![crate::desk::Endpoint {
         id: "lobby".into(),
         name: "Lobby".into(),
@@ -2332,21 +2402,33 @@ fn what_is_kept_with_the_desk_is_taken_from_no_snapshot() {
     }];
     other.block = if desk.block == 64 { 128 } else { 64 };
     other.rate = Some(44_100);
+    other.last_stage.ceiling = -3.0;
     other.record_format = "pcm24".into();
     other.recordings_place = "folder".into();
     other.edit_history_max = 7;
     other.edit_cut_fade_ms = 9;
     other.osc_client_keep_s = 77;
     other.behind_ms = 33.0;
+    other.level_ramp_ms = 7.0;
+    other.net_wait = "fixed".into();
+    other.net_wait_ms = 40;
+    other.net_kept_days = 9;
     other.clock_held_max = 12;
+    other.clock_restarted_keep_s = 70;
+    other.sound_missing_clear_s = 71;
     other.record_gap_max_s = 11;
+    other.record_buffer_s = 12;
+    other.record_late_s = 6.0;
+    other.record_late_clear_s = 72;
     other.plugins_run_without_failed = !desk.plugins_run_without_failed;
     other.plugins_sleep = !desk.plugins_sleep;
     other.plugins_sleep_after_s = 44.0;
+    other.plugins_over_share = 0.25;
     other.player_patch.insert("drums".into(), 2);
     other.auto_park = !desk.auto_park;
     other.iem_control = !desk.iem_control;
     other.iem_meter_hz = 2;
+    other.iem_frame_ms = Some(10.0);
     other.iem_mixes = vec![crate::iem::IemMix {
         id: "drummer".into(),
         ..Default::default()
@@ -2648,4 +2730,492 @@ fn one_unreadable_preset_leaves_the_others() {
         .iter()
         .any(|p| std::fs::read_to_string(p).is_ok_and(|t| t == text));
     assert!(kept, "the file as it was is kept");
+}
+
+/// Settings changed by many threads at once while the clock runs all arrive: none is lost
+/// to another, each is in the state as soon as its command returns, and it is the clock's
+/// thread that put them in force, between two blocks.
+#[test]
+fn settings_changed_from_many_threads_while_the_clock_runs_all_arrive() {
+    let c = small("changes at once");
+    assert!(idn_common::testing::wait_until(
+        Duration::from_secs(20),
+        || c.shared.mail.taken()
+    ));
+    let before = c.shared.mail.count();
+    std::thread::scope(|threads| {
+        for ch in 0..8usize {
+            let c = &c;
+            threads.spawn(move || {
+                for step in 0..40 {
+                    let fader = -40.0 + step as f32;
+                    change_settings(&c.shared, false, |s| {
+                        s.channels[ch].fader = fader;
+                        Ok(())
+                    })
+                    .expect("changed");
+                    assert_eq!(c.settings().channels[ch].fader, fader, "said at once");
+                }
+            });
+        }
+    });
+    let s = c.settings();
+    for ch in 0..8 {
+        assert_eq!(s.channels[ch].fader, -1.0, "channel {ch}");
+    }
+    // (A clock held up for long on a loaded test machine lets the asking thread do it.
+    // Those that waited together were one change, of two asks: what it needs made ahead,
+    // then to be put in force. One thread's 40 are never together.)
+    let by_clock = c.shared.mail.count() - before;
+    assert!(by_clock >= 40, "{by_clock} of at least 80 by the clock");
+}
+
+/// Commands run together are one change: seen by those after them at once, in force at the
+/// end, with what another thread changed meanwhile kept (of the same setting, the newest).
+/// One that does more than change settings finds those before it in force.
+#[test]
+fn commands_run_together_are_one_change() {
+    let c = small("together");
+    let fader = |c: &Console, ch: usize| c.shared.said.settings().channels[ch].fader;
+    let set = |ch: usize, db: f32| {
+        c.command("channel", &json!({"n": ch + 1, "fader": db}))
+            .unwrap();
+    };
+    let ((), failed) = c.together(|| {
+        set(0, -6.0);
+        set(1, -7.0);
+        assert_eq!(c.settings().channels[0].fader, -6.0);
+        assert_ne!(fader(&c, 0), -6.0, "in force only at the end");
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                set(1, -20.0);
+                set(2, -21.0);
+            });
+        });
+        assert_eq!(fader(&c, 1), -20.0);
+    });
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!([0, 1, 2].map(|ch| fader(&c, ch)), [-6.0, -7.0, -21.0]);
+
+    let ((), failed) = c.together(|| {
+        set(0, -30.0);
+        c.command("snapshot_save", &json!({"name": "Between"}))
+            .unwrap();
+        assert_eq!(fader(&c, 0), -30.0);
+        set(0, -31.0);
+        // (One refused changes nothing, and the others are done.)
+        assert!(
+            c.command("channel", &json!({"n": 99, "mute": true}))
+                .is_err()
+        );
+    });
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(fader(&c, 0), -31.0);
+    c.command("snapshot_recall", &json!({"name": "Between"}))
+        .unwrap();
+    assert_eq!(fader(&c, 0), -30.0);
+}
+
+/// Runs `group` together, `others` done by another client once the last of it is done and
+/// before it is in force: the group's commands that failed after all.
+fn beside(c: &Console, group: &[(&str, Value)], others: &[(&str, Value)]) -> Vec<(usize, String)> {
+    let run = |list: &[(&str, Value)]| {
+        for (cmd, v) in list {
+            c.counted();
+            c.command(cmd, v).unwrap();
+        }
+    };
+    let ((), failed) = c.together(|| {
+        run(group);
+        std::thread::scope(|threads| {
+            threads.spawn(|| run(others));
+        });
+    });
+    failed
+}
+
+/// What another client does to the IEM mixes between a group's first command and its end
+/// stays: a mix added is there, one deleted isn't, and the group's change is in the mix it
+/// was meant for, wherever that stands by then. For one that is gone its client is told.
+#[test]
+fn a_group_keeps_the_mixes_another_client_adds_and_deletes() {
+    let add = |id: &str| ("iem_mix_add", json!({"name": id, "id": id}));
+    let delete = |id: &str| ("iem_mix_delete", json!({"id": id}));
+    let level = |id: &str| ("iem_mix", json!({"id": id, "master_db": -9.0}));
+    for (who, others, mixes) in [
+        (
+            "a",
+            vec![add("d")],
+            vec![("a", -9.0), ("b", 0.0), ("d", 0.0)],
+        ),
+        ("b", vec![delete("a")], vec![("b", -9.0)]),
+        (
+            "b",
+            vec![delete("a"), add("d")],
+            vec![("b", -9.0), ("d", 0.0)],
+        ),
+        (
+            "a",
+            vec![delete("a"), add("d")],
+            vec![("b", 0.0), ("d", 0.0)],
+        ),
+    ] {
+        let c = small("mixes beside a group");
+        for (cmd, v) in [add("a"), add("b")] {
+            c.command(cmd, &v).unwrap();
+        }
+        let fader = ("channel", json!({"n": 1, "fader": -5.0}));
+        let failed = beside(&c, &[level(who), fader], &others);
+        let s = c.shared.said.settings();
+        let now: Vec<_> = (s.iem_mixes.iter())
+            .map(|m| (m.id.as_str(), m.master_db))
+            .collect();
+        assert_eq!(now, mixes);
+        assert_eq!(s.channels[0].fader, -5.0, "the rest of the group is done");
+        if mixes.iter().any(|m| m.0 == who) {
+            assert!(failed.is_empty(), "{failed:?}");
+        } else {
+            assert_eq!(failed, [(0, format!("no IEM mix {who:?}"))]);
+        }
+    }
+}
+
+/// A group takes effect when it is put in force: of a setting another client changed since
+/// its first command the group's last value is the newest, also when that is the value there
+/// was before the group. What both turn over is turned over twice.
+#[test]
+fn a_groups_last_value_is_the_newest() {
+    let c = small("one fader, two clients");
+    let fader = |db: f32| ("channel", json!({"n": 1, "fader": db}));
+    let now = |c: &Console| c.shared.said.settings().channels[0].fader;
+    c.command("channel", &fader(-10.0).1).unwrap();
+    // The other's after the group's.
+    assert!(beside(&c, &[fader(-6.0)], &[fader(-20.0)]).is_empty());
+    assert_eq!(now(&c), -6.0);
+    // The other's before the group's, though after the group began.
+    let ((), failed) = c.together(|| {
+        c.command("channel", &json!({"n": 2, "fader": -1.0}))
+            .unwrap();
+        std::thread::scope(|threads| {
+            threads.spawn(|| c.command("channel", &fader(-20.0).1).unwrap());
+        });
+        c.command("channel", &fader(-7.0).1).unwrap();
+    });
+    assert!(failed.is_empty());
+    assert_eq!(now(&c), -7.0);
+    // Back to where it was.
+    assert!(beside(&c, &[fader(-3.0), fader(-7.0)], &[fader(-20.0)]).is_empty());
+    assert_eq!(now(&c), -7.0);
+
+    let mute = json!({"button": 1, "action": "mute:1"});
+    c.command("button", &mute).unwrap();
+    let press = || ("press", json!({"button": 1}));
+    let muted = c.shared.said.settings().channels[0].mute;
+    assert!(beside(&c, &[press()], &[press()]).is_empty());
+    assert_eq!(c.shared.said.settings().channels[0].mute, muted);
+}
+
+/// Of a button pressed many times at once each press counts.
+#[test]
+fn no_press_of_a_button_is_lost() {
+    let c = small("presses");
+    let mute = json!({"button": 1, "action": "mute:1"});
+    c.command("button", &mute).unwrap();
+    std::thread::scope(|threads| {
+        for _ in 0..5 {
+            threads.spawn(|| {
+                for _ in 0..5 {
+                    c.press(1).unwrap();
+                }
+            });
+        }
+    });
+    assert!(c.shared.said.settings().channels[0].mute, "25 presses");
+}
+
+/// Changes that wait while another is put in force go to the desk as one.
+#[test]
+fn changes_that_wait_go_together() {
+    let c = pretend::desk("waiting changes", 8, 128);
+    let clock = pretend::Clock::begin(&c);
+    let turn = c.shared.editing.alone();
+    let before = clock.asks();
+    std::thread::scope(|threads| {
+        let changing = [0, 1, 2, 3, 4, 5, 6, 7].map(|ch| {
+            let c = &c;
+            threads.spawn(move || {
+                c.command("channel", &json!({"n": ch + 1, "fader": -10.0}))
+                    .unwrap();
+                assert_eq!(c.shared.said.settings().channels[ch].fader, -10.0);
+            })
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert_ne!(c.shared.said.settings().channels[0].fader, -10.0);
+        drop(turn);
+        while changing.iter().any(|t| !t.is_finished()) {
+            clock.block();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let s = c.shared.said.settings();
+    assert!((0..8).all(|ch| s.channels[ch].fader == -10.0));
+    // (Two asks a change: the first by itself, the rest behind it; one more at the most
+    // for a thread the machine held up.)
+    let asked = clock.asks() - before;
+    assert!((2..=6).contains(&asked), "{asked} asks for 8 changes");
+}
+
+/// What the other threads read of the desk shows a change as soon as the ask for it
+/// returns, though they never take the desk for it: a channel that is hidden is out of use
+/// at once, and in use at once when it is shown again.
+#[test]
+fn what_is_seen_of_the_desk_shows_a_change_at_once() {
+    let c = small("seen at once");
+    assert!(idn_common::testing::wait_until(
+        Duration::from_secs(20),
+        || c.shared.mail.taken()
+    ));
+    let before = c.shared.mail.count();
+    for round in 0..40 {
+        let shown = round % 2 == 1;
+        change_settings(&c.shared, false, |s| {
+            s.channels[0].shown = Some(shown);
+            Ok(())
+        })
+        .expect("changed");
+        let seen = asks::seen(&c.shared);
+        assert_eq!(
+            seen.active(0),
+            shown,
+            "round {round}: {} asks done, {} shown, taken {}",
+            c.shared.mail.count(),
+            c.shared.seen_asks.load(Ordering::Acquire),
+            c.shared.mail.taken()
+        );
+    }
+    assert!(c.shared.mail.count() > before, "by the clock");
+}
+
+/// A change that begins at a sample still to come: said at once, in force when the clock's
+/// blocks reach it, and what is seen of the desk tells how far they are. What the desk
+/// changes by itself meanwhile (its channels placed as their inputs are routed, a moment
+/// after it started), or another by hand, is in force at once and doesn't bring it on.
+#[test]
+fn a_change_at_a_sample_waits_for_it() {
+    let c = small("change at a sample");
+    clock_runs(&c);
+    // (Its first block run: before it the desk has no place on its clock's timeline.)
+    assert!(idn_common::testing::wait_until(
+        Duration::from_secs(20),
+        || asks::seen(&c.shared).next_sample > 0
+    ));
+    // (Far enough ahead for a loaded test machine: two seconds.)
+    let at = asks::seen(&c.shared).next_sample + 2 * i64::from(c.shared.rate);
+    workers::change_settings_at(&c.shared, Some(at), false, |s| {
+        s.channels[0].fader = -9.0;
+        Ok(())
+    })
+    .expect("changed");
+    assert_eq!(c.settings().channels[0].fader, -9.0, "said at once");
+    let in_force = || {
+        let d = c.shared.desk.lock_ok();
+        (d.settings().channels[0].fader, d.next_sample())
+    };
+    let waits = |what: &str| {
+        let (fader, next) = in_force();
+        assert!(
+            next > at || fader != -9.0,
+            "{what}: in force at {next}, for {at}"
+        );
+    };
+    waits("asked");
+    change_settings(&c.shared, false, |s| {
+        s.channels[1].fader = -7.0;
+        s.channels[2].shown = Some(true);
+        Ok(())
+    })
+    .expect("changed");
+    let now = c.shared.desk.lock_ok().settings_arc();
+    assert_eq!(now.channels[1].fader, -7.0, "at once");
+    waits("another changed");
+    let said = c.settings();
+    assert_eq!(
+        (said.channels[0].fader, said.channels[1].fader),
+        (-9.0, -7.0)
+    );
+    // (The desk's own look at its routes, which places the channels.)
+    assert!(idn_common::testing::wait_until(
+        Duration::from_secs(20),
+        || c.settings().channels[0].shown == Some(true)
+    ));
+    waits("channels placed");
+    assert!(idn_common::testing::wait_until(
+        Duration::from_secs(20),
+        || in_force().0 == -9.0
+    ));
+    assert!(in_force().1 > at);
+    assert!(Arc::ptr_eq(
+        &c.shared.said.settings(),
+        &c.shared.desk.lock_ok().settings_arc()
+    ));
+}
+
+/// A thread that asks something of the desk and is then held up for good, its answer
+/// never fetched, holds up neither the clock nor the others' asks.
+#[test]
+fn a_thread_that_never_fetches_its_answer_holds_up_nobody() {
+    let c = small("answer left");
+    assert!(idn_common::testing::wait_until(
+        Duration::from_secs(20),
+        || c.shared.mail.taken()
+    ));
+    // (Posted by hand, as a thread stopped between its ask and its look for the answer.)
+    let _left = loop {
+        match c.shared.mail.post(Ask::ResetLoudness) {
+            Ok(ticket) => break ticket,
+            Err(_) => std::thread::sleep(Duration::from_micros(100)),
+        }
+    };
+    for step in 0..20 {
+        let fader = -20.0 + step as f32;
+        change_settings(&c.shared, false, |s| {
+            s.channels[0].fader = fader;
+            Ok(())
+        })
+        .expect("changed");
+        assert_eq!(c.settings().channels[0].fader, fader);
+    }
+    assert!(c.shared.clock_beat.alive(Duration::from_secs(1)));
+}
+
+/// Waits until `c`'s clock runs its blocks.
+fn clock_runs(c: &Console) {
+    let runs = || c.shared.mail.taken();
+    assert!(idn_common::testing::wait_until(
+        Duration::from_secs(20),
+        runs
+    ));
+}
+
+/// The clock's thread ends with an ask in hand, before it does it or right after: whoever
+/// asked is told to try again, soon, and nobody asks it a second time for them. The clock
+/// that starts again shows it done or not done at all, and takes the next ask.
+#[test]
+fn an_ask_that_goes_with_the_clocks_thread_is_answered_and_not_done_twice() {
+    use crate::desk::RoundTrip;
+    for done in [false, true] {
+        let c = small("ask lost");
+        clock_runs(&c);
+        let test = || Ask::RoundTrip {
+            output: 1,
+            input: 1,
+            told: Ok(()),
+        };
+        let is_it = |a: &Ask| matches!(a, Ask::RoundTrip { .. });
+        asks::TestCrash::set(&c.shared, is_it, done);
+        let asked = Instant::now();
+        let answer = asks::ask(&c.shared, test()).map(|_| ());
+        assert!(asked.elapsed() < Duration::from_secs(5), "bounded");
+        let told = answer.map_err(String::from);
+        assert_eq!(told, Err(asks::CLOCK_ENDED.to_owned()), "done: {done}");
+        clock_runs(&c);
+        assert_eq!(c.shared.clock_beat.restarts(), 1);
+        {
+            let t = c.shared.test_crash.lock_ok();
+            assert_eq!((t.began, t.did), (1, usize::from(done)));
+        }
+        // In force, or not at all: as asked again shows, by the clock that runs now.
+        let before = c.shared.mail.count();
+        assert!(asks::ask(&c.shared, Ask::ResetLoudness).is_ok());
+        let begun = asks::seen(&c.shared).round_trip != RoundTrip::Idle;
+        assert_eq!(begun, done);
+        assert!(c.shared.mail.count() > before, "by the clock");
+        assert!(c.shared.clock_beat.alive(Duration::from_secs(1)));
+    }
+}
+
+/// A setting whose change goes with the clock's thread is in force all the same when the
+/// command returns (it holds the whole of it, so it is put in force again), on the desk as
+/// in what is said of it; the changes after it arrive too.
+#[test]
+fn a_setting_is_in_force_though_the_clock_ended_with_it() {
+    for done in [false, true] {
+        let c = small("setting kept");
+        clock_runs(&c);
+        let is_it = |a: &Ask| matches!(a, Ask::Settings { .. });
+        asks::TestCrash::set(&c.shared, is_it, done);
+        for (step, fader) in [-12.0, -7.0].into_iter().enumerate() {
+            let asked = Instant::now();
+            change_settings(&c.shared, false, |s| {
+                s.channels[0].fader = fader;
+                s.channels[1].fader = fader - 1.0;
+                Ok(())
+            })
+            .expect("changed");
+            assert!(asked.elapsed() < Duration::from_secs(5), "bounded");
+            let d = c.shared.desk.lock_ok();
+            let has = [0, 1].map(|ch| d.settings().channels[ch].fader);
+            drop(d);
+            assert_eq!(has, [fader, fader - 1.0], "done: {done}, step {step}");
+            let said = c.settings();
+            assert_eq!(said.channels[0].fader, fader);
+            assert_eq!(said.channels[1].fader, fader - 1.0);
+            clock_runs(&c);
+        }
+        assert_eq!(c.shared.clock_beat.restarts(), 1);
+    }
+}
+
+/// The clock's thread ends with a recording's start in hand: the recording takes the desk's
+/// blocks all the same, and its stop still ends it.
+#[test]
+fn a_recording_started_as_the_clock_ends_records() {
+    for done in [false, true] {
+        let dir = idn_common::testing::TempDir::new("mixer-record-crash");
+        let c = Console::start(ConsoleConfig {
+            name: "Record crash test".into(),
+            channels: 4,
+            inputs: 4,
+            mdns: Some(false),
+            recordings: Some(dir.path().to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+        clock_runs(&c);
+        let is_it = |a: &Ask| matches!(a, Ask::Recorder(Some(_)));
+        asks::TestCrash::set(&c.shared, is_it, done);
+        c.record_start(Some(vec![1, 2]), Some("Take")).unwrap();
+        let at = || {
+            let r = c.shared.recorder.lock_ok();
+            r.as_ref().map_or(0, crate::record::Recorder::position)
+        };
+        let grows = || at() >= 4_800;
+        assert!(idn_common::testing::wait_until(
+            Duration::from_secs(20),
+            grows
+        ));
+        let st = c.record_stop().unwrap();
+        assert!(st["seconds"].as_f64().unwrap() >= 0.1, "{st}");
+        assert!(st["error"].is_null(), "{st}");
+        assert!(c.shared.beside.lock_ok().recorder.is_none());
+        assert_eq!(c.shared.clock_beat.restarts(), 1);
+    }
+}
+
+/// Threads that hold what the state and the panels read of a recording, a soundcheck and a
+/// set list for a long time hold up no block of the desk.
+#[test]
+fn who_holds_the_recorders_places_holds_up_no_block() {
+    let c = small("places held");
+    clock_runs(&c);
+    let sh = &c.shared;
+    let (_recorder, _soundcheck) = (sh.recorder.lock_ok(), sh.soundcheck.lock_ok());
+    let (_player, _live) = (sh.player.lock_ok(), sh.live.lock_ok());
+    let _seen = sh.seen.lock_ok();
+    let before = sh.behind.samples_run();
+    let ran = || sh.behind.samples_run() >= before + 48_000 / 5;
+    assert!(idn_common::testing::wait_until(
+        Duration::from_secs(20),
+        ran
+    ));
 }

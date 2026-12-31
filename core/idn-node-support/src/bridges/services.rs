@@ -442,6 +442,71 @@ impl ServicesNow {
     }
 }
 
+/// A restart of a service as a typed event ([`restart_event`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RestartEvent {
+    /// `service_crashed`, or `service_restarted` for one that ended without a failure.
+    pub name: &'static str,
+    pub level: &'static str,
+    pub text: String,
+    pub fields: serde_json::Value,
+}
+
+/// The restart `t` of the service `id` (called `title`) as an event for the Node's push
+/// channel, its log and the Site Manager's: how it ended, how long it had run, when it is
+/// started again, and how often it crashed lately.
+pub fn restart_event(id: &str, title: &str, t: &idn_common::supervisor::Told) -> RestartEvent {
+    use idn_common::supervisor::Why;
+    // (Whole minutes from two on.)
+    let time = |d: std::time::Duration| match d.as_secs() {
+        s @ 0..=119 => format!("{s} s"),
+        s => format!("{} min", s / 60),
+    };
+    let r = &t.restart;
+    let how = match r.why {
+        Why::Crashed => format!("crashed ({})", r.exit()),
+        Why::Asked => "asked to be started again".to_owned(),
+        Why::NotRunning => "ended: something it needs isn't running".to_owned(),
+        Why::Done => "ended".to_owned(),
+    };
+    let again = if t.again_in.is_zero() {
+        "at once".to_owned()
+    } else {
+        format!("in {} s", t.again_in.as_secs())
+    };
+    let mut text = format!(
+        "{title} {how} after running {}: started again {again}",
+        time(r.ran)
+    );
+    let crashed = r.why == Why::Crashed;
+    if crashed {
+        let times = match t.crashes_in_window {
+            1 => "1 crash".to_owned(),
+            n => format!("{n} crashes"),
+        };
+        text += &format!("; {times} in the last {}", time(t.window));
+    }
+    RestartEvent {
+        name: if crashed {
+            "service_crashed"
+        } else {
+            "service_restarted"
+        },
+        level: if crashed { "warning" } else { "info" },
+        text,
+        fields: serde_json::json!({
+            "service": id,
+            "title": title,
+            "exit": r.exit(),
+            "ran_s": r.ran.as_secs(),
+            "again_in_s": t.again_in.as_secs(),
+            "restarts_in_window": t.restarts_in_window,
+            "crashes_in_window": t.crashes_in_window,
+            "window_s": t.window.as_secs(),
+        }),
+    }
+}
+
 impl ReportServices for idn_common::supervisor::Supervisor {
     fn report(
         &self,
@@ -460,6 +525,20 @@ impl ReportServices for idn_common::supervisor::Supervisor {
                     .with_attr("gave_up", if st.gave_up { "true" } else { "false" });
                 if let Some(s) = st.again_in_s {
                     svc = svc.with_attr("again_in_s", &s.to_string());
+                }
+                for (k, n) in [
+                    ("crashes", u64::from(st.crashes)),
+                    ("restarts_in_window", st.restarts_in_window.into()),
+                    ("crashes_in_window", st.crashes_in_window.into()),
+                    ("window_s", st.window_s),
+                ] {
+                    svc = svc.with_attr(k, &n.to_string());
+                }
+                if let Some(x) = &st.last_exit {
+                    svc = svc.with_attr("last_exit", x);
+                }
+                if let Some(s) = st.last_ran_s {
+                    svc = svc.with_attr("last_ran_s", &s.to_string());
                 }
                 e = e.with_child(svc);
             }

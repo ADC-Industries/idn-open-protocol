@@ -14,6 +14,16 @@ fn the_json_from_parts_is_the_json_read_from_the_xml() {
             values: vec![json!({"key": "audio.rate", "value": "48000"})],
         },
         problems: vec![json!({"problem": "p"})],
+        faults: ps::Faults {
+            errors: 1,
+            list: vec![ps::Fault {
+                program: "desk".into(),
+                level: "error".into(),
+                since: 1_000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
         network: json!({"sources": []}),
         log: vec!["a line".into()],
         interfaces: vec![ps::Interface {
@@ -44,6 +54,11 @@ fn the_json_from_parts_is_the_json_read_from_the_xml() {
     assert_eq!(typed["router_states"][1]["retry_at"], json!(1234));
     assert_eq!(typed["router_states"][1]["port"], Value::Null);
     assert_eq!(typed["services"][1]["restarts"], Value::Null);
+    assert_eq!(typed["services"][0]["crashes_in_window"], json!(1));
+    assert_eq!(typed["faults"]["list"][0]["program"], json!("desk"));
+    assert_eq!(typed["faults"]["errors"], json!(1));
+    assert_eq!(typed["services"][0]["last_exit"], json!("signal 11"));
+    assert_eq!(typed["services"][1]["window_s"], Value::Null);
     assert_eq!(typed["services"][1]["line"], json!("Windows only"));
     assert_eq!(typed["media"]["transfers"][0]["done"], json!(250));
     assert_eq!(typed["clock"]["offset_ns"], json!(12.5));
@@ -214,6 +229,7 @@ fn the_settings_sections_are_what_their_elements_said() {
         ("mixer", "on"),
         ("display", "on"),
         ("display_boot", "on"),
+        ("restart_window", "600"),
     ] {
         s.apps.set(k, v).unwrap();
     }
@@ -407,6 +423,7 @@ fn from_xml(s: &Element, p: &StatusParts, x: Outside) -> ps::NodeStatus {
                 mixer: on("apps", "mixer"),
                 display: on("apps", "display"),
                 display_boot: node_settings.apps.display_boot,
+                restart_window: node_settings.apps.window().as_secs(),
             },
             routers: child("routers", "list"),
             router_states: s
@@ -453,6 +470,16 @@ fn from_xml(s: &Element, p: &StatusParts, x: Outside) -> ps::NodeStatus {
                         auto: x.attr("auto") != Some("false"),
                         state: xa("state"),
                         restarts: x.attr("restarts").and_then(|v| v.parse::<u32>().ok()),
+                        crashes: x.attr("crashes").and_then(|v| v.parse::<u32>().ok()),
+                        restarts_in_window: x
+                            .attr("restarts_in_window")
+                            .and_then(|v| v.parse::<u32>().ok()),
+                        crashes_in_window: x
+                            .attr("crashes_in_window")
+                            .and_then(|v| v.parse::<u32>().ok()),
+                        window_s: x.attr("window_s").and_then(|v| v.parse::<u64>().ok()),
+                        last_exit: x.attr("last_exit").map(str::to_owned),
+                        last_ran_s: x.attr("last_ran_s").and_then(|v| v.parse::<u64>().ok()),
                         for_s: x.attr("for_s").and_then(|v| v.parse::<u64>().ok()),
                         line: xa("line"),
                         by: xa("by"),
@@ -461,6 +488,7 @@ fn from_xml(s: &Element, p: &StatusParts, x: Outside) -> ps::NodeStatus {
                 .collect(),
             os: std::env::consts::OS.to_owned(),
             problems: x.problems,
+            faults: x.faults,
             video: ps::VideoSettings {
                 threads: video("threads"),
                 parallel_decode: video("parallel_decode"),

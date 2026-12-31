@@ -78,6 +78,21 @@ fn groups_and_matrix_mixes() {
     );
 }
 
+/// A desk saved with settings there no longer are (which clock it followed) loads with all
+/// the others as they were, and is saved without them.
+#[test]
+fn a_desk_saved_with_a_clock_chosen_loads_without_it() {
+    let mut want = Settings::new(2);
+    want.behind_ms = 9.0;
+    let mut old = serde_json::to_value(&want).unwrap();
+    old["clock"] = "device".into();
+    old["clock_device"] = "STAGE (Desk A)".into();
+    let s = serde_json::from_value::<Settings>(old).unwrap();
+    assert_eq!(s, want);
+    let saved = serde_json::to_value(&s).unwrap();
+    assert!(saved.get("clock").is_none() && saved.get("clock_device").is_none());
+}
+
 /// Eight mute groups (from 2026-11-18): a desk saved with six gets 7 and 8, off and with
 /// no members; one with more (a later build's) keeps the first eight.
 #[test]

@@ -1,22 +1,20 @@
 //! Android's own parts: MediaCodec decoding H.264/HEVC straight to the app's Surface,
 //! each picture released at its moment (`releaseOutputBufferAtTime`), and AAudio playing
-//! the sound on the device's output (HDMI), timed against the same clock. A screen
+//! the sound on the device's output (HDMI), each block with its own time to the ear. A screen
 //! turned on its side gets the picture turned by the decoder itself (`rotation-degrees`,
 //! for Surface output), from the next keyframe after the turn changes.
 
 use crate::clock;
-use crate::decode_queue::{Pending, Queue, Release, Step};
+use crate::decode_queue::{Pending, Queue, Ready, Release, Step, When};
+use crate::engine::Playing;
 use crate::keepup::DecoderLoad;
 use crate::player::{AudioOut, VideoOut};
-use crate::sound::{self, Fit};
 use crate::thumb::Planes420;
+use idn_audio::aaudio::{self, Buffer, Content, Fill, Kept, RATE};
+use idn_audio::timed::{self, TimedIn};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::codec::Codec;
 use idn_open_protocol::input::CompressedVideo;
-use ndk::audio::{
-    AudioContentType, AudioFormat, AudioPerformanceMode, AudioStream, AudioStreamBuilder,
-    AudioUsage, Clockid,
-};
 use ndk::media::media_codec::{
     DequeuedInputBufferResult, DequeuedOutputBufferInfoResult, MediaCodec, MediaCodecDirection,
     MediaFormat,
@@ -24,7 +22,6 @@ use ndk::media::media_codec::{
 use ndk::native_window::NativeWindow;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -238,9 +235,8 @@ fn shown_size(f: &MediaFormat) -> Option<(u32, u32)> {
 }
 
 impl Inner {
-    /// Gives the decoder the access units whose time has come (synced: `DECODE_AHEAD`
-    /// before their moment; else at once), as far as it has free input buffers. Never
-    /// waits.
+    /// Gives the decoder the access units whose time has come (`DECODE_AHEAD` before their
+    /// moment), as far as it has free input buffers. Never waits.
     fn feed(&mut self) -> io::Result<()> {
         let now = clock::now_ns();
         while self.queue.due(now).is_some() {
@@ -291,8 +287,8 @@ impl Inner {
         Ok(())
     }
 
-    /// The decoded pictures ready now, each released at its moment (dropped when late;
-    /// at once when unsynced). Never waits.
+    /// The decoded pictures ready now, each released at its moment (one late on a wall
+    /// dropped, else shown at once). Never waits.
     fn drain(&mut self) {
         let Some(o) = self.open.as_mut() else {
             return;
@@ -333,7 +329,7 @@ impl Inner {
 }
 
 impl VideoOut for Video {
-    fn frame(&mut self, mut v: CompressedVideo) -> io::Result<()> {
+    fn frame(&mut self, mut v: CompressedVideo, at: When) -> io::Result<()> {
         let mut g = self.0.lock_ok();
         if g.window.is_none() {
             // (Not dropped: nothing to show it on, `has_surface`.)
@@ -345,7 +341,6 @@ impl VideoOut for Video {
             g.last_key = Some((v.codec, (v.header.width, v.header.height), data.clone()));
         }
         let g = &mut *g;
-        let at = v.present_at.map(clock::mono_ns);
         let pending = g.open.as_ref().map(|o| &o.pending);
         if !g.queue.take_shared(&v, data, at, pending, clock::now_ns()) {
             return Ok(());
@@ -353,6 +348,14 @@ impl VideoOut for Video {
         let r = g.feed();
         g.drain();
         r
+    }
+
+    fn follow(&mut self, delay_ns: i64) {
+        self.0.lock_ok().queue.follow(delay_ns);
+    }
+
+    fn ready(&mut self) -> Vec<Ready> {
+        self.0.lock_ok().queue.ready()
     }
 
     fn poll(&mut self) -> Option<((u32, u32), u16)> {
@@ -527,229 +530,96 @@ fn split_420(
     Some((w, h, y, u, v))
 }
 
-/// A block of sound for the output thread, from feed `generation`.
-struct Block {
-    stereo: Vec<f32>,
-    rate: u32,
-    at_ns: Option<i64>,
-    generation: u64,
+/// What the player and the device's sound thread share.
+#[derive(Default)]
+struct Slot {
+    /// The playing end of the feed's sound. The sound thread never waits for it: a block
+    /// that finds it being changed is silent.
+    playing: Mutex<Option<Playing>>,
+    /// How often the device's frames moved against the time: it ran out of sound, or its
+    /// stream was opened again.
+    faults: AtomicU64,
+    /// Playing ends made so far: another stream with the same one was opened again.
+    made: AtomicU64,
 }
 
-/// The device's sound output: a thread writing to an AAudio stream, opened at the feed's
-/// rate (again when it changes). A stop moves the generation on: blocks of the earlier
-/// feed still queued are dropped, not played.
+/// The device's sound output: a stream whose blocks are filled by the
+/// samples' numbers, each with its own time to the ear, open while a feed has sound.
 pub struct Audio {
-    tx: Option<SyncSender<Block>>,
-    generation: Arc<AtomicU64>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    slot: Arc<Slot>,
+    /// `None`: no thread for it could be started.
+    kept: Option<Kept>,
 }
-
-/// Blocks waiting for the output thread at most: more and the newest is dropped (the
-/// thread is behind; sound catches up).
-// (By count, sized for the smallest blocks a desk sends, 64 samples, over the sync's
-// audio lead: about 190 at 48 kHz.)
-const AUDIO_QUEUE: usize = 1024;
-/// A stream the device wouldn't open at a rate is tried again after this long.
-const REOPEN_AFTER: Duration = Duration::from_secs(3);
-/// A stream whose write failed (its device went) is opened again after this long: soon,
-/// but not once per block while the device is gone.
-const REOPEN_AFTER_FAILED: Duration = Duration::from_millis(500);
-/// Unsynced sound buffered in the output at most before blocks are dropped to catch up.
-const MAX_BUFFERED_S: f64 = 0.15;
-/// How long a write may wait for room in the stream.
-const WRITE_WAIT_NS: i64 = 200_000_000;
 
 impl Audio {
     pub fn start() -> Audio {
-        let (tx, rx) = std::sync::mpsc::sync_channel(AUDIO_QUEUE);
-        let generation = Arc::new(AtomicU64::new(0));
-        let g = generation.clone();
-        let thread = std::thread::Builder::new()
-            .name("idn-audio-out".into())
-            .spawn(move || audio_thread(rx, g))
-            .ok();
+        let slot = Arc::new(Slot::default());
+        let s = slot.clone();
+        let fill: Arc<Fill> = Arc::new(move |out: &mut [f32], latency: &dyn Fn() -> i64| {
+            idn_common::rt::flush_denormals();
+            out.fill(0.0);
+            if let Ok(mut playing) = s.playing.try_lock()
+                && let Some(p) = playing.as_mut()
+            {
+                let latency_ns = latency();
+                let (now, clock) = timed::now();
+                let faults = s.faults.load(Ordering::Relaxed);
+                p.block_at(out, latency_ns, faults, now, clock);
+            }
+        });
+        let s = slot.clone();
+        let mut buffer = Buffer::default();
+        let mut seen = 0;
+        let kept = Kept::idle(
+            "idn-audio-out",
+            // (Shared with the TV's other programs, as it always was.)
+            move |lost| aaudio::open_output(false, Content::Movie, &fill, &lost),
+            move |stream, fresh| {
+                let again = fresh && s.made.load(Ordering::Relaxed) == seen;
+                seen = s.made.load(Ordering::Relaxed);
+                if buffer.look(stream, fresh) || again {
+                    s.faults.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            |why| {
+                idn_open_protocol::log::log(&match why {
+                    Some(e) => format!("android: {e}: no sound until it is back"),
+                    None => "android: the sound output is back, or no longer wanted".into(),
+                });
+            },
+        );
+        if let Err(e) = &kept {
+            idn_open_protocol::log::log(&format!("android: no sound output: {e}"));
+        }
         Audio {
-            tx: Some(tx),
-            generation,
-            thread,
+            slot,
+            kept: kept.ok(),
         }
     }
-}
 
-impl Drop for Audio {
-    fn drop(&mut self) {
-        // The channel closed ends the thread.
-        self.tx = None;
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+    /// Another playing end for the sound thread, or none. The one before it is let go here,
+    /// not there.
+    fn put(&self, playing: Option<Playing>) {
+        let old = std::mem::replace(&mut *self.slot.playing.lock_ok(), playing);
+        drop(old);
     }
 }
 
 impl AudioOut for Audio {
-    fn block(&mut self, stereo: &[f32], rate: u32, at_ns: Option<i64>) {
-        if rate == 0 || stereo.is_empty() {
-            return;
-        }
-        let b = Block {
-            stereo: stereo.to_vec(),
-            rate,
-            at_ns,
-            generation: self.generation.load(Ordering::Relaxed),
-        };
-        if let Some(tx) = &self.tx
-            && let Err(TrySendError::Full(_)) = tx.try_send(b)
-        {
-            // Behind: this block goes.
-        }
+    fn open(&mut self) -> Option<TimedIn> {
+        let kept = self.kept.as_ref()?;
+        let (sound, out) = timed::ends(RATE as u32, 2);
+        let faults = self.slot.faults.load(Ordering::Relaxed);
+        self.slot.made.fetch_add(1, Ordering::Relaxed);
+        self.put(Some(Playing::new(out, RATE as u32, faults)));
+        kept.want(true);
+        Some(sound)
     }
 
     fn stop(&mut self) {
-        self.generation.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-/// An output stream at `rate`, stereo float, if the device gives exactly that.
-fn open_stream(rate: u32) -> Option<AudioStream> {
-    let s = AudioStreamBuilder::new()
-        .ok()?
-        .format(AudioFormat::PCM_Float)
-        .channel_count(2)
-        .sample_rate(rate as i32)
-        .performance_mode(AudioPerformanceMode::LowLatency)
-        .usage(AudioUsage::Media)
-        .content_type(AudioContentType::Movie)
-        .open_stream()
-        .ok()?;
-    // (A stream at another rate or width would play at the wrong speed or garbled.)
-    if s.sample_rate() != rate as i32
-        || s.channel_count() != 2
-        || s.format() != AudioFormat::PCM_Float
-    {
-        return None;
-    }
-    s.request_start().ok()?;
-    Some(s)
-}
-
-fn audio_thread(rx: Receiver<Block>, generation: Arc<AtomicU64>) {
-    idn_common::rt::flush_denormals();
-    let mut stream: Option<(AudioStream, u32, u64)> = None;
-    let mut buf: Vec<f32> = Vec::new();
-    // The rate the device last refused or failed at, when, and the wait before the next
-    // try at it.
-    let mut refused: Option<(u32, std::time::Instant, Duration)> = None;
-    loop {
-        // A stop with nothing coming after: the stream stops within the wait.
-        let b = match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(b) => b,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                let now = generation.load(Ordering::Relaxed);
-                if stream.as_ref().is_some_and(|(_, _, g)| *g != now)
-                    && let Some((s, _, _)) = stream.take()
-                {
-                    let _ = s.request_stop();
-                }
-                continue;
-            }
-            Err(_) => break,
-        };
-        // A block of an earlier feed: dropped.
-        if b.generation != generation.load(Ordering::Relaxed) {
-            continue;
+        self.put(None);
+        if let Some(kept) = &self.kept {
+            kept.want(false);
         }
-        if stream
-            .as_ref()
-            .is_none_or(|(_, r, g)| *r != b.rate || *g != b.generation)
-        {
-            if let Some((s, _, _)) = stream.take() {
-                let _ = s.request_stop();
-            }
-            if refused.is_some_and(|(r, at, wait)| r == b.rate && at.elapsed() < wait) {
-                continue;
-            }
-            stream = open_stream(b.rate).map(|s| (s, b.rate, b.generation));
-            if stream.is_none() {
-                idn_open_protocol::log::log(&format!(
-                    "android: the sound output won't open at {} Hz stereo: no sound",
-                    b.rate
-                ));
-                refused = Some((b.rate, std::time::Instant::now(), REOPEN_AFTER));
-            } else {
-                refused = None;
-            }
-        }
-        let Some((s, rate, _)) = &stream else {
-            continue;
-        };
-        let rate = *rate;
-        let frames = b.stereo.len() / 2;
-        let written = s.frames_written();
-        let fit = match b.at_ns {
-            Some(at) => {
-                // When the next frame written will be heard.
-                let next = match s.timestamp(Clockid::Monotonic) {
-                    Ok(t) => {
-                        t.time_nanoseconds
-                            + (written - t.frame_position) * 1_000_000_000 / rate as i64
-                    }
-                    Err(_) => {
-                        clock::now_ns()
-                            + (written - s.frames_read()).max(0) * 1_000_000_000 / rate as i64
-                    }
-                };
-                sound::fit(at - next, rate)
-            }
-            None => {
-                let buffered = (written - s.frames_read()).max(0) as f64 / rate as f64;
-                if buffered > MAX_BUFFERED_S {
-                    Fit::Skip(frames)
-                } else {
-                    Fit::Play
-                }
-            }
-        };
-        buf.clear();
-        match fit {
-            Fit::Play => buf.extend_from_slice(&b.stereo),
-            Fit::Pad(n) => {
-                // At most a second of silence: a block far ahead is the clock's, not ours.
-                buf.resize(2 * n.min(rate as usize), 0.0);
-                buf.extend_from_slice(&b.stereo);
-            }
-            Fit::Skip(n) if n >= frames => continue,
-            Fit::Skip(n) => buf.extend_from_slice(&b.stereo[2 * n..]),
-        }
-        // All of it, as the stream takes it (a short write leaves the rest to write).
-        let mut at = 0;
-        let mut failed = None;
-        while at < buf.len() {
-            let n = ((buf.len() - at) / 2) as i32;
-            // SAFETY: `buf[at..]` holds `n` interleaved stereo float frames, the stream's
-            // format (checked when opened).
-            match unsafe { s.write(buf[at..].as_ptr() as *const _, n, WRITE_WAIT_NS) } {
-                Ok(0) => break,
-                Ok(w) => at += 2 * w as usize,
-                Err(e) => {
-                    failed = Some(e);
-                    break;
-                }
-            }
-        }
-        // A write that failed: the stream is dead (its device went: HDMI unplugged, the
-        // TV switched off). Dropped, so a later block opens a new one on the device there
-        // is now; it was written to for ever, no sound until the feed was set again.
-        if let Some(e) = failed
-            && let Some((s, _, _)) = stream.take()
-        {
-            idn_open_protocol::log::log(&format!(
-                "android: the sound output failed ({e:?}): opening it again"
-            ));
-            let _ = s.request_stop();
-            refused = Some((rate, std::time::Instant::now(), REOPEN_AFTER_FAILED));
-        }
-    }
-    if let Some((s, _, _)) = stream {
-        let _ = s.request_stop();
     }
 }

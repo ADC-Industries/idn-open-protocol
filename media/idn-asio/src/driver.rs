@@ -1,10 +1,12 @@
 //! The driver: its settings, buffers, rate and latencies, and how it joins the network. Its
-//! clock is `clock`, the network side `net`, the desk it follows `desk_clock`.
+//! clock is `clock`, the network side `net`, the desk it follows `desk_clock`, what plays
+//! its inputs `routed`.
 
 mod clock;
 mod desk_clock;
 mod net;
 mod position;
+mod routed;
 
 pub(crate) use clock::{on_a_clock, on_another_clock};
 
@@ -13,10 +15,10 @@ use crate::{BUFFER, Config, RATES};
 use desk_clock::DeskClock;
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::{Output, Publisher};
-use idn_open_protocol::audio::{Mixer, RoutedLanes};
 use idn_open_protocol::node::Node;
 use idn_open_protocol::node::routing::Router;
 use position::{Position, system_time_after, system_time_ns};
+use routed::Routed;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,14 +30,12 @@ use std::time::{Duration, Instant};
 struct Net {
     /// The program's outputs, taken by the sender for each block: none until joined.
     out: Arc<Mutex<Option<Output>>>,
-    /// The driver's `out_addr` and `target_ms`.
+    /// The driver's `out_addr`.
     out_addr: Arc<Mutex<Option<(String, u16)>>>,
-    target_ms: Arc<AtomicU32>,
     /// None until joined.
     joined: Arc<Mutex<Option<Joined>>>,
-    /// What the router feeds (at the rate chosen), shared with its callback.
-    input: Arc<Mutex<Arc<Mixer>>>,
-    lanes: Arc<Mutex<RoutedLanes>>,
+    /// What plays routed sound by its numbers, at the rate chosen.
+    routed: Routed,
     /// The desk on this machine the driver's clock follows (roadmap R.26).
     desk: Arc<DeskClock>,
 }
@@ -92,9 +92,9 @@ pub struct Driver {
     position: Arc<Position>,
     /// The last clock's number (its thread's `ON_CLOCK`), kept until its sender is joined.
     clock_id: AtomicU64,
-    /// The lanes' largest latency target now (ms; 0: none yet), kept by the router so a
-    /// host asking from its time-critical callback reads it without a lock.
-    target_ms: Arc<AtomicU32>,
+    /// The longest delay of what plays on the inputs now (µs; 0: nothing does), kept by the
+    /// router so a host asking from its time-critical callback reads it without a lock.
+    played_us: Arc<AtomicU32>,
     /// Start, stop, buffers made or let go, the rate: one at a time (registered "Both",
     /// a program may call them from several threads at once). Never
     /// taken on the clock's own thread.
@@ -121,7 +121,7 @@ impl Driver {
             out_addr: Arc::default(),
             position: Arc::default(),
             clock_id: AtomicU64::new(0),
-            target_ms: Arc::default(),
+            played_us: Arc::default(),
             control: Mutex::new(()),
             epoch: Instant::now(),
             base_ns: system_time_ns(),
@@ -206,18 +206,12 @@ impl Driver {
 
     /// The network side, not joined yet.
     fn new_net(&self) -> Net {
-        let c = &self.config;
+        let (rate, channels) = (self.rate(), self.config.inputs.max(1));
         Net {
             out: Arc::default(),
             out_addr: self.out_addr.clone(),
-            target_ms: self.target_ms.clone(),
             joined: Arc::default(),
-            input: Arc::new(Mutex::new(Mixer::new(
-                self.rate(),
-                c.inputs.max(1),
-                &c.name,
-            ))),
-            lanes: Arc::default(),
+            routed: Routed::new(rate, channels, self.played_us.clone()),
             desk: Arc::default(),
         }
     }
@@ -237,7 +231,7 @@ impl Driver {
         Ok(self.control.lock_ok())
     }
 
-    /// A new rate: the inputs' lanes start again at it (not while running).
+    /// A new rate: what plays on the inputs starts again at it (not while running).
     pub fn set_rate(&self, rate: u32) -> Result<(), String> {
         if !RATES.contains(&rate) {
             return Err(format!("{rate} Hz: 44.1, 48 or 96 kHz"));
@@ -249,11 +243,7 @@ impl Driver {
         if self.rate.swap(rate, Ordering::Relaxed) != rate
             && let Some(n) = self.net.lock_ok().as_ref()
         {
-            // The mixer replaced under the lanes' lock: a lane made meanwhile on the old
-            // mixer would stay silent.
-            let mut lanes = n.lanes.lock_ok();
-            *n.input.lock_ok() = Mixer::new(rate, self.config.inputs.max(1), &self.config.name);
-            lanes.clear();
+            n.routed.set_rate(rate, self.config.inputs.max(1));
         }
         Ok(())
     }
@@ -298,16 +288,22 @@ impl Driver {
             .map_or(std::ptr::null_mut(), |v| v.as_mut_ptr())
     }
 
-    /// Latency in frames: inputs (a buffer and the lanes' target), outputs (a buffer).
+    /// Latency in frames: inputs (the longest delay that plays; until something does, a
+    /// buffer and the configured one), outputs (a buffer).
     pub fn latencies(&self) -> (u32, u32) {
         let frames = self.frames.load(Ordering::Relaxed);
-        // The lanes' target as they run (a desk on this machine, a latency the site set,
-        // adapting), not the configured one: hosts line recordings up by it.
+        // The delay as it is played (the site may set it, or it is found), not the
+        // configured one: hosts line recordings up by it.
         // (Atomics only: a host may ask from its time-critical callback.)
-        let ms = self.target_ms.load(Ordering::Relaxed);
-        let ms = if ms > 0 { ms } else { self.config.latency_ms };
-        let lanes = (self.rate() as u64 * ms as u64 / 1000).min(i32::MAX as u64 / 2) as u32;
-        (frames.saturating_add(lanes), frames)
+        let inputs = match self.played_us.load(Ordering::Relaxed) {
+            0 => {
+                let own_us = self.config.latency_ms.saturating_mul(1_000);
+                frames.saturating_add(routed::delay_frames(own_us, self.rate()))
+            }
+            // (Its buffer is part of that delay.)
+            us => routed::delay_frames(us, self.rate()),
+        };
+        (inputs, frames)
     }
 
     /// Samples since start and the time they were reached (ns).
@@ -365,6 +361,7 @@ mod waiting_tests {
             inputs: 2,
             outputs: 2,
             latency_ms: 10,
+            latency_by_hand: false,
         });
         let over = Arc::new(AtomicBool::new(false));
         let over2 = over.clone();
@@ -411,6 +408,7 @@ mod waiting_tests {
             inputs: 0,
             outputs: 2,
             latency_ms: 10,
+            latency_by_hand: false,
         });
         let net = d.new_net();
         let ended = AtomicBool::new(true);
@@ -427,6 +425,7 @@ mod waiting_tests {
             inputs: 0,
             outputs: 2,
             latency_ms: 10,
+            latency_by_hand: false,
         });
         d.init(None, Some(false)).unwrap();
         assert!(!d.waiting_for_node() && d.output().is_some());

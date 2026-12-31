@@ -5,9 +5,9 @@
 //! same place.
 
 pub use idn_common::log::{log, log_as, named_line, set_logger, to_stderr};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Arc, OnceLock};
 
 /// Lines of sound threads waiting for the logger, at most: more are lost, and counted.
 const WAITING: usize = 64;
@@ -33,24 +33,9 @@ pub(crate) enum ClockLine {
     /// Another source followed.
     Follows {
         what: &'static str,
-        now: Followed,
-        was: Followed,
+        now: &'static str,
+        was: &'static str,
     },
-}
-
-/// A clock's source, for the log: a device with its name.
-pub(crate) struct Followed {
-    pub by: &'static str,
-    pub device: Option<Arc<str>>,
-}
-
-impl std::fmt::Display for Followed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.device {
-            Some(name) => write!(f, "device {name}"),
-            None => f.write_str(self.by),
-        }
-    }
 }
 
 impl std::fmt::Display for ClockLine {
@@ -293,24 +278,15 @@ mod tests {
         assert_eq!(got[1..], ["line 0", "line 1"]);
     }
 
-    /// A clock's records in words, a device by its name.
+    /// A clock's records in words.
     #[test]
     fn a_clocks_records_become_lines() {
         let follows = ClockLine::Follows {
             what: "desk",
-            now: Followed {
-                by: "device",
-                device: Some("USB card".into()),
-            },
-            was: Followed {
-                by: "own",
-                device: None,
-            },
+            now: "site",
+            was: "own",
         };
-        assert_eq!(
-            follows.to_string(),
-            "desk clock follows device USB card (was own)"
-        );
+        assert_eq!(follows.to_string(), "desk clock follows site (was own)");
         let stepped = |back| ClockLine::Stepped {
             what: "desk",
             back,

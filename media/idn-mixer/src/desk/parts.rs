@@ -242,6 +242,10 @@ pub(super) struct Rest {
     /// the desk rests (outputs silence without running its chains).
     pub(super) quiet_blocks: u32,
     pub(super) quiet_settings: usize,
+    /// Blocks in a row with every input exactly silent, and with all the desk puts out so
+    /// too, whatever plugins there are and settings change.
+    pub(super) silent_in: u32,
+    pub(super) silent_out: u32,
     /// Banks of four channels at rest (idn-mixer.md §M.24): per channel,
     /// blocks its input and output have been exactly silent, blocks it has been muted,
     /// whether its bank rests now and whether it rested muted (its strip starts afresh
@@ -258,18 +262,12 @@ pub(super) struct Rest {
     pub(super) run_buf: Vec<bool>,
 }
 
-/// Level ramps: gain changes', a recall's fade, and talkback's gain.
+/// Talkback's gain, and a recall's fade.
 pub(super) struct Ramps {
-    /// Talkback's gain last block.
-    pub(super) talk: f32,
-    /// Blocks a gain change is ramped over now (1: within the block; more after a snapshot).
-    pub(super) ramp: usize,
-    /// While a recall's fade runs: blocks the levels a change made since moved are ramped
-    /// over now (about 2 ms; the strips `taken`, and talkback with `talk_taken`). A mute
-    /// took the rest of the fade, up to 10 s.
-    pub(super) quick: usize,
-    pub(super) talk_taken: bool,
-    /// The next slow change's ramp, seconds (a snapshot's `fade_s`; 0.2 s when none).
+    pub(super) talk: Level,
+    /// Talkback was heard in the last block.
+    pub(super) talking: bool,
+    /// The next slow change's fade, seconds (a snapshot's `fade_s`; 0.2 s when none).
     pub(super) fade: Option<f32>,
 }
 
@@ -290,6 +288,8 @@ pub(super) struct Patching {
     pub(super) patch: (u64, Vec<Tap>),
     /// Each desk output's delay line (§M.15).
     pub(super) out_delay: Vec<Delay>,
+    /// The outputs' last stages, after their delay lines.
+    pub(super) last: super::last::LastOut,
     /// The channels in the IEM flow (§M.26), in order, for the settings now (made with
     /// them, off the clock thread).
     pub(super) iem: Arc<Vec<usize>>,

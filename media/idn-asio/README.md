@@ -7,8 +7,8 @@ Cubase, Ableton Live, vMix, …), with no sound card and no kernel driver.
 - The program's **outputs** are an IDN source named after the program, `HOST (Reaper)`:
   route them anywhere in the IDN Site Manager's routing matrix (or `idn route`).
 - Its **inputs** are a routable receiver of the same name on this machine's IDN Node:
-  whatever is routed to it plays there (each transmitter through its own buffer and drift
-  correction; by site time where the site clock runs).
+  whatever is routed to it plays there, by its place on the sample timeline, each transmitter
+  at a delay of its own.
 - Both come with the **Node**. While it doesn't answer, the program runs with silent inputs and
   its outputs are not on the network (nothing is sent unencrypted; a line in the log says so);
   they join by themselves once it answers, also while the program plays. On a machine without
@@ -23,8 +23,21 @@ Settings, all optional, in `%LOCALAPPDATA%\idn-open-protocol\asio.json`:
 { "inputs": 8, "outputs": 32, "name": "Studio A", "latency_ms": 10 }
 ```
 
-`name` defaults to the program's name; `latency_ms` is each input's buffer (sound from the
-network). The program's ASIO settings button opens nothing (IDN has no pages).
+`name` defaults to the program's name; `latency_ms` is the inputs' delay (below; default:
+found by itself). The program's ASIO settings button opens nothing (IDN has no pages).
+
+Routed sound is played by its place on the sample timeline (sound that says no place has its
+samples counted here). The delay is counted from the moment a sample was taken at
+its source to the moment the program is given it, the program's own buffer included:
+
+- none set: what the way needs, found and kept by itself;
+- `latency_ms` in `asio.json`: exactly that (0: the lowest there can be). Set shorter than the
+  way and the program's buffer need, the sound that comes too late is missing; the route's
+  `playout` in the Node's status says so (`too_short`);
+- the receiver's delay set in the Site Manager goes before both.
+
+The input latency the program is told is the longest delay that plays (its buffer and
+`latency_ms`, 10 without one, until something does).
 
 ## Install
 

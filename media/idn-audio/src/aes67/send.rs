@@ -1,6 +1,9 @@
 //! Out: IDN sound as an AES67 stream (a sender, its SAP announcement).
 
+use super::timed_send::{self, TimedSend};
 use super::*;
+use idn_open_protocol::node::routing::RoutePlayout;
+use idn_sound::time::{Account, Trip};
 
 /// An AES67 stream to send.
 #[derive(Debug, Clone)]
@@ -62,23 +65,76 @@ pub fn group_for(name: &str) -> Ipv4Addr {
 /// What a sender has done.
 #[derive(Debug, Clone, Default)]
 pub struct SendStats {
+    /// Packets sent. (Those the system refused are in `send_errors` alone.)
     pub packets: u64,
     /// Times the sender fell over 50 ms behind (the machine stalled) and skipped ahead.
     pub skips: u64,
     /// Timed by the site clock (PTP), as last looked at ([`PTP_STAT_EVERY`]).
     pub ptp: bool,
+    /// How often the sender fell more than one packet time behind: once for each time,
+    /// however many packets went late until it had caught up.
+    pub late: u64,
+    /// The latest a packet was sent after it was due, µs (late or within a packet time).
+    pub worst_late_us: u64,
+    /// Sends the system refused (the packet is lost).
+    pub send_errors: u64,
+}
+
+/// What goes wrong on the way out, in atomics: the sender's thread writes them packet by
+/// packet, the stats read them.
+#[derive(Default)]
+struct SendHealth {
+    packets: AtomicU64,
+    late: AtomicU64,
+    /// The last packet sent was late: those after it belong to the same delay.
+    behind: AtomicBool,
+    worst_late_us: AtomicU64,
+    send_errors: AtomicU64,
+}
+
+impl SendHealth {
+    /// A packet of `per` samples sent `late_ns` after it was due (negative: before).
+    fn sent(&self, late_ns: i64, per: i64, rate: u32) {
+        self.packets.fetch_add(1, Ordering::Relaxed);
+        self.worst_late_us
+            .fetch_max(late_ns.max(0) as u64 / 1000, Ordering::Relaxed);
+        let late = is_late(late_ns, per, rate);
+        if late && !self.behind.swap(true, Ordering::Relaxed) {
+            self.late.fetch_add(1, Ordering::Relaxed);
+        } else if !late {
+            self.behind.store(false, Ordering::Relaxed);
+        }
+    }
+
+    fn send_failed(&self) {
+        self.send_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Into `stats`.
+    fn read(&self, stats: &mut SendStats) {
+        stats.packets = self.packets.load(Ordering::Relaxed);
+        stats.late = self.late.load(Ordering::Relaxed);
+        stats.worst_late_us = self.worst_late_us.load(Ordering::Relaxed);
+        stats.send_errors = self.send_errors.load(Ordering::Relaxed);
+    }
+}
+
+/// Whether a packet of `per` samples sent `late_ns` after it was due is late: by more than
+/// one packet time.
+fn is_late(late_ns: i64, per: i64, rate: u32) -> bool {
+    late_ns > per * 1_000_000_000 / rate as i64
 }
 
 /// Sends what is pushed into it as an AES67 stream: 48-frame packets of L24 at the
 /// machine's rate (1 ms at 48 kHz, 1.088 ms at 44.1, 0.5 ms at 96), each
 /// stamped with the media clock (site time in samples) of its first sample, the sound
-/// passing through a lane that holds `latency_ms` and corrects the source's drift
-/// against the media clock.
+/// going out `latency_ms` after it was taken, by its place on the sample timeline.
 pub struct Aes67Sender {
     sdp: Sdp,
-    lane: Lane,
-    _mixer: Arc<Mixer>,
+    /// What sound to send goes into.
+    sound: Arc<TimedSend>,
     stats: Arc<Mutex<SendStats>>,
+    health: Arc<SendHealth>,
     /// Its thread, stopped and waited for with it.
     _worker: idn_common::worker::Worker,
     _sap: Option<SapAnnouncer>,
@@ -201,23 +257,24 @@ impl Aes67Sender {
             source: (group.is_multicast() && !iface.is_loopback()).then_some(iface),
         };
         let sock = sender_socket(iface, cfg.ttl)?;
-        let mixer = Mixer::new(cfg.rate, channels, "AES67");
-        let lane = mixer.lane(&LaneConfig {
-            latency_ms: cfg.latency_ms,
-            max_correction_ppm: 1000.0,
-            ..Default::default()
-        });
+        let (sound, mut packets) = timed_send::ends(
+            cfg.rate,
+            usize::from(channels),
+            sdp.frames_per_packet(),
+            cfg.latency_ms,
+        );
         let stop = Arc::new(AtomicBool::new(false));
         let stats: Arc<Mutex<SendStats>> = Arc::default();
-        let (m, s, st, d) = (mixer.clone(), stop.clone(), stats.clone(), sdp.clone());
+        let health: Arc<SendHealth> = Arc::default();
+        let (s, st, d) = (stop.clone(), stats.clone(), sdp.clone());
+        let hl = health.clone();
         let ssrc = session_id as u32 ^ 0x5a5a_1234;
         let thread = std::thread::Builder::new()
             .name("idn-aes67-send".into())
             .spawn(move || {
                 // A packet a millisecond: real-time, asked before its time is counted (the
                 // ask can take a moment).
-                idn_common::rt::audio_this_thread();
-                idn_common::rt::flush_denormals();
+                idn_common::rt::sound_thread(idn_common::rt::Ask::MayWait);
                 let mut pause = idn_common::pause::Pause::new();
                 let to = SocketAddrV4::new(d.group, d.port);
                 let per = d.frames_per_packet() as i64;
@@ -251,10 +308,15 @@ impl Aes67Sender {
                             continue;
                         }
                     }
-                    m.fill(&mut buf);
+                    packets.fill(next, &mut buf);
                     encode(&buf, d.encoding, &mut bytes);
                     let ts = rtp_timestamp(next, d.offset);
-                    let _ = sock.send_to(&rtp_packet(d.payload, seq, ts, ssrc, &bytes), to);
+                    let packet = rtp_packet(d.payload, seq, ts, ssrc, &bytes);
+                    let late = idn_open_protocol::ptp::mono_ns() - due;
+                    match sock.send_to(&packet, to) {
+                        Ok(_) => hl.sent(late, per, d.rate),
+                        Err(_) => hl.send_failed(),
+                    }
                     seq = seq.wrapping_add(1);
                     next += per;
                     let ptp = match ptp_looked {
@@ -264,10 +326,8 @@ impl Aes67Sender {
                             Some(idn_open_protocol::node::clock::ptp_grandmaster().is_some())
                         }
                     };
-                    let mut x = st.lock_ok();
-                    x.packets += 1;
                     if let Some(p) = ptp {
-                        x.ptp = p;
+                        st.lock_ok().ptp = p;
                     }
                 }
             })?;
@@ -281,9 +341,9 @@ impl Aes67Sender {
         };
         Ok(Aes67Sender {
             sdp,
-            lane,
-            _mixer: mixer,
+            sound,
             stats,
+            health,
             _worker: worker,
             _sap: sap,
             ptp_lost: None,
@@ -315,21 +375,52 @@ impl Aes67Sender {
         gm
     }
 
-    /// Sound to send: an IDN block, with its site time when it has one
-    /// ([`idn_open_protocol::audio::site_time`]): then it goes out at that time plus the
-    /// latency, so streams from sources on the same clock line up.
+    /// Sound to send: an IDN block that says no place on the sample timeline. Its samples are
+    /// counted here, by its site time when it has one
+    /// ([`idn_open_protocol::audio::site_time`]). See [`Aes67Sender::push_numbered`].
     pub fn push(&self, block: &AudioBlock, site: Option<Ns>) {
-        self.lane
-            .push_timed(block.sample_rate, &block.channels, None, site);
+        self.push_numbered(block, None, site, None);
+    }
+
+    /// [`Aes67Sender::push`] of a block with its place on the sample timeline: it goes out by
+    /// that, the latency after it was taken, so streams from sources on the same clock line
+    /// up. Without one (`None`) its samples are counted here, by the source's own `stamp`
+    /// (nanoseconds of any clock) where there is one (`idn_sound::counted`). `trip`: the
+    /// round trip of the connection it came over, where it did (`AudioIn::trip`). Not on a
+    /// sound card's thread.
+    pub fn push_numbered(
+        &self,
+        block: &AudioBlock,
+        account: Option<&Account>,
+        stamp: Option<Ns>,
+        trip: Option<Trip>,
+    ) {
+        let (now, here) = timed_send::now();
+        let block = timed_send::Block {
+            account,
+            trip,
+            stamp,
+            rate: block.sample_rate,
+            channels: &block.channels,
+        };
+        self.sound.arrived_at(&block, now, here);
     }
 
     pub fn stats(&self) -> SendStats {
-        self.stats.lock_ok().clone()
+        let mut stats = self.stats.lock_ok().clone();
+        self.health.read(&mut stats);
+        stats
     }
 
-    /// The lane's counters (its buffer, drift correction, underruns).
-    pub fn lane_stats(&self) -> idn_open_protocol::audio::LaneStats {
-        self.lane.stats()
+    /// The delay played and needed, and the sound that was missing. `None` until something
+    /// was sent.
+    pub fn playout(&self) -> Option<RoutePlayout> {
+        self.sound.playout()
+    }
+
+    /// [`Aes67Sender::playout`] in words, for a status line.
+    pub(crate) fn sound_line(&self) -> String {
+        self.sound.line()
     }
 }
 
@@ -386,6 +477,57 @@ mod tests {
         // Eight packets are 4 ms at 96 kHz.
         assert_eq!(next_step(54_000_001, 48, 96_000), Step::Skip);
         assert_eq!(next_step(54_000_000, 48, 96_000), Step::Wait(54_000_000));
+    }
+
+    /// A packet is late when sent more than one packet time after it was due; the worst
+    /// lateness is kept whether late or not, and a refused send is counted apart, not
+    /// as a packet sent.
+    #[test]
+    fn late_packets_and_refused_sends_are_counted() {
+        assert!(!is_late(1_000_000, 48, 48_000));
+        assert!(is_late(1_000_001, 48, 48_000));
+        assert!(!is_late(-5_000_000, 48, 48_000));
+        // Half a millisecond a packet at 96 kHz.
+        assert!(is_late(500_001, 48, 96_000));
+        let health = SendHealth::default();
+        health.sent(-200_000, 48, 48_000);
+        health.sent(700_000, 48, 48_000);
+        health.sent(3_500_000, 48, 48_000);
+        health.sent(2_000_000, 48, 48_000);
+        health.send_failed();
+        let mut stats = SendStats::default();
+        health.read(&mut stats);
+        // (Two late ones in a row: it fell behind once.)
+        assert_eq!(
+            (stats.late, stats.worst_late_us, stats.send_errors),
+            (1, 3500, 1)
+        );
+        assert_eq!(stats.packets, 4);
+    }
+
+    /// The sender stands still for 40 ms, and all that is due goes at once: it fell behind
+    /// once, by 40 ms. When it falls behind again after that, that is the second time.
+    #[test]
+    fn a_stall_is_one_time_behind_and_not_one_for_each_packet() {
+        let health = SendHealth::default();
+        let read = || {
+            let mut stats = SendStats::default();
+            health.read(&mut stats);
+            (stats.packets, stats.late, stats.worst_late_us)
+        };
+        for _ in 0..100 {
+            health.sent(50_000, 48, 48_000);
+        }
+        assert_eq!(read(), (100, 0, 50));
+        for late_ms in (0..=40).rev() {
+            health.sent(late_ms * 1_000_000, 48, 48_000);
+        }
+        assert_eq!(read(), (141, 1, 40_000));
+        // A refused send in the middle of the next one is no packet and changes nothing.
+        health.sent(3_000_000, 48, 48_000);
+        health.send_failed();
+        health.sent(2_000_000, 48, 48_000);
+        assert_eq!(read(), (143, 2, 40_000));
     }
 
     /// The grandmaster announced follows the site clock's; one lost for a moment stays

@@ -83,6 +83,7 @@ pub(crate) fn audio_part(old: &MediaFrame) -> Option<Arc<MediaFrame>> {
             sample_rate: old.sample_rate,
             timecode: old.timecode,
             timestamp: old.timestamp,
+            account: old.account,
             hx_audio: old.hx_audio.clone(),
             ..Default::default()
         })

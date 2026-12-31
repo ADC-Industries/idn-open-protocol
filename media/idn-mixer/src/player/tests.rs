@@ -496,3 +496,68 @@ fn tracks_without_a_description() {
     let e = TrackInfo::open(root.path(), "Plain", RATE).unwrap_err();
     assert!(e.contains("tempo_bpm"), "{e}");
 }
+
+/// A player whose reader, commands or state hold its lock as the desk's clock comes plays
+/// on, no sample missing and none twice, a fade as it would be; held twice in a row the
+/// second block is silence, counted as an underrun, and it goes on where it was.
+#[test]
+fn a_player_held_by_another_plays_on() {
+    let root = TempDir::new("player-held");
+    let keys = (0..u64::from(RATE)).map(ramp).collect();
+    track(
+        root.path(),
+        "Held",
+        &[("keys.wav", "keys", keys)],
+        json!({}),
+    );
+    let (mut p, _) = open(root.path(), &["Held"]);
+    p.play(None, None).unwrap();
+    wait("rendered ahead", || {
+        p.inner.live.lock_ok().queue.len() >= 20
+    });
+    // (Its reader ended: nobody but this test holds the lock from here on.)
+    p.inner.live.lock_ok().stop = true;
+    p.inner.cv.notify_all();
+    p.reader.take().unwrap().join().unwrap();
+    let mut feed = p.feed();
+    let mut played = Vec::new();
+    let mut tick = |held: bool| {
+        let _held = held.then(|| p.inner.live.lock_ok());
+        feed.tick(|_, lanes| {
+            if let Some(l) = lanes {
+                played.extend_from_slice(&l[0]);
+            }
+            lanes.is_some()
+        })
+    };
+    for held in [false, false, true, false, false, true] {
+        assert!(tick(held));
+    }
+    assert!(!tick(true), "held twice in a row");
+    assert!(tick(false));
+    // A pause asked for, its fade over a little more than two blocks: the block after is
+    // the copy made before it, the fade begins with the next, its second block a copy.
+    let step = -1.0 / 300.0f32;
+    {
+        let mut g = p.inner.live.lock_ok();
+        (g.step, g.then) = (step, Some(After::Pause));
+    }
+    for held in [true, false, true, false] {
+        assert!(tick(held));
+    }
+    assert!(!tick(false), "paused");
+    let g = p.inner.live.lock_ok();
+    assert_eq!(
+        (g.playing, g.after, g.underruns),
+        (false, Some(After::Pause), 1)
+    );
+    drop(g);
+    let mut gain = 1.0f32;
+    assert_eq!(played.len(), 11 * BLOCK);
+    for (k, &v) in played.iter().enumerate() {
+        if k >= 8 * BLOCK && gain > 0.0 {
+            gain = (gain + step).clamp(0.0, 1.0);
+        }
+        assert_eq!(v, ramp(k as u64) * gain, "frame {k}");
+    }
+}

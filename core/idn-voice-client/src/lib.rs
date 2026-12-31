@@ -17,11 +17,13 @@
 //!   the speaker's ([`Client::pull_speaker_i16`]); the library cuts frames of the talk's
 //!   length (its channel's `frame_ms` in the channel list, else `hello`'s: 20 ms, or 10 ms
 //!   where the mode is `low` or `datagram`; `talking` confirms it), codes Opus (mono, 24 kbit/s, in-band FEC) and sends only while talking;
-//!   it keeps a jitter buffer per talker (from each channel's jitter settings), decodes
-//!   packets of any length (each by its own duration), conceals losses and mixes, at 48
-//!   kHz mono. The microphone may come at any rate: one Opus doesn't code (44.1 kHz) is
-//!   converted to 48 kHz first. The sound itself (Opus, the jitter buffer, a talker's
-//!   playing) is idn-voice-audio's, shared with the Voice programs and idn-iem.
+//!   it plays each talker at a delay of its own (within each channel's jitter settings),
+//!   decodes packets of any length (each by its own duration), conceals losses and mixes, at
+//!   48 kHz mono. The microphone may come at any rate: one Opus doesn't code (44.1 kHz) is
+//!   converted to 48 kHz first. The sound itself (Opus, a talker's receiving and playing, on
+//!   IDN's sound engine) is idn-voice-audio's, shared with the Voice programs and idn-iem.
+//!   Packets are decoded as they come, on the library's threads, what is missing is made up
+//!   at its playing time, and the pull only plays.
 //! - **Latency** ([`Latency`]: each channel's `latency` in the channel list, else the
 //!   site's, `hello`'s): `standard` and `low` send sound on
 //!   the reliable stream (QUIC) or the WebSocket, held through a dead zone and sent again

@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::pretend;
 
 /// Answers to one address are held to its budget; another address has its own, and
 /// the budget comes back with time.
@@ -205,6 +206,11 @@ fn addresses_become_patches() {
     assert_eq!(
         cmd("/cmd", Arg::Str("clear_solo".into())),
         ("clear_solo".into(), json!({}))
+    );
+    // (Not waiting for the disk: the messages after it would.)
+    assert_eq!(
+        cmd("/record/stop", Arg::Int(1)),
+        ("record_stop".into(), json!({"wait": false}))
     );
     // A query, and what is refused.
     assert_eq!(
@@ -600,7 +606,14 @@ fn one_packet_cannot_hold_the_port() {
     let sh = shared("OSC packet test");
     let from: SocketAddr = "127.0.0.1:9".parse().unwrap();
     let nothing = vec![Message::new("/nothing", vec![]); 5000];
-    assert!(sh.packet(&nothing, from) <= MAX_MESSAGES);
+    sh.arrived(from, nothing);
+    let packets = sh.waiting.take(Duration::ZERO);
+    assert_eq!(packets.len(), 1);
+    assert_eq!(
+        (packets[0].msgs.len(), packets[0].sent),
+        (MAX_MESSAGES, 5000)
+    );
+    sh.packets(&packets);
     // As many queries as the budget has room for, and no more.
     let room = (ANSWER_BURST / QUERY_COST as f64) as usize;
     let ip: SocketAddr = "192.168.7.9:9000".parse().unwrap();
@@ -613,14 +626,17 @@ fn one_packet_cannot_hold_the_port() {
 fn one_address_cannot_take_every_subscription() {
     let sh = shared("OSC places test");
     let at = |ip: u8, port: u16| SocketAddr::from(([127, 0, 0, ip], port));
-    let subscribe = Message::new("/subscribe", vec![]);
+    let subscribe = |from| {
+        sh.arrived(from, vec![Message::new("/subscribe", vec![])]);
+        sh.packets(&sh.waiting.take(Duration::ZERO));
+    };
     for port in 1..=6 {
-        sh.handle(&subscribe, at(1, port));
+        subscribe(at(1, port));
     }
     assert_eq!(sh.subscribing().len(), MAX_SUBSCRIBERS_PER_ADDRESS);
     // A renewal is no new place.
-    sh.handle(&subscribe, at(1, 1));
-    sh.handle(&subscribe, at(2, 1));
+    subscribe(at(1, 1));
+    subscribe(at(2, 1));
     let subs = sh.subscribing();
     assert_eq!(subs.len(), MAX_SUBSCRIBERS_PER_ADDRESS + 1);
     assert!(subs.contains(&at(1, 1)) && subs.contains(&at(2, 1)));
@@ -633,4 +649,250 @@ fn a_port_without_an_allow_list_says_it_is_open() {
     assert_eq!(sh.counts()["open"], true);
     sh.allow = vec!["192.168.7.1".parse().unwrap()];
     assert_eq!(sh.counts()["open"], false);
+}
+
+fn float(addr: String, x: f32) -> Message {
+    Message::new(addr, vec![Arg::Float(x)])
+}
+
+/// A port without its threads, on a desk whose blocks run in pretend time.
+fn port_of(console: &Arc<Console>) -> Shared {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    Shared::new(console.clone(), socket, 0, vec![])
+}
+
+/// A packet of 256 messages is one change, two blocks after the desk took it on, whatever
+/// the block: nothing of it is left out, and all of it begins at one sample.
+#[test]
+fn a_whole_packet_is_one_change() {
+    let from: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    for block in [128, 256] {
+        let console = Arc::new(pretend::desk("OSC bundle test", 64, block));
+        let sh = port_of(&console);
+        let mut msgs = Vec::new();
+        for ch in 1..=64 {
+            let x = ch as f32;
+            msgs.push(float(format!("/ch/{ch}/fader"), -x / 2.0));
+            msgs.push(float(format!("/ch/{ch}/pan"), x / 128.0));
+            msgs.push(float(format!("/ch/{ch}/eq/2/gain"), x / 16.0));
+            msgs.push(Message::new(format!("/ch/{ch}/mute"), vec![Arg::Int(1)]));
+        }
+        assert_eq!(msgs.len(), MAX_MESSAGES);
+        let clock = pretend::Clock::begin(&console);
+        let before = (clock.blocks(), clock.asks());
+        sh.arrived(from, msgs);
+        sh.packets(&sh.waiting.take(Duration::ZERO));
+        assert_eq!(clock.asks() - before.1, 2, "one change at {block}");
+        assert_eq!(clock.blocks() - before.0, 2, "at {block}");
+        let s = console.settings_said();
+        for (i, c) in s.channels.iter().enumerate() {
+            let x = (i + 1) as f32;
+            assert_eq!((c.fader, c.pan, c.mute), (-x / 2.0, x / 128.0, true));
+            assert_eq!(c.eq[1].gain, x / 16.0, "channel {}", i + 1);
+        }
+    }
+}
+
+/// `faders` moved together `per_s` times a second for `seconds`, each move a packet of its
+/// own: after each round the desk stands at the last values that came, and none was in force
+/// more than four blocks after it came (the change under way, and its own).
+fn ride(block: usize, faders: usize, per_s: usize, seconds: usize) {
+    let console = Arc::new(pretend::desk("OSC ride test", 8, block));
+    let sh = port_of(&console);
+    let from: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let clock = pretend::Clock::begin(&console);
+    let start = clock.blocks();
+    let comes_at = |k: usize| start + (k * 48_000 / per_s / block) as u64;
+    let value = |k: usize, f: usize| -((k % 977) as f32) / 20.0 - f as f32;
+    let (total, mut came, mut worst) = (per_s * seconds, 0, 0);
+    while came < total {
+        let first = came;
+        while came < total && comes_at(came) <= clock.blocks() {
+            for f in 0..faders {
+                sh.arrived(
+                    from,
+                    vec![float(format!("/ch/{}/fader", f + 1), value(came, f))],
+                );
+            }
+            came += 1;
+        }
+        let packets = sh.waiting.take(Duration::ZERO);
+        if packets.is_empty() {
+            clock.block();
+            continue;
+        }
+        sh.packets(&packets);
+        assert!(sh.waiting.take(Duration::ZERO).is_empty(), "all taken");
+        worst = worst.max(clock.blocks() - comes_at(first));
+        let s = console.settings_said();
+        for f in 0..faders {
+            assert_eq!(s.channels[f].fader, value(came - 1, f), "fader {f}");
+        }
+    }
+    assert!(worst <= 4, "{worst} blocks late at {block}");
+}
+
+#[test]
+fn eight_faders_moved_at_once_keep_up() {
+    for block in [128, 256] {
+        ride(block, 8, 50, 10);
+    }
+}
+
+#[test]
+fn one_fader_moved_faster_than_the_desk_takes_it_ends_on_the_last_value() {
+    for block in [128, 256] {
+        ride(block, 1, 3000, 1);
+    }
+}
+
+/// The messages that wait, by packet.
+fn those_in(w: &Waiting) -> Vec<Vec<Message>> {
+    let mut all = Vec::new();
+    loop {
+        let some = w.take(Duration::ZERO);
+        if some.is_empty() {
+            return all;
+        }
+        all.extend((some.into_iter()).map(|p| p.msgs.into_iter().flatten().collect()));
+    }
+}
+
+/// A value that waits makes way for a newer one of the same setting from the same sender,
+/// but not past a command that uses it as it is then, nor for one that may be refused where
+/// it isn't.
+#[test]
+fn a_newer_value_takes_the_place_of_one_that_waits() {
+    let at = |port: u16| SocketAddr::from(([127, 0, 0, 1], port));
+    let fader = |x: f32| float("/ch/1/fader".into(), x);
+    let w = Waiting::default();
+    for k in 0..100_000 {
+        assert_eq!(w.put(at(1), vec![fader(-(k as f32) / 5000.0)]), 0);
+    }
+    assert_eq!(w.put(at(2), vec![fader(-3.0)]), 0);
+    let got: Vec<Message> = those_in(&w).into_iter().flatten().collect();
+    assert_eq!(got, [fader(-99_999.0 / 5000.0), fader(-3.0)]);
+
+    // Behind one that stays, packets left empty don't pile up, and the newest is still found.
+    let mute = |ch: usize| Message::new(format!("/ch/{ch}/mute"), vec![Arg::Int(1)]);
+    w.put(at(1), vec![mute(1)]);
+    for k in 0..100_000 {
+        assert_eq!(w.put(at(1), vec![fader(-(k as f32) / 5000.0)]), 0);
+        assert!(w.kept() <= 2 * waiting::MAX_WAITING);
+    }
+    w.put(at(1), vec![mute(2)]);
+    w.put(at(1), vec![fader(-1.0)]);
+    let got: Vec<Message> = those_in(&w).into_iter().flatten().collect();
+    assert_eq!(got, [mute(1), mute(2), fader(-1.0)]);
+
+    let save = Message::new("/snapshot/save", vec![Arg::Str("A".into())]);
+    let text = Message::new("/ch/1/fader", vec![Arg::Str("loud".into())]);
+    let mute = Message::new("/ch/1/mute", vec![Arg::Int(1)]);
+    let one = vec![fader(-1.0), mute.clone(), fader(-2.0), save.clone()];
+    w.put(at(1), one);
+    w.put(at(1), vec![fader(-4.0), text.clone(), fader(f32::INFINITY)]);
+    w.put(at(1), vec![mute.clone()]);
+    let got = those_in(&w);
+    assert_eq!(got[0], [mute.clone(), fader(-2.0), save]);
+    assert_eq!(got[1], [fader(-4.0), text, fader(f32::INFINITY)]);
+    assert_eq!(got[2], [mute]);
+}
+
+/// What waits has an end: past it a message is not taken, and the sender told; a newer value
+/// of a setting that waits still is.
+#[test]
+fn what_waits_has_an_end_and_the_sender_is_told() {
+    let sh = shared("OSC room test");
+    let tablet = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let wait = Some(Duration::from_secs(5));
+    tablet.set_read_timeout(wait).unwrap();
+    let from = tablet.local_addr().unwrap();
+    let nth = |k: usize, x: f32| float(format!("/ch/{k}/fader"), x);
+    for k in 0..waiting::MAX_WAITING {
+        assert_eq!(sh.waiting.put(from, vec![nth(k, -1.0)]), 0);
+    }
+    assert_eq!(sh.waiting.put(from, vec![nth(7, -2.0)]), 0);
+    sh.arrived(from, vec![nth(0, -2.0), nth(waiting::MAX_WAITING, -1.0)]);
+    let mut buf = vec![0u8; 65536];
+    let (n, _) = tablet.recv_from(&mut buf).unwrap();
+    let told = decode(&buf[..n]).unwrap();
+    assert_eq!(told[0].addr, "/error");
+    assert!(
+        matches!(&told[0].args[0], Arg::Str(e) if e.starts_with("busy: ") && e.contains("1 of these 2")),
+        "{told:?}"
+    );
+}
+
+/// Commands among a packet's values are done in their place, and one refused is answered
+/// without stopping the others.
+#[test]
+fn a_packets_commands_are_done_in_their_place() {
+    let sh = shared("OSC order test");
+    let tablet = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let wait = Some(Duration::from_secs(5));
+    tablet.set_read_timeout(wait).unwrap();
+    let fader = |x: f32| float("/ch/1/fader".into(), x);
+    let name = || vec![Arg::Str("Then".into())];
+    sh.arrived(
+        tablet.local_addr().unwrap(),
+        vec![
+            fader(-6.0),
+            Message::new("/snapshot/save", name()),
+            float("/ch/1/nothing".into(), 1.0),
+            fader(-12.0),
+            Message::new("/ch/1/fader", vec![]),
+        ],
+    );
+    sh.packets(&sh.waiting.take(Duration::ZERO));
+    assert_eq!(sh.console.settings_said().channels[0].fader, -12.0);
+    let (mut got, mut buf) = (Vec::new(), vec![0u8; 65536]);
+    while got.len() < 3 {
+        let (n, _) = tablet.recv_from(&mut buf).unwrap();
+        got.extend(decode(&buf[..n]).unwrap());
+    }
+    assert_eq!(got[0].addr, "/error");
+    assert_eq!(
+        got[1],
+        fader(-12.0),
+        "the query is answered as the desk is after it"
+    );
+    sh.arrived(
+        "127.0.0.1:9".parse().unwrap(),
+        vec![Message::new("/snapshot/recall", name())],
+    );
+    sh.packets(&sh.waiting.take(Duration::ZERO));
+    assert_eq!(sh.console.settings_said().channels[0].fader, -6.0);
+}
+
+/// Through the port itself, with the desk's own clock: packets sent far faster than the desk
+/// takes them, each with one value, end with every fader on its last.
+#[test]
+fn single_packets_sent_at_once_end_on_the_last_values() {
+    for block in [128, 256] {
+        let cfg = crate::engine::ConsoleConfig {
+            name: "OSC burst test".into(),
+            channels: 8,
+            block: Some(block),
+            mdns: Some(false),
+            ..Default::default()
+        };
+        let console = Arc::new(Console::start(cfg).unwrap());
+        let osc = Osc::start(console.clone(), 0, vec![]).unwrap();
+        let tablet = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = ("127.0.0.1", osc.port());
+        for k in 0..200 {
+            for f in 0..8 {
+                let m = float(format!("/ch/{}/fader", f + 1), -(k as f32) / 4.0 - f as f32);
+                tablet.send_to(&encode(&m), to).unwrap();
+            }
+            // (Time for the port's thread on a loaded machine: the system's own buffer is
+            // not what is tried here.)
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        idn_common::testing::wait_for("the last values", Duration::from_secs(20), || {
+            let s = console.settings_said();
+            (0..8).all(|f| s.channels[f].fader == -199.0 / 4.0 - f as f32)
+        });
+        drop(osc);
+    }
 }

@@ -88,6 +88,43 @@ impl PlayState {
         self.stretch = new_stretch();
         self.played = at;
     }
+
+    /// The next block, while playing (`None`: paused, ended, or not read in time, an
+    /// underrun, counted). `jump`: [`Soundcheck`]'s.
+    fn next(&mut self, jump: u64) -> Option<Block> {
+        if !self.playing {
+            return None;
+        }
+        if let Some((at, b)) = self.queue.pop_front() {
+            // (A loop's turn, a section begun, a gap opened where it plays.)
+            if at.abs_diff(self.played) > jump {
+                self.jumps_to(at);
+            } else {
+                self.played = at;
+            }
+            return Some(b);
+        }
+        // Waiting for the first block after the load or a locate: nothing; at the end,
+        // stopped; at the end of what is there of a recording being made, silence until more
+        // comes; else late (an underrun).
+        if self.locate.is_none() {
+            if self.ended {
+                self.playing = false;
+            } else if !self.at_end && !self.fresh {
+                self.underruns += 1;
+            }
+        }
+        None
+    }
+
+    /// Whether a block is due after the first of what is read ahead (which the clock has a
+    /// copy of): silence in its place is a block late. One is while there is another, and
+    /// while the reader is to bring more (at its end, with the last seconds still to play,
+    /// it brings none).
+    fn due(&self) -> bool {
+        let more = !self.ended && !self.at_end && !self.fresh;
+        self.playing && self.locate.is_none() && (self.queue.len() > 1 || more)
+    }
 }
 
 /// A place on the timeline after `moved` (each: everything from a place on, by so many
@@ -121,6 +158,87 @@ pub struct Soundcheck {
     /// Blocks played, back to the reader to be freed there ([`Soundcheck::done`]).
     pub(super) used: SyncSender<Block>,
     pub(super) thread: Option<std::thread::JoinHandle<()>>,
+    /// The desk input each of a block's tracks plays to, and a block's frames
+    /// ([`Soundcheck::feed`] makes its room by them).
+    order: Vec<usize>,
+    block: usize,
+}
+
+/// A soundcheck's end on the desk's clock ([`Soundcheck::feed`]): each block of it, never
+/// waited for.
+///
+/// What is read ahead is behind a lock that the reader, the transport and the status take
+/// too. The clock only tries it. So that a block it finds held is still heard, it keeps a
+/// copy of the block after the one it plays: that one is played then, and taken from what
+/// is read ahead at the next look. (Held twice in a row: silence, counted as an underrun.)
+/// All its room is made with it; whoever asked for it frees it.
+pub struct SoundcheckFeed {
+    /// The desk inputs it plays in place of.
+    pub inputs: Vec<usize>,
+    jump: u64,
+    st: Arc<(Mutex<PlayState>, Condvar)>,
+    used: SyncSender<Block>,
+    /// The block after the one last played, and its place (`None`: there was none).
+    ahead: Block,
+    ahead_at: Option<u64>,
+    /// The place of the block played from the copy, still in what is read ahead.
+    owed: Option<u64>,
+    /// Whether a block was due after the copy at the last look ([`PlayState::due`]), and
+    /// those that were due and silent since: told as underruns at the next.
+    due: bool,
+    silent: u64,
+}
+
+impl SoundcheckFeed {
+    /// This tick's block, by desk input, to `f` (`None`: paused, ended, or not there in
+    /// time).
+    pub fn tick<R>(&mut self, f: impl FnOnce(Option<&[(usize, Vec<f32>)]>) -> R) -> R {
+        let (lock, cv) = &*self.st;
+        let Some(mut g) = lock.try_lock_ok() else {
+            let at = self.ahead_at.take();
+            if at.is_some() {
+                self.owed = at;
+            } else if self.due {
+                self.silent += 1;
+            }
+            return f(at.is_some().then_some(self.ahead.as_slice()));
+        };
+        g.underruns += std::mem::take(&mut self.silent);
+        // The one played from the copy, if it is still there (not after a locate: what was
+        // read ahead is gone then). Taken also when paused since: it was heard.
+        let first = g.queue.front().map(|b| b.0);
+        let heard = if self.owed.take().is_some_and(|at| first == Some(at)) {
+            let playing = std::mem::replace(&mut g.playing, true);
+            let b = g.next(self.jump);
+            g.playing = playing;
+            b
+        } else {
+            None
+        };
+        let block = g.next(self.jump);
+        self.due = g.due();
+        self.ahead_at = None;
+        if g.playing
+            && let Some((at, b)) = g.queue.front()
+        {
+            // (Always the same tracks and frames: its room was made for them.)
+            for ((_, to), (_, from)) in self.ahead.iter_mut().zip(b) {
+                to.clear();
+                to.extend_from_slice(from);
+            }
+            self.ahead_at = (b.len() == self.ahead.len()).then_some(*at);
+        }
+        drop(g);
+        if block.is_some() || heard.is_some() {
+            cv.notify_all();
+        }
+        let r = f(block.as_deref());
+        // (Freed by the reader, not here.)
+        for b in [heard, block].into_iter().flatten() {
+            let _ = self.used.try_send(b);
+        }
+        r
+    }
 }
 
 /// Read ahead, at most, in seconds (in blocks: by the block's size).
@@ -202,6 +320,7 @@ impl Soundcheck {
         ));
         let stop = Arc::new(AtomicBool::new(false));
         let (labels, ins) = (session.labels(), session.inputs());
+        let order = session.order(inputs);
         let (s2, stop2, dir2) = (st.clone(), stop.clone(), dir.to_owned());
         let (used, used_rx) = sync_channel::<Block>(USED_DEPTH);
         let thread = std::thread::Builder::new()
@@ -225,7 +344,26 @@ impl Soundcheck {
             stop,
             used,
             thread: Some(thread),
+            order,
+            block,
         })
+    }
+
+    /// Its end on the desk's clock, all its room made here. (One at a time: both would take
+    /// its blocks.)
+    pub fn feed(&self) -> SoundcheckFeed {
+        let room = |&i: &usize| (i, Vec::with_capacity(self.block));
+        SoundcheckFeed {
+            inputs: self.inputs.clone(),
+            jump: self.jump,
+            st: self.st.clone(),
+            used: self.used.clone(),
+            ahead: self.order.iter().map(room).collect(),
+            ahead_at: None,
+            owed: None,
+            due: false,
+            silent: 0,
+        }
     }
 
     /// The recording's folder.
@@ -372,37 +510,13 @@ impl Soundcheck {
     pub fn next(&self) -> Option<Block> {
         let (lock, cv) = &*self.st;
         let mut g = lock.lock_ok();
-        if !g.playing {
-            return None;
+        let b = g.next(self.jump);
+        // (With the lock let go: the reader woken by it had to wait for it.)
+        drop(g);
+        if b.is_some() {
+            cv.notify_all();
         }
-        match g.queue.pop_front() {
-            Some((at, b)) => {
-                // (A loop's turn, a section begun, a gap opened where it plays.)
-                if at.abs_diff(g.played) > self.jump {
-                    g.jumps_to(at);
-                } else {
-                    g.played = at;
-                }
-                // (With the lock let go: the reader woken by it had to wait for it, and
-                // the clock's next block could find it held.)
-                drop(g);
-                cv.notify_all();
-                Some(b)
-            }
-            None => {
-                // Waiting for the first block after the load or a locate: nothing; at the
-                // end, stopped; at the end of what is there of a recording being made,
-                // silence until more comes; else late (an underrun).
-                if g.locate.is_none() {
-                    if g.ended {
-                        g.playing = false;
-                    } else if !g.at_end && !g.fresh {
-                        g.underruns += 1;
-                    }
-                }
-                None
-            }
-        }
+        b
     }
 
     /// Where it is, in samples at `rate`, and whether it plays: the two numbers alone

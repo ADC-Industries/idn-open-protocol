@@ -6,7 +6,7 @@ use super::*;
 mod clock;
 mod routing;
 mod switchers;
-pub(super) use clock::{Behind, Held, HeldAt, WorstLate, run};
+pub(super) use clock::{Behind, Held, HeldAt, SlowBlocks, SlowCounts, WorstLate, run};
 use routing::*;
 pub(super) use routing::{
     feed_outputs, outputs_late_ms, say_late, send_feeds, send_routes, update_routed,
@@ -145,8 +145,7 @@ pub(super) fn watch_plugins(sh: &Arc<Shared>, st: &mut Watched) {
             && let Some(chain) = sh.plugins.stuck_too_long()
         {
             // (The host let go of with the desk let go: its last drop stops its process.)
-            let old = sh.desk.lock_ok().set_plugins(None, BTreeMap::new());
-            drop(old);
+            no_plugins(sh);
             idn_open_protocol::log::log(&format!(
                 "mixer: {} stopped answering for 10 s: set aside, the plugin host started again",
                 crate::plugins::strip_name(chain)
@@ -158,8 +157,7 @@ pub(super) fn watch_plugins(sh: &Arc<Shared>, st: &mut Watched) {
         // (A host that couldn't be started is tried again as one that stopped: an untouched
         // desk stayed without its plugins.)
         if sh.plugins.stopped() || sh.plugins.host_missing() {
-            let old = sh.desk.lock_ok().set_plugins(None, BTreeMap::new());
-            drop(old);
+            no_plugins(sh);
             let wanted = crate::plugins::any_wanted(&sh.said.settings());
             // Not more than once in 5 s, then 10, 20 … up to a minute (a plugin that
             // crashes as it loads). The rest of the round runs meanwhile: routing, saving,
@@ -194,6 +192,7 @@ pub(super) fn watch_plugins(sh: &Arc<Shared>, st: &mut Watched) {
             late_settings::look(sh, unread);
             save_desk(sh, saved);
             save_again(sh);
+            kept_delays::keep(sh, false);
             // (Every 5 s: what couldn't be read of the lists taken up once it can be.)
             if tick.is_multiple_of(20) {
                 for file in [SNAPSHOTS_FILE, SNAPSHOT_ORDER_FILE, PRESETS_FILE] {
@@ -211,6 +210,7 @@ pub(super) fn watch_plugins(sh: &Arc<Shared>, st: &mut Watched) {
                     idn_open_protocol::log::log("mixer: restart asked for: starting again");
                     store_states(sh, true, None);
                     save_desk(sh, saved);
+                    kept_delays::keep(sh, true);
                     std::process::exit(idn_common::supervisor::AGAIN_NOW);
                 }
             }
@@ -266,6 +266,7 @@ fn rate_moved(sh: &Shared, saved: &mut SavedDesk, said: &mut u32) {
         ));
         store_states(sh, true, None);
         save_desk(sh, saved);
+        kept_delays::keep(sh, true);
         std::process::exit(idn_common::supervisor::AGAIN_NOW);
     }
     *said = want;
@@ -303,6 +304,9 @@ pub(super) fn file_known(sh: &Shared, file: &'static str) -> Result<(), String> 
         SNAPSHOT_ORDER_FILE => load_state(dir, file, |b| serde_json::from_slice(b).ok())
             .map(|v| *sh.snapshot_order.lock_ok() = v),
         PRESETS_FILE => load_presets(dir).map(|v| *sh.presets.lock_ok() = v),
+        DELAYS_FILE => {
+            kept_delays::load(dir).map(|v| sh.kept_delays.take_in(v, &sh.said.settings()))
+        }
         _ => return Err(why),
     };
     match read {
@@ -320,7 +324,7 @@ pub(super) fn file_known(sh: &Shared, file: &'static str) -> Result<(), String> 
 
 /// Whether `file`, held in memory since the start, couldn't be read then: not saved over,
 /// and a problem.
-fn not_to_save(sh: &Shared, file: &'static str) -> bool {
+pub(super) fn not_to_save(sh: &Shared, file: &'static str) -> bool {
     let Err(why) = file_known(sh, file) else {
         return false;
     };
@@ -366,7 +370,7 @@ pub(super) fn save_desk(sh: &Shared, last: &mut SavedDesk) {
 
 /// Keeps what saving `file` came to: one that couldn't be saved is a problem
 /// (`state_not_saved`) until it is, said in the log once and once more when it is saved.
-fn note_saved(sh: &Shared, file: &'static str, done: io::Result<()>) {
+pub(super) fn note_saved(sh: &Shared, file: &'static str, done: io::Result<()>) {
     let mut unsaved = sh.unsaved.lock_ok();
     match done {
         Ok(()) => {
@@ -476,72 +480,111 @@ pub(super) fn sync_plugins(sh: &Shared, recall: bool) {
         return;
     }
     let (io, chains) = sh.plugins.apply(&s, recall);
-    // (The host before dropped with the desk let go: its last drop stops its process.)
-    let mut rings = rings_for(sh, &chains);
-    let old = sh.desk.lock_ok().set_plugins_in(io, chains, &mut rings);
-    drop((old, rings));
+    // (What comes back is freed here, the host it had among it: its last drop stops its
+    // process.)
+    // (Made again, with its rings, if the clock's thread ended with it in hand: nothing else
+    // would tell the desk of these plugins before the next change. The same host replaces
+    // itself.)
+    asks::put(sh, || {
+        let (chains, rings) = rings_for(sh, chains.clone());
+        Ask::Plugins {
+            plugins: io.clone(),
+            chains,
+            rings,
+            old: None,
+        }
+    });
     tell_sleepers(sh);
+}
+
+/// The desk without its plugins: the host it had let go here, not by the clock's thread
+/// (a host's last drop stops its process).
+fn no_plugins(sh: &Shared) {
+    drop(asks::tell(
+        sh,
+        Ask::Plugins {
+            plugins: None,
+            chains: BTreeMap::new(),
+            rings: crate::desk::Rings::default(),
+            old: None,
+        },
+    ));
 }
 
 /// Which chains may sleep now, told to the desk; those whose plugins changed run again.
 pub(super) fn tell_sleepers(sh: &Shared) {
     let (tails, changed) = sh.plugins.sleepers();
-    sh.desk.lock_ok().set_sleepers(&tails, &changed);
+    let tails = crate::desk::Sleepers::new(&tails);
+    drop(asks::tell(sh, Ask::Sleepers { tails, changed }));
 }
 
-/// The rings the desk's delay lines need for `chains`, made with the desk let go.
-fn rings_for(sh: &Shared, chains: &BTreeMap<u32, u32>) -> crate::desk::Rings {
-    let mut rings = crate::desk::Rings::new();
-    sh.desk.lock_ok().rings_wanted(chains, &mut rings);
-    rings.make();
-    rings
+/// The rings the desk's delay lines need for `chains`, made here: the desk only says
+/// which. (`chains` goes there and back.)
+fn rings_for(sh: &Shared, chains: BTreeMap<u32, u32>) -> (BTreeMap<u32, u32>, crate::desk::Rings) {
+    loop {
+        let wanted = Ask::RingsWanted {
+            chains: chains.clone(),
+            rings: crate::desk::Rings::new(sh.said.shape().0),
+        };
+        // (Lost with a clock's thread that ended: only looked at, so asked again.)
+        if let Ok(Ask::RingsWanted { chains, mut rings }) = asks::ask(sh, wanted) {
+            rings.make();
+            return (chains, rings);
+        }
+    }
 }
 
 /// The chains' latencies as they are now, told to the desk: the strips line up again. What
 /// that takes is made, and what it replaces freed, with the desk let go.
 pub(super) fn set_chains(sh: &Shared, chains: BTreeMap<u32, u32>) {
-    let mut rings = rings_for(sh, &chains);
-    sh.desk.lock_ok().set_chains_in(chains, &mut rings);
-    drop(rings);
+    // (Made again, with its rings, if the clock's thread ended with it in hand.)
+    asks::put(sh, || {
+        let (chains, rings) = rings_for(sh, chains.clone());
+        Ask::Chains { chains, rings }
+    });
 }
 
-/// Changes the desk's settings: `f` on a copy, normalised, then swapped in. Only the swap
-/// holds the desk, which the clock thread takes every block; the clone, the change, the
-/// normalising and freeing the old settings are done with it let go. (The plugins' saved
+/// Changes the desk's settings: `f` on a copy, normalised, then swapped in by the clock's
+/// thread between two blocks ([`put_in_force`]); the clone, the change, the
+/// normalising and freeing the old settings are done with the desk let go. (The plugins' saved
 /// states, hundreds of kB, are shared between the copies, not copied.)
-/// Changes take turns on `editing`, so none is lost to another made at the same time.
+/// None is lost to another made at the same time: those that wait go together ([`Changes`]).
+/// It is in force when this returns; within commands run together ([`Console::together`]),
+/// when those are.
 /// Refused while an export runs ([`super::render::BUSY`]), but for the export's own moves.
+/// `f` is called once more where another change it was made on couldn't be put in force: what
+/// it leaves outside the settings is then the last call's.
 pub(super) fn change_settings(
     sh: &Shared,
     slow: bool,
-    f: impl FnOnce(&mut Settings) -> Result<(), String>,
+    f: impl FnMut(&mut Settings) -> Result<(), String>,
 ) -> Result<(), String> {
-    let _turn = sh.editing.lock_ok();
-    if sh.render.running() && !super::moves::replaying() {
-        return Err(super::render::BUSY.into());
-    }
-    let (now, (n, outputs)) = (sh.said.settings(), sh.said.shape());
-    let mut s = (*now).clone();
-    f(&mut s)?;
-    let s = s.normalised(n, outputs);
-    let (iem_meter_hz, behind_ms) = (s.iem_meter_hz, s.behind_ms);
-    // The suppressors it turns on made first, the desk let go; the effect units of
-    // a new kind, the output patch and the IEM lanes too. What they replace is
-    // freed below, the desk let go.
-    let (nr, fx) = {
-        let d = sh.desk.lock_ok();
-        (d.denoisers_needed(&s), d.fx_needed(&s))
+    change_settings_at(sh, None, slow, f)
+}
+
+/// [`change_settings`] that begins at sample `at` of the desk's timeline (`None`: the next
+/// block's first; see [`crate::desk::Seen::next_sample`]). What is said of the settings has
+/// it when this returns, also while it waits for its sample; a change made meanwhile that
+/// begins sooner leaves it to its own.
+pub(super) fn change_settings_at(
+    sh: &Shared,
+    at: Option<i64>,
+    slow: bool,
+    mut f: impl FnMut(&mut Settings) -> Result<(), String>,
+) -> Result<(), String> {
+    let (n, outputs) = sh.said.shape();
+    let change = |now: &Arc<Settings>| -> Result<Arc<Settings>, String> {
+        let mut s = (**now).clone();
+        f(&mut s)?;
+        Ok(Arc::new(s.normalised(n, outputs)))
     };
-    let made = crate::desk::Prepared::make(&s, outputs, sh.rate, nr, fx);
-    let old = sh.desk.lock_ok().set_normalised_with(s, slow, made);
-    // To the mix moves' writer while it records (§M.35).
-    super::moves::changed(sh, &now);
-    // Mirrored in this edit's turn: two edits racing can't leave it the older one's.
-    sh.iem_meter_hz.store(iem_meter_hz, Ordering::Relaxed);
-    sh.behind.set_threshold_ms(behind_ms);
-    drop(old);
-    drop(now);
-    Ok(())
+    if at.is_some() || slow || super::moves::replaying() {
+        sh.editing.change_alone(sh, at, slow, change)
+    } else if together::stepping(sh) {
+        together::add(sh, change)
+    } else {
+        sh.editing.join(sh, change)
+    }
 }
 
 #[cfg(test)]
@@ -590,6 +633,13 @@ mod late_tests {
         assert!(s.now);
         assert_eq!(b.take_round_worst_ms(), 12.0);
         assert_eq!(b.take_round_worst_ms(), 0.0);
+        assert_eq!(b.take_round_fell(), (3, 12.0), "the latest alone");
+        assert_eq!(b.take_round_fell(), (0, 0.0), "taken once");
+        // Going on: only what it grows by.
+        assert!(b.note(11_000, 128, &mut run));
+        assert_eq!(b.take_round_fell(), (1, 0.0));
+        assert!(b.note(12_500, 128, &mut run));
+        assert_eq!(b.take_round_fell(), (1, 0.5));
         assert!((s.total_ms - 3.0 * 128.0 * 1000.0 / 48_000.0).abs() < 1e-9);
         assert_eq!(b.samples_run(), 512);
         // On time, then behind again (skipped blocks, 60 ms late): a second time, its
@@ -599,6 +649,7 @@ mod late_tests {
         assert!(b.note(60_000, 10 * 128, &mut run));
         let s = b.state(48_000);
         assert_eq!((s.count, s.worst_ms, s.last_ms), (2, 60.0, 60.0));
+        assert_eq!(b.take_round_fell(), (1, 60.0), "skipped together: one");
         assert!(!b.note(0, 128, &mut run));
         assert!(b.note(7_000, 128, &mut run));
         let s = b.state(48_000);
@@ -610,26 +661,42 @@ mod late_tests {
         // Skipped blocks don't count as run.
         assert_eq!(b.samples_run(), 512);
     }
+
+    /// A long stretch of late blocks is as far behind as its latest block, not as all of
+    /// them together; two apart are added up.
+    #[test]
+    fn a_long_stretch_behind_is_as_late_as_its_latest_block() {
+        use super::Behind;
+        let b = Behind::new(5.0);
+        let mut run = false;
+        for _ in 0..1000 {
+            assert!(b.note(10_000, 128, &mut run));
+        }
+        assert_eq!(b.take_round_fell(), (1000, 10.0));
+        for late in [0, 8_000, 0, 6_000] {
+            b.note(late, 128, &mut run);
+        }
+        assert_eq!(b.take_round_fell(), (2, 14.0));
+    }
 }
 
 #[cfg(test)]
 mod held_tests {
     use super::{Held, HeldAt};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     /// A wake later than a block is counted with its CPU, the latest kept with its own; one
     /// within a block, or within a millisecond of a shorter block, isn't.
     #[test]
     fn a_late_wake_is_counted_with_its_cpu() {
         let h = Held::default();
-        let t = Instant::now();
         let ms = Duration::from_millis;
-        h.woke(t, t + ms(2), ms(2), || panic!("on time: no CPU asked for"));
-        h.woke(t, t + ms(1), Duration::from_micros(333), || Some(9));
+        h.woke(ms(2), ms(2), || panic!("on time: no CPU asked for"));
+        h.woke(ms(1), Duration::from_micros(333), || Some(9));
         assert_eq!(h.state(), Default::default());
         assert_eq!(h.take_round_worst(), HeldAt::default());
-        h.woke(t, t + ms(7), ms(2), || Some(0));
-        h.woke(t, t + ms(3), ms(2), || None);
+        h.woke(ms(7), ms(2), || Some(0));
+        h.woke(ms(3), ms(2), || None);
         let s = h.state();
         assert_eq!((s.count, s.worst_ms, s.worst_cpu), (2, 7.0, Some(0)));
         assert_eq!((s.last_ms, s.last_cpu), (3.0, None));
@@ -640,6 +707,31 @@ mod held_tests {
         assert_eq!(h.take_round_worst(), latest);
         assert_eq!(h.take_round_worst(), HeldAt::default(), "taken once");
         assert_eq!(h.state().count, 2);
+    }
+
+    /// The desk's wait for a block, on pretend time: a thread run 3 ms after the time it
+    /// waited for is counted with 3 ms; one run on time, or late without having waited, isn't.
+    #[test]
+    fn a_wait_that_ends_late_is_counted() {
+        use idn_audio::timed_desk::{DeskCards, Moment};
+        let h = Held::default();
+        let mut desk = DeskCards::new(48_000, 64, 0).desk_side();
+        let at = |mono: i64| Moment {
+            mono,
+            now: mono.into(),
+            clock: idn_sound::time::Clock::Site(7),
+        };
+        let mut now = 1_000_000_000;
+        for (k, held_ns) in [(0, 0), (1, 0), (2, 3_000_000), (3, 0), (4, 0), (5, 0)] {
+            let timed = desk.look(k, at(now)).or_else(|to_go| {
+                now += to_go.as_nanos() as i64 + held_ns;
+                desk.look(k, at(now))
+            });
+            let period = Duration::from_micros(1_333);
+            h.woke(timed.expect("a block").woken_late, period, || Some(1));
+        }
+        let s = h.state();
+        assert_eq!((s.count, s.last_ms, s.last_cpu), (1, 3.0, Some(1)));
     }
 }
 

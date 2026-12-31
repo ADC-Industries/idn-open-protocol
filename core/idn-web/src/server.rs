@@ -384,6 +384,12 @@ impl Checked {
     }
 }
 
+impl Duplex for Checked {
+    fn set_waiting(&mut self, on: bool) -> io::Result<()> {
+        self.io.set_waiting(on)
+    }
+}
+
 impl Read for Checked {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
         self.allowed()?;

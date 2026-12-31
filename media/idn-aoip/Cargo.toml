@@ -20,8 +20,13 @@ path = "src/main.rs"
 
 [dependencies]
 idn-aoip-device = { path = "../../core/idn-aoip-device" }
+# Routed sound played by its numbers on the sound engine (no sound cards here).
+idn-audio = { path = "../idn-audio", default-features = false }
 idn-common = { path = "../../core/idn-common" }
 idn-open-protocol = { path = "../../core/idn-open-protocol" }
 libc = "0.2"
 serde_json = "1"
 socket2 = { version = "0.6.5", features = ["all"] }
+
+[dev-dependencies]
+idn-sound = { path = "../../core/idn-sound" }

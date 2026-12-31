@@ -86,7 +86,7 @@ fn a_handset_talks_and_another_hears_it_through_the_speaker() {
 
     let rms = block_rms(&s);
     let first = rms.iter().position(|&r| r > 0.05).expect("the tone heard");
-    // The site's jitter buffer starts at 200 ms; loopback adds little. (Block k was
+    // The site allows 200 ms for the network at first; loopback adds little. (Block k was
     // pulled about 20·k ms after the ear started.)
     let heard = (started + Duration::from_millis(20) * first as u32).saturating_duration_since(t0);
     assert!(

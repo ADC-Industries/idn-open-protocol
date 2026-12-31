@@ -8,7 +8,7 @@
 //!   and from the shared rings.
 //! - The clock: the Node's site time, which follows the network's PTP leader.
 //! - IDN: the rings read behind the clock into the IDN source ([`to_idn`]); the routable
-//!   receiver's mixer written ahead of it into the rings ([`from_idn`]), but for the
+//!   receiver's sound written ahead of it into the rings ([`from_idn`]), but for the
 //!   channels a desk on this machine claims and writes itself (R.33).
 //!
 //! The program `idn-aoip` is [`main`]; a host program that carries IDN's helpers in its
@@ -38,9 +38,9 @@ use idn_aoip_device::flowctl::FlowEvent;
 use idn_aoip_device::mdns::Ports;
 use idn_aoip_device::server::{Event, Server};
 use idn_aoip_device::settings::Beat;
+use idn_audio::timed_pull::{self, PullSettings};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::{Output, OutputConfig, Publisher, PublisherConfig};
-use idn_open_protocol::audio::Mixer;
 use idn_open_protocol::node::Node;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::process::ExitCode;
@@ -201,7 +201,7 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
     // The IDN source, kept to say where each of its channels comes from (§A.16).
     let idn_out = start_idn_source(sh, &publisher, &host, latency, &mut threads)?;
     // (Held while it runs: the routes go with it.)
-    let idn_receiver = start_idn_receiver(sh, &node, &host, receivers_ms, &max_fpp, &mut threads)?;
+    let idn_receiver = start_idn_receiver(sh, &node, receivers_ms, &max_fpp, &mut threads)?;
 
     // The receive side.
     let (wake_tx, wake_rx) = std::sync::mpsc::channel();
@@ -588,7 +588,6 @@ fn start_idn_source(
 fn start_idn_receiver(
     sh: Shared,
     node: &Arc<Node>,
-    host: &str,
     receivers_ms: u32,
     max_fpp: &Arc<AtomicUsize>,
     threads: &mut Vec<std::thread::JoinHandle<()>>,
@@ -604,24 +603,17 @@ fn start_idn_receiver(
     let mut idn_receiver = None;
     if args.tx > 0 {
         let receivers_latency = (receivers_ms * rate() / 1000) as usize;
-        let lead = from_idn::lead(0);
-        let mixer = Mixer::new(rate(), args.tx as u16, host);
-        mixer.set_output_delay(from_idn::output_delay(lead, receivers_latency));
-        let floor = Arc::new(AtomicU32::new(from_idn::lane_floor_ms(
-            lead,
-            receivers_latency,
-        )));
+        let (routed, pulled) =
+            timed_pull::ends(rate(), args.tx as u16, PullSettings::by_due_times());
         idn_receiver = Some(from_idn::receiver(
             node,
             &args.name,
             args.tx as u16,
-            &mixer,
-            floor.clone(),
+            routed,
         )?);
         threads.push(
             from_idn::spawn(
                 rings,
-                mixer,
                 from_idn::Writer {
                     clock: clock.clone(),
                     stop: stop.clone(),
@@ -629,7 +621,7 @@ fn start_idn_receiver(
                     max_fpp: max_fpp.clone(),
                     tx: args.tx,
                     receivers_latency,
-                    floor,
+                    pulled,
                 },
             )
             .map_err(|e| e.to_string())?,

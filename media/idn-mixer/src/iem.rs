@@ -24,6 +24,9 @@ pub const METER_HZ: u32 = 10;
 /// The rates the phones' meters take: those a whole number of the push channel's 50 ms
 /// ticks apart (another, 15 say, would come out as 10).
 pub const METER_HZ_ALLOWED: [u32; 7] = [0, 1, 2, 4, 5, 10, 20];
+/// The lengths the phones' frames take, ms (the desk's `iem_frame_ms`,
+/// [`IemConfig::frame_ms`]).
+pub const FRAME_MS_ALLOWED: [f64; 4] = [2.5, 5.0, 10.0, 20.0];
 
 /// `hz` as an allowed meter rate: itself if allowed, else the nearest allowed below it (a
 /// desk file edited by hand).
@@ -361,6 +364,10 @@ pub struct IemConfig {
     /// towards the Site Manager, else the default route's ([`multicast_interface`]), so a
     /// machine on a LAN and an overlay (wt0) sends to the phones on the LAN.
     pub interface: Option<std::net::Ipv4Addr>,
+    /// The length of the Opus frames the phones get, ms (default 5): one of
+    /// [`FRAME_MS_ALLOWED`] (else 5 is taken). The desk's `iem_frame_ms`, when set, goes
+    /// over it.
+    pub frame_ms: f64,
 }
 
 impl Default for IemConfig {
@@ -373,6 +380,7 @@ impl Default for IemConfig {
             timeout: std::time::Duration::from_millis(u64::from(idn_iem::TIMEOUT_MS)),
             trust_loopback: true,
             interface: None,
+            frame_ms: 5.0,
         }
     }
 }

@@ -94,12 +94,6 @@ impl Servo {
         self.lead = None;
         self.ppm = 0.0;
     }
-
-    /// Forgets the smoothed lead but keeps the learned drift (after a refill or a
-    /// trim: the clocks haven't changed, the buffer has).
-    pub fn resync(&mut self) {
-        self.lead = None;
-    }
 }
 
 #[cfg(test)]

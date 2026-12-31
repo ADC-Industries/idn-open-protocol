@@ -18,21 +18,50 @@ impl Ffmpeg {
         Self::probe_device(Some(&path))
     }
 
+    /// As [`probe`](Self::probe), but only what this machine decodes: no encoder is looked
+    /// for and none is there afterwards. For a program that only plays, and starts sooner
+    /// so. `software`, or this machine's setting: it decodes in software alone, and no
+    /// graphics device is touched. `opens` is called just before one is.
+    pub fn probe_decoders(software: bool, opens: impl FnOnce()) -> Self {
+        let set = || {
+            DecoderChoice::env().or_else(|| {
+                let machine = idn_open_protocol::node::video::machine();
+                machine.decoding.map(Into::into)
+            })
+        };
+        if software || set() == Some(DecoderChoice::Software) {
+            let mut ff = Self::probe_with(None, false, false);
+            ff.decode = Some(DecoderChoice::Software);
+            return ff;
+        }
+        let path = idn_common::switches::value("IDN_VAAPI_DEVICE")
+            .unwrap_or_else(|| DEFAULT_DEVICE.into());
+        opens();
+        Self::probe_with(Some(&path), false, true)
+    }
+
     /// As [`probe`](Self::probe), with this VA-API render node (`None`: NVENC, AMF and
     /// Quick Sync only).
     pub fn probe_device(vaapi: Option<&str>) -> Self {
+        Self::probe_with(vaapi, true, true)
+    }
+
+    /// `encode`: the encoders looked for too; `gpu_decode`: a GPU's decoder too.
+    fn probe_with(vaapi: Option<&str>, encode: bool, gpu_decode: bool) -> Self {
         ffi::quiet();
         let device = vaapi.and_then(|p| ffi::vaapi_device(p).ok()).map(Arc::new);
         let vaapi_path = device.as_ref().and(vaapi).map(str::to_owned);
         // FFmpeg's Vulkan and CUDA devices (Linux): Vulkan Video, and NVENC fed CUDA
         // frames. The Vulkan device on the GPU wgpu would choose (by its name).
         #[cfg(target_os = "linux")]
-        let gpu = (!idn_common::switches::off("IDN_VULKAN_ENCODE")).then(gpu_name);
+        let gpu = (encode && !idn_common::switches::off("IDN_VULKAN_ENCODE")).then(gpu_name);
         #[cfg(target_os = "linux")]
         let (vulkan, cuda) = (
             gpu.as_ref()
                 .and_then(|g| ffi::vulkan_device(g.as_deref()).ok().map(Arc::new)),
-            ffi::cuda_device().ok().map(Arc::new),
+            encode
+                .then(|| ffi::cuda_device().ok().map(Arc::new))
+                .flatten(),
         );
         #[cfg(not(target_os = "linux"))]
         let (vulkan, cuda): (Option<Arc<ffi::BufferRef>>, Option<Arc<ffi::BufferRef>>) =
@@ -62,7 +91,8 @@ impl Ffmpeg {
         }
         let mut encoders = Vec::new();
         let mut gpu_alternatives = Vec::new();
-        for c in [Codec::H264, Codec::Hevc, Codec::Av1] {
+        let codecs = [Codec::H264, Codec::Hevc, Codec::Av1];
+        for c in codecs.into_iter().filter(|_| encode) {
             for &b in &order {
                 let dev = dev_for(b);
                 if matches!(b, Backend::Vaapi | Backend::Vulkan | Backend::NvencCuda)
@@ -92,8 +122,8 @@ impl Ffmpeg {
             .as_deref()
             .map(ffi::HwDecode::vaapi)
             .or_else(|| cuda.as_deref().map(ffi::HwDecode::cuda_on))
-            .or_else(|| ffi::HwDecode::cuda().ok())
-            .or_else(|| ffi::HwDecode::d3d11va().ok())
+            .or_else(|| gpu_decode.then(ffi::HwDecode::cuda)?.ok())
+            .or_else(|| gpu_decode.then(ffi::HwDecode::d3d11va)?.ok())
             .map(Arc::new);
         // The CPU's encoders: H.264 for links and browser viewing without a GPU one, and
         // each codec for outputs set to the CPU.
@@ -112,14 +142,14 @@ impl Ffmpeg {
         };
         let cpu = [Backend::OpenH264, Backend::X264]
             .into_iter()
-            .find(|&b| works(b, Codec::H264));
+            .find(|&b| encode && works(b, Codec::H264));
         let mut cpu_encoders: Vec<(Codec, Backend)> =
             cpu.map(|b| (Codec::H264, b)).into_iter().collect();
         for (c, b) in [
             (Codec::Hevc, Backend::Kvazaar),
             (Codec::Av1, Backend::SvtAv1),
         ] {
-            if works(b, c) {
+            if encode && works(b, c) {
                 cpu_encoders.push((c, b));
             }
         }

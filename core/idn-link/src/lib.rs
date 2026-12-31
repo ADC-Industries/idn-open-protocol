@@ -21,6 +21,7 @@
 #![deny(missing_docs)]
 
 pub mod bandwidth;
+mod blocking;
 pub mod busy;
 pub mod config;
 pub mod direct;

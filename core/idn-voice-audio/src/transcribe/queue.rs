@@ -7,6 +7,7 @@
 
 use super::{AUTO, CANCELLED, OpenPcm, TEXT_SHOWN, TranscribeJob, Transcriber, Transcript, tail};
 use idn_common::sync::{LockOk as _, RwLockOk as _};
+use idn_common::text::without_paths;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -59,7 +60,8 @@ pub trait Keeper: Send + Sync + 'static {
     fn keep(&self, subject: &Self::Subject, t: &Transcript) -> Result<(), String>;
     /// Told a job as it is queued, starts, goes on (at most every [`TELL_EVERY`]) and ends.
     fn tell(&self, job: &Job<Self::Subject>);
-    /// Told why a job of `subject` failed, before [`tell`](Self::tell): for the log.
+    /// Told why a job of `subject` failed, before [`tell`](Self::tell): for the log, with
+    /// any paths the job's own `error` leaves out.
     fn failed(&self, subject: &Self::Subject, why: &str);
 }
 
@@ -455,7 +457,8 @@ impl<K: Keeper> Queue<K> {
     /// Job `j` ended now, in `state` (`error` why, for one that didn't end done).
     fn end(&self, j: &mut Job<K::Subject>, state: JobState, error: Option<String>) {
         j.state = state;
-        j.error = error;
+        // (Read by whoever asks, here or elsewhere: no paths of this machine in it.)
+        j.error = error.map(|e| without_paths(&e));
         j.ended_ms = Some(now_ms());
         j.ended_seq = self.next_ended.fetch_add(1, Ordering::Relaxed);
         // (Its transcriber let go: one replaced isn't kept by the jobs it made.)
@@ -537,7 +540,7 @@ impl<K: Keeper> Queue<K> {
             out
         };
         if ended.state == JobState::Failed
-            && let Some(why) = &ended.error
+            && let Err(why) = &r
         {
             self.keeper.failed(&subject, why);
         }

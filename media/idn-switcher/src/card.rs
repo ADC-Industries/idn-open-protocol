@@ -2,10 +2,11 @@
 //! two of its inputs (a mono card's one on both sides), drift-corrected by `idn-audio`,
 //! into the program's sound like any other source. And the monitor's sound card (§S.24).
 
+use idn_audio::timed::TimedIn;
 use idn_audio::{Capture, CaptureConfig, Playback, PlaybackConfig};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::Samples;
-use idn_open_protocol::audio::Lane;
+use idn_sound::time::Account;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, channel, sync_channel};
@@ -31,16 +32,18 @@ fn opened<T>(rx: &Receiver<Result<T, String>>, limit: Duration) -> Result<T, Str
     }
 }
 
-/// Blocks a card brought waiting for their lane, at most (10 ms each): more are dropped and
+/// Blocks a card brought waiting to be taken, at most (10 ms each): more are dropped and
 /// counted.
 const WAITING: usize = 16;
 
 /// A card's block: its rate, left and right.
 type Pair = (u32, [Samples; 2]);
 
-/// The way from a card's callback to its lane: a thread of its own pushes there, and may
-/// wait for the lane's lock, which the frame clock takes too. (The callback pushed itself:
-/// a frame clock put aside by a busy machine with the lock held kept the card waiting.)
+/// Takes a card's blocks: their rate, left and right.
+pub type Takes = Box<dyn FnMut(u32, &[Samples; 2]) + Send>;
+
+/// The way from a card's callback to what takes its blocks: a thread of its own hands them
+/// over, and may wait for a lock that others take too; the card's callback never does.
 #[derive(Clone)]
 struct Inlet {
     tx: SyncSender<Pair>,
@@ -54,8 +57,8 @@ impl Inlet {
         (Inlet { tx, lost }, rx)
     }
 
-    /// One into `lane`, until every copy of it is dropped.
-    fn into_lane(lane: Arc<Lane>) -> std::io::Result<Inlet> {
+    /// One whose blocks `take` gets, until every copy of it is dropped.
+    fn taken_by(mut take: Takes) -> std::io::Result<Inlet> {
         let (inlet, rx) = Inlet::new();
         std::thread::Builder::new()
             .name("idn-switcher-card-in".into())
@@ -63,7 +66,7 @@ impl Inlet {
                 idn_common::rt::audio_this_thread_quick();
                 idn_common::rt::flush_denormals();
                 for (rate, sides) in rx {
-                    lane.push(rate, &sides, &[(0, 0), (1, 1)]);
+                    take(rate, &sides);
                 }
             })?;
         Ok(inlet)
@@ -86,8 +89,6 @@ impl Inlet {
 pub struct CardIn {
     pub device: Option<String>,
     pub first: u16,
-    /// Where its sound goes (its latency follows the sound's delay).
-    pub lane: Arc<Lane>,
     /// Its thread, stopped and waited for with it ([`CLOSE_LIMIT`]).
     worker: idn_common::worker::Worker,
     status: Arc<Mutex<Value>>,
@@ -102,15 +103,13 @@ impl Drop for CardIn {
 impl CardIn {
     /// Opens `device` (`None`: the default capture device), its inputs `first` and
     /// `first + 1` (from 0) as left and right (the last input alone, or a mono card's
-    /// only one, on both), into `lane`.
-    pub fn start(device: Option<String>, first: u16, lane: Lane) -> Result<CardIn, String> {
-        let lane = Arc::new(lane);
+    /// only one, on both); `take` gets its blocks.
+    pub fn start(device: Option<String>, first: u16, take: Takes) -> Result<CardIn, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(json!({})));
         let (tx, rx) = channel::<Result<(), String>>();
         let thread = {
-            let (dev, lane, stop, status) =
-                (device.clone(), lane.clone(), stop.clone(), status.clone());
+            let (dev, stop, status) = (device.clone(), stop.clone(), status.clone());
             std::thread::Builder::new()
                 .name("idn-switcher-card".into())
                 .spawn(move || {
@@ -120,7 +119,7 @@ impl CardIn {
                     // How many inputs the card really has (0: not known yet): a card
                     // with fewer than asked gives silence for the rest.
                     let real = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                    let inlet = match Inlet::into_lane(lane) {
+                    let inlet = match Inlet::taken_by(take) {
                         Ok(i) => i,
                         Err(e) => {
                             let _ = tx.send(Err(e.to_string()));
@@ -128,7 +127,7 @@ impl CardIn {
                         }
                     };
                     let lost_blocks = inlet.lost.clone();
-                    // Opened (and again when lost: the same lane).
+                    // Opened (and again when lost: its blocks go the same way).
                     let open = || {
                         let (inlet, seen) = (inlet.clone(), real.clone());
                         Capture::start(&cfg, move |block, _timecode, _age| {
@@ -205,7 +204,6 @@ impl CardIn {
             Ok(()) => Ok(CardIn {
                 device,
                 first,
-                lane,
                 worker,
                 status,
             }),
@@ -227,9 +225,9 @@ impl CardIn {
 /// when dropped.
 pub struct CardOut {
     pub device: Option<String>,
-    /// What the monitor plays into (its numbers are the card's): a new one when the card
-    /// is opened again.
-    lane: Arc<Mutex<Arc<Lane>>>,
+    /// Where its sound goes, played by its numbers: a new one when the card is opened
+    /// again, `None` while it is lost.
+    timed: Arc<Mutex<Option<TimedIn>>>,
     /// Its thread, stopped and waited for with it ([`CLOSE_LIMIT`]).
     worker: idn_common::worker::Worker,
     status: Arc<Mutex<Value>>,
@@ -243,22 +241,21 @@ impl Drop for CardOut {
 
 impl CardOut {
     /// Opens `device` (`None`: the default playback device), the monitor's left and
-    /// right on its first two outputs, holding `latency_ms` against the frame clock's
-    /// jitter.
+    /// right on its first two outputs; its buffer is about a quarter of `latency_ms`.
     pub fn start(device: Option<String>, latency_ms: u32) -> Result<CardOut, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(json!({})));
-        let (tx, rx) = channel::<Result<Arc<Mutex<Arc<Lane>>>, String>>();
+        let (tx, rx) = channel::<Result<(), String>>();
+        let timed = Arc::new(Mutex::new(None));
         let thread = {
             let (dev, stop, status) = (device.clone(), stop.clone(), status.clone());
+            let timed = timed.clone();
             std::thread::Builder::new()
                 .name("idn-switcher-monitor".into())
                 .spawn(move || {
                     let cfg = PlaybackConfig {
                         device: dev,
                         latency_ms,
-                        max_correction_ppm: 1000.0,
-                        device_buffer: None,
                         ..Default::default()
                     };
                     let p = match Playback::start(&cfg) {
@@ -268,24 +265,23 @@ impl CardOut {
                             return;
                         }
                     };
-                    // A lane of its own: its numbers are the monitor's (the playback's
-                    // own carries nothing).
-                    let lane = Arc::new(Mutex::new(Arc::new(p.lane())));
+                    *timed.lock_ok() = Some(p.timed());
                     // (Nobody waits for it any more: closed again.)
-                    if tx.send(Ok(lane.clone())).is_err() {
+                    if tx.send(Ok(())).is_err() {
                         return;
                     }
                     let mut p = Some(p);
                     let mut again = idn_audio::reopen::Reopen::default();
                     while !stop.load(Ordering::Relaxed) {
-                        // Lost: opened again (idn_audio::reopen), its new lane taking the
-                        // old one's place.
+                        // Lost: opened again (idn_audio::reopen), its sound going to the
+                        // new one.
                         let lost = p.as_ref().is_none_or(|p| p.status().state == idn_audio::DeviceState::Lost);
                         if again.due(lost, false) {
                             p = None;
+                            *timed.lock_ok() = None;
                             let line = match Playback::start(&cfg) {
                                 Ok(n) => {
-                                    *lane.lock_ok() = Arc::new(n.lane());
+                                    *timed.lock_ok() = Some(n.timed());
                                     p = Some(n);
                                     "switcher: the monitor's sound card opened again".to_owned()
                                 }
@@ -298,9 +294,12 @@ impl CardOut {
                         }
                         *status.lock_ok() = match &p {
                             Some(p) => {
-                                let s = lane.lock_ok().stats();
-                                json!({"device": s.device, "channels": p.device_channels(),
-                                    "underruns": s.underruns, "held_silent": s.held_silent, "fill_ms": s.fill_ms, "correction_ppm": s.correction_ppm})
+                                let mut v = json!({"device": p.stats().device, "channels": p.device_channels()});
+                                // (How what plays does, once something does.)
+                                if let Some(line) = p.timed_line() {
+                                    v["engine"] = json!(line);
+                                }
+                                v
                             }
                             None => json!({"error": "lost: opening it again"}),
                         };
@@ -311,9 +310,9 @@ impl CardOut {
         };
         let mut worker = idn_common::worker::Worker::from_parts(stop, thread);
         match opened(&rx, OPEN_LIMIT) {
-            Ok(lane) => Ok(CardOut {
+            Ok(()) => Ok(CardOut {
                 device,
-                lane,
+                timed,
                 worker,
                 status,
             }),
@@ -325,14 +324,17 @@ impl CardOut {
         }
     }
 
-    /// The device, its buffer and drift correction.
+    /// The device, its channels, how what it plays does.
     pub fn status(&self) -> Value {
         self.status.lock_ok().clone()
     }
 
-    /// What the monitor plays into now.
-    pub fn lane(&self) -> Arc<Lane> {
-        self.lane.lock_ok().clone()
+    /// A block of the monitor's, its first sample the one `account` says. The card plays it
+    /// by that, on its own time.
+    pub fn play(&self, account: &Account, channels: &[Vec<f32>]) {
+        if let Some(card) = self.timed.lock_ok().as_mut() {
+            card.arrived(account, channels);
+        }
     }
 }
 
@@ -340,10 +342,10 @@ impl CardOut {
 mod tests {
     use super::*;
 
-    /// A lane whose lock is held, its thread waiting there: the card's callback isn't held up;
-    /// what doesn't fit is dropped and counted, what fits comes in order.
+    /// Nothing takes the card's blocks for a while: the card's callback isn't held up; what
+    /// doesn't fit is dropped and counted, what fits comes in order.
     #[test]
-    fn a_card_never_waits_for_its_lane() {
+    fn a_card_never_waits_for_what_takes_its_sound() {
         let (inlet, rx) = Inlet::new();
         for k in 0..WAITING as u32 + 4 {
             let s = Samples::from(vec![k as f32; 8]);

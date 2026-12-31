@@ -6,9 +6,11 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod clip_player;
 mod end_to_end;
 mod gateway;
 mod hardware;
 mod ingest;
 mod media_worker;
+mod picture;
 mod player;

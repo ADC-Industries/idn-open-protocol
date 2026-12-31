@@ -32,16 +32,21 @@ pub struct AudioOptions {
     /// The block was cut by the site clock: the sender's pacer follows site time
     /// ([`Source::Site`](crate::audio::pace::Source::Site), a network device's media
     /// clock). Its clock mark then says so (`paced="site"`, spec/extensions/idn-clock.md
-    /// §C.3), and a lane on a consumer paced by site time too may pass the samples
-    /// through at once, still proving it (§C.4). Only while the block's timestamp is site
+    /// §C.3): a receiver paced by site time too then knows that the samples need no
+    /// converting (§C.4). Only while the block's timestamp is site
     /// time (the mark is sent at all); `false`: the usual mark.
     pub paced_by_site: bool,
     /// The timestamps run on a clock of the source's own (a network stream's media clock
     /// that this machine doesn't follow), not on this machine's: the block goes out with no
-    /// clock mark, also while the site clock is usable, and receivers play it by the
-    /// buffer's level. (Marked as site time, a stream 50 ppm off the site was moved away
-    /// from its time by 3 ms a minute, and a lane that plays by it with it.)
+    /// clock mark, also while the site clock is usable, and receivers play it by its
+    /// arrivals. (Marked as site time, a stream 50 ppm off the site was moved away from its
+    /// time by 3 ms a minute, and whoever played by it with it.)
     pub own_clock: bool,
+    /// Where the block's first sample lies on the sample timeline, and what has been added
+    /// to the sound since it was taken. Receivers that take it (`audio-account/1`) get it
+    /// with the block ([`AudioIn::account`](crate::input::AudioIn::account)); for the others
+    /// nothing changes. `None`: not said.
+    pub account: Option<idn_sound::time::Account>,
 }
 
 /// The clock mark of a block sent with these options (idn-clock.md §C.3): none on a clock
@@ -80,6 +85,7 @@ impl Output {
             coded,
             paced_by_site,
             own_clock,
+            account,
         } = opts;
         if self.shared.stop.load(Ordering::Relaxed) {
             return Err(SendError::Closed);
@@ -119,6 +125,7 @@ impl Output {
             // A shared clock: receivers on the same grandmaster may play by time (§C.4);
             // paced by it, said so (§C.3).
             metadata: sound_mark(own_clock, paced_by_site),
+            account,
             // Ids of their own (the top two bits set), for the AAC that may go with it.
             content_id: coded
                 .is_some()

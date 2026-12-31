@@ -1,30 +1,17 @@
 //! When a block-paced program's blocks are due (roadmap R.26): it
-//! follows a reference clock when it has one (the desk: its local sound card; the ASIO
-//! driver: the desk's blocks arriving on this machine), else site time (PTP) when this
-//! machine's clock is usable, else its own timer. So one clock runs the card, the desk and
-//! the programs on the desk, and nothing between them drifts.
-//!
-//! A program may also be handed a named device to follow ([`Pacer::set_device`]; the desk:
-//! an IDN audio transmitter it receives). The automatic choice never picks it: it is
-//! followed while it runs when it is the source chosen by hand, else the automatic choice
-//! stands in for it, as for the other sources.
+//! follows a reference clock when it has one (the ASIO driver: the desk's blocks arriving on
+//! this machine), else site time (PTP) when this machine's clock is usable, else its own
+//! timer. So one clock runs the desk and the programs on it, and nothing between them
+//! drifts.
 //!
 //! Each block `k` is due at a monotonic time ([`crate::ptp::mono_ns`]):
-//! - **Reference** and **Device**: its frames against time, fitted over the last 30 s
-//!   (least squares); the period is the block's length at its measured rate. A device's
-//!   readings are its frames as they arrived ([`Arrivals`]), timed when each block arrived
-//!   (not when it was handled) and counted by the sender's timecode: a block lost on the
-//!   way, dropped from a full queue or not sent during a pause still counts (else it read
-//!   as a slow clock), while a timeline that steps (a sender re-syncing its timecode to its
-//!   system clock, or starting again) counts only the block that arrived. Each reading
-//!   carries the network's jitter, which the 30 s fit averages out: a card's measured rate
-//!   is used after 5 s of readings, a device's after 20 s (at its label's rate until then).
-//!   A step in a reference's frames against time (a card's lost frames it didn't count, a
-//!   sender's step its count didn't catch) would bias the fit for 30 s: three readings in
-//!   a row that far from the fit (5 ms of frames for a card, 20 ms for a device; fewer
-//!   are set aside as jitter), or a fit beyond ±1000 ppm after a good one, start the
-//!   readings again from the step, and the last good rate from before it is held until
-//!   they are measured again.
+//! - **Reference**: its frames against time, fitted over the last 30 s (least squares); the
+//!   period is the block's length at its measured rate, used after 5 s of readings (at its
+//!   label's rate until then). A step in its frames against time (lost frames it didn't
+//!   count) would bias the fit for 30 s: three readings in a row that far from the fit (5 ms
+//!   of frames; fewer are set aside as jitter), or a fit beyond ±1000 ppm after a good one,
+//!   start the readings again from the step, and the last good rate from before it is held
+//!   until they are measured again.
 //! - **Site**: block `k` at site time `t₀ + k × block`, counted in frames of site time at
 //!   the program's rate (exact integers), `t₀` a multiple of the block: programs on one
 //!   site with the same block and rate share their block edges. Site time to monotonic by
@@ -34,12 +21,10 @@
 //!
 //! A change of source starts the new one from the block due now, never a jump.
 
-use crate::log::{ClockLine, Followed};
+use crate::log::ClockLine;
 use crate::ptp::{Mapping, mono_ns};
-use idn_common::sync::LockOk as _;
-use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::collections::VecDeque;
+use std::sync::Arc;
 
 /// A reference clock as read: frames passed, when ([`mono_ns`]), and its nominal rate.
 /// `None` before it ran.
@@ -49,30 +34,18 @@ pub type ClockRef = Arc<dyn Fn() -> Option<(u64, i64, u32)> + Send + Sync>;
 const CARD_SAMPLES: usize = 300;
 /// A reference's rate is used once its readings span this long.
 const CARD_SETTLE_NS: i64 = 5_000_000_000;
-/// A device's rate is used once its readings span this long: its readings are arrivals
-/// over the network, their jitter averaged out only over longer.
-const DEVICE_SETTLE_NS: i64 = 20_000_000_000;
 /// A card's reading this far from the fit of those before (its frames as time, ns) is a
 /// step in its count (frames it lost and didn't count), not its rate.
 const CARD_STEP_NS: i64 = 5_000_000;
-/// As [`CARD_STEP_NS`] for a device, whose readings carry the network's jitter.
-const DEVICE_STEP_NS: i64 = 20_000_000;
 /// Readings in a row this far from the fit that make a step (fewer: a reading's jitter).
 const STEP_READINGS: usize = 3;
 /// A reading is looked at against the fit once the readings before it span this long.
 const STEP_FIT_NS: i64 = 1_000_000_000;
-/// A sender's timecode further from the one expected than its arrival explains, by more
-/// than this (100 ns units): its timeline stepped (it re-synced its timecode to its
-/// system clock, which it does past 50 ms, or started again), not a gap in its sound.
-const TIMECODE_SLACK: i64 = 150_000;
-/// A sender's blocks in a row with the same timecode: its timecodes don't run (fewer: the
-/// same block again).
-const SAME_TIMECODES: u8 = 3;
 /// How far a reference's measured rate may be from its label (a crystal off by more is a
 /// fault or a measurement gone wrong).
 const MAX_PPM: f64 = 1000.0;
 /// A reference runs while its latest reading is this recent, or three of its latest
-/// steps (a sender of long blocks), up to [`RUNS_MAX_NS`].
+/// steps (one of long blocks), up to [`RUNS_MAX_NS`].
 const RUNS_NS: i64 = 500_000_000;
 const RUNS_MAX_NS: i64 = 5_000_000_000;
 
@@ -97,187 +70,10 @@ pub fn sleep_unless_stopped(d: std::time::Duration, stop: &std::sync::atomic::At
 pub enum Source {
     /// A sound card's or the desk's clock (the reference handed in).
     Reference,
-    /// A named device's clock ([`Pacer::set_device`]): followed only when chosen by hand.
-    Device,
     /// The site's time (PTP).
     Site,
     /// This machine's own clock.
     Own,
-}
-
-/// The sound arriving from several senders, by name: each one's frames sent and when the
-/// latest arrived, read as a [`ClockRef`] ([`Arrivals::clock_of`]). A sender's clock
-/// measured from its arrivals: the network's jitter is in every reading, and the pacer's
-/// fit averages it out. Its frames are counted by its timecode, so a block that never
-/// arrived still counts (a gap read as a slow clock).
-#[derive(Default)]
-pub struct Arrivals {
-    seen: Mutex<HashMap<String, Seen>>,
-}
-
-/// A sender's arrivals.
-struct Seen {
-    /// Frames it sent (those that arrived and the gaps between them).
-    frames: u64,
-    /// When the latest arrived ([`mono_ns`]).
-    at: i64,
-    /// Its nominal rate.
-    rate: u32,
-    /// The timecode its next block should carry: the end of its timeline counted so far
-    /// (100 ns units); `None`: its timecodes don't run (not counted by them).
-    next_tc: Option<i64>,
-    /// The latest block's timecode.
-    last_tc: i64,
-    /// Where its timeline was last taken up (a step, or its timecodes starting to run):
-    /// `frames` then, and the timecode then counted to. Frames since are the timeline's
-    /// length since at its rate, in one division (no rounding that adds up block by
-    /// block).
-    base: (u64, i64),
-    /// Blocks in a row that carried the latest block's timecode again.
-    same: u8,
-    /// A block that stepped back from its timeline, not counted until the next goes on
-    /// from it: its end (100 ns units) and frames.
-    back: Option<(i64, u64)>,
-}
-
-impl Seen {
-    /// Its timeline taken up at a block of `frames` stamped `timecode`, `length` long
-    /// (100 ns units): the block counted, the expected timecode from its end.
-    fn rebase(&mut self, timecode: i64, frames: u64, length: i64) {
-        self.frames = self.frames.saturating_add(frames);
-        let end = timecode.saturating_add(length);
-        self.base = (self.frames, end);
-        self.next_tc = Some(end);
-    }
-}
-
-impl Arrivals {
-    /// A block of `frames` at `rate` from `from`, stamped `timecode` by its sender (100 ns
-    /// units), arrived here at `received`.
-    pub fn note(&self, from: &str, timecode: i64, frames: u64, rate: u32, received: Instant) {
-        let at = mono_ns() - received.elapsed().as_nanos().min(i64::MAX as u128) as i64;
-        self.note_at(from, timecode, frames, rate, at);
-    }
-
-    /// As [`Arrivals::note`], arrived at `at` ([`mono_ns`]).
-    fn note_at(&self, from: &str, timecode: i64, frames: u64, rate: u32, at: i64) {
-        let length =
-            (frames as i128 * 10_000_000 / rate.max(1) as i128).min(i64::MAX as i128) as i64;
-        let stamped = timecode != crate::frame::TIMECODE_SYNTHESIZE;
-        let mut seen = self.seen.lock_ok();
-        let Some(e) = seen.get_mut(from) else {
-            let mut e = Seen {
-                frames: 0,
-                at,
-                rate,
-                next_tc: None,
-                last_tc: timecode,
-                base: (0, 0),
-                same: 0,
-                back: None,
-            };
-            if stamped {
-                e.rebase(timecode, frames, length);
-            } else {
-                e.frames = frames;
-            }
-            seen.insert(from.to_owned(), e);
-            return;
-        };
-        // The time since its last block arrived (100 ns units).
-        let since = at.saturating_sub(e.at) / 100;
-        match e.next_tc {
-            // Timecodes that don't run (none, or the same on every block): counted as they
-            // arrive.
-            _ if !stamped => {
-                e.frames = e.frames.saturating_add(frames);
-                e.next_tc = None;
-            }
-            Some(_) if timecode == e.last_tc => {
-                // The same timecode again: the same block (not counted again), or two
-                // blocks that jittered onto one timecode; on several in a row, its
-                // timecodes stopped running.
-                e.same = e.same.saturating_add(1);
-                if e.same < SAME_TIMECODES {
-                    return;
-                }
-                e.frames = e.frames.saturating_add(frames);
-                e.next_tc = None;
-            }
-            None if timecode == e.last_tc => e.frames = e.frames.saturating_add(frames),
-            // Its timecodes run from here, or its rate changed: taken up afresh.
-            None => e.rebase(timecode, frames, length),
-            Some(_) if rate != e.rate => e.rebase(timecode, frames, length),
-            Some(next) => {
-                // The block before stepped back, and this one goes on from it: its
-                // timeline stepped back (a re-sync to its system clock, a start again),
-                // that block counted and the timeline taken up from it.
-                let mut next = next;
-                if let Some((end, held)) = e.back.take()
-                    && timecode.saturating_sub(end).unsigned_abs() <= TIMECODE_SLACK as u64
-                {
-                    e.frames = e.frames.saturating_add(held);
-                    e.base = (e.frames, end);
-                    e.next_tc = Some(end);
-                    next = end;
-                }
-                let ahead = timecode.saturating_sub(next);
-                if ahead < -(length.saturating_add(TIMECODE_SLACK)) {
-                    // Behind by more than a late block would be: a step back when the next
-                    // block goes on from it, else an old block again (not counted).
-                    e.back = Some((timecode.saturating_add(length), frames));
-                    return;
-                }
-                if ahead > since.saturating_sub(length).saturating_add(TIMECODE_SLACK) {
-                    // Further ahead than the time since its last block can hold (blocks
-                    // really missing arrive that much later): its timeline stepped forward
-                    // (a re-sync, a start again). Taken up from this block, counted,
-                    // without the step: a sender's step read as lost blocks stepped its
-                    // count, which biased the fit.
-                    e.rebase(timecode, frames, length);
-                } else {
-                    // Counted to the end of the timeline it covers: a block whose end is
-                    // already counted (late, repeated) adds nothing; one past it adds its
-                    // frames, and those before it that never arrived (lost, dropped, a
-                    // pause). Timecodes that jitter so move the count only by the jitter,
-                    // never by more over time (a block dropped as "early" slowed it).
-                    let end = timecode.saturating_add(length);
-                    if end <= next {
-                        return;
-                    }
-                    e.next_tc = Some(end);
-                    let (frames0, tc0) = e.base;
-                    let span = end as i128 - tc0 as i128;
-                    let counted = (span * rate as i128 + 5_000_000).div_euclid(10_000_000);
-                    e.frames = frames0.saturating_add(counted.clamp(0, u64::MAX as i128) as u64);
-                }
-            }
-        }
-        if timecode != e.last_tc {
-            e.same = 0;
-        }
-        e.at = at;
-        e.rate = rate;
-        e.last_tc = timecode;
-    }
-
-    /// `from` is no longer received: its count starts again from 0 when it comes back (a
-    /// pacer following it measures it afresh).
-    pub fn forget(&self, from: &str) {
-        self.seen.lock_ok().remove(from);
-    }
-
-    /// `from`'s clock as read: `None` while nothing of it arrived.
-    pub fn clock_of(self: &Arc<Self>, from: &str) -> ClockRef {
-        let (arrivals, name) = (self.clone(), from.to_owned());
-        Arc::new(move || {
-            arrivals
-                .seen
-                .lock_ok()
-                .get(name.as_str())
-                .map(|e| (e.frames, e.at, e.rate))
-        })
-    }
 }
 
 /// A reference clock's readings and the rate measured from them.
@@ -287,10 +83,6 @@ struct Meter {
     /// once: never grown on the clock's thread.)
     readings: VecDeque<(i64, u64, u32)>,
     last_reading: i64,
-    /// Its rate is used once its readings span this long (ns).
-    settle_ns: i64,
-    /// A reading this far from the fit is a step in its count (its frames as time, ns).
-    step_limit_ns: i64,
     /// Its rate against its label, ppm: the last good fit, held across a step in its
     /// readings until they are measured again. `None` before it was measured.
     ppm: Option<f64>,
@@ -303,13 +95,11 @@ struct Meter {
 }
 
 impl Meter {
-    fn new(clock: ClockRef, settle_ns: i64, step_limit_ns: i64) -> Meter {
+    fn new(clock: ClockRef) -> Meter {
         Meter {
             clock,
             readings: VecDeque::with_capacity(CARD_SAMPLES),
             last_reading: 0,
-            settle_ns,
-            step_limit_ns,
             ppm: None,
             step_ns: 0,
             aside: Vec::with_capacity(STEP_READINGS),
@@ -366,7 +156,7 @@ impl Meter {
     }
 
     /// Whether `reading` is further from the fit of the readings (once they span 1 s)
-    /// than a step's limit.
+    /// than a step's limit ([`CARD_STEP_NS`]).
     fn off_fit(&self, (at, frames, rate): (i64, u64, u32)) -> bool {
         let (Some(first), Some(last)) = (self.readings.front(), self.readings.back()) else {
             return false;
@@ -379,7 +169,7 @@ impl Meter {
         };
         let t = (at - first.0) as f64 * 1e-9;
         let off = (frames - first.1) as f64 - (f_at + slope * t);
-        (off * 1e9 / rate.max(1) as f64).abs() > self.step_limit_ns as f64
+        (off * 1e9 / rate.max(1) as f64).abs() > CARD_STEP_NS as f64
     }
 
     /// The least-squares line through its readings, frames against seconds from the first
@@ -411,7 +201,7 @@ impl Meter {
         let (Some(first), Some(last)) = (self.readings.front(), self.readings.back()) else {
             return;
         };
-        if last.0 - first.0 < self.settle_ns || first.2 == 0 {
+        if last.0 - first.0 < CARD_SETTLE_NS || first.2 == 0 {
             return;
         }
         let label = first.2 as f64;
@@ -427,8 +217,8 @@ impl Meter {
         }
     }
 
-    /// It runs: a reading within the last 500 ms, or three of its steps (a sender of long
-    /// blocks: one a second arrives once a second), at most 5 s.
+    /// It runs: a reading within the last 500 ms, or three of its steps (one of long blocks:
+    /// one a second is read once a second), at most 5 s.
     fn runs(&self, now: i64) -> bool {
         let within = RUNS_NS.max(self.step_ns.saturating_mul(3)).min(RUNS_MAX_NS);
         self.readings.back().is_some_and(|r| now - r.0 < within)
@@ -450,14 +240,13 @@ pub struct Pacer {
     /// Its block in frames, and its rate (site time counted in them).
     frames: u32,
     rate: u32,
-    /// The reference handed in (the card), and the named device ([`Pacer::set_device`]).
+    /// The reference handed in.
     card: Option<Meter>,
-    device: Option<(Arc<str>, Meter)>,
     source: Source,
     /// Block `anchor.0` is due at monotonic `anchor.1` (ns).
     anchor: (u64, f64),
-    /// Own, card and device: a block's length here, ns (the block at its label's rate, or
-    /// at the followed reference's measured rate).
+    /// Own and reference: a block's length here, ns (the block at its label's rate, or at
+    /// the followed reference's measured rate).
     period_ns: f64,
     /// Site: the site time block `anchor.0` stands for, in frames at its rate (a multiple
     /// of the block).
@@ -467,11 +256,6 @@ pub struct Pacer {
     mapping: Option<Mapping>,
     /// It went on from now after site time stepped, since [`Pacer::stepped`] was asked.
     stepped: bool,
-    /// The followed reference's measured rate against its label, ppm (for the state).
-    ppm: f64,
-    /// The device followed now was replaced by another: back to its label's rate until the
-    /// new one is measured.
-    relabel: bool,
     last_check: i64,
     /// A source chosen by hand (an engineer's override); `None`: automatic. One not
     /// available is passed over for the automatic choice.
@@ -500,16 +284,13 @@ impl Pacer {
             block_ns,
             frames: frames.max(1),
             rate: rate.max(1),
-            card: reference.map(|r| Meter::new(r, CARD_SETTLE_NS, CARD_STEP_NS)),
-            device: None,
+            card: reference.map(Meter::new),
             source: Source::Own,
             anchor: (0, mono_ns() as f64),
             period_ns: block_ns,
             site_anchor: 0,
             mapping: None,
             stepped: false,
-            ppm: 0.0,
-            relabel: false,
             last_check: 0,
             prefer: None,
             site_only: false,
@@ -537,56 +318,17 @@ impl Pacer {
         }
     }
 
-    /// The named device it may follow ([`Source::Device`]): its name and clock, or `None`.
-    /// The same name again keeps what was measured of it; another is measured afresh.
-    pub fn set_device(&mut self, device: Option<(String, ClockRef)>) {
-        match device {
-            Some((name, clock)) => match &mut self.device {
-                Some((n, m)) if **n == *name => m.clock = clock,
-                _ => {
-                    self.device = Some((
-                        name.into(),
-                        Meter::new(clock, DEVICE_SETTLE_NS, DEVICE_STEP_NS),
-                    ));
-                    self.relabel = self.source == Source::Device;
-                    self.last_check = 0;
-                }
-            },
-            None => {
-                if self.device.take().is_some() {
-                    self.last_check = 0;
-                }
-            }
-        }
-    }
-
-    /// The named device's name, when it has one.
-    pub fn device(&self) -> Option<&str> {
-        self.device.as_ref().map(|(n, _)| &**n)
-    }
-
     /// What it follows now.
     pub fn source(&self) -> Source {
         self.source
     }
 
-    /// What it follows now, by name: the reference's, "device", "site" or "own".
+    /// What it follows now, by name: the reference's, "site" or "own".
     pub fn source_name(&self) -> &'static str {
         match self.source {
             Source::Reference => self.reference_name,
-            Source::Device => "device",
             Source::Site => "site",
             Source::Own => "own",
-        }
-    }
-
-    /// The followed reference's (the card's or the device's) rate against its label, ppm
-    /// (0 when following neither).
-    pub fn ppm(&self) -> f64 {
-        if matches!(self.source, Source::Reference | Source::Device) {
-            self.ppm
-        } else {
-            0.0
         }
     }
 
@@ -598,7 +340,7 @@ impl Pacer {
     }
 
     /// When block `k` is due (monotonic ns). Called once a block, in order; it looks at
-    /// the references and the site clock as it goes.
+    /// the reference and the site clock as it goes.
     pub fn due(&mut self, k: u64) -> i64 {
         let now = mono_ns();
         // Read once: the choice below is made on the mapping kept here (read again, the
@@ -614,7 +356,9 @@ impl Pacer {
     /// [`due`](Self::due) at monotonic `now`, the site clock's mapping as heard then
     /// `site` (`None`: no usable site time).
     fn due_at(&mut self, k: u64, now: i64, site: Option<Mapping>) -> i64 {
-        self.read_references(now);
+        if let Some(m) = &mut self.card {
+            m.read(now);
+        }
         self.heard(site, k, now);
         // Which source, looked at once a second (a card that stopped, a site clock that
         // locked or lost its lock).
@@ -626,21 +370,10 @@ impl Pacer {
                 self.switch(want, k, at);
             }
         }
-        // Another device in place of the one followed: at its label's rate from here.
-        if std::mem::take(&mut self.relabel) && self.source == Source::Device {
-            let at = self.at(k);
-            self.anchor = (k, at);
-            self.period_ns = self.block_ns;
-            self.ppm = 0.0;
-        }
         // The followed reference's rate, followed as it is measured (the period
         // re-anchored, not jumped).
         let measured = match self.source {
             Source::Reference => self.card.as_ref().and_then(|m| m.period(self.block_ns)),
-            Source::Device => self
-                .device
-                .as_ref()
-                .and_then(|(_, m)| m.period(self.block_ns)),
             Source::Site | Source::Own => None,
         };
         if let Some(period) = measured
@@ -649,7 +382,6 @@ impl Pacer {
             let at = self.at(k);
             self.anchor = (k, at);
             self.period_ns = period;
-            self.ppm = (self.block_ns / period - 1.0) * 1e6;
         }
         let at = self.at(k);
         // Due far ahead of now: what it follows stepped back (site time set back while
@@ -740,24 +472,12 @@ impl Pacer {
         }
     }
 
-    /// What it follows, for the log (a device with its name): nothing allocated.
-    fn followed(&self) -> Followed {
-        Followed {
-            by: self.source_name(),
-            device: match (self.source, &self.device) {
-                (Source::Device, Some((name, _))) => Some(name.clone()),
-                _ => None,
-            },
-        }
-    }
-
     fn switch(&mut self, to: Source, k: u64, at: f64) {
-        let was = self.followed();
+        let was = self.source_name();
         self.source = to;
-        self.ppm = 0.0;
         crate::log::clock_later(ClockLine::Follows {
             what: self.what,
-            now: self.followed(),
+            now: self.source_name(),
             was,
         });
         self.anchor_at(k, at);
@@ -783,8 +503,7 @@ impl Pacer {
         }
     }
 
-    /// The rule: a card that runs, else usable site time (`site_ok`), else our own. The
-    /// device only when chosen by hand and running.
+    /// The rule: a card that runs, else usable site time (`site_ok`), else our own.
     fn choose(&self, now: i64, site_ok: bool) -> Source {
         // A card that runs is followed at once: at its label's rate until its own is
         // measured (then re-anchored, no jump). Waiting for 5 s of readings first, the
@@ -793,10 +512,7 @@ impl Pacer {
         // switched mid-sound (a lab check-A); and a card that restarted its count after
         // such a gap never had 5 s of readings, so the desk never followed it.
         let card_ok = self.card.as_ref().is_some_and(|m| m.runs(now));
-        let device_ok = self.device.as_ref().is_some_and(|(_, m)| m.runs(now));
         match self.prefer {
-            Some(Source::Reference) if card_ok => return Source::Reference,
-            Some(Source::Device) if device_ok => return Source::Device,
             Some(Source::Site) if site_ok => return Source::Site,
             Some(Source::Own) => return Source::Own,
             _ => {}
@@ -807,16 +523,6 @@ impl Pacer {
             Source::Site
         } else {
             Source::Own
-        }
-    }
-
-    /// The card and the device read (each at most once a 100 ms).
-    fn read_references(&mut self, now: i64) {
-        if let Some(m) = &mut self.card {
-            m.read(now);
-        }
-        if let Some((_, m)) = &mut self.device {
-            m.read(now);
         }
     }
 }

@@ -239,6 +239,7 @@ fn every_operation_has_its_doors() {
         ("pair_answer", &["pairs/answer"], &[], &["pair_answer"]),
         ("pair_remove", &["pairs/remove"], &[], &["pair_remove"]),
         ("events", &["GET /api/v1/events"], &[], &["notices"]),
+        ("faults", &["GET /api/v1/faults"], &[], &["faults"]),
     ];
     // Those of the panel alone.
     let panel: &[(&str, &str)] = &[

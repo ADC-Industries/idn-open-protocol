@@ -205,7 +205,7 @@ fn output_clocks_read_site_time_and_never_jump_when_it_comes_or_goes() {
     assert!(close(a - back, 200_000, 10_000), "{a} {back}");
     // The site clock lost: the clocks keep counting (no hour back).
     let before = first.now();
-    crate::node::clock::clear_here();
+    crate::node::clock::forget_here();
     let after = first.now();
     assert!(
         after >= before && after - before < 100_000,
@@ -223,7 +223,7 @@ fn output_clocks_read_site_time_and_never_jump_when_it_comes_or_goes() {
         after >= before && after - before < 100_000,
         "{before} {after}"
     );
-    crate::node::clock::clear_here();
+    crate::node::clock::forget_here();
 }
 
 #[test]
@@ -439,7 +439,7 @@ fn frames_carry_the_site_clocks_tag_while_it_is_usable() {
         Some(crate::ext::clock_metadata("00-1d-00-00-00-00-5e-12"))
     );
     // Not usable: no tag (timestamps are the system's clock then).
-    crate::node::clock::clear_here();
+    crate::node::clock::forget_here();
     assert_eq!(clock_tag(), None);
 }
 
@@ -454,7 +454,7 @@ fn sound_on_a_clock_of_its_own_is_not_marked() {
     assert_eq!(mark(false, true), Some(crate::ext::with_paced(tag)));
     assert_eq!(mark(true, false), None);
     assert_eq!(mark(true, true), None);
-    crate::node::clock::clear_here();
+    crate::node::clock::forget_here();
     assert_eq!(mark(false, true), None);
 }
 

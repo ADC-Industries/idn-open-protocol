@@ -2,8 +2,10 @@ use super::*;
 use crate::dsp::to_db;
 use idn_common::sync::LockOk as _;
 
+mod events;
 mod iem_only;
 mod inserts;
+mod last;
 mod levels;
 mod processing;
 mod resting;

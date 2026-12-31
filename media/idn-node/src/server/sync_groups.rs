@@ -323,6 +323,7 @@ mod tests {
                 regs: BTreeMap::new(),
                 out: None,
                 services: None,
+                faults: BTreeMap::new(),
             },
         );
         let m = needs_element(&[need("stage", 42.5)]).with_attr("id", "7");

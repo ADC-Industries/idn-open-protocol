@@ -1,0 +1,16 @@
+[package]
+name = "idn-sound"
+description = "IDN's sound engine: every sample at its place on the site's sample timeline, one timed ring, one decision for when a sample is heard"
+license = "MIT OR Apache-2.0"
+authors = ["ADC Industries"]
+version.workspace = true
+edition = "2024"
+# Never published to crates.io.
+publish = false
+
+# Plain Rust with no dependency: the engine takes time as an argument everywhere, so it
+# runs on real clocks and in pretend time alike.
+[dependencies]
+
+[dev-dependencies]
+idn-sound-bench = { path = "../idn-sound-bench" }

@@ -287,12 +287,11 @@ pub fn controls() -> Value {
         },
     });
     // (Set apart: the json! above is at the macro's recursion limit.)
-    // What the desk's clock follows (§M.28; `clock_device` names the transmitter for
-    // "device"), and the phones' meter rate (§M.26).
-    v["desk"]["clock"] = json!({"options": crate::desk::CLOCKS, "default": "auto",
-        "about": "auto: the card, else site time, else its own; device: the transmitter clock_device names"});
+    // The phones' meter rate (§M.26).
     v["desk"]["iem_meter_hz"] = json!({"options": crate::iem::METER_HZ_ALLOWED,
         "default": crate::iem::METER_HZ, "unit": "Hz", "about": "meter messages a second to each phone that asks; 0: none"});
+    v["desk"]["iem_frame_ms"] = json!({"options": crate::iem::FRAME_MS_ALLOWED,
+        "default": null, "unit": "ms", "about": "the length of the phones' frames; null: the link's own (5)"});
     // The recorder's track format and where new recordings go (§M.34).
     v["desk"]["record_format"] = json!({"options": crate::desk::RECORD_FORMATS,
         "default": crate::desk::RECORD_FORMATS[0], "about": "from the next recording"});
@@ -336,6 +335,15 @@ pub fn controls() -> Value {
         "ms",
         "lin",
     );
+    // How long a level takes to a new value.
+    v["desk"]["level_ramp_ms"] = ctl(
+        f64::from(crate::desk::LEVEL_RAMP_MS_MIN),
+        f64::from(crate::desk::LEVEL_RAMP_MS_MAX),
+        0.5,
+        f64::from(crate::desk::LEVEL_RAMP_MS),
+        "ms",
+        "lin",
+    );
     // How often a minute its clock may be woken late before that is a problem.
     v["desk"]["clock_held_max"] = ctl(
         0.0,
@@ -343,6 +351,24 @@ pub fn controls() -> Value {
         1.0,
         f64::from(crate::desk::CLOCK_HELD_MAX),
         "",
+        "lin",
+    );
+    // How long its clock started again stays a problem.
+    v["desk"]["clock_restarted_keep_s"] = ctl(
+        crate::desk::CLOCK_RESTARTED_KEEP_MIN_S as f64,
+        crate::desk::CLOCK_RESTARTED_KEEP_MAX_S as f64,
+        1.0,
+        crate::desk::CLOCK_RESTARTED_KEEP_S as f64,
+        "s",
+        "lin",
+    );
+    // How long a source's missing sound stays a problem.
+    v["desk"]["sound_missing_clear_s"] = ctl(
+        crate::desk::SOUND_MISSING_CLEAR_MIN_S as f64,
+        crate::desk::SOUND_MISSING_CLEAR_MAX_S as f64,
+        1.0,
+        crate::desk::SOUND_MISSING_CLEAR_S as f64,
+        "s",
         "lin",
     );
     // The most silence a recording has written for one gap; a longer one ends it.
@@ -354,6 +380,33 @@ pub fn controls() -> Value {
         "s",
         "lin",
     );
+    // How much of a recording can wait for its disk.
+    v["desk"]["record_buffer_s"] = ctl(
+        1.0,
+        crate::desk::RECORD_BUFFER_MAX_S as f64,
+        1.0,
+        crate::desk::RECORD_BUFFER_S as f64,
+        "s",
+        "lin",
+    );
+    // How far a recording may be behind before that is a problem, and how long its disk must
+    // keep up before it is over.
+    v["desk"]["record_late_s"] = ctl(
+        f64::from(crate::desk::RECORD_LATE_MIN_S),
+        f64::from(crate::desk::RECORD_LATE_MAX_S),
+        0.5,
+        f64::from(crate::desk::RECORD_LATE_S),
+        "s",
+        "lin",
+    );
+    v["desk"]["record_late_clear_s"] = ctl(
+        crate::desk::RECORD_LATE_CLEAR_MIN_S as f64,
+        crate::desk::RECORD_LATE_CLEAR_MAX_S as f64,
+        1.0,
+        crate::desk::RECORD_LATE_CLEAR_S as f64,
+        "s",
+        "lin",
+    );
     // How long a strip is silent before its plugins sleep.
     v["desk"]["plugins_sleep_after_s"] = ctl(
         f64::from(crate::desk::PLUGINS_SLEEP_MIN_S),
@@ -361,6 +414,16 @@ pub fn controls() -> Value {
         1.0,
         f64::from(crate::desk::PLUGINS_SLEEP_AFTER_S),
         "s",
+        "lin",
+    );
+    // The share of a block's time past which a block of one plugin is counted. (Written out:
+    // 0.05 as an f32 isn't 0.05.)
+    v["desk"]["plugins_over_share"] = ctl(
+        0.05,
+        1.0,
+        0.05,
+        f64::from(crate::desk::PLUGINS_OVER_SHARE),
+        "",
         "lin",
     );
     // Feedback detection (§M.31): each bus's mode, the desk's thresholds and notches.
@@ -509,17 +572,16 @@ mod tests {
         assert_eq!(&labels[28..], ["12k", "16k", "20k"]);
         assert_eq!(t["desk"]["block"]["options"], json!([32, 64, 128, 256]));
         assert_eq!(t["desk"]["rate"]["options"], json!([44100, 48000, 96000]));
-        // The clock's choices and the phones' meter rates, each one the desk takes.
-        assert_eq!(
-            t["desk"]["clock"]["options"],
-            json!(["auto", "card", "site", "own", "device"])
-        );
-        assert_eq!(t["desk"]["clock"]["default"], "auto");
+        // The phones' meter rates, each one the desk takes.
         assert_eq!(
             t["desk"]["iem_meter_hz"]["options"],
             json!([0, 1, 2, 4, 5, 10, 20])
         );
         assert_eq!(t["desk"]["iem_meter_hz"]["default"], 10);
+        assert_eq!(
+            t["desk"]["iem_frame_ms"]["options"],
+            json!([2.5, 5.0, 10.0, 20.0])
+        );
         for hz in t["desk"]["iem_meter_hz"]["options"].as_array().unwrap() {
             c.desk(&json!({"iem_meter_hz": hz})).unwrap();
         }

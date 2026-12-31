@@ -83,7 +83,7 @@ fn page() -> *mut ffi::obs_properties_t {
         ffi::obs_properties_add_bool(
             props,
             LOW_LATENCY.as_ptr(),
-            c"Low latency (30 ms buffer instead of 60; wired network)".as_ptr(),
+            c"Low latency (the lowest delay the path allows; wired network)".as_ptr(),
         );
         ffi::obs_properties_add_bool(
             props,

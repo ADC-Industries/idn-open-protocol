@@ -38,7 +38,7 @@ impl Worker {
                         Ok(channels) => {
                             self.stat(|s| s.audio += 1);
                             let ts = ah.timestamp;
-                            let ev = InputEvent::Audio(AudioIn::new(
+                            let mut block = AudioIn::new(
                                 AudioHeader {
                                     samples: channels[0].len() as u32,
                                     channels: channels.len() as u32,
@@ -47,7 +47,9 @@ impl Worker {
                                 channels,
                                 via,
                                 received,
-                            ));
+                            );
+                            block.trip = self.session.trip;
+                            let ev = InputEvent::Audio(block);
                             self.present(ev, false, ts, None, 0, received);
                         }
                         Err(e) => {
@@ -85,13 +87,9 @@ impl Worker {
             Ok(channels) => {
                 self.stat(|s| s.audio += 1);
                 let ts = ah.timestamp;
-                let ev = InputEvent::Audio(AudioIn::pooled(
-                    ah,
-                    channels,
-                    via,
-                    received,
-                    &self.sound.pool,
-                ));
+                let mut block = AudioIn::pooled(ah, channels, via, received, &self.sound.pool);
+                block.trip = self.session.trip;
+                let ev = InputEvent::Audio(block);
                 self.present(ev, false, ts, None, 0, received);
             }
             Err(e) => {

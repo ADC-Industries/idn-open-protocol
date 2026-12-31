@@ -401,9 +401,9 @@ pub fn status_schema() -> serde_json::Value {
 /// The status's numbers that move at every read with nothing having happened: each
 /// machine's `uptime_s`, `cpu_percent`, `gpu_percent`, `last_seen_s` and memory free, its
 /// clock's `offset_ns`, `delay_ns` and `jitter_ns`, a service's `for_s`, its link
-/// record's `last_seen_ms` and its `health` values, a route's lane `lock` (its drift moves
-/// all the time) and `cost`. Left out of the hash the status's version follows, with those of
-/// [`RUNNING_AT`] (they still go in the status).
+/// record's `last_seen_ms` and its `health` values, and how a route is played (`playout`:
+/// its delay moves all the time). Left out of the hash the status's version follows, with
+/// those of [`RUNNING_AT`] (they still go in the status).
 const RUNNING_NUMBERS: &[&str] = &[
     "uptime_s",
     "cpu_percent",
@@ -416,8 +416,7 @@ const RUNNING_NUMBERS: &[&str] = &[
     "delay_ns",
     "jitter_ns",
     "for_s",
-    "lock",
-    "cost",
+    "playout",
 ];
 
 /// More running numbers, by the place they are at (elsewhere these names say something that

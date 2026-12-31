@@ -273,8 +273,8 @@ enum InRing {
 }
 
 /// How a receiver takes a frame's sound: float (`audio-f32/1`), sent plain (unscrambled),
-/// the channels it asked for.
-type AudioKey = (bool, bool, Option<Vec<u16>>);
+/// the channels it asked for, with the block's account (`audio-account/1`).
+type AudioKey = (bool, bool, Option<Vec<u16>>, bool);
 
 /// Values made from a frame once per key however many receivers ask (its sound as a
 /// receiver takes it, its picture scaled to a size), for the last `CAP` frames and keys.
@@ -496,6 +496,8 @@ struct Wants {
     multicast: bool,
     /// The receiver asked for lossless float audio (audio-f32/1, §E.6).
     audio_f32: bool,
+    /// The receiver takes a block's account (`audio-account/1`): both ends listed it.
+    account: bool,
     /// The receiver's secure QUIC offer (secure/1, §E.8.4); sent only inside TLS.
     squic: Option<crate::squic::Offer>,
     /// The receiver asked for one stream per video frame (`frames/1`, §E.13.1).

@@ -405,6 +405,28 @@ fn a_fresh_node_finds_the_site_and_is_managed_from_its_panel() {
     let (code, _, body) = https(lan_port, "GET", "/api/v1/status", "", cookie.as_deref());
     assert_eq!(code, 200);
     assert!(body.contains(r#""name":"STAGE-LEFT""#), "{body}");
+    // What a program says is wrong is in the machine's one list, for who is logged in.
+    let wrong = serde_json::json!({"problem": "sound_missing", "level": "warning",
+                                   "text": "sound from Mics was missing", "since": 1000});
+    node.faults("desk", &[wrong]).unwrap();
+    let (code, _, body) = https(lan_port, "GET", "/api/v1/faults", "", cookie.as_deref());
+    assert_eq!(code, 200, "{body}");
+    let faults: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let of_desk = |v: &serde_json::Value| {
+        let list = v["list"].as_array().unwrap();
+        list.iter().find(|f| f["program"] == "desk").cloned()
+    };
+    let f = of_desk(&faults).unwrap_or_else(|| panic!("{body}"));
+    assert_eq!(
+        (&f["problem"], &f["level"], &f["since"]),
+        (&"sound_missing".into(), &"warning".into(), &1000.into())
+    );
+    assert!(faults["warnings"].as_u64() >= Some(1), "{body}");
+    let (code, _, _) = https(lan_port, "GET", "/api/v1/faults", "", None);
+    assert_eq!(code, 401, "not logged in");
+    node.faults("desk", &[]).unwrap();
+    let (_, _, body) = https(lan_port, "GET", "/api/v1/faults", "", cookie.as_deref());
+    assert_eq!(of_desk(&serde_json::from_str(&body).unwrap()), None);
     // The machine's video settings from its own panel (§N.13).
     let (code, _, body) = https(
         lan_port,

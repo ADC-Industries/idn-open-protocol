@@ -487,7 +487,8 @@ pub enum Command {
     Ftb {},
     /// Sets the program's sound: its source, trim, delay, noise reduction and feed (§S.26).
     Audio {
-        /// The source (without it, only `take_feed` and `denoise` may be given).
+        /// The source (without it, only `take_feed`, `denoise`, `net_wait` and `net_wait_ms`
+        /// may be given).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<AudioSourceSpec>,
         /// The trim in dB, with `source` (unchanged if missing).
@@ -503,6 +504,31 @@ pub enum Command {
         /// Whether noise reduction is on.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         denoise: Option<bool>,
+        /// How long a source's network may make the sound wait: `"auto"` (the default; as
+        /// long as it needs), `"ceiling"` (the same, but no longer than `net_wait_ms`) or
+        /// `"fixed"` (exactly `net_wait_ms`). Sound that comes later is missing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        net_wait: Option<String>,
+        /// The figure for `net_wait` `"ceiling"` and `"fixed"`, in milliseconds (0 to 1000;
+        /// 20 by default).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        net_wait_ms: Option<u32>,
+    },
+    /// Sets the last stage of the outputs with sound: nothing leaves above its ceiling.
+    /// Each part optional (unchanged if missing).
+    LastStage {
+        /// On or off.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on: Option<bool>,
+        /// The highest level that leaves, dBFS (−24 to 0).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ceiling: Option<f64>,
+        /// How far it looks ahead, ms (0 to 10).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        look_ahead_ms: Option<f64>,
+        /// How fast the gain comes back after a peak, ms (10 to 2000).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        release: Option<f64>,
     },
     /// Sets the monitor (§S.24); each part optional.
     Monitor {
@@ -780,6 +806,14 @@ pub enum Command {
         /// How long all has to be well for a step back, seconds: 1 to 3600 (default 20).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         iso_back_after_s: Option<f64>,
+        /// The streams and recordings that run start again by themselves after a crash of the
+        /// switcher, each recording in a new file (default true).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_again: Option<bool>,
+        /// What was on air is put back by itself after a crash of the switcher (default true).
+        /// With this or `start_again` false, `was_running` in the state lists what was.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        back_on_air: Option<bool>,
     },
     /// Answers an address the state shows masked (a stream key, a camera's password) whole,
     /// as `address`: give one of input, destination, stream, cue or template. An
@@ -888,6 +922,35 @@ pub enum Command {
     StreamRemove {
         /// The stream's id.
         id: u64,
+    },
+    /// Lets go one stream or recording that ran before a crash and waits to be started
+    /// again; the others are still started.
+    StartAgainCancel {
+        /// The `waiting` of its problem or event `start_again_failed`.
+        waiting: u64,
+    },
+    /// Brings back what the state's `was_running` lists, as it would have come back by itself
+    /// after the crash: all of it, or what is chosen; the rest stays listed. Answers `on_air` (what is on air again, and
+    /// what is `missing`) and `waiting`, the numbers of the streams and recordings that are
+    /// started from now on, each told by its event.
+    PutBack {
+        /// What was on air (default: true without `runs`, else false).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_air: Option<bool>,
+        /// These streams and recordings, by their `run` (default: all, none with `on_air`
+        /// true).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runs: Option<Vec<u64>>,
+    },
+    /// Lets go what the state's `was_running` lists, all of it or what is chosen: it isn't
+    /// brought back.
+    PutBackCancel {
+        /// As in `put_back`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_air: Option<bool>,
+        /// As in `put_back`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runs: Option<Vec<u64>>,
     },
 }
 

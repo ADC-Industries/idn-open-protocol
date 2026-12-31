@@ -39,6 +39,11 @@ impl Console {
     /// Presses user button `k` (1–8): does its action (a mute, a mute group or a DCA's
     /// mute turned over, a snapshot recalled, talkback turned over, solos cleared).
     pub fn press(&self, k: usize) -> Result<(), String> {
+        self.command("press", &json!({ "button": k }))
+    }
+
+    /// [`Self::press`]'s work.
+    pub(in crate::engine) fn press_now(&self, k: usize) -> Result<(), String> {
         let action = self
             .settings()
             .buttons

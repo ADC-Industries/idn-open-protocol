@@ -3,9 +3,10 @@
 //! the desk's and the switcher's cards are ([`idn_audio::reopen`]). Off the receiving
 //! thread: a card slow to open never holds a picture up.
 
-use super::{Link, SOUND_MS};
+use super::Link;
 use idn_audio::reopen::Reopen;
-use idn_audio::{DeviceState, Lane, Playback, PlaybackConfig};
+use idn_audio::timed::TimedIn;
+use idn_audio::{DeviceState, Playback, PlaybackConfig};
 use idn_common::sync::LockOk as _;
 use idn_common::worker::Worker;
 use idn_display_proto::proto::{SoundCardState, SoundCardStats};
@@ -14,14 +15,20 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// The card is asked for a buffer of about a quarter of this, ms.
+const CARD_MS: u32 = 40;
+
 /// How often the card is looked at.
 const LOOK_EVERY: Duration = Duration::from_millis(200);
 
 /// What the receiving thread reads of the card.
 #[derive(Default)]
 struct Now {
-    /// The sound's lane while the card is open.
-    lane: Option<Arc<Lane>>,
+    /// The card is open.
+    open: bool,
+    /// The playing end on a card just opened, until the receiving thread takes it
+    /// ([`Card::end`]).
+    end: Option<TimedIn>,
     /// The first try to open it is over.
     tried: bool,
 }
@@ -44,15 +51,17 @@ impl Card {
         let worker = Worker::spawn("idn-display-card", move |stop| {
             let cfg = PlaybackConfig {
                 device,
-                latency_ms: SOUND_MS,
-                max_correction_ppm: 1000.0,
+                latency_ms: CARD_MS,
                 ..Default::default()
             };
-            // (The old one's lane let go before the new one opens.)
             let open = || -> io::Result<Playback> {
-                shared.lock_ok().lane = None;
+                shared.lock_ok().open = false;
                 let p = Playback::start(&cfg)?;
-                shared.lock_ok().lane = Some(Arc::new(p.lane()));
+                let end = p.timed();
+                let mut now = shared.lock_ok();
+                now.open = true;
+                now.end = Some(end);
+                drop(now);
                 Ok(p)
             };
             let mut kept = Kept::new(name, Reopen::default(), open());
@@ -65,7 +74,7 @@ impl Card {
                 }
                 std::thread::sleep(LOOK_EVERY);
             }
-            shared.lock_ok().lane = None;
+            shared.lock_ok().open = false;
         });
         let worker = worker
             .inspect_err(|e| {
@@ -79,16 +88,20 @@ impl Card {
         })
     }
 
-    /// The lane to play the sound on, while the card is open.
-    pub(super) fn lane(&self) -> Option<Arc<Lane>> {
-        self.now.lock_ok().lane.clone()
+    /// Whether the card is open: a newly opened card's playing end is put in `end`.
+    pub(super) fn end(&self, end: &mut Option<TimedIn>) -> bool {
+        let mut now = self.now.lock_ok();
+        if let Some(new) = now.end.take() {
+            *end = Some(new);
+        }
+        now.open
     }
 
     /// Whether the source's sound is wanted: the card is open, or being opened for the
     /// first time.
     pub(super) fn wanted(&self) -> bool {
         let n = self.now.lock_ok();
-        n.lane.is_some() || !n.tried
+        n.open || !n.tried
     }
 }
 
@@ -101,7 +114,7 @@ fn seen(p: &Playback) -> (Option<String>, bool) {
             "it takes no sound (unplugged, taken by another program, or its driver stopped)".into()
         })
     });
-    (lost, p.lanes().clock().is_some_and(|c| c.0 > 0))
+    (lost, p.clock().is_some_and(|c| c.0 > 0))
 }
 
 /// A card and its tries, with what the status says of it.
@@ -186,6 +199,29 @@ mod tests {
             kept.look(&seen, &open);
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    /// An open card's playing end is given once, and the sound is wanted until the card is
+    /// closed.
+    #[test]
+    fn a_card_gives_its_playing_end_once() {
+        let card = Card {
+            now: Arc::default(),
+            _worker: None,
+        };
+        let mut end = None;
+        assert!(card.wanted(), "being opened for the first time");
+        assert!(!card.end(&mut end));
+        *card.now.lock_ok() = Now {
+            open: true,
+            end: Some(idn_audio::timed::ends(48_000, 2).0),
+            tried: true,
+        };
+        assert!(card.wanted() && card.end(&mut end) && end.is_some());
+        end = None;
+        assert!(card.end(&mut end) && end.is_none(), "given once");
+        card.now.lock_ok().open = false;
+        assert!(!card.wanted() && !card.end(&mut end));
     }
 
     fn quick() -> Reopen {

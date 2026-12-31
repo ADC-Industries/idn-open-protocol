@@ -4,7 +4,8 @@
 
 use super::*;
 use idn_common::code::Code;
-use idn_common::media_worker::{Listen, NO_SOUND};
+use idn_common::media_worker::{Listen, NO_SOUND, UNREADABLE};
+use idn_common::text::without_paths;
 use std::sync::Arc;
 
 /// The rates a file's sound is given at.
@@ -17,6 +18,8 @@ pub(super) struct Hearing {
     channels: usize,
     /// Samples still wanted (`None`: to the sound's end).
     left: Option<u64>,
+    /// The file, for what is said when it can't be read further.
+    path: std::path::PathBuf,
     /// How long it is, ms, as far as the file says.
     pub(super) length_ms: Option<u64>,
     buf: Vec<f32>,
@@ -39,7 +42,7 @@ impl Hearing {
             };
             code.io(format!("the file can't be opened: {e}"))
         })?;
-        let unread = |e: io::Error| Code::Unsupported.io(format!("the file can't be read: {e}"));
+        let unread = |e: io::Error| unreadable(&what.path, &e);
         let d = Demuxer::open_local(&what.path.to_string_lossy(), stop).map_err(unread)?;
         let sounds: Vec<u32> = d
             .streams
@@ -76,6 +79,7 @@ impl Hearing {
             reader: reader.until_its_end(),
             channels: usize::from(channels),
             left: what.to_ms.map(|to| samples(to - what.from_ms, what.rate)),
+            path: what.path.clone(),
             length_ms: end_ms.map(|end| end.saturating_sub(what.from_ms)),
             buf: Vec::new(),
         })
@@ -91,13 +95,24 @@ impl Hearing {
         }
         self.buf.resize(most * self.channels, 0.0);
         let pos = self.reader.position();
-        let n = self.reader.read(pos, &mut self.buf)?;
+        let n = self
+            .reader
+            .read(pos, &mut self.buf)
+            .map_err(|e| unreadable(&self.path, &e))?;
         mono(&self.buf[..n * self.channels], self.channels, out);
         if let Some(l) = &mut self.left {
             *l -= n as u64;
         }
         Ok(n)
     }
+}
+
+/// The refusal of the file at `path`, which failed to decode with `e`: FFmpeg's words with
+/// the file's name in place of its path.
+fn unreadable(path: &std::path::Path, e: &io::Error) -> io::Error {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let why = e.to_string().replace(&*path.to_string_lossy(), &name);
+    Code::Unsupported.io(format!("{UNREADABLE}: {}", without_paths(&why)))
 }
 
 /// `ms` in samples at `rate`.

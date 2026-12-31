@@ -28,7 +28,7 @@ the C ABI for iOS: spec `idn-iem.md`, `media/idn-iem/README.md`. The desk's side
 ```kotlin
 // app/build.gradle.kts
 dependencies {
-    implementation(files("libs/idn-iem-0.4.57-Beta92.aar"))
+    implementation(files("libs/idn-iem-0.4.58-Beta93.aar"))
 }
 ```
 
@@ -71,8 +71,17 @@ iem.close()
 - **Transport:** `AUTO` takes multicast when the desk sends it and it arrives, unicast
   otherwise, and tries multicast again when the desk starts again; `setTransport()`
   changes it while playing.
-- **Status:** `status()` is JSON: `session`, `transport`, `buffer_ms`, `loss_pct`,
-  `latency_ms` (the desk's tap to the phone's output), `playing`, … .
+- **Status:** `status()` is JSON: `session`, `transport`, `buffer_ms`, `net_ms` (what
+  of it is waited for the network), `net_learned_ms` (what would be by itself), `loss_pct`,
+  `latency_ms` (the desk's tap to the phone's output), `playing`, … . `clock` is
+  `"measured"` (frames placed by the desk's own times), `"estimated"` (by when they arrive) or
+  `"not_believed"`: the desk's clock can't be right, and its sound is played by when it arrives.
+  Worth showing: `clock_off_ms` says how old its times are (less than 0: ahead);
+  `way_or_clock_ms`, if not null, that it may be the network instead, taking longer than that.
+- **The delay by hand:** `IdnIemConfig.netWait` is `"ceiling"` (the default: the wait for the
+  network is learned, `netWaitMs` = 95 ms at the most), `"auto"` (learned, no ceiling) or
+  `"fixed"` (always exactly `netWaitMs`: it never grows by itself; what comes later is
+  covered). It counts from the next `connect`.
 - **Events:** every type with its fields, and what to do about it: the table "Events" in
   `media/idn-iem/README.md`. An output that is lost and can't be opened again is an `error`
   event (`"error": "output"`) and `status()`'s `error` until the library has it again
@@ -108,13 +117,14 @@ iem.close()
 
 ```kotlin
 val buf = FloatArray(2 * framesPerBurst)
+iem.setOutputLatencyMs(outputLatencyMs)   // before the first render(), and when it changes
 // In your output's callback (48 kHz, stereo, float):
 iem.render(buf, framesPerBurst)
-iem.setOutputLatencyMs(outputLatencyMs)   // counted in status()'s latency_ms
 ```
 
-`render()` paces the jitter buffer: call it from the output's callback, at its rate. Use
-`play()` or `render()`, not both.
+Call `render()` from the output's callback, at its rate: it fills what is heard
+`outputLatencyMs` later (counted in `status()`'s `latency_ms`). Use `play()` or `render()`,
+not both.
 
 ## Talkback
 

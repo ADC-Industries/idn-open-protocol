@@ -74,6 +74,7 @@ fn transport_config() -> Arc<quinn::TransportConfig> {
     t.stream_receive_window(STREAM_WINDOW.into());
     t.receive_window((32u32 << 20).into());
     t.send_window(SEND_WINDOW);
+    crate::quic::window::for_media(&mut t);
     t.max_concurrent_uni_streams(8u32.into());
     t.max_concurrent_bidi_streams(0u32.into());
     t.keep_alive_interval(Some(Duration::from_secs(2)));
@@ -503,6 +504,7 @@ pub fn connect(
             Ok(Err(e)) => return Err(ConnectError::Rejected(e.to_string())),
             Ok(Ok(c)) => c,
         };
+        crate::quic::window::trace(&conn, "(secure)");
         let (media, mut pictures, mut sound) = MediaQueue::new(SOUND_LIMIT);
         let head = |id: u32| [offer.token, stream_token(id)].concat();
         media.stream(&conn, Kind::Pictures, head(offer.video_id), move |cx| {

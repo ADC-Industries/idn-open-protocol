@@ -263,10 +263,10 @@ mod tests {
     #[test]
     fn the_value_flags_are_the_commands() {
         let set = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect::<BTreeSet<_>>();
-        assert_eq!(
-            set(mic::VALUE_FLAGS),
-            value_flags_in(include_str!("mic.rs"))
-        );
+        let mut mic = value_flags_in(include_str!("mic.rs"));
+        // (The network wait is read by the receiver's own reader, in recv.rs.)
+        mic.extend(set(&["--net-wait", "--net-wait-ms"]));
+        assert_eq!(set(mic::VALUE_FLAGS), mic);
         let mut flags = value_flags_in(include_str!("send.rs"));
         // The encryption options (`SecureArgs::take`, the only flags read in cli.rs).
         flags.extend(value_flags_in(include_str!(

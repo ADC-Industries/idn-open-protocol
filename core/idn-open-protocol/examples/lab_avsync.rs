@@ -19,6 +19,12 @@
 //!   −33.3 ms (the beep really is a frame earlier). Before the carried-audio fix this
 //!   read 0. Audio timecodes should also be contiguous: each block's timecode plus its
 //!   length equals the next block's, to within 1 (100 ns, from integer rounding). The number of frames replaced is printed at the end.
+//!
+//! In `audio-tc` two more settings, for what records or streams the source: with
+//! `AV_SOUND_EARLY_MS=N` the sound begins N ms before the first picture (silence, stamped
+//! so), and with `AV_SOUND_LATE_MS=M` every block of sound is handed over M ms after it is
+//! due. With either, pictures and sound also carry timestamps on the media timeline (from
+//! the time of the start), so both stay correctly stamped. Expected in a recording: 0.
 
 use idn_open_protocol::api::AudioOptions;
 use idn_open_protocol::api::{
@@ -114,16 +120,31 @@ fn main() {
         }
     };
     let separate_audio = mode == "audio-none" || mode == "audio-tc";
+    let ms = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0)
+            .clamp(0, 2_000)
+    };
+    let (early_ms, late_ms) = (ms("AV_SOUND_EARLY_MS"), ms("AV_SOUND_LATE_MS"));
+    // The media timeline's zero as a timestamp, when sound is early or late.
+    let stamped = (mode == "audio-tc" && (early_ms > 0 || late_ms > 0))
+        .then(|| idn_open_protocol::api::timestamp_now() + 1_000_000);
     let audio_thread = separate_audio.then(|| {
         let (out, beep, own_tc) = (out.clone(), beep.clone(), mode == "audio-tc");
         std::thread::spawn(move || {
             let block = RATE / 100;
-            let mut s = 0;
+            let mut s = if own_tc { -early_ms * RATE / 1000 } else { 0 };
+            let late = Duration::from_millis(if own_tc { late_ms as u64 } else { 0 });
             while s < FRAMES * PER_FRAME {
-                // Each block goes out when its first sample is due.
-                if let Some(d) = (start + Duration::from_secs_f64(s as f64 / RATE as f64))
-                    .checked_duration_since(Instant::now())
-                {
+                // Each block goes out when its first sample is due (or that much later).
+                let due = if s < 0 {
+                    (start + late).checked_sub(Duration::from_secs_f64(-s as f64 / RATE as f64))
+                } else {
+                    Some(start + late + Duration::from_secs_f64(s as f64 / RATE as f64))
+                };
+                if let Some(d) = due.and_then(|t| t.checked_duration_since(Instant::now())) {
                     std::thread::sleep(d);
                 }
                 let b = AudioBlock::new(RATE as u32, samples(s, block, &beep));
@@ -131,6 +152,7 @@ fn main() {
                     b,
                     AudioOptions {
                         timecode: own_tc.then(|| media_tc_sample(s)),
+                        timestamp: stamped.map(|t0| t0 + media_tc_sample(s)),
                         ..Default::default()
                     },
                 )
@@ -150,6 +172,7 @@ fn main() {
         if mode == "audio-tc" || mode == "replace" {
             f.timecode = Some(media_tc_frame(n));
         }
+        f.timestamp = stamped.map(|t0| t0 + media_tc_frame(n));
         f
     };
     if mode == "replace" {

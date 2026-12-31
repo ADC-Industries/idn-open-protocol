@@ -176,6 +176,20 @@ impl NodeCore {
                     line: x.attr("line").unwrap_or("").chars().take(300).collect(),
                     gave_up: x.attr("gave_up") == Some("true"),
                     again_in_s: x.attr("again_in_s").and_then(|v| v.parse().ok()),
+                    crashes: x.attr("crashes").and_then(|v| v.parse().ok()).unwrap_or(0),
+                    restarts_in_window: x
+                        .attr("restarts_in_window")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0),
+                    crashes_in_window: x
+                        .attr("crashes_in_window")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0),
+                    window_s: x.attr("window_s").and_then(|v| v.parse().ok()).unwrap_or(0),
+                    last_exit: x
+                        .attr("last_exit")
+                        .map(|v| v.chars().take(60).collect::<String>()),
+                    last_ran_s: x.attr("last_ran_s").and_then(|v| v.parse().ok()),
                 };
                 Some((x.attr("id")?.to_owned(), st))
             })

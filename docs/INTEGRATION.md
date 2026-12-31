@@ -15,7 +15,7 @@ software, verified against NDI 6.3 in a lab. NDI® is a registered trademark of 
 AB; this project is not affiliated with or endorsed by Vizrt.
 
 **Versioning — what to depend on.** Pin a tagged release, not `main`: the current one is
-**`v0.4.57-Beta92`** (a pre-release). 0.4 is the baseline of the one product (one IDN
+**`v0.4.58-Beta93`** (a pre-release). 0.4 is the baseline of the one product (one IDN
 Node, one IDN Site Manager; the Media and Industrial editions are retired). It breaks the
 0.3 API and the link, so start an integration here: [../CHANGELOG.md](../CHANGELOG.md)
 lists what changed from 0.3, and a 0.3 machine shows `too_old` at a 0.4 Site Manager.
@@ -259,9 +259,25 @@ loop {
   `received` (a local `Instant`). A renderer that composites the *latest* frame of each
   input at its own output rate needs no further synchronisation: camera clock drift
   becomes an occasional repeated or skipped camera frame.
-- **Reconnects** are automatic. Every 2 s the library resolves the name again and
-  reconnects, and `State` events let the UI show "reconnecting". This covers camera
-  reboots, which were verified against real senders.
+- **Reconnects** are automatic. Every 2 s (every second for the first 30 s) the library
+  resolves the name again and reconnects, and `State` events let the UI show "reconnecting".
+  This covers camera reboots, which were verified against real senders. A source given by name
+  is also listened for meanwhile, and connected to at once when it is announced again.
+- **A source that dies without a goodbye** (killed, crashed, its machine off). Over TCP the
+  system says so at once. On an IDN link, one that has heard nothing for 0.5 s
+  (`IDN_SOURCE_ASK_MS`, 100 to 2,000) sends the source something to acknowledge; a source that
+  lives does so within a round trip, however seldom it sends pictures. If nothing is heard
+  0.3 s later (three of the link's round trips where that is more), its port is asked over TCP
+  and its announcements are looked at. The session ends, and the reconnect starts, as soon as the
+  port refuses, another run of the program answers there, or another run is newly announced. The
+  port counts only if it has answered TCP for this source before: an input asks it once, a second
+  into a link session (a short connection, not counted as a receiver), so a firewall that passes
+  the link's UDP and refuses TCP cuts nothing. An announcement counts only if it came during the
+  silence, while the port does not answer for the source: another sender of the same name, or
+  an old announcement, does not take the input over in a short stall. With none of these (a cable
+  out) it ends after 3 s without a single datagram (`IDN_SOURCE_GONE_MS`, 1,000 to 6,000;
+  6,000 leaves it to the link's own idle timeout). Raise that one on a network that is often
+  away for longer and where you would rather wait than reconnect.
 - **A Discovery Server that doesn't answer** (the Site Manager stopped or updated) ends no
   connection. An input opened or reconnecting by name meanwhile tries the address where this
   process last reached that source (512 sources remembered, in memory only). The source there
@@ -395,7 +411,9 @@ for s in gw.status() { /* target (key hidden), Live / Retrying(why) / …, bytes
   minute, sent from `local_ip` (RTMP). `status()` has `video_kbps`, `sent_kbps`,
   `lag_ms`. A stream more than 3 s behind skips ahead to the next keyframe.
   `sound_move_us` is what the sound is still to be moved by to meet its time stamps after
-  they stepped, at 1 ms a second.
+  they stepped, at 1 ms a second. `sound_left_out` counts blocks of sound left out because their
+  sample number was far from the sound before them, `sound_moved` the times such numbers stayed
+  (`StreamSettings::sound_step`, 250 ms) and were followed.
   `gw.record(id, path, Container::Mp4)` records a stream exactly as its encoder makes it
   (every packet, also what the stream skipped; no second encode).
 - **Reconnects** are automatic per destination (after 1, 2, 3, then every 5 s);
@@ -690,14 +708,33 @@ let left = Input::open(InputConfig {
   separate seconds of the last ten (`IDN_SYNC_RISE_AFTER` on the display's machine, 1 to 10): one
   stall costs its own pictures, not everyone's delay. The delay comes down 30 s after a display
   last needed all of it (`IDN_SYNC_FALL_AFTER_S` on the sending machine, 5 to 600), every 3 s by a
-  quarter of what it is too much, at least a frame: from 2 s back to 50 ms in about 40 s.
+  quarter of what it is too much, at least a frame: from 2 s back to 50 ms in about 40 s. At once
+  where the display that needed it is gone, or says that it was no lateness: its source's clock
+  was found wrong.
+- A source that says its time stamps are the site clock's needs no measuring. (How late its
+  pictures are counts in the need only once a ping was answered, or after 5 s.) It is
+  believed only while the answers to the pings agree: off by
+  more than `IDN_SYNC_CLOCK_EARLY_MOST_MS` (20) and what the measurement can err by, for
+  `IDN_SYNC_CLOCK_LATE_FOR_MS` (1000; ahead: `IDN_SYNC_CLOCK_EARLY_FOR_MS`, 250), it is presented by
+  its clock as measured, on every display alike, and `stats().sync.source_clock_off_us` says how far
+  off it is. It is believed again after `IDN_SYNC_CLOCK_RIGHT_FOR_S` (10) of being right; meanwhile
+  `stats().sync.source_clock_looks_right` is true. When a source timed by its measured clock has that
+  clock set (by up to 2 s and twice the delay), its pictures and sound follow from the first one
+  stamped by the new clock, and the pings go out every 200 ms until it is measured. Set by more, they
+  go by their arrival until the first answer, a fraction of a second. A source that sends nothing until
+  its clock is again where it was before it was set back shows no jump: once an answer to a ping says
+  otherwise than those before, what is late counts in the group's delay only when the next two have
+  told that it is late, or after 2 s without them. In code:
+  `SyncConfig::with_trust(SyncTrust { .. })`, `early_most: Duration::MAX` to believe it always.
+  Pictures a program passes on with another machine's time stamps are told by their age and left as
+  they are.
 - With `Auto`, only pictures count in the delay. A display that plays the sound on a card, by site
   time, often needs about 20 ms more for it. Tell the input what the card needs
   (`Input::set_sync_sound` with `SyncSound { card, hold_pictures, hold_max }`, `card` from
-  `Lane::card_need`, about once a second): `stats().sync.sound_adds_ms` says what it adds, and with
-  `hold_pictures` the whole group's pictures wait that much longer, at most `hold_max`. The lane
-  follows the group's delay with `Lane::follow_delay`, and `Lane::cover_margin` keeps the margin it
-  learnt from being added on top. `None` once no sound plays.
+  `idn_audio::timed::TimedIn::need` without its source's, network's and group's parts, which the
+  input knows by itself; about once a second): `stats().sync.sound_adds_ms` says what it adds, and with
+  `hold_pictures` the whole group's pictures wait that much longer, at most `hold_max`. The sound
+  follows the group's delay with `TimedIn::follow_group`. `None` once no sound plays.
 - With `Auto`, displays of a group fed by several programs or machines agree on one delay,
   the largest any of them needs, through the IDN Node, and between machines through the
   Site Manager (a program connected with `Node::connect` takes part by itself). Without a
@@ -835,6 +872,7 @@ site). An unset key leaves each program its own setting.
 | `gateway.cut_stops` | device | `true`, `false` | The same: a stop of the output taken out of the time line |
 | `gateway.file_buffer_mb` | device | number, from 1 | The most a recording holds in memory while its disk is slow |
 | `gateway.file_finish_s` | device | number, seconds | How long writing a recording's end may take |
+| `gateway.sound_step_ms` | device | number, ms | Streams and recordings: how long sound numbered far from the sound before it must stay there before it is followed (250) |
 | `audio.rate` | device | `44100`, `48000`, `96000` | The sample rate of the Node's sound programs; a machine's own setting wins |
 | `update.track` | device | `stable`, `beta` | Which releases the machine is offered |
 | `join.mode` | site only | `approval`, `code_or_approval`, `code_and_approval` | How machines join the site |
@@ -921,8 +959,9 @@ program, offer a receiver through the IDN Node,
 `node::routing::AudioReceiver::register(&node, "Stage monitors", 8, &labels)`, and start
 a `node::routing::Router` on it: it opens one input per transmitter in the routes (sound
 only, only the channels needed) and hands you each block with a map of block channel →
-your channel; play each transmitter through its own buffer and drift correction
-(`idn_audio::Playback::lane()` does that for a sound card). Routes are kept by the Node.
+your channel; play each transmitter at a delay of its own, by its blocks' sample numbers
+(`idn_audio::Playback::receiver()` does that for a sound card, `idn_audio::timed_pull`
+for a host that takes blocks itself). Routes are kept by the Node.
 Name your outputs' channels with `OutputConfig::audio_labels` for the matrix.
 
 **The machine's video settings.** A program connected to the IDN Node also gets the
@@ -1052,7 +1091,9 @@ settings (or that program's own options) say nothing: they are for a program you
   in the lab; macOS is untested. `shutdown::install` handles SIGINT/SIGTERM on Unix and,
   on Windows, the console's control events (Ctrl+C, Ctrl+Break, the window closed,
   log-off, shutdown) and the session's end through a hidden window (programs without a
-  console too). A Windows service's stop is the service's to handle: call
+  console too). It also ends the program cleanly when the program that runs it asks
+  (`idn_common::ask_stop::ask(pid)`: a named event, as Windows has no SIGTERM; IDN's
+  supervisors ask so before they end a program). A Windows service's stop is the service's to handle: call
   `shutdown::run_hooks()` on it (the IDN Node service does).
 - The library's dependencies (`core/idn-open-protocol/Cargo.toml`), all pure Rust or
   bundled, MIT/Apache-compatible:

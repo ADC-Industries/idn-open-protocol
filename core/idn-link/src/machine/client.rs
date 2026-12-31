@@ -553,7 +553,10 @@ impl LinkClient {
                 if me.stopped() {
                     return;
                 }
-                let _ = tokio::task::spawn_blocking(move || me.refresh_site()).await;
+                // (Refused a thread: looked at again the next time round.)
+                let _ =
+                    crate::blocking::run("looking at the active site", move || me.refresh_site())
+                        .await;
             }
         });
         Ok(node)

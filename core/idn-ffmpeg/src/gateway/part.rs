@@ -56,6 +56,8 @@ pub(super) struct Part {
     base: Option<(i64, i64)>,
     /// The sound packets before the first keyframe (about 2 s).
     held_audio: VecDeque<Arc<Pkt>>,
+    /// Where the first track's packets lie: their times are this and whole AAC frames.
+    grid: i64,
     /// Keyframes passed over for want of the sound packet they fall in.
     passed: u32,
     /// Per muxer stream (video, the first sound track, the later ones): the last time
@@ -84,6 +86,7 @@ impl Part {
             rate: rate.max(1) as i64,
             base: None,
             held_audio: VecDeque::new(),
+            grid: 0,
             passed: 0,
             last: vec![i64::MIN; 2 + n_extra],
             dur,
@@ -102,6 +105,7 @@ impl Part {
     pub(super) fn next(&mut self) -> Part {
         let mut n = Part::new(self.n_extra, self.rate as u32);
         n.held_audio = std::mem::take(&mut self.recent_audio);
+        n.grid = self.grid;
         n.passed = MAX_PASSED;
         n
     }
@@ -151,6 +155,9 @@ impl Part {
         // A sound track this destination doesn't carry (a stream: the first only).
         if !p.video && p.track > self.n_extra {
             return Ok(Took::Done);
+        }
+        if !p.video && p.track == 0 {
+            self.grid = p.pts.rem_euclid(AAC_FRAME);
         }
         // Auto-split a recording into parts at a keyframe once past the limit: the
         // keyframe starts the next part.
@@ -229,8 +236,13 @@ impl Part {
                     return Ok(Took::AskKey);
                 }
                 None => {
+                    // Its sound is still to come (one that comes later than the keyframes
+                    // passed over): the part starts where the sound packet the keyframe falls
+                    // in will. (Started on the picture, the sound's first packet lay 0-21 ms
+                    // in and was moved to 0: all of the sound that much early.)
+                    let from = key_in_samples - (key_in_samples - self.grid).rem_euclid(AAC_FRAME);
                     let (rv, ra) = self.resume.take().unwrap_or((0, 0));
-                    self.base = Some((p.pts - rv, key_in_samples - ra));
+                    self.base = Some((from * 90_000 / rate - rv, from - ra));
                     out.start(&p)?;
                 }
             }
@@ -401,6 +413,43 @@ mod tests {
             let key = w.0.iter().find(|x| x.0 == 0).unwrap();
             let key_in_samples = key.3 * 48_000 / 90_000;
             assert!(first_sound.3 <= key_in_samples && key_in_samples - first_sound.3 < 1_024);
+        }
+    }
+
+    /// Sound that comes late, by less or more than the keyframes passed over make up for: the
+    /// file's sound starts at 0 all the same, and as far from its pictures as it was stamped.
+    #[test]
+    fn sound_that_comes_late_is_in_its_place_from_the_start() {
+        for late_ms in (0..=200).step_by(2).chain([400, 700]) {
+            // A sound packet comes once its samples and the encoder's delay (a packet) are
+            // there, `late_ms` later.
+            let mut sounds = (0..150).map(|s| s * 1_024).peekable();
+            let comes = |pts: i64| (pts + 2 * 1_024) * 1_000 / 48 + late_ms * 1_000;
+            let mut part = Part::new(0, 48_000);
+            let mut w = Written::default();
+            let mut key = true;
+            for f in 0..60 {
+                let pts = f * 3_000;
+                let mut now = Vec::new();
+                while let Some(s) = sounds.next_if(|&s| comes(s) <= pts * 1_000 / 90) {
+                    now.push(pkt(false, s, true));
+                }
+                now.push(pkt(true, pts, std::mem::take(&mut key)));
+                for p in now {
+                    let took = part.take(p, true, SplitAt::default(), true, &mut w);
+                    key |= matches!(took.unwrap(), Took::AskKey);
+                }
+            }
+            let of = |stream: usize| w.0.iter().filter(move |x| x.0 == stream);
+            let first = of(1).next().expect("sound");
+            assert_eq!(first.1, 0, "{late_ms} ms late");
+            // How far each packet's time was moved, samples: the same for sound and pictures.
+            let moved = first.3;
+            assert!(of(1).all(|x| x.3 - x.1 == moved), "{late_ms} ms late");
+            for x in of(0) {
+                let by = (x.3 - x.1) * 48_000 / 90_000;
+                assert!((by - moved).abs() <= 1, "{late_ms} ms late: {by}, {moved}");
+            }
         }
     }
 

@@ -295,7 +295,7 @@ pub unsafe extern "C" fn idn_iem_channels_json(h: *const IdnIemReceiver) -> *mut
     })
 }
 
-/// The status as JSON (connected, transport, buffer_ms, loss_pct, latency_ms, …).
+/// The status as JSON (connected, transport, buffer_ms, loss_pct, latency_ms, clock, …).
 ///
 /// # Safety
 /// `h` valid.
@@ -399,7 +399,8 @@ pub unsafe extern "C" fn idn_iem_set_event_callback(
     })
 }
 
-/// The sound output's latency (ms), for the status's `latency_ms`.
+/// The sound output's latency (ms): how long after a call what `idn_iem_render` fills is
+/// heard. Counted in the status's `latency_ms`.
 ///
 /// # Safety
 /// `h` valid.

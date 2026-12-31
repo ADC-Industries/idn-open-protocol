@@ -8,7 +8,6 @@ use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::{
     AudioBlock, Output, OutputConfig, PlanarFrame, Publisher, PublisherConfig,
 };
-use idn_open_protocol::audio::{Follow, Lane, LaneConfig, Mixer, RoutedLanes};
 use idn_open_protocol::discovery::extra_source_name;
 use idn_open_protocol::input::{ConnectionState, Input, InputConfig, InputEvent};
 use idn_open_protocol::shq::{Fourcc, Plane};
@@ -20,7 +19,6 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod chroma_choice;
-mod clean_sound;
 mod desk_sound;
 mod ending;
 mod frame_clock;
@@ -29,24 +27,29 @@ mod gpu_again;
 mod hdr_sender;
 mod inputs;
 mod iso_sound;
+mod lags;
+mod last_stage;
 mod mixes;
 mod mixing;
 mod owed_sound;
 mod preview;
 mod program_sound;
 mod slides;
-mod sound_span;
 mod sound_switch;
 mod sync_sound;
 mod tallies;
 mod tap_level;
+mod timed_clock;
+mod timed_hand;
+mod timed_program;
+mod timed_sides;
+mod timed_sound;
 mod titling;
 mod track_sound;
 mod triggering;
 mod usage;
 mod views;
 use chroma_choice::*;
-use clean_sound::*;
 use desk_sound::*;
 pub(crate) use ending::Alive;
 pub use ending::EngineEnd;
@@ -55,20 +58,22 @@ use frame_clock::*;
 use gpu_again::{Again, NewGpu, gpu_label};
 use inputs::*;
 use iso_sound::*;
+use lags::*;
+pub use last_stage::LastStage;
 use mixes::*;
 use mixing::*;
 use owed_sound::*;
 use preview::*;
 use program_sound::*;
 use slides::*;
-use sound_span::*;
 use sound_switch::*;
 use sync_sound::*;
 use tallies::*;
 pub use tap_level::TapLevel;
 use tap_level::TapState;
+use timed_hand::send_sound;
+use timed_program::{Timed, TimedPlan, make_sound};
 use titling::*;
-use track_sound::*;
 use triggering::*;
 use usage::*;
 use views::*;
@@ -111,13 +116,6 @@ pub const MAX_SLIDES: usize = 1000;
 pub const MAX_GLOBAL_LAYERS: usize = 16;
 /// The sound's rate when nothing says otherwise ([`SwitcherConfig::rate`]).
 pub const DEFAULT_RATE: u32 = 48_000;
-
-/// The program sound's buffer against network timing, ms (plus the user's delay): the
-/// low-latency mode's, so that sound leaves with the picture, which comes straight from
-/// its input (at 60 ms the sound was a frame late, at 30 still
-/// 20 ms). Its lanes widen it by themselves where the network needs more (2 ms per
-/// underrun).
-const SOUND_BUFFER_MS: u32 = 10;
 
 /// How to start.
 #[derive(Clone)]
@@ -213,9 +211,15 @@ pub struct SwitcherConfig {
     /// [`Switcher::set_title_picture_stamp`] (the switcher service sets it).
     pub title_pictures_check: Duration,
     /// For the switcher service: after a restart it makes itself (a new format), what was
-    /// on program and preview comes back if the next start comes within this; after any
-    /// other start the program is black. Default 60 s.
+    /// on program and preview comes back if the next start comes within this. Default 60 s.
     pub restart_within: Duration,
+    /// For the switcher service: after a crash (nobody stopped it; it ended with the
+    /// program that ran it, too), what was on air comes back (the `recordings` command's
+    /// `back_on_air`), and the streams and recordings that ran start again (its
+    /// `start_again`), if the next start comes within this; zero: never. What doesn't come
+    /// back is listed for the host (the state's `was_running`). After any other start the
+    /// program is black. Default 10 minutes.
+    pub crash_within: Duration,
     /// For the switcher service: how long its [`stop`](crate::service::Service::stop) waits
     /// for the engine to have ended, on top of the time its recordings and streams get to
     /// finish. Default 10 s.
@@ -295,6 +299,13 @@ struct Timer {
 /// Stinger slots.
 pub const STINGERS: usize = 8;
 
+/// How long a source's network may make the sound wait where nothing is set: as long as it
+/// needs; and the figure for the other modes ([`Switcher::audio_net_wait`]).
+pub(crate) const NET_WAIT: (&str, u32) = (
+    idn_sound::delay::NetWait::MODES[0],
+    idn_sound::delay::NetWait::USUAL_MS,
+);
+
 /// Mixes besides the program, at most (§S.15).
 pub const MIXES: usize = 4;
 /// The routable receiver's channels (§S.26): the program's pair, then a pair for each mix
@@ -323,10 +334,14 @@ struct MixState {
     dropped: Arc<AtomicU64>,
 }
 
-/// One program frame's hand-off to an ISO tap: the input's picture, its sound since the
-/// last (and the rate), the program frame's timecode and timestamp, and those of the sound's
-/// first sample.
-type IsoItem = (Arc<Frame>, Vec<Vec<f32>>, u32, (i64, i64), (i64, i64));
+/// One hand-off to an ISO tap: its pictures and its sound go on their own.
+enum IsoItem {
+    /// The input's picture, with the program frame's timecode and timestamp.
+    Picture(Arc<Frame>, (i64, i64)),
+    /// A stretch of its sound: its first sample's stamps (timecode, timestamp) and place on
+    /// the sample timeline.
+    Sound(Numbered),
+}
 
 /// Keeps a [`Switcher::tap_input`] running; drop it to stop (its worker finishes the
 /// pictures it holds, then ends).
@@ -339,16 +354,11 @@ pub struct InputTap {
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
-/// Sound held back for a writer: its tracks, and the stamps of its start (timecode, timestamp).
-type Carried = (Vec<Vec<f32>>, (i64, i64));
-
-/// One sound-track recording's registration: a track per chosen input (its own sound
-/// through a lane at the program sound's latency), what brings the tracks to one age, and the
-/// channel to its worker.
+/// One sound-track recording's registration: the inputs that have a track beside the
+/// program's, the channel to its worker, and the sound that one is owed.
 struct TracksReg {
     id: u64,
-    stems: Vec<Stem>,
-    lines: TrackLines,
+    inputs: Vec<u32>,
     tx: std::sync::mpsc::SyncSender<idn_open_protocol::api::TappedFrame>,
     owed: Owed,
 }
@@ -387,6 +397,11 @@ struct State {
     delay_ms: u32,
     /// Noise suppression on the stream's sound (`idn_dsp::denoise`).
     audio_denoise: bool,
+    /// What the outputs' sound ends in.
+    last_stage: LastStage,
+    /// How long a source's network may make the sound wait: the mode
+    /// (`idn_sound::delay::NetWait`) and its figure, ms.
+    net_wait: (&'static str, u32),
     /// The program takes a desk's feed by itself while one is routed to its pair (an
     /// option; mixes always do), whatever its own source says.
     take_feed: bool,
@@ -441,7 +456,7 @@ fn listen_ring(rate: u32) -> usize {
     rate as usize * 2
 }
 
-/// The monitor's sound and meters, made each frame.
+/// The monitor's sound and meters.
 #[derive(Default)]
 struct MonitorOut {
     stream: Meter,
@@ -461,7 +476,8 @@ type TileCache = (u64, (usize, usize), Arc<Frame>);
 /// What a source was last told: on program, on preview, the size asked for (`None`: full).
 type Told = (bool, bool, Option<(u32, u32)>);
 
-/// An ISO recording's tap: its id, where its pictures go, the sound it is owed, its level.
+/// An ISO recording's tap: its id, where its pictures and sound go, the sound it is owed, its
+/// level.
 type IsoTap = (
     u64,
     std::sync::mpsc::SyncSender<IsoItem>,
@@ -476,9 +492,8 @@ type DeskLink = (Arc<idn_open_protocol::input::Input>, Option<Instant>);
 /// Each part's locks guard what they guarded before.
 ///
 /// Its locks are taken after the switcher's `inputs` (see [`Shared`]'s lock order). Held
-/// together now, the outer first: `sound.sync` before `pics.sync` and before `sound.lane`,
-/// `sound.lane` before `sound.audio_tail`; `rec.iso` before
-/// `rec.sound`; `rec.iso`, `pics.fitted`, `pics.fitted_420`, `pics.tile` and
+/// together now, the outer first: `sound.sync` before `pics.sync`; `rec.iso`,
+/// `pics.fitted`, `pics.fitted_420`, `pics.tile` and
 /// `pics.tile_small` each before `pics.latest`; and in the state as the API reads it,
 /// `label`, `on_air_snapshot`, `status.last_error`, `status.lost`, `link.input`,
 /// `pics.filters` in that order.
@@ -500,7 +515,7 @@ struct Slot {
     status: SlotStatus,
     /// Its pictures: as they came, as shown, and fitted.
     pics: SlotPictures,
-    /// Its sound into the mixers, and its stamps.
+    /// Its sound, and its stamps.
     sound: SlotSound,
     /// ISO recording.
     rec: SlotIso,
@@ -612,13 +627,12 @@ struct SlotPictures {
     /// Its pictures kept on the GPU, as read back from there (its own lock, taken last).
     #[cfg(feature = "gpu")]
     reads: Arc<crate::frame::ReadBack>,
-    /// The newest picture fitted to the program size, the count it was made from and its
-    /// timestamp.
-    fitted: Mutex<Option<(u64, Arc<Frame>, i64)>>,
+    /// The newest picture fitted to the program size, and the count it was made from.
+    fitted: Mutex<Option<(u64, Arc<Frame>)>>,
     /// The same at 4:2:0, for the CPU compositor working in 4:2:0 (§S.2a), kept apart so
     /// that it and the 4:2:2 takers (the preview output, the multiview) don't make each
     /// other's again every frame.
-    fitted_420: Mutex<Option<(u64, Arc<Frame>, i64)>>,
+    fitted_420: Mutex<Option<(u64, Arc<Frame>)>>,
     /// The newest picture fitted to its multiview tile, for the count and size it was
     /// made for.
     tile: Mutex<Option<TileCache>>,
@@ -627,71 +641,43 @@ struct SlotPictures {
     tile_small: Mutex<Option<TileCache>>,
 }
 
-/// One sound-track tap of an input (`SlotSound::track_lanes`): the tap, its lane, the latency
-/// that was last set to, and the time just past the last sound pushed into it.
-type TrackLane = (u64, Lane, u32, Option<i64>);
-
-/// An input's sound into the mixers, and the stamps the program's sound takes from it
-/// (`Slot::sound`).
+/// An input's sound, and the stamps it is placed with its pictures by (`Slot::sound`).
 struct SlotSound {
-    /// Its sound into the program, while the stream hears it, and at what level (an
-    /// `f32`'s bits: 1 alone, its items' level in a scene, §S.12).
-    lane: Mutex<Option<Lane>>,
-    gain: std::sync::atomic::AtomicU32,
-    /// The newest picture's timestamp, and the time just past the last sound block
-    /// pushed into the lane (the source's, 100 ns), less what that sound was held back for
-    /// the frame synchroniser: the program's sound is stamped from them (locked after
-    /// `lane`).
+    /// The newest picture's timestamp (0: none yet).
     picture_ts: std::sync::atomic::AtomicI64,
-    audio_tail: Mutex<Option<i64>>,
-    /// The timestamp of the picture the frame being made took from this input (0: none
-    /// taken this frame): the sound is stamped against the picture shown, not one that
-    /// arrived while the frame was made (after a media restart moved the
-    /// pictures' arrival onto the frame clock's tick, the sound was stamped a frame early
-    /// for the rest of the run, 17-38 ms).
-    shown_ts: std::sync::atomic::AtomicI64,
     /// Its sound delay as asked (§S.28; ms, −500 to 2000): above zero its sound waits
     /// that long after its picture, below zero its picture waits instead.
     sound_delay_ms: std::sync::atomic::AtomicI32,
     /// Its sound held back, ms: its picture delay (its sound goes with its picture) and
-    /// its sound delay above zero, added. Every lane of its sound has this latency over
-    /// the sound buffer's.
+    /// its sound delay above zero, added.
     audio_offset_ms: std::sync::atomic::AtomicU32,
     /// How late its source, a desk, says it has the sound (µs): held back that much less
     /// ([`input_lined_up`]).
     desk_late_us: std::sync::atomic::AtomicU32,
     /// The time just past the last sound block that came (the source's, 100 ns; 0: none
-    /// yet), written with `lane` held.
+    /// yet).
     came_to: std::sync::atomic::AtomicI64,
     /// When that was (`ptp::mono_ns`; 0: none yet).
     came_mono: std::sync::atomic::AtomicI64,
-    /// How long its sound is held back on the way to its lanes, µs, to stay with the pictures
-    /// its frame synchroniser holds; and what that is taken from (the frame clock's).
+    /// Its sound by its sample numbers, while its connection is open: what every mix of
+    /// [`Timed`] reads.
+    tap: Mutex<Option<Arc<timed_sound::Tap>>>,
+    /// How much of its sound's wait is for the pictures its frame synchroniser holds, µs (the
+    /// state's); and what that is taken from (the frame clock's).
     sync_held_us: std::sync::atomic::AtomicU32,
     sync: Mutex<SyncSound>,
-    /// Its sound into sound-track recordings ([`Switcher::tap_sound_tracks`]): per tap, a
-    /// lane on that track's mixer, the latency it was last set to, and the time just past the
-    /// last sound pushed into it (as `audio_tail`).
-    track_lanes: Mutex<Vec<TrackLane>>,
-    /// Its sound into the monitor while soloed or on preview (§S.24), with its latency.
-    monitor_lane: InputLane,
-    /// Its sound into the Preview output while it is on preview (§S.25).
-    preview_lane: InputLane,
     /// Its own sound's level.
     meter: Mutex<Meter>,
     /// A stream's: how its three or more channels are played as two.
     downmix: Mutex<Option<Arc<crate::downmix::Downmix>>>,
 }
 
-/// An input's ISO recording (`Slot::rec`): the taps its pictures go to each program frame
-/// ([`Switcher::tap_input`]), and its own sound on its way to them.
+/// An input's ISO recording (`Slot::rec`).
 struct SlotIso {
-    /// Each tap with the sound it couldn't take yet (its queue was full), sent with its
-    /// next picture.
+    /// The taps its pictures go to each program frame, and its own sound as it is made
+    /// ([`Switcher::tap_input`]): each with the sound it couldn't take yet (its queue was
+    /// full), sent with the next stretch.
     iso: Mutex<Vec<IsoTap>>,
-    sound: Mutex<IsoSound>,
-    /// How long that sound is held back for the frame synchroniser, µs, beside its delays.
-    sync_held_us: std::sync::atomic::AtomicU32,
 }
 
 /// Told when a stinger starts (its slot, 1–8).
@@ -715,12 +701,13 @@ type StingerHook = Arc<dyn Fn(u32) + Send + Sync>;
 /// - `routing.desks` before `routing.feeds` (the state's feeds);
 /// - `mv.multiview_out` before `mv.multiview_wanted` (whether the multiview is wanted);
 /// - `comp.gpu_made` before `comp.gpu_seed` (the frame clock making its GPU);
-/// - `monitor.monitor_out` before `monitor.monitor_card` (the frame clock), before an
-///   input's `sound.meter` (the meters) and before an input's `sound.monitor_lane` (the
-///   monitor following a change of what it hears);
+/// - `monitor.monitor_out` before an input's `sound.meter` (the meters);
 /// - `sound.card_change` before `sound.card` and before `state` (the sound's source
 ///   changed);
-/// - `sound.tracks` before an input's `sound.track_lanes` (the frame's sound);
+/// - the sound's ([`Timed`]) `mix` before its `orders_rx` and `figures` (the sound
+///   thread's: nobody else takes the first two), and its `given_rx` before its `sides`,
+///   `inputs`, an input's `rec.iso`, `sound.tracks`, `outs.mix_outs`, `monitor.monitor_card`
+///   and `monitor.monitor_out`, one at a time (the sender's);
 /// - `routing.node` before `routing.late` (the Node reached after the start);
 /// - `titling.fonts` before `titling.timers` (a title drawn with a timer in it);
 /// - `titling.title_texts` before `titling.titles` and before an input's `pics` locks (a
@@ -933,15 +920,12 @@ struct GpuParts {
 
 /// The program's sound and the sounds made beside it (`Shared::sound`).
 struct SoundParts {
-    /// The sound card's, into the program's (the stream's) sound; each input heard there has
-    /// a mixer of its own ([`ProgramSound`]).
-    mixer: Arc<Mixer>,
     /// The inputs the stream hears now and at what level, loudest first (§S.6, §S.12).
     heard: Mutex<Vec<(u32, f32)>>,
-    /// Sound-track recordings: per tap, a track per chosen input and where its frames go.
+    /// The program's sound and those beside it, made on a thread of their own.
+    timed: Arc<Timed>,
+    /// Sound-track recordings: per tap, the inputs chosen and where its sound goes.
     tracks: Mutex<Vec<TracksReg>>,
-    /// Preview's input's sound, for the Preview output (§S.25).
-    preview_mixer: Arc<Mixer>,
     /// The sound card, while it is the sound.
     #[cfg(feature = "card")]
     card: Mutex<Option<crate::card::CardIn>>,
@@ -956,16 +940,12 @@ struct SoundParts {
 
 /// Sound routed in from desks and the Node (`Shared::routing`).
 struct RoutingParts {
-    /// Routed sound: a lane per transmitter while it is the audio source.
-    routed: Arc<Mutex<RoutedLanes>>,
-    routed_on: Arc<AtomicBool>,
     /// How late each routed desk says it has its channels ([`parse_late`]).
     desk_late: Arc<Mutex<DeskLate>>,
     router: Mutex<Option<idn_open_protocol::node::routing::Router>>,
-    /// The routable receiver (its routes say which mixes have a feed of their own), and
-    /// its sound: the program's pair, then each mix slot's (§S.26).
+    /// The routable receiver: the program's pair, then each mix slot's (its routes say which
+    /// mixes have a feed of their own, §S.26).
     receiver: Mutex<Option<Arc<idn_open_protocol::node::routing::AudioReceiver>>>,
-    routed_mixer: Arc<Mixer>,
     /// The desks' feeds as last applied, by this switcher's output (§S.26).
     feeds: Mutex<BTreeMap<String, Feed>>,
     /// The desks on the network (`desk/1`), by name: the connection the feeds come on,
@@ -992,10 +972,9 @@ struct SourceLists {
     listed: Mutex<Option<Vec<(String, String)>>>,
 }
 
-/// The monitor (§S.24): the soloed or preview inputs' lanes, its sound and meters, told
-/// to Listen as it comes, and its sound card (`Shared::monitor`).
+/// The monitor (§S.24): its sound and meters, told to Listen as it comes, and its sound card
+/// (`Shared::monitor`).
 struct MonitorParts {
-    monitor_mixer: Arc<Mixer>,
     /// The monitor as a source with sound only (§S.25).
     monitor_net: Output,
     monitor_out: Mutex<MonitorOut>,
@@ -1033,8 +1012,6 @@ struct ClockParts {
     /// The last frame's compositing time, µs, and frames late.
     frame_us: AtomicU64,
     late: AtomicU64,
-    /// Samples of the program's sound not sent: older than a second after a stall.
-    late_sound: AtomicU64,
     /// Its parts, µs: composing, the multiview, sending.
     parts: [AtomicU64; 3],
     /// On the GPU, composing's parts, µs: writing the pictures up, waiting for the GPU,
@@ -1086,6 +1063,8 @@ pub struct Switcher {
     titles: Option<std::thread::JoinHandle<()>>,
     data: Option<std::thread::JoinHandle<()>>,
     title_files: Option<std::thread::JoinHandle<()>>,
+    /// The program's sound: what makes it, what sends it.
+    sound: Vec<std::thread::JoinHandle<()>>,
     /// (Last: everything above goes before it.)
     _alive: Alive,
 }
@@ -1237,6 +1216,9 @@ impl Drop for Switcher {
         if let Some(t) = self.title_files.take() {
             let _ = t.join();
         }
+        for t in self.sound.drain(..) {
+            let _ = t.join();
+        }
         // Not under the inputs' lock: a delay input's, a preset input's or a shot's worker
         // takes it each turn, and would wait for it while this waited for the worker.
         let slots: Vec<Arc<Slot>> = self.shared.inputs.lock_ok().values().cloned().collect();
@@ -1285,10 +1267,6 @@ pub struct Feed {
     pub desk: String,
     pub ch: [u16; 2],
 }
-
-/// An input's lane into a mixer, with the latency it was made for and the time just past the
-/// last sound pushed into it (the source's, 100 ns; `None`: nothing yet).
-type InputLane = Mutex<Option<(Lane, u32, Option<i64>)>>;
 
 /// The multiview's preview tile: (input, its picture's number, tile size, the tile).
 type PreviewTile = (u32, u64, (usize, usize), Arc<Frame>);

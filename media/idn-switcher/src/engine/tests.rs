@@ -309,31 +309,35 @@ fn a_following_mix_tile_shows_the_programs_scene() {
 }
 
 /// A sound-track recording whose writer is behind (its queue full) gets a frame's sound
-/// with a later frame's, stamped from its own start; past 2 s behind, the oldest is
-/// dropped and counted, never lost without a word (each such frame
+/// with a later frame's, stamped and numbered from its own start; past 2 s behind, the
+/// oldest is dropped and counted, never lost without a word (each such frame
 /// was dropped, a gap in every track).
 #[test]
 fn a_slow_track_writer_gets_the_sound_later() {
+    use idn_sound::time::{Account, Clock};
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let mut reg = TracksReg {
         id: 1,
-        stems: Vec::new(),
-        lines: TrackLines::default(),
+        inputs: Vec::new(),
         tx,
         owed: Owed::new("a test"),
     };
-    let (rate, fps) = (48_000, (30, 1));
+    let fps = (30, 1);
     let block = |v: f32| vec![vec![v; 1600], vec![-v; 1600]];
-    reg.send(block(0.1), rate, fps, (0, 100));
+    // The `n`th frame's.
+    let account = |n: i64| Account::taken(n * 1600, 48_000, Clock::Site(7));
+    reg.send(block(0.1), fps, (0, 100), account(0));
     // The queue is full: these two are held, not dropped.
-    reg.send(block(0.2), rate, fps, (333_333, 333_433));
-    reg.send(block(0.3), rate, fps, (666_666, 666_766));
+    reg.send(block(0.2), fps, (333_333, 333_433), account(1));
+    reg.send(block(0.3), fps, (666_666, 666_766), account(2));
     let first = rx.try_recv().unwrap();
     assert_eq!(first.audio, block(0.1));
     assert_eq!((first.timecode, first.timestamp), (0, 100));
-    reg.send(block(0.4), rate, fps, (1_000_000, 1_000_100));
+    assert_eq!(first.account, Some(account(0)));
+    reg.send(block(0.4), fps, (1_000_000, 1_000_100), account(3));
     let next = rx.try_recv().unwrap();
     assert_eq!((next.timecode, next.timestamp), (333_333, 333_433));
+    assert_eq!(next.account, Some(account(1)));
     let mut all = block(0.2);
     for v in [0.3, 0.4] {
         for (a, b) in all.iter_mut().zip(block(v)) {
@@ -346,79 +350,27 @@ fn a_slow_track_writer_gets_the_sound_later() {
 
     // A writer 61 frames behind: one frame (1600 samples) over 2 s is dropped, the rest
     // stamped from the sound kept.
-    reg.send(block(0.5), rate, fps, (0, 0));
+    reg.send(block(0.5), fps, (0, 0), account(4));
     for k in 0..61 {
         let t = 10_000_000 + k * 333_333;
-        reg.send(block(1.0), rate, fps, (t, t + 100));
+        reg.send(block(1.0), fps, (t, t + 100), account(5 + k));
     }
     assert_eq!(reg.owed.dropped(), 1600);
     assert_eq!(rx.try_recv().unwrap().audio, block(0.5));
-    reg.send(vec![Vec::new(), Vec::new()], rate, fps, (0, 0));
+    reg.send(vec![Vec::new(), Vec::new()], fps, (0, 0), account(66));
     let late = rx.try_recv().unwrap();
     assert_eq!((late.timecode, late.timestamp), (10_333_333, 10_333_433));
+    assert_eq!(late.account, Some(account(6)));
     assert_eq!(late.audio[0].len(), 96_000);
     assert_eq!(late.audio[1].len(), 96_000);
 }
 
-/// The Preview output's sound is stamped by its input's own lag: 35 ms before the picture when
-/// it is that much older, its delays not counted (they are meant), what a desk has it late
-/// beyond them taken off, and after a stall from the first frame passed over.
+/// An input's own recording takes the picture found beside the compositor's read: one that
+/// comes while the frame is made waits for the next stamp, as it does in the program.
 #[test]
-fn the_previews_sound_is_stamped_by_its_own_age() {
-    const MS: i64 = 10_000;
+fn an_own_recording_takes_the_picture_the_program_took() {
     let sw = Switcher::start(SwitcherConfig {
-        name: "PreviewAge".into(),
-        width: 64,
-        height: 36,
-        fps: (30, 1),
-        mdns: Some(false),
-        gpu: false,
-        ..Default::default()
-    })
-    .unwrap();
-    let id = sw.add_input("Cam", Source::Colour(Ycc::BLACK)).unwrap();
-    // (Not in the switcher's own list any more: only this test uses its lane.)
-    let slot = sw.shared.inputs.lock_ok().remove(&id).unwrap();
-    std::thread::sleep(Duration::from_millis(200));
-    let mixer = Mixer::new(48_000, 2, "preview test");
-    let picture = 1_000_000 * MS;
-    slot.sound.picture_ts.store(picture, Ordering::Relaxed);
-    // An empty lane: its next sample is the one after the last that came.
-    let sound_at = |at: i64, latency_ms: u32| {
-        let lane = mixer.lane(&LaneConfig::default());
-        *slot.sound.preview_lane.lock_ok() = Some((lane, latency_ms, Some(at)));
-    };
-    let frame = Span::of(48_000, (30, 1), 10, 16_000);
-    // 9 frames (300 ms) passed over.
-    let stalled = Span::of(48_000, (30, 1), 20, 17_600);
-    let new = || PreviewOut::new(&sw.shared, SceneDrawer::default());
-    let mut p = new();
-    sound_at(picture - 35 * MS, SOUND_BUFFER_MS);
-    assert_eq!(p.sound_age(&slot, &frame).1, -35 * MS);
-    assert_eq!(p.sound_age(&slot, &stalled).1, -335 * MS);
-    slot.sound.desk_late_us.store(20_000, Ordering::Relaxed);
-    assert_eq!(p.sound_age(&slot, &frame).1, -55 * MS);
-    slot.sound.desk_late_us.store(0, Ordering::Relaxed);
-    // Held back by 100 ms as asked.
-    let mut p = new();
-    sound_at(picture - 135 * MS, SOUND_BUFFER_MS + 100);
-    assert_eq!(p.sound_age(&slot, &frame).1, -35 * MS);
-    // No picture to go by: as its frame.
-    let mut p = new();
-    slot.sound.picture_ts.store(0, Ordering::Relaxed);
-    assert_eq!(p.sound_age(&slot, &frame).1, 0);
-    *slot.sound.preview_lane.lock_ok() = None;
-    sw.shared.inputs.lock_ok().insert(id, slot);
-}
-
-/// An input's own recording whose worker is held up: each frame's sound that waits goes with
-/// the next frame it can take, stamped with the time it was taken at and not that frame's, so
-/// every block begins where the one before ended; the pictures keep their own. Past 2 s the
-/// oldest is dropped and counted, and the stamp is that of what is left.
-#[test]
-fn a_held_up_own_recording_keeps_its_sounds_time() {
-    let sw = Switcher::start(SwitcherConfig {
-        name: "OwedIso".into(),
+        name: "TappedPicture".into(),
         width: 64,
         height: 36,
         fps: (25, 1),
@@ -428,55 +380,94 @@ fn a_held_up_own_recording_keeps_its_sounds_time() {
     })
     .unwrap();
     let id = sw.add_input("Cam", Source::Colour(Ycc::BLACK)).unwrap();
-    // (Not in the switcher's own list any more: only this test's clock takes from it.)
+    // (Not in the switcher's own list any more: only this test takes from it.)
     let slot = sw.shared.inputs.lock_ok().remove(&id).unwrap();
     std::thread::sleep(Duration::from_millis(200));
-    *slot.pics.latest.lock_ok() = Some(Arc::new(Frame::solid(64, 36, Ycc::BLACK)));
+    let first = Arc::new(Frame::solid(64, 36, Ycc::BLACK));
+    *slot.pics.latest.lock_ok() = Some(first.clone());
     let inputs = BTreeMap::from([(id, slot.clone())]);
-    let (tx, rx) = std::sync::mpsc::sync_channel::<IsoItem>(1);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<IsoItem>(2);
     slot.rec
         .iso
         .lock_ok()
         .push((1, tx, Owed::new("a test"), Arc::new(TapState::default())));
-    let period = 400_000i64;
-    let frame = |k: i64| {
-        let block = vec![vec![k as f32; 1920]; 2];
-        let now = Instant::now();
-        slot.rec
-            .sound
-            .lock_ok()
-            .push(&block, 48_000, Duration::ZERO, now);
-        let span = Span::of(48_000, (25, 1), k as u64, k as u64 * 1920);
-        iso_frame(&inputs, (k * period, k * period + 7), &span);
-    };
-    let took = || {
-        let (_, sound, _, picture, at) = rx.try_recv().unwrap();
-        (sound[0].len(), sound[0][0], picture.0, at)
-    };
-    // The worker takes the first; six frames wait; then one a frame again.
-    for k in 0..7 {
-        frame(k);
+    let mut pics = Vec::new();
+    tapped_pictures(&inputs, &mut pics);
+    let next = Arc::new(Frame::solid(64, 36, Ycc::BLACK));
+    *slot.pics.latest.lock_ok() = Some(next.clone());
+    iso_frame(&inputs, &pics, (0, 7));
+    tapped_pictures(&inputs, &mut pics);
+    iso_frame(&inputs, &pics, (400_000, 400_007));
+    let took: Vec<IsoItem> = rx.try_iter().collect();
+    assert_eq!(took.len(), 2);
+    for (item, (picture, stamps)) in took
+        .iter()
+        .zip([(&first, (0, 7)), (&next, (400_000, 400_007))])
+    {
+        assert!(
+            matches!(item, IsoItem::Picture(p, at) if Arc::ptr_eq(p, picture) && *at == stamps)
+        );
     }
-    assert_eq!(took(), (1920, 0.0, 0, (0, 7)));
-    frame(7);
-    let (n, first, picture, at) = took();
-    assert_eq!((n, first), (7 * 1920, 1.0));
-    assert_eq!((picture, at), (7 * period, (period, period + 7)));
-    frame(8);
-    assert_eq!(
-        took(),
-        (1920, 8.0, 8 * period, (8 * period, 8 * period + 7))
-    );
-    // 52 frames wait, and one more with the next: three over 2 s are dropped.
-    for k in 9..62 {
-        frame(k);
+    slot.rec.iso.lock_ok().clear();
+    sw.shared.inputs.lock_ok().insert(id, slot);
+}
+
+/// An input's own recording: pictures and sound go on their own, only so many pictures wait,
+/// and what sound a held up worker couldn't take goes with the next, under the number and the
+/// time of its first sample.
+#[test]
+fn an_own_recordings_sound_goes_by_its_numbers() {
+    use idn_sound::time::{Account, Clock};
+    let sw = Switcher::start(SwitcherConfig {
+        name: "NumberedIso".into(),
+        width: 64,
+        height: 36,
+        fps: (25, 1),
+        mdns: Some(false),
+        gpu: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let id = sw.add_input("Cam", Source::Colour(Ycc::BLACK)).unwrap();
+    // (Not in the switcher's own list any more: only this test takes from it.)
+    let slot = sw.shared.inputs.lock_ok().remove(&id).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    *slot.pics.latest.lock_ok() = Some(Arc::new(Frame::solid(64, 36, Ycc::BLACK)));
+    let inputs = BTreeMap::from([(id, slot.clone())]);
+    let room = ISO_PICTURES + 2;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<IsoItem>(room);
+    let state = Arc::new(TapState::default());
+    slot.rec
+        .iso
+        .lock_ok()
+        .push((1, tx, Owed::new("a test"), state.clone()));
+    let mut pics = Vec::new();
+    tapped_pictures(&inputs, &mut pics);
+    for k in 0..ISO_PICTURES as i64 + 3 {
+        iso_frame(&inputs, &pics, (k, k + 7));
     }
-    assert_eq!(took().0, 1920);
-    frame(62);
-    let (n, first, _, at) = took();
-    assert_eq!((n, first), (96_000, 13.0));
-    assert_eq!(at, (13 * period, 13 * period + 7));
-    assert_eq!(slot.rec.iso.lock_ok()[0].2.dropped(), 3 * 1920);
+    assert_eq!((state.waiting(), state.skipped()), (ISO_PICTURES, 3));
+    let account = |n: i64| Account::taken(1_000 + n * 480, 48_000, Clock::Site(7));
+    for n in 0..5 {
+        let block = vec![vec![n as f32; 480]; 2];
+        iso_stretch(&slot, &block, account(n), (n * 100_000, n * 100_000 + 7));
+    }
+    let first: Vec<IsoItem> = rx.try_iter().collect();
+    assert_eq!(first.len(), room);
+    let (pictures, sounds) = first.split_at(ISO_PICTURES);
+    assert!(pictures.iter().all(|i| matches!(i, IsoItem::Picture(..))));
+    for (n, i) in sounds.iter().enumerate() {
+        assert!(matches!(i, IsoItem::Sound((_, _, a)) if *a == account(n as i64)));
+    }
+    // Three waited: they go with the next as one.
+    let block = vec![vec![5.0; 480]; 2];
+    iso_stretch(&slot, &block, account(5), (500_000, 500_007));
+    let Ok(IsoItem::Sound((sound, at, from))) = rx.try_recv() else {
+        panic!("no sound");
+    };
+    assert_eq!((from, at), (account(2), (200_000, 200_007)));
+    assert_eq!(sound[0].len(), 4 * 480);
+    assert_eq!((sound[0][0], sound[0][4 * 480 - 1]), (2.0, 5.0));
     slot.rec.iso.lock_ok().clear();
     sw.shared.inputs.lock_ok().insert(id, slot);
 }
@@ -690,29 +681,6 @@ fn a_title_picture_replaced_under_its_name_is_read_again() {
     ));
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(reads.load(Ordering::Relaxed), 2, "read once more only");
-}
-
-/// A restarted frame clock drops the Preview output's lanes an earlier run made, as it
-/// does the program's and the monitor's (an input's sound stayed mixed
-/// into the Preview output under every later preview).
-#[test]
-fn a_restarted_clock_drops_earlier_preview_lanes() {
-    let sw = Switcher::start(SwitcherConfig {
-        name: "LaneTest".into(),
-        width: 320,
-        height: 180,
-        fps: (30, 1),
-        mdns: Some(false),
-        gpu: false,
-        ..Default::default()
-    })
-    .unwrap();
-    let id = sw.add_input("Cam", Source::Colour(Ycc::BLACK)).unwrap();
-    let slot = sw.slot(id).unwrap();
-    let lane = sw.shared.sound.preview_mixer.lane(&LaneConfig::default());
-    *slot.sound.preview_lane.lock_ok() = Some((lane, SOUND_BUFFER_MS, None));
-    drop_earlier_lanes(&sw.shared);
-    assert!(slot.sound.preview_lane.lock_ok().is_none());
 }
 
 /// Desks' feeds are routed again after a route failed (in a while, not at once) and when
@@ -941,58 +909,6 @@ fn a_data_source_with_bad_times_does_not_end_the_data_thread() {
     assert!(!sw.data.as_ref().unwrap().is_finished());
 }
 
-/// Inputs still heard keep their lanes when the list changes (a reorder, another gone);
-/// only the one gone is dropped (all were made again, silent until full).
-#[test]
-fn inputs_still_heard_keep_their_lanes() {
-    let sw = Switcher::start(SwitcherConfig {
-        name: "LaneKeep".into(),
-        width: 320,
-        height: 180,
-        fps: (30, 1),
-        mdns: Some(false),
-        gpu: false,
-        ..Default::default()
-    })
-    .unwrap();
-    let a = sw.add_input("A", Source::Colour(Ycc::BLACK)).unwrap();
-    let b = sw.add_input("B", Source::Colour(Ycc::BLACK)).unwrap();
-    let inputs = sw.shared.inputs.lock_ok().clone();
-    let mixer = Mixer::new(48_000, 2, "follow test");
-    let lane_of: fn(&Slot) -> &InputLane = |sl| &sl.sound.preview_lane;
-    let latency = |id: u32| {
-        inputs[&id]
-            .sound
-            .preview_lane
-            .lock_ok()
-            .as_ref()
-            .map(|(l, ..)| l.latency_ms())
-    };
-    let mut from = Vec::new();
-    follow(
-        &mixer,
-        &inputs,
-        lane_of,
-        vec![(a, 100), (b, 100)],
-        &mut from,
-    );
-    // Marked: a lane made again is back at 100.
-    if let Some((l, ..)) = inputs[&a].sound.preview_lane.lock_ok().as_ref() {
-        l.set_latency(999);
-    }
-    follow(
-        &mixer,
-        &inputs,
-        lane_of,
-        vec![(b, 100), (a, 100)],
-        &mut from,
-    );
-    assert_eq!(latency(a), Some(999), "kept through a reorder");
-    follow(&mixer, &inputs, lane_of, vec![(a, 100)], &mut from);
-    assert_eq!(latency(a), Some(999), "kept when another went");
-    assert_eq!(latency(b), None, "the one gone dropped");
-}
-
 /// The multiview at about 15 fps: 29.97 and 59.94 as 30 and 60 (29.97 drew it every frame).
 #[test]
 fn the_multiview_runs_at_about_15_fps_at_ntsc_rates_too() {
@@ -1056,18 +972,16 @@ fn an_inputs_delays_hold_its_pictures_and_its_sound() {
     // top of it.
     sw.input_delays(id, 300, 50).unwrap();
     assert_eq!((picture_hold_ms(&slot), sound()), (300, 350));
-    assert_eq!(sound_latency_ms(&slot), SOUND_BUFFER_MS + 350);
     // A desk as its source that has the sound late already: held back that much less, never
     // below nothing, and what is left over said.
     let desk = |us| {
         slot.sound.desk_late_us.store(us, Ordering::Relaxed);
         let l = input_lined_up(&slot);
-        let hold = sound_hold(&slot);
-        (sound_latency_ms(&slot) - SOUND_BUFFER_MS, hold, l.stamp())
+        (l.held_ms, l.short_ms)
     };
-    assert_eq!(desk(20_000), (330, Duration::from_millis(330), 0));
-    assert_eq!(desk(400_000), (0, Duration::ZERO, 500_000));
-    assert_eq!(desk(0), (350, Duration::from_millis(350), 0));
+    assert_eq!(desk(20_000), (330.0, 0.0));
+    assert_eq!(desk(400_000), (0.0, 50.0));
+    assert_eq!(desk(0), (350.0, 0.0));
     // A sound delay below zero: the picture waits instead.
     sw.input_delays(id, 100, -20).unwrap();
     assert_eq!(state_delay(), (Some(100), Some(-20)));
@@ -1667,7 +1581,7 @@ fn the_state_answers_while_a_sound_card_opens() {
     let asked = std::cell::Cell::new(0);
     let change = sw.shared.sound.card_change.lock_ok();
     let e = sw
-        .program_card(&source, 0, |device, first, _lane| {
+        .program_card(&source, |device, first| {
             assert_eq!((device.as_deref(), first), (Some("no such card"), 0));
             assert!(sw.shared.sound.card.try_lock().is_ok(), "the lock is free");
             assert!(sw.state()["audio"]["card"].is_null());
@@ -1735,4 +1649,32 @@ fn preview_and_multiview_rest_until_a_receiver_comes() {
         );
     }
     drop(multiview);
+}
+
+/// An input that is a track of a sound-track recording is received whole for as long as it is
+/// recorded, though nothing shows it.
+#[test]
+fn an_input_recorded_as_a_track_is_kept() {
+    let sw = Switcher::start(SwitcherConfig {
+        name: "TrackKept".into(),
+        width: 64,
+        height: 36,
+        fps: (25, 1),
+        mdns: Some(false),
+        gpu: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let a = sw.add_input("A", Source::Colour(Ycc::BLACK)).unwrap();
+    let b = sw.add_input("B", Source::Colour(Ycc::BLACK)).unwrap();
+    let kept = || {
+        let inputs = sw.shared.inputs.lock_ok().clone();
+        let facts = facts_of(&sw.shared, &inputs);
+        (facts[&a].kept, facts[&b].kept)
+    };
+    assert_eq!(kept(), (false, false));
+    let tap = sw.tap_sound_tracks(&[b], |_| ()).unwrap();
+    assert_eq!(kept(), (false, true));
+    drop(tap);
+    assert_eq!(kept(), (false, false));
 }

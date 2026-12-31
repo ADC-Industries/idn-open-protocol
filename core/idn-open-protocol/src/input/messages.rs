@@ -376,6 +376,13 @@ impl Worker {
             crate::ext::Active::negotiate_with(e.attr("x_idn_ext"), self.cfg.identify);
         self.queue.identify.lock_ok().supported = self.session.ext.has("identify");
         self.session.peer_instance = e.attr("x_idn_instance").map(str::to_owned);
+        if let Some(i) = &self.session.peer_instance {
+            self.finding.met(i);
+            // Said over TCP: its port answers there.
+            if self.session.link.is_none() {
+                self.finding.answers = self.finding.last_addr;
+            }
+        }
         self.requests_changed_while_starting();
         let names = self.extensions_in_use(e);
         self.stat(|s| s.extensions = names);
@@ -486,6 +493,8 @@ impl Worker {
         if let Some(t) = e.attr("t").and_then(|t| t.parse::<u64>().ok()) {
             let rtt_us = (self.report.started.elapsed().as_micros() as u64).saturating_sub(t);
             self.stat(|s| s.rtt_ms = Some(rtt_us as f64 / 1000.0));
+            let trip_ns = i64::try_from(rtt_us).unwrap_or(i64::MAX);
+            self.session.trip = Some(Trip::measured(trip_ns.saturating_mul(1_000)));
             // The sender's clock, for sync (§E.14.3).
             let num = |k: &str| e.attr(k).and_then(|v| v.parse::<i64>().ok());
             if let (Some(s), Some(id), Some(rt)) = (&mut self.sync, num("id"), num("rt")) {

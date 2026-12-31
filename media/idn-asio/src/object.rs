@@ -852,6 +852,7 @@ mod tests {
             inputs: 2,
             outputs: 2,
             latency_ms: 10,
+            latency_by_hand: false,
         })));
         // SAFETY: the object just made; its first driver is used by nobody.
         unsafe { crate::idn_asio_free(me(this).drv.swap(drv.cast(), Ordering::AcqRel)) };

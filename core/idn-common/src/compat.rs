@@ -119,6 +119,9 @@ mod tests {
         assert_eq!(r.status("1.0.0"), Status::TooNew);
         assert_eq!(r.status(""), Status::Unknown);
         assert_eq!(r.status("test"), Status::Unknown);
-        assert_eq!((r.min_text().as_str(), r.max_text().as_str()), ("0.3.0", "0.3.x"));
+        assert_eq!(
+            (r.min_text().as_str(), r.max_text().as_str()),
+            ("0.3.0", "0.3.x")
+        );
     }
 }

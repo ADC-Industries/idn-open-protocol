@@ -155,6 +155,7 @@ impl Engine for Console {
     }
 
     fn run_for(&self, who: &Who, cmd: &str, body: &Value) -> Result<Value, Refusal> {
+        self.counted();
         // Locked (§M.11): nothing changes but the lock (and a musician's own IEM mix,
         // §M.26).
         if self.locked() && !works_locked(cmd) {
@@ -177,6 +178,19 @@ impl Engine for Console {
         // one's id, `latency_test` its measurement.)
         self.command_answer_as(who, cmd, body)
             .map_err(|e| self.refusal(cmd, e))
+    }
+
+    /// The commands a client has sent by the time its channel looks are one change (§M.5): a
+    /// hand on several faders sends more than the desk could take one by one.
+    fn most_together(&self) -> usize {
+        256
+    }
+
+    fn together(&self, run: &mut dyn FnMut()) -> Vec<(usize, Refusal)> {
+        let ((), failed) = Console::together(self, run);
+        (failed.into_iter())
+            .map(|(n, e)| (n, self.refusal("", e)))
+            .collect()
     }
 
     /// The typed failure events (§M.27): not to a bus's or an IEM mix's token (they are

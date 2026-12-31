@@ -572,6 +572,15 @@ const STAND_INS: MediaTools = MediaTools {
         if path.file_stem().is_some_and(|n| n == "silent") {
             return Err(idn_common::code::Code::Unsupported.io(NO_SOUND));
         }
+        if path.file_stem().is_some_and(|n| n == "Broken") {
+            // (As a reader that says where the file is would.)
+            let why = format!(
+                "{}: opening {}: Invalid data found when processing input",
+                idn_common::media_worker::UNREADABLE,
+                path.display()
+            );
+            return Err(idn_common::code::Code::Unsupported.io(why));
+        }
         let mut left = match stream {
             0 => rate as usize * 3 / 2,
             1 => rate as usize / 2,
@@ -628,6 +637,28 @@ fn what_the_library_doesnt_decode_the_worker_does() {
     let v = jobs::job_json(&j);
     assert_eq!(v["error"], json!(format!("its sound: {NO_SOUND}")));
     assert_eq!(v["code"], "unsupported");
+}
+
+/// A damaged file's job fails as unsupported, and nothing told of it says where the file is:
+/// the job, the list of jobs and the answer about its transcript.
+#[test]
+fn a_damaged_files_job_tells_no_path() {
+    let r = rig("lib-transcripts-damaged");
+    r.s.transcripts.stand_in.set(STAND_INS).unwrap();
+    let id = add(&r.base, &r.s, "Broken.mp3", &[0xFF; 4000]);
+    let a = ask(&r.s, "transcribe", json!({"id": id})).unwrap();
+    let j = ended(&r.s, job_of(&a));
+    assert_eq!(j.state, JobState::Failed);
+    let v = jobs::job_json(&j);
+    assert_eq!(v["code"], "unsupported", "{v}");
+    let base = r.base.path().to_string_lossy().into_owned();
+    let said = v["error"].as_str().unwrap();
+    assert!(said.contains("opening Broken.mp3: Invalid"), "{said}");
+    let list = ask(&r.s, "transcript_jobs", json!({})).unwrap().to_string();
+    let last = ask(&r.s, "transcript", json!({"id": id})).unwrap_err();
+    for told in [said, &list, &last] {
+        assert!(!told.contains(&base), "{told}");
+    }
 }
 
 /// The file of item `id`'s sound track `k`'s transcript.

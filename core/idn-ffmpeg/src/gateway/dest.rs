@@ -39,6 +39,8 @@ impl Dest {
                 skipped_pictures: 0,
                 skipping: false,
                 sound_move_us: 0,
+                sound_left_out: 0,
+                sound_moved: 0,
                 paused: false,
                 adaptive: adaptive.is_some(),
                 target_kbps: (target / 1000) as u32,

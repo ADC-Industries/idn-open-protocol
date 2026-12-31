@@ -53,7 +53,10 @@ idn-display --service [--port N] [--lan-port N] [--no-lan] [--state-dir DIR] [--
   The picture stays until the new feed's first one, so changing it shows no black.
 - `settings` sets rotation, overscan, fit / fill / stretch, the sound (card, channels,
   level), what to show when the feed goes (the last picture, then the site's logo after
-  5 s by default) and a video wall's tile with its bezels. On a wall, `"audio":
+  5 s by default) and a video wall's tile with its bezels. `"audio": {"net_wait": "fixed",
+  "net_wait_ms": 15}` sets by hand how long the network is waited for (`"ceiling"`: learned,
+  but no longer than that; `"auto"`, the default: as learned); `stats.sound` has the wait in
+  force (`net_ms`), the learned one and the samples that came too late. On a wall, `"audio":
   {"hold_pictures": true, …}` (off by default) makes the group's pictures wait until this
   screen's sound can be on time with them, at most `hold_max_ms` (60) longer; the state's
   `stats.sync.sound_adds_ms` says how much that is, on or off. `identify` shows a screen's

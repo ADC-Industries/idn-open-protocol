@@ -125,13 +125,14 @@ pub(super) fn record(mut args: idn_open_protocol::cli::Args) {
                 pictures += 1;
             }
             Some(InputEvent::Audio(mut a)) => {
-                gw.send(&TappedFrame::sound(
+                let sound = TappedFrame::sound(
                     a.share_channels(),
                     a.header.sample_rate,
                     rate,
                     a.header.timecode,
                     a.header.timestamp,
-                ));
+                );
+                gw.send(&sound.with_account(a.account));
             }
             _ => {}
         }

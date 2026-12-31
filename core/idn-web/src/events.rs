@@ -135,39 +135,155 @@ impl From<Vec<String>> for Next {
 pub fn run(
     ws: WebSocket,
     next: impl FnMut() -> Next,
-    on_message: impl FnMut(Value) -> Option<Value>,
+    mut on_message: impl FnMut(Value) -> Option<Value>,
 ) {
-    run_kept(ws, Keepalive::DEFAULT, next, on_message);
+    run_kept(ws, Keepalive::DEFAULT, 1, next, |more| {
+        let mut replies = Vec::new();
+        while let Some(v) = more() {
+            replies.push(on_message(v));
+        }
+        replies
+    });
 }
 
-/// [`run`] with its ping and quiet times.
+/// [`run`] for messages that may be done together: `on_messages` is given what fetches the
+/// next of those that are here already (`None`: no more now, or `most` of them, or a
+/// [`TICK`] has gone by) and gives the answer to each, in order; they are sent once all are
+/// done.
+pub fn run_together(
+    ws: WebSocket,
+    most: usize,
+    next: impl FnMut() -> Next,
+    on_messages: impl FnMut(&mut dyn FnMut() -> Option<Value>) -> Vec<Option<Value>>,
+) {
+    run_kept(ws, Keepalive::DEFAULT, most, next, on_messages);
+}
+
+/// What reading a channel gave.
+type Read = Result<Message, tungstenite::Error>;
+
+/// The text messages a client has sent by now, fetched one by one for a channel to do them
+/// together.
+struct Here<'a> {
+    ws: &'a mut WebSocket,
+    /// The first of them, already read.
+    first: Option<Message>,
+    since: std::time::Instant,
+    /// How many more may be fetched.
+    room: usize,
+    /// Reads don't wait now: to be set right after ([`Here::end`]).
+    at_once: bool,
+    /// What came that isn't one of them: for the channel's next round.
+    held: Option<Read>,
+    /// For each fetched, in order: `None`, or the error a text that isn't JSON is answered
+    /// with (it isn't given out).
+    bad: Vec<Option<Value>>,
+}
+
+impl Here<'_> {
+    fn fetch(&mut self) -> Option<Value> {
+        loop {
+            let text = match self.first.take() {
+                Some(m) => m,
+                None => self.read()?,
+            };
+            self.room = self.room.saturating_sub(1);
+            let Message::Text(t) = text else {
+                return None;
+            };
+            match serde_json::from_str::<Value>(t.as_str()) {
+                Ok(v) => {
+                    self.bad.push(None);
+                    return Some(v);
+                }
+                Err(e) => self.bad.push(Some(
+                    json!({"type": "error", "error": format!("bad JSON: {e}"),
+                    "code": Code::BadRequest}),
+                )),
+            }
+        }
+    }
+
+    /// One more text message, if it is here.
+    fn read(&mut self) -> Option<Message> {
+        if self.room == 0 || self.held.is_some() || self.since.elapsed() >= TICK {
+            return None;
+        }
+        if !self.at_once {
+            self.at_once = true;
+            if let Err(e) = self.ws.get_mut().set_waiting(false) {
+                self.held = Some(Err(tungstenite::Error::Io(e)));
+                return None;
+            }
+        }
+        match self.ws.read() {
+            Ok(m @ Message::Text(_)) => return Some(m),
+            // (Nothing more now.)
+            Err(tungstenite::Error::Io(e)) if nothing_now(&e) => {}
+            other => self.held = Some(other),
+        }
+        None
+    }
+
+    /// Reads wait again. What came last that wasn't fetched, and the errors to answer.
+    fn end(self) -> std::io::Result<(Option<Read>, Vec<Option<Value>>)> {
+        if self.at_once {
+            self.ws.get_mut().set_waiting(true)?;
+        }
+        Ok((self.held, self.bad))
+    }
+}
+
+/// A read that found nothing (its timeout; or cut short by the process being stopped and
+/// continued: on Linux a socket read with a timeout then fails with EINTR, and a healthy
+/// client was dropped).
+fn nothing_now(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
+    matches!(e.kind(), WouldBlock | TimedOut | Interrupted)
+}
+
+/// [`run_together`] with its ping and quiet times.
 fn run_kept(
     mut ws: WebSocket,
     keep: Keepalive,
+    most: usize,
     mut next: impl FnMut() -> Next,
-    mut on_message: impl FnMut(Value) -> Option<Value>,
+    mut on_messages: impl FnMut(&mut dyn FnMut() -> Option<Value>) -> Vec<Option<Value>>,
 ) {
     use std::time::Instant;
     // (The pings on a clock of their own: a desk that sends often still pings, or a
     // client that only listens would have nothing to answer and be ended as quiet.)
     let mut deadlines = Deadlines::new(keep, Instant::now());
+    let mut held = None;
     loop {
-        let got = ws.read();
+        let got = held.take().unwrap_or_else(|| ws.read());
         if got.is_ok() {
             deadlines.heard(Instant::now());
         }
         match got {
-            Ok(Message::Text(t)) => {
-                let reply = match serde_json::from_str::<Value>(t.as_str()) {
-                    Ok(v) => on_message(v),
-                    Err(e) => Some(json!({"type": "error", "error": format!("bad JSON: {e}"),
-                        "code": Code::BadRequest})),
+            Ok(first @ Message::Text(_)) => {
+                let mut here = Here {
+                    ws: &mut ws,
+                    first: Some(first),
+                    since: Instant::now(),
+                    room: most,
+                    at_once: false,
+                    held: None,
+                    bad: Vec::new(),
                 };
-                if let Some(r) = reply
-                    && ws.send(Message::text(r.to_string())).is_err()
-                {
+                let mut done = on_messages(&mut || here.fetch()).into_iter();
+                let Ok((after, bad)) = here.end() else {
                     return;
+                };
+                held = after;
+                for error in bad {
+                    if let Some(r) = error.or_else(|| done.next().flatten())
+                        && ws.send(Message::text(r.to_string())).is_err()
+                    {
+                        return;
+                    }
                 }
+                deadlines.heard(Instant::now());
             }
             Ok(Message::Binary(_)) => {
                 let e = json!({"type": "error", "error": "JSON text messages only",
@@ -182,16 +298,8 @@ fn run_kept(
                 return;
             }
             Ok(_) => {}
-            // Nothing this tick (a read's timeout; or the read cut short by the process
-            // being stopped and continued: on Linux a socket read with a timeout then
-            // fails with EINTR, and a healthy client was dropped).
-            Err(tungstenite::Error::Io(e))
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock
-                        | std::io::ErrorKind::TimedOut
-                        | std::io::ErrorKind::Interrupted
-                ) => {}
+            // (Nothing this tick.)
+            Err(tungstenite::Error::Io(e)) if nothing_now(&e) => {}
             Err(_) => return,
         }
         let due = deadlines.look(Instant::now());
@@ -309,6 +417,27 @@ impl Sequencer {
                 self.last.remove(control);
             }
             None => {}
+        }
+    }
+
+    /// The number applied for `control` before its last one.
+    pub fn before(&self, control: &str) -> Option<u64> {
+        self.last.get(control).and_then(|(_, _, before)| *before)
+    }
+
+    /// `seq` of `control` given back, though others may have come after it: a change that was
+    /// taken and is not in force after all. `before`: the number applied before it
+    /// ([`before`](Self::before), asked when it was taken). With a later one applied it stays
+    /// used: an older value never follows a newer one. (Several: the last one first.)
+    pub fn give_back(&mut self, control: &str, seq: u64, before: Option<u64>) {
+        let Some(e) = self.last.get_mut(control).filter(|e| e.0 == seq) else {
+            return;
+        };
+        match before {
+            Some(n) => *e = (n, e.1, None),
+            None => {
+                self.last.remove(control);
+            }
         }
     }
 
@@ -668,12 +797,76 @@ mod tests {
             run_kept(
                 ws,
                 keep,
+                1,
                 || vec![json!({"type": "state"}).to_string()].into(),
-                |_| None,
+                |more| {
+                    while more().is_some() {}
+                    Vec::new()
+                },
             );
         });
         let client = tungstenite::WebSocket::from_raw_socket(client, Role::Client, None);
         (client, run)
+    }
+
+    /// The messages a client has sent by the time its channel looks are given out together,
+    /// up to a number, and answered in order, one that isn't JSON in its place.
+    #[test]
+    fn messages_that_are_here_already_are_done_together() {
+        use tungstenite::protocol::Role;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server.set_read_timeout(Some(TICK)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut client = tungstenite::WebSocket::from_raw_socket(client, Role::Client, None);
+        for id in 0..6 {
+            client
+                .send(Message::text(json!({"id": id}).to_string()))
+                .unwrap();
+            if id == 1 {
+                client.send(Message::text("{")).unwrap();
+            }
+        }
+        let io: Box<dyn crate::Duplex> = Box::new(server);
+        let ws = tungstenite::WebSocket::from_raw_socket(io, Role::Server, None);
+        let run = std::thread::spawn(move || {
+            let mut groups = Vec::new();
+            run_together(
+                ws,
+                5,
+                || Vec::new().into(),
+                |more| {
+                    let mut replies = Vec::new();
+                    while let Some(v) = more() {
+                        replies.push(Some(reply(v["id"].clone(), Ok(json!({})))));
+                    }
+                    groups.push(replies.len());
+                    replies
+                },
+            );
+            groups
+        });
+        let mut ids = Vec::new();
+        while ids.len() < 7 {
+            if let Message::Text(t) = client.read().unwrap() {
+                let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                ids.push(v["id"].as_i64());
+            }
+        }
+        assert_eq!(
+            ids,
+            [Some(0), Some(1), None, Some(2), Some(3), Some(4), Some(5)]
+        );
+        drop(client);
+        let groups = run.join().unwrap();
+        assert_eq!(groups.iter().sum::<usize>(), 6);
+        assert!(
+            groups[0] > 1 && groups.iter().all(|n| *n <= 5),
+            "{groups:?}"
+        );
     }
 
     /// A busy channel (a message every tick) still pings on its own clock: a client that
@@ -797,6 +990,27 @@ mod tests {
             Some(("ch1.fader".to_owned(), 7))
         );
         assert_eq!(Sequencer::of(&json!({"cmd": "channel"})), None);
+        // Several given back, the last one first: all may be sent again, but not what was
+        // applied before them.
+        let taken = [7, 8].map(|n| {
+            assert!(s.fresh("ch1.fader", n));
+            (n, s.before("ch1.fader"))
+        });
+        for (n, before) in taken.into_iter().rev() {
+            s.give_back("ch1.fader", n, before);
+        }
+        assert!(!s.fresh("ch1.fader", 6));
+        assert!(s.fresh("ch1.fader", 7));
+        // One before a later one that is applied stays used.
+        let before = s.before("ch1.fader");
+        assert!(s.fresh("ch1.fader", 8));
+        s.give_back("ch1.fader", 7, before);
+        assert!(!s.fresh("ch1.fader", 7));
+        // The first of a control.
+        assert!(s.fresh("ch3.fader", 9));
+        let before = s.before("ch3.fader");
+        s.give_back("ch3.fader", 9, before);
+        assert!(s.fresh("ch3.fader", 9));
         // Bounded.
         for k in 0..5000 {
             s.fresh(&format!("c{k}"), 1);

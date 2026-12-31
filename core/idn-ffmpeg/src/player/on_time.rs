@@ -4,8 +4,9 @@
 //! 300 ms of sound lay ready while a read held it.)
 
 use super::*;
-use idn_open_protocol::api::AudioOptions;
+use idn_open_protocol::api::{AudioOptions, timestamp_at, timestamp_now};
 use idn_open_protocol::audio::pace::SiteRate;
+use idn_open_protocol::ptp::mono_ns;
 use std::collections::BTreeMap;
 use std::sync::Condvar;
 use std::thread::JoinHandle;
@@ -71,6 +72,17 @@ pub(super) struct Facts {
     pub(super) looped: bool,
 }
 
+/// What goes out with an item.
+#[derive(Clone, Copy, Debug)]
+struct Goes {
+    timecode: i64,
+    /// Site time paced it.
+    by_site: bool,
+    /// The moment it was due, on this machine's monotonic clock (ns): what it is stamped
+    /// with, however late it goes.
+    due: i64,
+}
+
 /// What the hand-over does next.
 #[derive(Debug, PartialEq, Eq)]
 enum Step {
@@ -134,6 +146,19 @@ impl Due {
     /// The clock's time at which media time `t` (µs) is due.
     fn due_at(&self, t: i64) -> Duration {
         self.wall0 + Duration::from_micros((t - self.media0).max(0) as u64)
+    }
+
+    /// The moment media time `t` (µs) was due on this machine's monotonic clock (ns), at a
+    /// moment that is `mono` on it and `now` on the player's. Pictures and sound have the one
+    /// answer for the same media time, whichever of them is late: stamped as they were sent, a
+    /// picture that came late out of the decoder was that much later than its sound for every
+    /// receiver, and none could tell.
+    fn due_mono(&self, t: i64, now: Duration, mono: i64) -> i64 {
+        let ns = |d: Duration| d.as_nanos().min(i64::MAX as u128) as i64;
+        // (Media time from before the clock started or went on again lies before `wall0`.)
+        let since = (t - self.media0).saturating_mul(1_000);
+        let ago = ns(now).saturating_sub(ns(self.wall0).saturating_add(since));
+        mono.saturating_sub(ago)
     }
 
     fn first_of(&self, kind: u8) -> Option<Key> {
@@ -216,8 +241,9 @@ impl HandingOver {
         let thread = std::thread::Builder::new()
             .name("idn-file-out".into())
             .spawn(move || {
-                run(&due, &ctl, &file, |item, tc, by_site| {
-                    send(&out, &ctl, item, tc, by_site);
+                let _on = steps::enter(ctl.stop.clone());
+                run(&due, &ctl, &file, |item, goes| {
+                    send(&out, &ctl, item, goes);
                 });
             })?;
         Ok(HandingOver {
@@ -243,14 +269,15 @@ impl Drop for HandingOver {
 }
 
 /// Hands over what is due, in order, until the player ends or is stopped: `send` gets the
-/// item, its timecode and whether site time paced it, with nothing held.
-fn run(at: &OnTime, ctl: &Control, file: &Facts, mut send: impl FnMut(Item, i64, bool)) {
+/// item and what goes with it, with nothing held.
+fn run(at: &OnTime, ctl: &Control, file: &Facts, mut send: impl FnMut(Item, Goes)) {
     let mut g = at.state.lock_ok();
     loop {
         // (Stopped while a read hangs: the next item may play into this output by now.)
         if g.over || ctl.stop.load(Ordering::Relaxed) {
             return;
         }
+        steps::step();
         let (k, pushed, bare) = match g.next(file) {
             Step::Idle => {
                 g = at.changed.wait_timeout_ok(g, IDLE).0;
@@ -271,7 +298,14 @@ fn run(at: &OnTime, ctl: &Control, file: &Facts, mut send: impl FnMut(Item, i64,
         };
         let tc = g.tc0 + k.0 * 10;
         g.last_tc = g.last_tc.max(tc);
+        // (Looked at with the clock moved for it, where it was.)
+        let now = g.clock.elapsed();
         let paced_by = g.clock.source_name();
+        let goes = Goes {
+            timecode: tc,
+            by_site: paced_by == "site",
+            due: g.due_mono(k.0, now, mono_ns()),
+        };
         g.sending = true;
         drop(g);
         let item = if bare {
@@ -281,7 +315,7 @@ fn run(at: &OnTime, ctl: &Control, file: &Facts, mut send: impl FnMut(Item, i64,
         };
         let went = item.is_some();
         if let Some(item) = item {
-            send(item, tc, paced_by == "site");
+            send(item, goes);
         }
         g = at.state.lock_ok();
         g.sending = false;
@@ -323,12 +357,17 @@ fn without_planes(mut item: Item) -> Option<Item> {
     Some(item)
 }
 
-fn send(out: &Output, ctl: &Control, item: Item, tc: i64, by_site: bool) {
+fn send(out: &Output, ctl: &Control, item: Item, goes: Goes) {
     #[cfg(not(all(feature = "gpu", target_os = "linux")))]
     let _ = ctl;
+    let timecode = Some(goes.timecode);
+    // (The time now is what notes how far site time is from the system's clock, once a second:
+    // without it these stamps would step when the site clock goes.)
+    timestamp_now();
+    let timestamp = Some(timestamp_at(goes.due));
     match item {
         Item::Video(Sent { mut frame, precise }) => {
-            frame.timecode = Some(tc);
+            (frame.timecode, frame.timestamp) = (timecode, timestamp);
             let _ = match precise {
                 Some(p) => out.send_planes_precise(frame, p),
                 None => out.send_planes(frame),
@@ -336,7 +375,7 @@ fn send(out: &Output, ctl: &Control, item: Item, tc: i64, by_site: bool) {
         }
         #[cfg(all(feature = "gpu", target_os = "linux"))]
         Item::VideoGpu(mut f, pic) => {
-            f.timecode = Some(tc);
+            (f.timecode, f.timestamp) = (timecode, timestamp);
             if out.gpu_only() {
                 let _ = out.send_planes_gpu_only(f, pic);
                 return;
@@ -360,10 +399,11 @@ fn send(out: &Output, ctl: &Control, item: Item, tc: i64, by_site: bool) {
             let _ = out.send_audio(
                 a,
                 AudioOptions {
-                    timecode: Some(tc),
+                    timecode,
+                    timestamp,
                     coded,
                     // Paced by site time (its stopwatch, §C.3): said in its clock mark.
-                    paced_by_site: by_site,
+                    paced_by_site: goes.by_site,
                     ..Default::default()
                 },
             );
@@ -413,8 +453,8 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let (a, c) = (at.clone(), ctl.clone());
         let t = std::thread::spawn(move || {
-            run(&a, &c, &FILE, |_, tc, _| {
-                let _ = tx.send((tc, Instant::now()));
+            run(&a, &c, &FILE, |_, goes| {
+                let _ = tx.send((goes.timecode, Instant::now()));
             });
         });
         (ctl, rx, t)
@@ -488,6 +528,55 @@ mod tests {
         assert!(pushed >= Duration::from_secs(9));
         assert_eq!(g.wall0, was + pushed);
         assert!(without_planes(picture()).is_none());
+    }
+
+    /// On pretend time: the stamp of a picture and that of the sound of the same media time
+    /// are the same moment, however late either goes, over starts and seeks, the seam of a
+    /// loop, a clock pushed back and a pause; and stamps are as far apart as the media is.
+    #[test]
+    fn a_picture_and_its_sound_are_stamped_alike_however_late_they_go() {
+        let at = OnTime::new(0, false, 0);
+        let mut g = at.state.lock_ok();
+        const MS: i64 = 1_000_000;
+        // This machine's clock is far from the player's.
+        const APART: i64 = 7_000_000 * MS;
+        // `t` (µs) handed over `late` ms after it was due.
+        let stamp = |g: &Due, t: i64, late: i64| {
+            let due = g.wall0.as_nanos() as i64 + (t - g.media0) * 1_000;
+            let now = due + late * MS;
+            g.due_mono(t, Duration::from_nanos(now as u64), now + APART)
+        };
+        // (Where each start finds the player's clock, in ms, and the media time it is at.)
+        for (wall, media) in [
+            (3, 0),
+            (1_234, 1_400_000),
+            (50_017, 7_250_000),
+            (90_001, 40),
+        ] {
+            (g.wall0, g.media0) = (Duration::from_millis(wall), media);
+            let mut last = None;
+            // (Pictures of 30 a second; at a loop's seam the media time goes on.)
+            for k in 0..400i64 {
+                let t = media + k * 33_333;
+                let late = [0, 34, 3, 120, 67][k as usize % 5];
+                let picture = stamp(&g, t, late);
+                assert_eq!(picture, stamp(&g, t, k % 3), "picture {k}");
+                if let Some(was) = last {
+                    assert_eq!(picture - was, 33_333_000, "picture {k}");
+                }
+                last = Some(picture);
+            }
+            // The clock waited for a late picture: both are that much later from there on.
+            let was = stamp(&g, media + 500_000, 0);
+            g.wall0 += Duration::from_millis(34);
+            assert_eq!(stamp(&g, media + 500_000, 0) - was, 34 * MS);
+            // After a pause at 600 ms: a picture that was late then, and its sound.
+            g.media0 = media + 600_000;
+            g.wall0 += Duration::from_secs(5);
+            let t = media + 580_000;
+            assert_eq!(stamp(&g, t, 25), stamp(&g, t, 21));
+            assert_eq!(stamp(&g, media + 600_000, 0) - stamp(&g, t, 21), 20 * MS);
+        }
     }
 
     /// Paused, only the picture asked for goes; held (a seek under way), nothing.

@@ -4,14 +4,14 @@
 //! 128 frames, 2.7 ms at 48 kHz) instead of the shared engine's 10 ms. Shared, not
 //! exclusive: other programs keep playing (and get the shorter period too while this
 //! stream is open). The stream is in the device's own mix format (this mode converts
-//! nothing; the lanes resample), event-driven, its thread at real-time priority, filled
-//! from the playback's [`Mixer`].
+//! nothing; the sound engine's ends resample), event-driven, its thread at real-time
+//! priority, filled from the playback's [`CardSide`] and the sound engine's ends.
 //!
 //! Used for playback asking for a device buffer under 10 ms; anything that fails here
 //! falls back to cpal (`IDN_WASAPI_LOW=off`: always cpal). Through the `wasapi` crate
 //! (MIT).
 
-use idn_open_protocol::audio::Mixer;
+use crate::card_side::CardSide;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,7 +45,7 @@ pub(crate) fn period_for(want: u32, min: u32, fundamental: u32, max: u32) -> u32
     p.clamp(min.max(1), max.max(min.max(1)))
 }
 
-/// The device's mix format: its rate and channels, as the mixer is made with.
+/// The device's mix format: its rate and channels, as the playback is made with.
 pub fn mix_format(device: Option<&str>) -> io::Result<(u32, u16)> {
     let _ = wasapi::initialize_mta();
     let dev = find(device)?;
@@ -244,8 +244,7 @@ pub fn start_capture(
                 match tx.take() {
                     Some(t) => {
                         let _ = t.send(Ok((period, rate)));
-                        idn_common::rt::audio_this_thread();
-                        idn_common::rt::flush_denormals();
+                        idn_common::rt::sound_thread(idn_common::rt::Ask::MayWait);
                     }
                     None => crate::said::say(
                         "audio capture: the low-latency stream opened again".into(),
@@ -313,16 +312,19 @@ pub fn start_capture(
     }
 }
 
-/// Starts playing `mixer` on the device at the smallest period at or above `want`
-/// frames. `mixer` must have the device's rate and channels ([`mix_format`]). A device
+/// Starts playing `card` and `timed` on the device at the smallest period at or above `want`
+/// frames. `card` must have the device's rate and channels ([`mix_format`]). A device
 /// that goes (unplugged, its format changed) is told to `on_error`, with why, and opened
 /// again after a second, then every 2 to 3 s while it stays away (the default device
-/// then, if none was named).
+/// then, if none was named). `on_empty` is told each time the device's buffer ran empty (sound
+/// was lost; Windows doesn't say so itself), on the stream's thread: it must not wait.
 pub fn start(
     device: Option<&str>,
-    mixer: Arc<Mixer>,
+    card: Arc<CardSide>,
+    timed: Arc<crate::timed::Shared>,
     want: u32,
     on_error: impl Fn(String) + Send + 'static,
+    on_empty: impl Fn() + Send + 'static,
 ) -> io::Result<LowLatency> {
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = std::sync::mpsc::sync_channel::<io::Result<(u32, u32)>>(1);
@@ -334,6 +336,7 @@ pub fn start(
             let said = |why| fault("audio playback", why, &on_error);
             let went = |e: &dyn std::fmt::Display| said(gone(e));
             let mut tx = Some(tx);
+            let mut timed = crate::timed::TimedOut::new(timed);
             let mut f = Vec::<f32>::new();
             let mut bytes = Vec::<u8>::new();
             let mut again = reopen_backoff();
@@ -359,16 +362,16 @@ pub fn start(
                 };
                 let rate = fmt.get_samplespersec();
                 let ch = fmt.get_nchannels() as usize;
-                if ch != mixer.channels() as usize || rate != mixer.rate() {
+                if ch != usize::from(card.channels()) || rate != card.rate() {
                     // Reopened in another format (changed in Windows' settings): the
-                    // mixer was made for the old one.
+                    // playback was made for the old one.
                     let _ = client.stop_stream();
                     let e = err(
                         "format",
                         format!(
                             "now {rate} Hz {ch} ch, the playback was {} Hz {} ch",
-                            mixer.rate(),
-                            mixer.channels()
+                            card.rate(),
+                            card.channels()
                         ),
                     );
                     match tx.take() {
@@ -387,8 +390,7 @@ pub fn start(
                 match tx.take() {
                     Some(t) => {
                         let _ = t.send(Ok((period, rate)));
-                        idn_common::rt::audio_this_thread();
-                        idn_common::rt::flush_denormals();
+                        idn_common::rt::sound_thread(idn_common::rt::Ask::MayWait);
                     }
                     None => crate::said::say(
                         "audio playback: the low-latency stream opened again".into(),
@@ -397,12 +399,13 @@ pub fn start(
                 // (Checked when opened.)
                 let pcm = layout(&fmt).unwrap_or(idn_common::pcm::Pcm::F32);
                 // How long after a fill its block is heard: about the buffer, whose free
-                // space each fill tops up (lanes playing by time count it in, idn-clock.md
-                // §C.4).
+                // space each fill tops up (what is played by its numbers counts it in).
                 let buf = client.get_buffer_size().unwrap_or(period).max(period);
-                mixer.set_output_delay(std::time::Duration::from_secs_f64(
+                card.set_output_delay(std::time::Duration::from_secs_f64(
                     buf as f64 / rate.max(1) as f64,
                 ));
+                // When the buffer was last filled (not yet since it was opened).
+                let mut filled: Option<std::time::Instant> = None;
                 while !s.load(Ordering::Relaxed) {
                     if event.wait_for_event(200).is_err() {
                         // No event: a device that went stops signalling; asked, it says.
@@ -422,14 +425,27 @@ pub fn start(
                     if n == 0 {
                         continue;
                     }
+                    let asked = std::time::Instant::now();
+                    // What is still in the buffer (the space filled now is its rest).
+                    let queued = (buf as usize).saturating_sub(n);
+                    if filled.is_some_and(|at| {
+                        crate::playback::ran_empty(queued, asked.duration_since(at), buf, rate)
+                    }) {
+                        on_empty();
+                    }
                     f.resize(n * ch, 0.0);
-                    mixer.fill(&mut f);
+                    card.fill(&mut f);
+                    // (Counted from the space's reading: the filling took time.)
+                    let mixed = asked.elapsed().as_nanos().min(1_000_000_000) as i64;
+                    let heard_in = crate::playback::heard_in_ns(queued, period, rate);
+                    timed.add(&mut f, ch, (heard_in - mixed).max(0));
                     bytes.clear();
                     idn_common::pcm::write(pcm, false, &f, &mut bytes);
                     if let Err(e) = render.write_to_device(&bytes, None) {
                         went(&e);
                         break;
                     }
+                    filled = Some(std::time::Instant::now());
                 }
                 let _ = client.stop_stream();
                 nap(&s, again.next());

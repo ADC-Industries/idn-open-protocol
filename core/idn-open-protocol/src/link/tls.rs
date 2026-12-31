@@ -73,8 +73,11 @@ pub(super) fn transport() -> Arc<quinn::TransportConfig> {
     t.max_concurrent_uni_streams(32u32.into());
     t.keep_alive_interval(Some(KEEP_ALIVE));
     t.max_idle_timeout(Some(IDLE_TIMEOUT.try_into().unwrap()));
-    // Congestion control: quinn's default (CUBIC). IDN_LINK_CC=cubic|bbr|newreno overrides:
-    // BBR where random loss over a real round trip would be taken for congestion.
+    // Congestion control: quinn's default (CUBIC) with a floor under its window, as
+    // every connection that carries live sound has ([`crate::quic::window`]).
+    // IDN_LINK_CC=cubic|bbr|newreno overrides (the other two without the floor): BBR
+    // where random loss over a real round trip would be taken for congestion.
+    crate::quic::window::for_media(&mut t);
     let cc = idn_common::switches::value("IDN_LINK_CC");
     match cc.as_deref().unwrap_or("cubic") {
         "bbr" => {

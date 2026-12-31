@@ -13,7 +13,6 @@ use idn_common::sync::{BoostMutex, LockOk as _};
 use idn_open_protocol::api::{
     AudioBlock, AudioOptions, Output, OutputConfig, Publisher, PublisherConfig,
 };
-use idn_open_protocol::audio::{Lane, LaneConfig, Mixer};
 use idn_open_protocol::node::Node;
 use idn_open_protocol::node::routing::{
     AudioReceiver, ReceiverKind, Router, RouterConfig, RouterEvent,
@@ -28,10 +27,19 @@ use std::time::{Duration, Instant};
 
 mod workers;
 use workers::*;
+mod asks;
+mod beside;
+mod carried;
+use asks::{Ask, DeskMail, put_in_force};
 
 mod closing;
 use closing::final_save;
+mod changes;
+use changes::Changes;
 mod command_as;
+#[cfg(test)]
+pub(crate) mod pretend;
+mod together;
 pub use command_as::works_locked;
 mod commands;
 pub mod controls;
@@ -57,6 +65,7 @@ mod endpoints;
 mod front;
 mod iem_api;
 mod iem_link;
+mod kept_delays;
 mod late_node;
 mod late_settings;
 mod learn;
@@ -102,14 +111,6 @@ pub struct ConsoleConfig {
     /// Find sources (and announce) through this Discovery Server. `None`: the IDN Node's when
     /// `secure` has its membership (followed as it changes), else mDNS.
     pub discovery_server: Option<String>,
-    /// Each input lane's buffer, ms (10: the low-latency mode, §A.10). With `adaptive`,
-    /// only where this machine's programs' lanes are held at most.
-    pub latency_ms: u32,
-    /// Each source's lane adapts to its path (roadmap R.30), all of them in line (the
-    /// desk's channels stay aligned): a network source from its path's start, this
-    /// machine's programs from their block and a little room. On by default;
-    /// `--latency MS` holds one latency instead.
-    pub adaptive: bool,
     /// Samples a block (32, 64, 128 or 256: `desk::BLOCKS`; `--block`); any other value
     /// is ignored. `None` (or ignored): as the desk was saved (its Setup's choice), else
     /// the machine's default (the `IDN_DESK_BLOCK` switch, else 128).
@@ -187,8 +188,6 @@ impl Default for ConsoleConfig {
             secure: None,
             mdns: None,
             discovery_server: None,
-            latency_ms: 10,
-            adaptive: true,
             block: None,
             rate: None,
             machine_rate: None,
@@ -220,8 +219,9 @@ impl Default for ConsoleConfig {
 /// (where the sender gives one), and when last told.
 pub(crate) type Talkers = BTreeMap<String, (Vec<(String, Option<String>)>, Instant)>;
 
-/// A host-fed input lane and its channels' map to desk inputs (channel, desk input).
-type HostFeed = (Arc<Lane>, Arc<[(usize, u16)]>);
+/// A host-fed input: its name among the desk's sources ([`switcher_link::feed_key`]), and
+/// its channels' map to desk inputs (channel, desk input).
+type HostFeed = (Arc<str>, Arc<[(usize, u16)]>);
 
 struct Shared {
     /// As it started ([`late_node::secure`]: the encryption in use now).
@@ -236,11 +236,23 @@ struct Shared {
     /// for). Held by the rest to change it, or for what only it knows, for as short as can
     /// be: its settings, sizes, plugin latency and meters are read from `said`.
     desk: BoostMutex<Desk>,
+    /// What runs beside the desk on the clock's thread ([`beside`]), its as the desk is: the
+    /// others change it with an ask. Taken after `desk` where both are.
+    beside: BoostMutex<beside::Beside>,
     /// What the desk says of itself ([`Desk::said`]), read without taking it.
     said: Arc<Said>,
-    /// Changes of the settings take turns here, the desk itself held only to swap them in.
-    /// Always taken before `desk`, never while it is held.
-    editing: Mutex<()>,
+    /// Changes of the settings go together or take turns here, the desk itself held only to
+    /// swap them in. Always taken before `desk`, never while it is held.
+    editing: Changes,
+    /// What the other threads ask of the desk, on its way to the clock's thread, which
+    /// does it between two blocks and hands it back ([`asks`]). No thread but the
+    /// clock's has the desk while the clock runs its blocks.
+    mail: DeskMail,
+    /// The desk as the thread that runs it last showed it ([`asks::show`]), read by the
+    /// others without taking the desk ([`asks::seen`]); and how many asks it holds
+    /// already.
+    seen: Mutex<crate::desk::Seen>,
+    seen_asks: AtomicU64,
     version: idn_common::sync::Version,
     /// The whole state as last made for the push channels, with the version it holds every
     /// change up to and when it was made. Taken before every other lock, never while one is
@@ -252,17 +264,11 @@ struct Shared {
     snapshot_order: Mutex<Vec<String>>,
     out: Output,
     stop: AtomicBool,
-    /// The input lanes, one per transmitter routed to the desk.
-    /// (Taken out to push or to read their figures, the map let go: each transmitter's
-    /// block takes it.)
-    lanes: Arc<Mutex<BTreeMap<String, Arc<Lane>>>>,
-    /// The input mixer the lanes feed; kept so in-process feeds can add lanes of their own.
-    input: Arc<Mixer>,
-    /// Host-fed input lanes by name ([`Console::feed`]), apart from the routed ones, each
-    /// with its channels' map to desk inputs as last fed (made again only when it changes).
+    /// Host-fed inputs by name ([`Console::feed`]), each with its channels' map to desk
+    /// inputs as last fed (made again only when it changes).
     feeds: Mutex<BTreeMap<String, HostFeed>>,
     /// When each transmitter's sound last arrived: a backup input's failover goes by it
-    /// (a stopped transmitter keeps its route and lane).
+    /// (a stopped transmitter keeps its route).
     heard: Arc<Mutex<BTreeMap<String, Instant>>>,
     /// Who is talking on each routed transmitter that says so (`<idn_talkers>` in its
     /// metadata, an IDN Voice channel's program output), by name, and when it last said
@@ -282,24 +288,29 @@ struct Shared {
     held: Held,
     /// The clock's thread runs real-time (the system allowing it, and the desk keeping up).
     realtime: AtomicBool,
+    /// The system refused its thread real-time priority as the desk started, and has not
+    /// given it since (not one given up: the desk behind its blocks): the problem
+    /// `realtime_refused`.
+    realtime_refused: AtomicBool,
+    /// When the block after the last one handed to a recording is due, on this machine's
+    /// monotonic clock, ns (0: none yet). Kept past a panic of the clock, whose next run
+    /// tells the recording what went by meanwhile.
+    recorded_to: std::sync::atomic::AtomicI64,
     /// The clock's blocks (marked each one) and its restarts after a panic: the status's
     /// `clock_alive` and `clock_restarts`.
     clock_beat: idn_common::heartbeat::Heartbeat,
     plugins: Plugins,
-    /// The sound card the outputs play on, directly (set by the cards' thread as the
-    /// card opens).
-    card_out: crate::card::CardOutLane,
-    /// The card the desk's clock follows (roadmap R.26), when it has one.
-    card_time: BoostMutex<Option<crate::card::CardTime>>,
-    /// What the desk's clock follows now, and the followed reference's (card's or
-    /// device's) rate against its label (ppm).
-    clock_source: BoostMutex<(&'static str, f64)>,
+    /// Its sources and its sound cards, on one timeline of samples: the desk runs its
+    /// blocks as the input card's sound arrives (without one, as their time comes), and
+    /// what comes in and goes out plays by its numbers.
+    card_engine: idn_audio::timed_desk::DeskCards,
+    /// What is remembered of its network sources' delays.
+    kept_delays: kept_delays::KeptDelays,
+    /// What the desk's clock follows now.
+    clock_source: BoostMutex<&'static str>,
     /// The desk's clock follows site time: its blocks are cut by the site clock, and the
     /// outputs' clock marks say so (`paced="site"`, idn-clock.md §C.3).
     paced_by_site: AtomicBool,
-    /// Each routed transmitter's frames as they arrive: the clock of a device the desk
-    /// follows (its `clock_device`).
-    arrivals: Arc<idn_open_protocol::audio::pace::Arrivals>,
     /// The network-audio device's state, as the clock thread last saw it (R.33).
     net_audio: Mutex<Option<crate::netaudio::NetSnapshot>>,
     /// Blocks the output thread was too far behind to take (eight queued).
@@ -342,6 +353,9 @@ struct Shared {
     /// The tests' routes, in place of a receiver's on a Node.
     #[cfg(test)]
     test_routes: Mutex<Option<Vec<idn_open_protocol::node::routing::Route>>>,
+    /// The tests' end of the clock's thread with an ask in hand.
+    #[cfg(test)]
+    test_crash: Mutex<asks::TestCrash>,
     /// The site's transmitters' origins (`HOST (name)` → machine, origin), and when last
     /// asked of the Node (every 5 s).
     site_origins: Mutex<(Option<std::time::Instant>, SiteOrigins)>,
@@ -351,7 +365,8 @@ struct Shared {
     /// Audio follows video (§M.12): what the switcher last said, and whether it is heard.
     afv: Mutex<AfvStatus>,
     /// A multitrack recording under way, and a recording played in place of the inputs
-    /// (§M.13), with the desk inputs kept live while it plays.
+    /// (§M.13), with the desk inputs kept live while it plays. The clock's thread takes none
+    /// of the four from here on ([`beside`] has its end of each).
     recorder: BoostMutex<Option<crate::record::Recorder>>,
     /// Recordings starting or finishing now (a rate restart waits for them).
     recording_busy: std::sync::atomic::AtomicUsize,
@@ -367,8 +382,7 @@ struct Shared {
     soundcheck: BoostMutex<Option<crate::record::Soundcheck>>,
     live: BoostMutex<Vec<bool>>,
     /// The track player (§M.32), while a set list is loaded. Never taken while `desk` is
-    /// held; a command runs on a copy taken out (it waits for the player's thread, and the
-    /// clock takes this lock every block).
+    /// held; a command runs on a copy taken out (it waits for the player's thread).
     player: BoostMutex<Option<Arc<crate::player::Player>>>,
     /// The X32 the desk controls over Ethernet (§M.23.1), while its setting names one.
     x32: Mutex<x32_link::Slot>,
@@ -392,6 +406,8 @@ struct Shared {
     unlisted_heard: Mutex<BTreeMap<String, Instant>>,
     /// Blocks whose processing took longer than their time (the DSP over its budget).
     slow_blocks: AtomicU64,
+    /// Those blocks, and why each was over (`slow_blocks_by`).
+    slow_by: SlowBlocks,
     /// The sound cards' state, while the desk has one (§M.6).
     cards_status: Mutex<Option<Arc<Mutex<Value>>>>,
     /// The outputs' channel names last told as their origin (idn-routing.md §A.16).
@@ -406,7 +422,7 @@ struct Shared {
     edits: edit::Edits,
     /// Feedback detection's analysis of the buses (§M.31), run by its own thread. Taken
     /// before `desk`, never while it is held.
-    feedback: Mutex<crate::feedback::Watch>,
+    feedback: Mutex<Option<Box<crate::feedback::Watch>>>,
     /// The OSC port serving the desk, while one does (§M.38: who is on it).
     osc: crate::osc::Port,
 }
@@ -558,7 +574,6 @@ impl Console {
         let publisher = late_node::publisher(&cfg)?;
         let out = startup::desk_output(&publisher, &cfg, &desk, outputs)?;
         let snapshots = startup::snapshots(&cfg, n, outputs, &mut unread);
-        let input = Mixer::new(desk.rate_hz(), inputs as u16, &cfg.name);
         let audit = idn_web::audit::Audit::for_engine(cfg.state_dir.as_deref());
         let late_node = late_node::LateNode::new(&cfg);
         let tokens = startup::token_check(&cfg, &late_node);
@@ -585,24 +600,23 @@ impl Console {
             snapshots,
             unread,
             (files, &aside_before),
-            &input,
             iem,
             &audit,
             events,
             late_node,
             endpoint_publisher.as_ref().unwrap_or(&publisher),
         );
-        let cards = startup::cards(&shared, &input);
+        let cards = startup::cards(&shared);
         // Where its outputs' sound comes from: this desk's buses (§A.16).
         problems::tell_origin(&shared);
-        // Inputs: the routable receiver, a lane per transmitter.
-        let router = startup::router(&shared, &input, inputs)?;
+        // Inputs: the routable receiver.
+        let router = startup::router(&shared, inputs)?;
         // Its plugins, as saved.
         sync_plugins(&shared, false);
         // (A thread that can't be started ends the ones started before it: left running,
         // they kept the desk on the network with no `Console` to stop it.)
         let mut started = StopOnDrop(Some(shared.clone()));
-        let threads = startup::threads(&shared, &input)?;
+        let threads = startup::threads(&shared)?;
         // An offline desk's mix moves played back (§M.35).
         moves::start(&shared);
         // (Weak: the desk's output must go before the publisher when the console drops.)
@@ -675,11 +689,14 @@ impl Console {
     fn edit(
         &self,
         slow: bool,
-        f: impl FnOnce(&mut Settings) -> Result<(), String>,
+        f: impl FnMut(&mut Settings) -> Result<(), String>,
     ) -> Result<(), String> {
         change_settings(&self.shared, slow, f)?;
-        sync_plugins(&self.shared, slow);
-        self.changed();
+        // (One of several made together: once they are in force.)
+        if !together::stepping(&self.shared) {
+            sync_plugins(&self.shared, slow);
+            self.changed();
+        }
         Ok(())
     }
 
@@ -687,7 +704,7 @@ impl Console {
     /// copy): its plugin states loaded over ones just read from a plugin's window.
     fn edit_loading(
         &self,
-        f: impl FnOnce(&mut Settings) -> Result<(), String>,
+        f: impl FnMut(&mut Settings) -> Result<(), String>,
     ) -> Result<(), String> {
         change_settings(&self.shared, false, f)?;
         sync_plugins(&self.shared, true);
@@ -697,7 +714,12 @@ impl Console {
 
     /// The settings now.
     pub fn settings(&self) -> Settings {
-        (*self.shared.said.settings()).clone()
+        (*self.newest_settings()).clone()
+    }
+
+    /// The settings in force, shared.
+    pub(crate) fn settings_said(&self) -> Arc<Settings> {
+        self.shared.said.settings()
     }
 
     fn bump(&self) {
@@ -706,7 +728,7 @@ impl Console {
 
     /// Starts the main mix's integrated loudness again (§M.15): a new service.
     pub fn reset_loudness(&self) {
-        self.shared.desk.lock_ok().reset_loudness();
+        asks::put(&self.shared, || Ask::ResetLoudness);
     }
 
     /// `channel_count {n}` (§M.28): the desk's channels from its next start (1–64; a
@@ -763,12 +785,19 @@ impl Console {
             n("output").ok_or("output: a desk output, from 1")?,
             n("input").ok_or("input: a desk input, from 1")?,
         );
-        self.shared.desk.lock_ok().start_round_trip(output, input)?;
+        let started = Ask::RoundTrip {
+            output,
+            input,
+            told: Ok(()),
+        };
+        if let Ask::RoundTrip { told, .. } = asks::ask(&self.shared, started)? {
+            told.map_err(|e| e.to_string())?;
+        }
         let end = std::time::Instant::now()
             + Duration::from_secs_f32(2.0 * crate::desk::roundtrip_give_up_s() + 0.5);
         loop {
             std::thread::sleep(Duration::from_millis(10));
-            let rt = self.shared.desk.lock_ok().round_trip();
+            let rt = asks::seen(&self.shared).round_trip;
             match rt {
                 crate::desk::RoundTrip::Done {
                     samples,
@@ -787,7 +816,7 @@ impl Console {
                 crate::desk::RoundTrip::Done { .. } => {
                     return Err("another latency test ran meanwhile: try again".into());
                 }
-                crate::desk::RoundTrip::Failed(why) => return Err(why),
+                crate::desk::RoundTrip::Failed(why) => return Err(why.to_string()),
                 _ if std::time::Instant::now() >= end => {
                     return Err("the desk's clock isn't running".into());
                 }

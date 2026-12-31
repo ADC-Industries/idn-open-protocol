@@ -251,6 +251,19 @@ pub trait Engine: Send + Sync + 'static {
     /// Runs `cmd` for `who`, written in the audit as theirs by the engine: its answer (an
     /// object, merged into `{"ok": true}`), or why not.
     fn run_for(&self, who: &Who, cmd: &str, body: &Value) -> Result<Value, Refusal>;
+    /// How many of the commands a push channel's client has sent by the time the channel
+    /// looks are done [`together`](Self::together), at most. 1: each by itself.
+    fn most_together(&self) -> usize {
+        1
+    }
+    /// Runs `run`, which runs several commands ([`run_for`](Self::run_for)), as one change
+    /// where the engine can: it is in force when this returns. What it gives: the commands
+    /// that were taken but are not in force after all, by their number among the calls of
+    /// `run_for` (from 0, in order), and why.
+    fn together(&self, run: &mut dyn FnMut()) -> Vec<(usize, Refusal)> {
+        run();
+        Vec::new()
+    }
     /// The typed failure events after `seen` for `who` (each a message), `seen` moved on;
     /// none to a caller who isn't to have them.
     fn pushed_events(&self, who: &Who, seen: &mut u64) -> Vec<String> {
@@ -447,6 +460,9 @@ impl StateSent {
     }
 }
 
+/// A command's control and the number it used up, with the number before it.
+type Used = (String, u64, Option<u64>);
+
 /// One client's push channel: the state when what `who` sees changes (`{"type":
 /// "state", "version", "state"}`; at most every 40 ms, and looked at again each second
 /// for changes the version doesn't count; to a client that subscribes to `state_patch`, once
@@ -454,7 +470,8 @@ impl StateSent {
 /// typed events after it opened, a `denied`
 /// event when its command is refused for its rights or a lock, the topics it subscribes
 /// to (`{"subscribe": ["stats" | "meters" | "audit" | "iem_meters", …]}`), and its
-/// commands (`{"id", "cmd", "body"}`) answered in order. Opened on the network without a token, it sends
+/// commands (`{"id", "cmd", "body"}`) answered in order (an engine may do those that are here
+/// at once together: [`Engine::together`]). Opened on the network without a token, it sends
 /// nothing until its first message gives one (`{"token": …}`, idn-site-manager.md §SM.3.5).
 ///
 /// A subscription's reply: `{"type": "subscribe", "ok": true}`; a topic refused (the
@@ -468,135 +485,163 @@ pub fn events_as<E: Engine>(e: &Arc<E>, ws: WebSocket, who: Who) {
     let topics: std::cell::RefCell<Vec<(String, Duration, events::Cadence)>> =
         std::cell::RefCell::default();
     let state = std::cell::RefCell::new(StateSent::default());
-    let mut seq = Sequencer::default();
+    let seq = std::cell::RefCell::new(Sequencer::default());
+    // The commands run since the last replies.
+    let ran: std::cell::RefCell<Vec<Option<Used>>> = std::cell::RefCell::default();
     let mut ev_seen = e.event_seq();
     let denied: std::cell::RefCell<Vec<String>> = std::cell::RefCell::default();
-    events::run(
-        ws,
-        || {
-            let mut out = Vec::new();
-            if caller.ended() || e.closing() {
-                return events::Next {
-                    send: out,
-                    end: true,
-                };
-            }
-            if !caller.ready() {
-                return out.into();
-            }
-            let who = caller.who();
-            out.extend(state.borrow_mut().next(&**e, &who, Instant::now()));
-            let now = Instant::now();
-            for (name, every, cadence) in topics.borrow_mut().iter_mut() {
-                // (Asked again each look: a topic's rate may be a setting that changes.)
-                if let Some(period) = e.topic_every(name) {
-                    *every = period;
-                }
-                // (On the topic's own schedule: a message from the client, which makes the
-                // channel look between ticks, adds no sends.)
-                if cadence.due(*every, now) {
-                    let mut m = e.topic(name, &who);
-                    // (Null: nothing to send now, the topic turned off.)
-                    if m.is_null() {
-                        continue;
-                    }
-                    if m.is_object() {
-                        m["type"] = json!(name);
-                    }
-                    out.push(m.to_string());
-                }
-            }
-            if let Some(mut seen) = audit_seen.get() {
-                out.extend(audit::pushed(e.audit(), &mut seen));
-                audit_seen.set(Some(seen));
-            }
-            out.extend(e.pushed_events(&who, &mut ev_seen));
-            out.append(&mut denied.borrow_mut());
-            out.into()
-        },
-        |v| {
-            if let Some(r) = caller.intercept(&v) {
-                // Another token (perhaps a weaker one): the audit only while it may have it.
-                if v.get("token").is_some()
-                    && audit_seen.get().is_some()
-                    && let Err(why) = e.audit_for(&caller.who())
-                {
-                    audit_seen.set(None);
-                    denied.borrow_mut().push(
-                        json!({"type": "subscribe", "ok": false, "refused": ["audit"], "error": why,
-                            "code": Code::NotAllowed})
-                            .to_string(),
-                    );
-                }
-                return Some(r);
-            }
-            for (k, on) in [("subscribe", true), ("unsubscribe", false)] {
-                if let Some(l) = v[k].as_array() {
-                    let who = caller.who();
-                    // A topic refused doesn't stop the others.
-                    let (mut refused, mut why_first) = (Vec::new(), None);
-                    for name in l.iter().filter_map(Value::as_str) {
-                        if name == "audit" {
-                            if on && let Err(why) = e.audit_for(&who) {
-                                refused.push(name.to_owned());
-                                if why_first.is_none() {
-                                    why_first = Some(why);
-                                }
-                                continue;
-                            }
-                            audit_seen.set(on.then(|| e.audit().seq()));
-                        } else if name == "state_patch" {
-                            let mut st = state.borrow_mut();
-                            st.patches = on;
-                            st.whole_first = on;
-                        } else if let Some(every) = e.topic_every(name) {
-                            let mut t = topics.borrow_mut();
-                            t.retain(|(n, _, _)| n != name);
-                            if on {
-                                t.push((name.to_owned(), every, events::Cadence::default()));
-                            }
-                        }
-                    }
-                    return Some(match why_first {
-                        None => json!({"type": k, "ok": true}),
-                        Some(why) => {
-                            json!({"type": k, "ok": false, "refused": refused, "error": why,
-                                "code": Code::NotAllowed})
-                        }
-                    });
-                }
-            }
-            let Some((cmd, body, id)) = events::command_of(&v) else {
-                return Some(events::not_a_command(&v));
+    let next = || {
+        let mut out = Vec::new();
+        if caller.ended() || e.closing() {
+            return events::Next {
+                send: out,
+                end: true,
             };
-            let who = caller.who();
-            if let Err(why) = e.permits(&who, &cmd, &body) {
-                e.audit().record(&who, &cmd, &body, Some(&why));
-                let no = not_permitted(&**e, &who).why(why);
-                denied.borrow_mut().push(super::problems::denied(&cmd, &no));
-                return Some(events::reply(id, Err(no)));
+        }
+        if !caller.ready() {
+            return out.into();
+        }
+        let who = caller.who();
+        out.extend(state.borrow_mut().next(&**e, &who, Instant::now()));
+        let now = Instant::now();
+        for (name, every, cadence) in topics.borrow_mut().iter_mut() {
+            // (Asked again each look: a topic's rate may be a setting that changes.)
+            if let Some(period) = e.topic_every(name) {
+                *every = period;
             }
-            let key = Sequencer::of(&v);
-            if let Some((c, n)) = &key
-                && !seq.fresh(c, *n)
+            // (On the topic's own schedule: a message from the client, which makes the
+            // channel look between ticks, adds no sends.)
+            if cadence.due(*every, now) {
+                let mut m = e.topic(name, &who);
+                // (Null: nothing to send now, the topic turned off.)
+                if m.is_null() {
+                    continue;
+                }
+                if m.is_object() {
+                    m["type"] = json!(name);
+                }
+                out.push(m.to_string());
+            }
+        }
+        if let Some(mut seen) = audit_seen.get() {
+            out.extend(audit::pushed(e.audit(), &mut seen));
+            audit_seen.set(Some(seen));
+        }
+        out.extend(e.pushed_events(&who, &mut ev_seen));
+        out.append(&mut denied.borrow_mut());
+        out.into()
+    };
+    let on_message = |v: Value| {
+        if let Some(r) = caller.intercept(&v) {
+            // Another token (perhaps a weaker one): the audit only while it may have it.
+            if v.get("token").is_some()
+                && audit_seen.get().is_some()
+                && let Err(why) = e.audit_for(&caller.who())
             {
-                return Some(events::skipped(id));
+                audit_seen.set(None);
+                denied.borrow_mut().push(
+                    json!({"type": "subscribe", "ok": false, "refused": ["audit"], "error": why,
+                        "code": Code::NotAllowed})
+                    .to_string(),
+                );
             }
-            let done = e.run_for(&who, &cmd, &body).map_err(|no| {
-                // Refused: its number isn't used up.
-                if let Some((c, _)) = &key {
-                    seq.revert(c);
+            return Some(r);
+        }
+        for (k, on) in [("subscribe", true), ("unsubscribe", false)] {
+            if let Some(l) = v[k].as_array() {
+                let who = caller.who();
+                // A topic refused doesn't stop the others.
+                let (mut refused, mut why_first) = (Vec::new(), None);
+                for name in l.iter().filter_map(Value::as_str) {
+                    if name == "audit" {
+                        if on && let Err(why) = e.audit_for(&who) {
+                            refused.push(name.to_owned());
+                            if why_first.is_none() {
+                                why_first = Some(why);
+                            }
+                            continue;
+                        }
+                        audit_seen.set(on.then(|| e.audit().seq()));
+                    } else if name == "state_patch" {
+                        let mut st = state.borrow_mut();
+                        st.patches = on;
+                        st.whole_first = on;
+                    } else if let Some(every) = e.topic_every(name) {
+                        let mut t = topics.borrow_mut();
+                        t.retain(|(n, _, _)| n != name);
+                        if on {
+                            t.push((name.to_owned(), every, events::Cadence::default()));
+                        }
+                    }
                 }
-                let denies = no.denies();
-                let no = no.code.why(no.why);
-                if denies {
-                    denied.borrow_mut().push(super::problems::denied(&cmd, &no));
-                }
-                no
-            });
-            Some(events::reply(id, done))
-        },
-    );
+                return Some(match why_first {
+                    None => json!({"type": k, "ok": true}),
+                    Some(why) => {
+                        json!({"type": k, "ok": false, "refused": refused, "error": why,
+                            "code": Code::NotAllowed})
+                    }
+                });
+            }
+        }
+        let Some((cmd, body, id)) = events::command_of(&v) else {
+            return Some(events::not_a_command(&v));
+        };
+        let who = caller.who();
+        if let Err(why) = e.permits(&who, &cmd, &body) {
+            e.audit().record(&who, &cmd, &body, Some(&why));
+            let no = not_permitted(&**e, &who).why(why);
+            denied.borrow_mut().push(super::problems::denied(&cmd, &no));
+            return Some(events::reply(id, Err(no)));
+        }
+        let key = Sequencer::of(&v);
+        if let Some((c, n)) = &key
+            && !seq.borrow_mut().fresh(c, *n)
+        {
+            return Some(events::skipped(id));
+        }
+        let done = e.run_for(&who, &cmd, &body).map_err(|no| {
+            // Refused: its number isn't used up.
+            if let Some((c, _)) = &key {
+                seq.borrow_mut().revert(c);
+            }
+            let denies = no.denies();
+            let no = no.code.why(no.why);
+            if denies {
+                denied.borrow_mut().push(super::problems::denied(&cmd, &no));
+            }
+            no
+        });
+        let used = key.filter(|_| done.is_ok()).map(|(c, n)| {
+            let before = seq.borrow().before(&c);
+            (c, n, before)
+        });
+        ran.borrow_mut().push(used);
+        Some(events::reply(id, done))
+    };
+    events::run_together(ws, e.most_together(), next, |more| {
+        let mut replies = Vec::new();
+        // Which reply is each command's.
+        let mut reply_of = Vec::new();
+        ran.borrow_mut().clear();
+        let failed = e.together(&mut || {
+            while let Some(v) = more() {
+                let reply = on_message(v);
+                reply_of.resize(ran.borrow().len(), replies.len());
+                replies.push(reply);
+            }
+        });
+        // (The last one first, for their numbers.)
+        for (n, no) in failed.into_iter().rev() {
+            if let Some((c, k, before)) = ran.borrow_mut().get_mut(n).and_then(Option::take) {
+                seq.borrow_mut().give_back(&c, k, before);
+            }
+            let reply = reply_of.get(n).and_then(|i| replies.get_mut(*i));
+            if let Some(Some(r)) = reply {
+                *r = events::reply(r["id"].take(), Err(no.code.why(no.why)));
+            }
+        }
+        replies
+    });
 }
 
 #[cfg(test)]
@@ -747,6 +792,9 @@ mod tests {
         version: AtomicU64,
         made: AtomicU64,
         role: Mutex<Option<String>>,
+        /// The commands run together, and whether they come to nothing after all.
+        ran: std::sync::atomic::AtomicUsize,
+        fails: std::sync::atomic::AtomicBool,
     }
 
     impl Engine for Counted {
@@ -775,8 +823,82 @@ mod tests {
             Value::Null
         }
         fn run_for(&self, _who: &Who, _cmd: &str, _body: &Value) -> Result<Value, Refusal> {
+            self.ran.fetch_add(1, Ordering::Relaxed);
             Ok(Value::Null)
         }
+        fn most_together(&self) -> usize {
+            8
+        }
+        fn together(&self, run: &mut dyn FnMut()) -> Vec<(usize, Refusal)> {
+            self.ran.store(0, Ordering::Relaxed);
+            run();
+            let ran = self.ran.load(Ordering::Relaxed);
+            let failed = if self.fails.load(Ordering::Relaxed) {
+                ran
+            } else {
+                0
+            };
+            (0..failed)
+                .map(|n| (n, Refusal::new("409 Conflict", "not now")))
+                .collect()
+        }
+    }
+
+    /// Commands run together that come to nothing are answered so, and don't use up their
+    /// numbers: sent again with the same ones they are done.
+    #[test]
+    fn a_failed_groups_numbers_may_be_sent_again() {
+        use tungstenite::{Message, protocol::Role};
+        let e = Arc::new(Counted {
+            audit: audit::Audit::new(None),
+            seq: Mutex::default(),
+            version: 1.into(),
+            made: 0.into(),
+            role: Mutex::new(None),
+            ran: 0.into(),
+            fails: true.into(),
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server.set_read_timeout(Some(events::TICK)).unwrap();
+        let wait = Some(Duration::from_secs(10));
+        client.set_read_timeout(wait).unwrap();
+        let mut client = tungstenite::WebSocket::from_raw_socket(client, Role::Client, None);
+        let io: Box<dyn crate::Duplex> = Box::new(server);
+        let ws = tungstenite::WebSocket::from_raw_socket(io, Role::Server, None);
+        let run = {
+            let e = e.clone();
+            std::thread::spawn(move || events_as(&e, ws, Who::host("")))
+        };
+        let mut both = || {
+            for n in [5, 6] {
+                let m = json!({"id": n, "cmd": "move", "control": "fader", "seq": n});
+                client.send(Message::text(m.to_string())).unwrap();
+            }
+            let mut replies = Vec::new();
+            while replies.len() < 2 {
+                if let Message::Text(t) = client.read().unwrap() {
+                    let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                    if v["type"] == "reply" {
+                        replies.push(v);
+                    }
+                }
+            }
+            replies
+        };
+        for (n, r) in [5, 6].into_iter().zip(both()) {
+            assert_eq!((&r["id"], &r["ok"]), (&json!(n), &json!(false)), "{r}");
+            assert_eq!(r["error"], "not now");
+        }
+        e.fails.store(false, Ordering::Relaxed);
+        for (n, r) in [5, 6].into_iter().zip(both()) {
+            assert_eq!((&r["id"], &r["ok"]), (&json!(n), &json!(true)), "{r}");
+            assert!(r.get("skipped").is_none(), "{r}");
+        }
+        assert!(both().iter().all(|r| r["skipped"] == true));
+        drop(client);
+        run.join().unwrap();
     }
 
     /// A push channel's looks over a quiet minute make no state for an engine that says what
@@ -790,6 +912,8 @@ mod tests {
             version: 1.into(),
             made: 0.into(),
             role: Mutex::new(Some("admin".into())),
+            ran: 0.into(),
+            fails: false.into(),
         };
         let who = Who::host("");
         let mut sent = StateSent::default();

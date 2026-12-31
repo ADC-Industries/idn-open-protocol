@@ -1,13 +1,14 @@
 //! A chain's audio thread: it only processes, each plugin in its turn, and keeps the
-//! plugins' output peaks.
+//! plugins' output peaks and how long each takes ([`super::cost`]).
 
 use super::fade::Place;
-use super::{AudioJob, Levels, Note, mark_busy};
+use super::{AudioJob, Levels, Note, RATE, mark_busy};
 use crate::protocol::{ChainAudio, busy_mark};
 use idn_common::rt as priority;
 use idn_common::sync::LockOk as _;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
 
 /// Starts a chain's audio thread; it notes the plugin it processes in `note`.
 pub(super) fn audio_worker(
@@ -82,6 +83,9 @@ fn process(
 ) -> ChainAudio {
     let frames = b.frames as usize;
     let chain = b.chain;
+    // How long the block lasts, at the desk's rate.
+    let rate = u64::from(RATE.load(Ordering::Relaxed).max(8_000));
+    let period = Duration::from_nanos(u64::from(b.frames) * 1_000_000_000 / rate);
     // The block into the chain's buffers (missing channels silent).
     for (ch, x) in buf.iter_mut().enumerate() {
         x.clear();
@@ -98,7 +102,7 @@ fn process(
     for (i, p) in procs.iter_mut().enumerate() {
         if p.runs() {
             mark_busy(cell, busy_mark(chain, Some(i), false));
-            p.process(buf, frames);
+            p.process_timed(buf, frames, period);
         }
         if let Some(mut held) = levels.try_lock_ok()
             && let Some(l) = held.get_mut(i)
@@ -130,7 +134,6 @@ mod tests {
     use super::*;
     use crate::program::Processor;
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     /// The levels aren't held while a plugin processes: one hung in its processing kept
     /// them, and the chain's main thread waited for them for good.

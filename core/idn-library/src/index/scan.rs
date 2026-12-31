@@ -1533,7 +1533,7 @@ const NEW_ENDS: usize = 32;
 #[derive(Debug)]
 pub(crate) struct EndsOf {
     /// Its library path.
-    path: String,
+    pub(crate) path: String,
     /// The file, or the recording's folder.
     file: PathBuf,
     recording: bool,

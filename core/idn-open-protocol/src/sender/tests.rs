@@ -944,6 +944,48 @@ fn a_small_16_bit_source_is_coded_apart_for_the_proxy_and_the_full_receiver() {
     );
 }
 
+/// A block's account goes to the receivers that take one and to no other, though the
+/// message made for one receiver is kept for the next.
+#[test]
+fn a_blocks_account_goes_to_those_that_take_it() {
+    use idn_sound::time::{ACCOUNT_BYTES, Account, Clock};
+    let account = Account::taken(96_000, 48_000, Clock::Site(7)).after(1_000);
+    let block = |account| {
+        Arc::new(MediaFrame {
+            audio: crate::samples::Samples::share(vec![vec![0.5; 96]]),
+            sample_rate: 48_000,
+            account,
+            ..Default::default()
+        })
+    };
+    let cache = EncodeCache::default();
+    let header = |f: &Arc<MediaFrame>, takes: bool| {
+        let wants = Wants {
+            audio: true,
+            account: takes,
+            ..Default::default()
+        };
+        let m = super::media_frames(f, &wants, 92, &cache, None);
+        assert_eq!(m.len(), 1);
+        let (fr, _) = crate::frame::Frame::decode(&m[0].1, &Default::default())
+            .unwrap()
+            .unwrap();
+        fr.ext
+    };
+    let parsed = |b: &[u8]| crate::media::AudioHeader::parse(b).unwrap().account;
+    let f = block(Some(account));
+    // (Twice: made, then from the cache.)
+    for _ in 0..2 {
+        let (with, without) = (header(&f, true), header(&f, false));
+        assert_eq!(parsed(&with), Some(account));
+        assert_eq!(parsed(&without), None);
+        assert_eq!(with.len(), without.len() + ACCOUNT_BYTES);
+    }
+    // A block without one: the same for both.
+    let f = block(None);
+    assert_eq!(header(&f, true), header(&f, false));
+}
+
 /// A sound block goes into its ring while a picture is being written into the other one: it
 /// waits for no picture's copy.
 #[test]

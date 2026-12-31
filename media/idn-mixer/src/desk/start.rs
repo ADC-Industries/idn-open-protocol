@@ -11,7 +11,7 @@ impl AutoState {
             duck_hold: vec![0.0; DUCKERS],
             afv: vec![1.0; n],
             gain_db: vec![0.0; n],
-            gain_scratch: Vec::new(),
+            gain_scratch: Vec::with_capacity(n),
         }
     }
 }
@@ -52,6 +52,7 @@ impl Desk {
         let hz = valid_rate(hz);
         let rate = hz as f32;
         let settings = Arc::new(Settings::new(n).normalised(n, outputs));
+        let (groups, mains, last) = stage_strips();
         let mut d = Desk {
             hz,
             block,
@@ -115,9 +116,9 @@ impl Desk {
                 delay: Vec::new(),
                 dry: Vec::new(),
                 wet: Vec::new(),
-                group_stage: Stage::new(hz),
-                bus_stage: Stage::new(hz),
-                out_stage: Stage::new(hz),
+                group_stage: Stage::new(hz, groups.len(), block),
+                bus_stage: Stage::new(hz, mains.len(), block),
+                out_stage: Stage::new(hz, last.len(), block),
                 // (As many as each runs on: see `process`.)
                 lag_sums: Lag::for_chans(MONITOR, hz),
                 lag_groups: Lag::for_chans(2 * GROUPS, hz),
@@ -133,6 +134,8 @@ impl Desk {
             rest: Rest {
                 quiet_blocks: 0,
                 quiet_settings: 0,
+                silent_in: 0,
+                silent_out: 0,
                 ch_silent: Vec::new(),
                 ch_muted: Vec::new(),
                 resting: Vec::new(),
@@ -142,21 +145,21 @@ impl Desk {
                 run_buf: Vec::new(),
             },
             ramps: Ramps {
-                talk: 0.0,
-                ramp: 1,
-                quick: 1,
-                talk_taken: false,
+                talk: Level::at(0.0),
+                talking: false,
                 fade: None,
             },
+            events: events::Events::new(),
             patching: Patching {
                 routed: vec![true; inputs],
                 played: Vec::new(),
                 live: vec![true; inputs],
                 settings_gen: 1,
                 patch: (0, Vec::new()),
-                // (Each runs every block: made here, not on the clock thread's first; room
-                // for a longer delay made with the settings asking for it.)
+                // (Each runs every block: made here, not on the clock thread's first; the ring
+                // of a longer delay comes with the settings asking for it.)
                 out_delay: vec![Delay::with_room(hz, 0); outputs],
+                last: last::LastOut::none(),
                 iem: Arc::default(),
                 iem_talkback: None,
                 on_air: None,
@@ -199,6 +202,17 @@ impl Desk {
         let block = self.block;
         self.chans.pre = vec![vec![0.0; block]; n];
         self.chans.on_b = vec![false; n];
+        // (Filled each block: their room made here, not on the clock thread's first.)
+        for list in [
+            &mut self.chans.active_buf,
+            &mut self.rest.run_buf,
+            &mut self.rest.tapped.1,
+            &mut self.inserts.pre_ins_buf,
+            &mut self.inserts.pre_ins_spare,
+            &mut self.inserts.post_ins_buf,
+        ] {
+            *list = Vec::with_capacity(n);
+        }
         self.chans.direct = vec![vec![0.0; block]; n];
         self.chans.tap_in = vec![vec![0.0; block]; n];
         self.chans.keys = vec![vec![0.0; block]; n];
@@ -215,6 +229,7 @@ impl Desk {
             channel_out: vec![Meter::default(); n],
             channel_gr: vec![(0.0, 0.0, 0.0, 0.0); n],
             outputs: vec![Meter::default(); OUTPUTS],
+            last: Vec::new(),
             channel_late: vec![0; n],
             bus_late: vec![0; BUS_STRIPS],
             bus_gr: vec![(0.0, 0.0); BUS_STRIPS],

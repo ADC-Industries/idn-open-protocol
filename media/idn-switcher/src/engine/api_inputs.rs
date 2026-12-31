@@ -48,6 +48,20 @@ impl Switcher {
         self.add_input_by(label, source, uid, start_worker)
     }
 
+    /// The program sending the source at `address` has ended (it is started again there): the
+    /// inputs taking it look for it anew at once, keeping their last picture.
+    #[cfg(feature = "ffmpeg")]
+    pub(crate) fn source_ended(&self, address: &str) {
+        let slots: Vec<Arc<Slot>> = self.shared.inputs.lock_ok().values().cloned().collect();
+        let of = |s: &&Arc<Slot>| s.link.input_cfg.get().is_some_and(|c| c.source == address);
+        for slot in slots.iter().filter(of) {
+            let input = slot.link.input.lock_ok().clone();
+            if let Some(i) = input {
+                i.source_ended();
+            }
+        }
+    }
+
     /// The sound of input `id`, a stream's, of three or more channels is played as `how` mixes
     /// it down.
     pub(crate) fn set_downmix(&self, id: u32, how: Arc<crate::downmix::Downmix>) {
@@ -217,28 +231,20 @@ impl Switcher {
                     tile_small: Mutex::new(None),
                 },
                 sound: SlotSound {
-                    lane: Mutex::new(None),
-                    gain: std::sync::atomic::AtomicU32::new(1f32.to_bits()),
                     picture_ts: std::sync::atomic::AtomicI64::new(0),
-                    audio_tail: Mutex::new(None),
-                    shown_ts: std::sync::atomic::AtomicI64::new(0),
                     sound_delay_ms: std::sync::atomic::AtomicI32::new(0),
                     audio_offset_ms: std::sync::atomic::AtomicU32::new(0),
                     desk_late_us: std::sync::atomic::AtomicU32::new(0),
                     came_to: std::sync::atomic::AtomicI64::new(0),
                     came_mono: std::sync::atomic::AtomicI64::new(0),
+                    tap: Mutex::new(None),
                     sync_held_us: std::sync::atomic::AtomicU32::new(0),
                     sync: Mutex::default(),
-                    track_lanes: Mutex::new(Vec::new()),
-                    monitor_lane: Mutex::new(None),
-                    preview_lane: Mutex::new(None),
                     meter: Mutex::new(Meter::default()),
                     downmix: Mutex::new(None),
                 },
                 rec: SlotIso {
                     iso: Mutex::new(Vec::new()),
-                    sound: Mutex::default(),
-                    sync_held_us: std::sync::atomic::AtomicU32::new(0),
                 },
             })
         };
@@ -531,12 +537,17 @@ impl Switcher {
 
     /// Taps an input for ISO recording: every program frame, `f` gets that input's newest
     /// picture at full size (kept full while tapped), stamped with the program frame's
-    /// timecode and timestamp — so a recording of it lines up with the program's — and its
-    /// own sound since the frame before, held back with its pictures by the input's delays
-    /// ([`input_delays`](Self::input_delays)); sound that began before the picture (after a
-    /// stall, or while `f` was behind) comes on its own ahead of it, with its own time. `f` runs on a worker thread of its own (the frame
-    /// clock only hands the picture over); if it falls behind, frames are skipped, and
-    /// [`InputTap::set_level`] makes it take fewer. Hand the
+    /// timecode and timestamp — so a recording of it lines up with the program's. Its own
+    /// sound comes on its own, at the switcher's rate and in stereo, placed with its pictures
+    /// and held back with them by the input's delays ([`input_delays`](Self::input_delays)):
+    /// each piece says the number of its first sample
+    /// ([`account`](idn_open_protocol::api::TappedFrame::account)), which is the moment the
+    /// picture due then is stamped with. `f` runs on a worker thread of its own (whoever has
+    /// a picture or sound for it only hands it over); if it falls behind, pictures are skipped
+    /// and no sound is, and
+    /// [`InputTap::set_level`] makes it take fewer. (A scene or virtual shot is drawn ahead
+    /// of the frame that shows it: where the program shows this input through one, the
+    /// program's file can be 1–2 pictures behind the input's own.) Hand the
     /// frames to `idn-ffmpeg`'s gateway (`Gateway::send`) to record them. Drop the
     /// [`InputTap`] to stop.
     pub fn tap_input(
@@ -547,8 +558,10 @@ impl Switcher {
         let slot = self.slot(id)?;
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let tap = NEXT.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = std::sync::mpsc::sync_channel::<IsoItem>(8);
-        let fps = self.shared.cfg.fps;
+        // (Its sound comes on its own, in more and smaller items.)
+        let room = ISO_PICTURES + ISO_SOUNDS;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<IsoItem>(room);
+        let (fps, rate) = (self.shared.cfg.fps, self.shared.rate());
         // An input unused until now comes at its multiview tile's size until its sender
         // has the request for full size: those pictures are not recorded (the recording
         // starts at full size, not with a file of a few small pictures),
@@ -573,10 +586,44 @@ impl Switcher {
                 }
                 let mut waiting = small;
                 let mut n = 0u64;
-                for (pic, mut audio, rate, (tc, ts), at) in rx {
+                // The sound that comes before the first picture is taken: what goes on past
+                // that picture's moment goes after it.
+                let mut early = Some(std::collections::VecDeque::new());
+                let begin = |early: &mut Option<std::collections::VecDeque<_>>, ts: i64| {
+                    for s in early.take().into_iter().flatten() {
+                        if sound_ends(&s) > ts {
+                            f(&s);
+                        }
+                    }
+                };
+                for item in rx {
                     if let Some(s) = &mut stall {
                         s.turn();
                     }
+                    let (pic, (tc, ts)) = match item {
+                        IsoItem::Picture(pic, stamps) => (pic, stamps),
+                        IsoItem::Sound((sound, at, account)) => {
+                            let sound = idn_open_protocol::api::TappedFrame::sound(
+                                sound,
+                                account.rate,
+                                fps,
+                                at.0,
+                                at.1,
+                            )
+                            .with_account(Some(account));
+                            match &mut early {
+                                Some(kept) => {
+                                    kept.push_back(sound);
+                                    if kept.len() > ISO_EARLY {
+                                        kept.pop_front();
+                                    }
+                                }
+                                None => f(&sound),
+                            }
+                            continue;
+                        }
+                    };
+                    level.taken();
                     if let Some((w, h)) = waiting {
                         if pic.width as u32 <= w
                             && pic.height as u32 <= h
@@ -588,18 +635,8 @@ impl Switcher {
                     }
                     // Its picture left out (its sound isn't) while it takes fewer.
                     n += 1;
-                    let takes = level.takes(n, since);
-                    // Sound that began before this picture goes on its own, with its own time.
-                    if !audio.is_empty() && (!takes || at != (tc, ts)) {
-                        f(&idn_open_protocol::api::TappedFrame::sound(
-                            std::mem::take(&mut audio),
-                            rate,
-                            fps,
-                            at.0,
-                            at.1,
-                        ));
-                    }
-                    if !takes {
+                    if !level.takes(n, since) {
+                        begin(&mut early, ts);
                         continue;
                     }
                     // Coefficients (for the GPU) as samples; else the planes as they are.
@@ -620,24 +657,14 @@ impl Switcher {
                         tc,
                         ts,
                     )
-                    .with_audio(audio, rate);
+                    .with_audio(Vec::<Vec<f32>>::new(), rate);
                     f(&tf);
+                    begin(&mut early, ts);
                 }
             })
             .map_err(|e| e.to_string())?;
-        {
-            let mut iso = slot.rec.iso.lock_ok();
-            if iso.is_empty() {
-                // What the recording before left: not this one's sound.
-                slot.rec.sound.lock_ok().clear();
-            }
-            iso.push((
-                tap,
-                tx,
-                Owed::new("an input's own recording"),
-                state.clone(),
-            ));
-        }
+        let owed = Owed::new("an input's own recording");
+        slot.rec.iso.lock_ok().push((tap, tx, owed, state.clone()));
         Ok(InputTap {
             shared: Arc::downgrade(&self.shared),
             input: id,
@@ -648,16 +675,15 @@ impl Switcher {
         })
     }
 
-    /// Taps the stream's sound with extra tracks, for a multi-track recording: every program
-    /// frame, `f` gets sound alone (a [`TappedFrame`](idn_open_protocol::api::TappedFrame)
-    /// without a picture), stamped for the program's pictures: channels 1–2 the program sound as
-    /// streamed, then two per input in `inputs` — that input's own sound, through a lane at
-    /// the latency it would have as the stream's. Each is held back to the oldest of them by
-    /// its own age against its picture (the program's noise suppression counted), so the
-    /// tracks line up (within the inputs' own network timing). Stems are raw: no gain, fade or noise
-    /// suppression. Up to 7 inputs. Feed `f`'s frames with the program's pictures (its
-    /// sound left out) to a gateway set for `1 + inputs.len()` tracks. Drop the [`TracksTap`]
-    /// to stop.
+    /// Taps the stream's sound with extra tracks, for a multi-track recording: as it is made,
+    /// `f` gets sound alone (a [`TappedFrame`](idn_open_protocol::api::TappedFrame) without a
+    /// picture), stamped for the program's pictures: channels 1–2 the program sound as streamed,
+    /// then two per input in `inputs` — that input's own sound, each placed with that input's
+    /// own pictures. All tracks of a piece are of the same samples, and it says the number of
+    /// the first ([`account`](idn_open_protocol::api::TappedFrame::account)). Stems are raw: no
+    /// gain, fade or noise suppression. Up to 7 inputs, received while they are recorded. Feed
+    /// `f`'s frames with the program's pictures (its sound left out) to a gateway set for
+    /// `1 + inputs.len()` tracks. Drop the [`TracksTap`] to stop.
     pub fn tap_sound_tracks(
         &self,
         inputs: &[u32],
@@ -666,31 +692,11 @@ impl Switcher {
         if inputs.len() > 7 {
             return Err("at most 7 input tracks".into());
         }
-        let slots = inputs
-            .iter()
-            .map(|&i| self.slot(i))
-            .collect::<Result<Vec<_>, _>>()?;
+        for &input in inputs {
+            self.slot(input)?;
+        }
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let stems: Vec<Stem> = slots
-            .iter()
-            .map(|slot| {
-                let m = Mixer::new(self.shared.rate(), 2, "switcher track");
-                let lat = sound_latency_ms(slot);
-                let lane = m.lane(&LaneConfig {
-                    latency_ms: lat,
-                    max_correction_ppm: 1000.0,
-                    // (An ISO track's sound lined up with its pictures as the program's:
-                    // no step a few seconds in.)
-                    keep_start_level: true,
-                    // (A frame is taken at once: what that needs is held from the start.)
-                    cover_start: true,
-                    ..Default::default()
-                });
-                slot.sound.track_lanes.lock_ok().push((id, lane, lat, None));
-                Stem::new(slot.id, m)
-            })
-            .collect();
         let (tx, rx) = std::sync::mpsc::sync_channel(16);
         let worker = std::thread::Builder::new()
             .name("idn-switcher-tracks".into())
@@ -702,8 +708,7 @@ impl Switcher {
             .map_err(|e| e.to_string())?;
         self.shared.sound.tracks.lock_ok().push(TracksReg {
             id,
-            stems,
-            lines: TrackLines::default(),
+            inputs: inputs.to_vec(),
             tx,
             owed: Owed::new("a sound-track recording"),
         });

@@ -397,6 +397,20 @@ fn capture_and_send(
 ) -> (Option<Capture>, crate::identify::Identifier) {
     let make = || {
         let o = out.clone();
+        if cfg.app.is_none() && !cfg.loopback {
+            // A sound card's: each block with its place on the sample timeline. A receiver
+            // that doesn't ask for it plays by the stamp.
+            return Capture::start_timed(cfg, move |block, account, age| {
+                let _ = o.send_audio(
+                    std::mem::take(block),
+                    AudioOptions {
+                        timestamp: Some(idn_open_protocol::api::timestamp_ago(age)),
+                        account: Some(account),
+                        ..Default::default()
+                    },
+                );
+            });
+        }
         Capture::start(cfg, move |block, timecode, age| {
             // Stamped when its first sample was taken, by the count of samples: a
             // receiver on the site's clock plays it by this time (idn-clock.md §C.4).
@@ -437,7 +451,13 @@ fn capture_and_send(
     say_tap();
     // Ctrl+C: the outputs' stop notices go out, then the process exits.
     idn_open_protocol::shutdown::install();
-    let (start, mut next) = (Instant::now(), Instant::now() + Duration::from_secs(10));
+    // (For looking at the sound closely: the status each second.)
+    let every = if idn_common::switches::on("IDN_SOUND_STATUS_FAST") {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_secs(10)
+    };
+    let (start, mut next) = (Instant::now(), Instant::now() + every);
     // The capture made again while it can't be (its device or program not there): after
     // 2 s, then every 3 s while it keeps failing.
     let mut retries = capture_retries();
@@ -512,7 +532,7 @@ fn capture_and_send(
                 None => {}
             }
             // (Also with no capture: this loop then woke every millisecond.)
-            next += Duration::from_secs(10);
+            next += every;
         }
         if done {
             break;

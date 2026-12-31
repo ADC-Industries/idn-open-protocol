@@ -26,14 +26,14 @@ usage: idn audio devices
                       [--trust-dir DIR [--admin-code CODE]] [--no-node] [--identify-led NAME]
                       [--identify-blink-ms MS]
        idn audio recv SOURCE [--device DEV] [--latency MS | --low-latency | --ultra-low] [--device-buffer FRAMES]
-                      [--server HOST[:PORT]] [--no-correction]
+                      [--margin-most MS (10)] [--net-wait auto|ceiling|fixed [--net-wait-ms MS]] [--server HOST[:PORT]]
                       [--baseline-audio] [--seconds N] [--passphrase TEXT|-|@FILE | env IDN_PASSPHRASE]
                       [--require-encryption] [--trust-dir DIR [--admin-code CODE]] [--no-node]
                       [--identify-led NAME] [--identify-blink-ms MS]
        idn audio recv --routable NAME [--device DEV] [--channels N] [--latency MS | --low-latency | --ultra-low]
-                      [--device-buffer FRAMES]
+                      [--device-buffer FRAMES] [--margin-most MS (10)] [--net-wait auto|ceiling|fixed [--net-wait-ms MS]]
                       [--baseline-audio] [--seconds N] [--identify-led NAME] [--identify-blink-ms MS]
-       idn audio mic [--name NAME] [--device DEV] [--latency MS] [--seconds N]
+       idn audio mic [--name NAME] [--device DEV] [--latency MS] [--net-wait auto|ceiling|fixed [--net-wait-ms MS]] [--seconds N]
        idn audio speaker [--name NAME] [--channels N] [send's options]
        idn audio apps [--tsv]
        idn audio aes67 list [--seconds N (35)] [--interface IP] [--tsv]
@@ -50,15 +50,17 @@ usage: idn audio devices
             takes a name or an identifier, exact first, else the first containing it.
   send      captures DEV (default: the system's capture device) and sends it as the
             source NAME, 48 kHz unless --rate says otherwise; the device's clock drift
-            against this machine's is corrected by resampling (--no-correction: as is).
+            against this machine's is corrected by resampling (--no-correction, with
+            --loopback or --app: as is).
   recv      receives SOURCE (\"HOST (name)\" or host:port) and plays its sound on DEV
-            (default: the system's playback device), holding --latency ms (default 60)
-            against network timing; the source's clock drift against the device's is
-            corrected the same way.
+            (default: the system's playback device), each sample the same time after it was
+            taken, whatever the network does: --latency MS, or what the path is found to
+            need (--margin-most below). The source's clock drift against the device's is
+            evened out.
   recv --routable  offers DEV's outputs (or the first N) as the routable receiver NAME on
             this machine's IDN Node, and plays whatever is routed to it: from the IDN Site
-            Manager's routing matrix, or `idn-node route`. Each source plays through its
-            own buffer and drift correction; the routes are kept by the Node.
+            Manager's routing matrix, or `idn-node route`. Each source plays at a
+            delay of its own; the routes are kept by the Node.
   --loopback  send: capture what DEV (a playback device; default the system's) plays, so
             this computer's own sound (browser, Teams, a media player) becomes an IDN
             source with no virtual sound card (Windows; Linux: the desktop's default
@@ -76,8 +78,8 @@ usage: idn audio devices
             Windows 11, the Virtual Audio Driver: idn node driver install audio; also
             VoiceMeeter or Virtual Audio Cable if installed; Windows 10 has no virtual
             microphone of IDN's own); programs record from the cable's other side
-            (\"Virtual Mic Driver\"). DEV picks the cable when there are several; default
-            30 ms.
+            (\"Virtual Mic Driver\"). DEV picks the cable when there are several; --latency as
+            for recv.
             On Linux it needs no cable: it makes the microphone NAME in the desktop's
             sound server (PipeWire or PulseAudio) while it runs; with --device it plays
             into DEV instead.
@@ -92,17 +94,29 @@ usage: idn audio devices
             to it), and shows the machine's name on its screens while the display
             service runs; recv beeps on its outputs (--routable: its channels only) when
             the request asks for the tone; mic never beeps. Every request is logged.
-  --low-latency  send: 2 ms blocks (default: the device's period, 128 frames); recv: a 10 ms buffer (default 60). Use it
-            on a wired network for monitoring and live sound; the CPU cost rises (about
-            10% of a core per stream at 2 ms blocks). Explicit --block-ms / --latency win.
-  --ultra-low  send: 1 ms blocks; recv: a 2 ms buffer and a 128-frame device buffer (2.7 ms
-            at 48 kHz), real-time threads where the system allows. A wired network, a quiet
-            machine and a sound card that keeps up with small buffers; the site clock (PTP)
-            keeps the buffer steady. The Site Manager can set any routable receiver's
+  --low-latency  send: 2 ms blocks (default: the device's period, 128 frames); recv: the
+            lowest delay the path allows, with no margin. Use it on a wired network for
+            monitoring and live sound; the CPU cost rises (about 10% of a core per stream at
+            2 ms blocks). Explicit --block-ms / --latency win.
+  --ultra-low  send: 1 ms blocks; recv: as --low-latency, with a 128-frame device
+            buffer (2.7 ms at 48 kHz). A wired network, a quiet machine and a sound card
+            that keeps up with small buffers. The Site Manager can set any routable receiver's
             latency (idn-routing.md §A.12); start one with --ultra-low for its device
             buffer to be small too. --device-buffer sets the device's buffer in frames
             (32, 64, 128, 256, 512, 1024 …; send's default: the power of two nearest
             its block, 1024 for 20 ms blocks at 48 kHz; the blocks sent are unchanged).
+  --margin-most  recv: with none of --latency, --low-latency and --ultra-low the delay is what the
+            path needs and a margin, taken from how late this card's calls came in its last
+            runs and never more than this (0: none). --low-latency and --ultra-low: what the
+            path needs, no margin. --latency MS, or a latency the site sets: exactly that,
+            from source to ear; what comes too late for it is missing, covered and counted.
+  --net-wait  recv, mic: how long the network is waited for, where the delay isn't set by
+            --latency or the site. auto (the default): as long as the arrivals have shown to
+            be needed. ceiling: the same, but at most --net-wait-ms. fixed: exactly
+            --net-wait-ms (0 to 1000), from the first block on, never more or less. What
+            comes later than that is missing, covered and counted. The cards' blocks, the
+            margin and a small safety are added in each of them; the status line says what
+            the network is waited for and what it asks for.
   aes67     AES67 equipment (stage boxes, consoles, Dante in its AES67 mode): `list` the
             streams announced on the network (SAP); `recv` one, by its name or a file
             with its SDP, as the IDN source NAME (default the stream's name); `send` an IDN
@@ -111,7 +125,8 @@ usage: idn audio devices
             stream on this machine (tests). list --tsv: one stream a line, its name,
             group:port, channels, encoding, rate and sender separated by tabs (for
             programs: the IDN Node's panel).
-  Every 10 s a line reports the counters and the correction in parts per million.
+  Every 10 s a line reports the counters; send's gives its clock correction in parts per
+  million, recv's the delay played and needed and the sound that was missing.
   IDN_AUDIO_HOST=jack|asio picks another audio host when built with that feature.";
 
 pub fn main() {
@@ -272,59 +287,9 @@ impl Aside {
     }
 }
 
-/// A lane's level as the status lines say it. By site time the sound plays at its own
-/// time plus the target, so what it holds is the target less how late it arrived, not
-/// the level it holds otherwise ("35/63" read as a buffer far off target).
-fn level(st: &idn_open_protocol::audio::LaneStats) -> String {
-    if st.by_time {
-        format!(
-            "playing by site time at its time + {:.0} ms (late {:+.2} ms), {:.0} ms held",
-            st.target_ms as f64 + st.margin_ms,
-            st.late_ms,
-            st.fill_ms
-        )
-    } else {
-        format!(
-            "buffer {:.0}/{:.0} ms ({} + {:.0} after underruns + half a {:.0} ms block)",
-            st.fill_ms, st.hold_ms, st.target_ms, st.margin_ms, st.source_block_ms
-        )
-    }
-}
-
-/// Passing through (`IDN_LANE_THROUGH`), for the end of a status line: `, through, fixed
-/// 0 ms` or `, filtering (drift 12.0 ppm, not passed through yet)`; nothing when there is
-/// nothing to say.
-fn through(st: &idn_open_protocol::audio::LaneStats) -> String {
-    let t = st.through_line();
-    if t.is_empty() { t } else { format!(", {t}") }
-}
-
-/// Blocks a lane was silent for with sound in its buffer (the pushing side held it and the
-/// copy was used up), for the end of a status line: `, held silent 3`; nothing while
-/// there were none.
-fn held_silent(st: &idn_open_protocol::audio::LaneStats) -> String {
-    match st.held_silent {
-        0 => String::new(),
-        n => format!(", held silent {n}"),
-    }
-}
-
-/// A lane's steps in time put right at once and its source's changes of rate or channel
-/// count, as the status lines say them: `jumps 0, streams 1`, or `jumps 2 (last +12.0
-/// ms), streams 1` (+: late, cut; −: early, silence put in).
-fn jumps(st: &idn_open_protocol::audio::LaneStats) -> String {
-    let last = if st.jumps > 0 {
-        format!(" (last {:+.1} ms)", st.last_jump_ms)
-    } else {
-        String::new()
-    };
-    format!("jumps {}{last}, streams {}", st.jumps, st.streams)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Aside, held_silent, jumps};
-    use idn_open_protocol::audio::LaneStats;
+    use super::Aside;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -369,23 +334,5 @@ mod tests {
         aside.wait(Duration::from_millis(50));
         assert!(start.elapsed() < Duration::from_secs(5));
         drop(go);
-    }
-
-    /// The status line counts a lane's jumps, with the last one's ms once there was one,
-    /// and its source's changes.
-    #[test]
-    fn the_status_line_gives_jumps_and_streams() {
-        let mut st = LaneStats {
-            streams: 1,
-            ..Default::default()
-        };
-        assert_eq!(jumps(&st), "jumps 0, streams 1");
-        st.jumps = 2;
-        st.last_jump_ms = -7.5;
-        st.streams = 3;
-        assert_eq!(jumps(&st), "jumps 2 (last -7.5 ms), streams 3");
-        assert_eq!(held_silent(&st), "");
-        st.held_silent = 3;
-        assert_eq!(held_silent(&st), ", held silent 3");
     }
 }

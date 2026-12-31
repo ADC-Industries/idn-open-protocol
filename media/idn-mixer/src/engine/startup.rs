@@ -5,7 +5,10 @@
 //! (the IEM flow's last, by `iem_link::start`).
 
 use super::*;
+use idn_audio::channels::Channels;
+use idn_audio::timed_desk::Unnumbered;
 use idn_open_protocol::node::routing::RoutedBlock;
+use idn_sound::counted::stamp_of;
 
 /// The desk as it was when it last ran (a restart lost everything but the snapshots),
 /// and its block size from it unless asked for one; the desk made at its rate, chosen
@@ -53,6 +56,8 @@ pub(super) fn desk_as_saved(
     // first time a channel turns it on.
     let _ = idn_dsp::denoise::latency(rate);
     let mut desk = Desk::with_block_rate(n, inputs, outputs, block, rate);
+    // Its outputs end in the last stage.
+    desk.last_stage_runs(true);
     if let Some(mut saved) = saved {
         // The block it runs, also when the start asked for another.
         saved.block = block;
@@ -178,7 +183,6 @@ pub(super) fn shared(
     snapshots: BTreeMap<String, Settings>,
     mut unread: UnreadFiles,
     (mut files, aside_before): (state_files::StateFiles, &[(&'static str, String)]),
-    input: &Arc<Mixer>,
     iem: iem_link::Hub,
     audit: &Arc<idn_web::audit::Audit>,
     events: Arc<idn_web::problems::Events>,
@@ -186,6 +190,7 @@ pub(super) fn shared(
     publisher: &Publisher,
 ) -> Arc<Shared> {
     let iem_meter_hz = desk.settings().iem_meter_hz;
+    iem.set_frame_ms(desk.settings().iem_frame_ms);
     let behind_ms = desk.settings().behind_ms;
     let rate = desk.rate_hz();
     let dir = cfg.state_dir.as_deref();
@@ -200,15 +205,32 @@ pub(super) fn shared(
         SWITCHERS_FILE,
         load_state(dir, SWITCHERS_FILE, |b| serde_json::from_slice(b).ok()),
     );
+    let (inputs, outputs) = desk.said().io();
+    let card_engine =
+        idn_audio::timed_desk::DeskCards::new(rate, block, inputs).with_outputs(outputs);
+    // What it had learned of its network sources. (Before the look at what was set aside: a
+    // damaged one is told with the others.)
+    let delays = held(&mut unread, DELAYS_FILE, kept_delays::load(dir));
+    let kept_delays = kept_delays::KeptDelays::new(delays, desk.settings());
+    card_engine.set_kept(kept_delays.all());
     files.set_aside(aside_before, state_files::StateFiles::aside_in(dir));
     let late_settings = late_settings::Late::new(desk.said().settings(), |file| {
         unread.contains_key(file) || !files.found(file)
     });
     Arc::new(Shared {
         rate,
+        seen: {
+            let (channels, outputs) = desk.said().shape();
+            let mut seen = crate::desk::Seen::with_room(channels, outputs);
+            desk.seen_into(&mut seen);
+            Mutex::new(seen)
+        },
+        seen_asks: AtomicU64::new(0),
         said: desk.said(),
         desk: BoostMutex::new(desk),
-        editing: Mutex::new(()),
+        beside: Default::default(),
+        editing: Changes::default(),
+        mail: DeskMail::new(),
         version: idn_common::sync::Version::at(1),
         state_text: Mutex::new(None),
         snapshots: Mutex::new(snapshots),
@@ -226,10 +248,10 @@ pub(super) fn shared(
         behind: Behind::new(behind_ms),
         held: Held::default(),
         realtime: AtomicBool::new(false),
+        realtime_refused: AtomicBool::new(false),
+        recorded_to: std::sync::atomic::AtomicI64::new(0),
         clock_beat: idn_common::heartbeat::Heartbeat::new(),
         block_us: AtomicU64::new(0),
-        lanes: Arc::default(),
-        input: input.clone(),
         feeds: Mutex::new(BTreeMap::new()),
         heard: Arc::default(),
         talkers: Arc::default(),
@@ -243,11 +265,10 @@ pub(super) fn shared(
         .with_rate(rate)
         .with_retry(cfg.plugin_retry.0, cfg.plugin_retry.1),
         syncing: Mutex::new(()),
-        card_out: Arc::default(),
-        card_time: BoostMutex::new(None),
-        clock_source: BoostMutex::new(("own", 0.0)),
+        card_engine,
+        kept_delays,
+        clock_source: BoostMutex::new("own"),
         paced_by_site: AtomicBool::new(false),
-        arrivals: Arc::default(),
         net_audio: Mutex::new(None),
         out_dropped: AtomicU64::new(0),
         receiver: Mutex::new(None),
@@ -262,6 +283,8 @@ pub(super) fn shared(
         input_sources: Mutex::new(Vec::new()),
         #[cfg(test)]
         test_routes: Mutex::new(None),
+        #[cfg(test)]
+        test_crash: Mutex::default(),
         site_origins: Mutex::new((None, std::collections::HashMap::new())),
         ring_subs: Mutex::new((None, Vec::new())),
         afv: Mutex::default(),
@@ -288,46 +311,42 @@ pub(super) fn shared(
         listed: Mutex::new(None),
         unlisted_heard: Mutex::default(),
         slow_blocks: AtomicU64::new(0),
+        slow_by: Default::default(),
         cards_status: Mutex::new(None),
         origin: Mutex::new(Vec::new()),
         endpoints: endpoints::Endpoints::new(publisher.clone()),
         render: Default::default(),
         moves: Default::default(),
         edits: Default::default(),
-        feedback: Mutex::new(crate::feedback::Watch::new(rate)),
+        feedback: Mutex::new(Some(Box::new(crate::feedback::Watch::new(rate)))),
         osc: Default::default(),
         late_node,
         cfg,
     })
 }
 
-/// The sound cards (`--card-in`, `--card-out`), when the desk has one: the clock to
-/// follow and their state noted for the status.
-pub(super) fn cards(shared: &Arc<Shared>, input: &Arc<Mixer>) -> Option<Cards> {
+/// The sound cards (`--card-in`, `--card-out`), when the desk has one: their state noted for
+/// the status.
+pub(super) fn cards(shared: &Arc<Shared>) -> Option<Cards> {
     let cards = (shared.cfg.card_in.is_some() || shared.cfg.card_out.is_some()).then(|| {
         let block = shared.said.block();
         Cards::start(
             shared.cfg.card_in.clone(),
             shared.cfg.card_out.clone(),
-            input.clone(),
-            shared.card_out.clone(),
-            shared.cfg.latency_ms,
-            block,
-            shared.rate,
+            crate::card::Sizes {
+                block,
+                rate: shared.rate,
+            },
+            shared.card_engine.clone(),
         )
     });
-    *shared.card_time.lock_ok() = cards.as_ref().and_then(|c| c.time.clone());
     *shared.cards_status.lock_ok() = cards.as_ref().map(Cards::status_cell);
     cards
 }
 
-/// Inputs: the routable receiver on the Node, and its router making a lane per
-/// transmitter (none without a Node). When it fails nothing of it is left.
-pub(super) fn router(
-    shared: &Arc<Shared>,
-    input: &Arc<Mixer>,
-    inputs: usize,
-) -> io::Result<Option<Router>> {
+/// Inputs: the routable receiver on the Node, and its router, which hands each transmitter's
+/// sound to the desk's timeline (none without a Node). When it fails nothing of it is left.
+pub(super) fn router(shared: &Arc<Shared>, inputs: usize) -> io::Result<Option<Router>> {
     let Some(node) = late_node::node(shared) else {
         return Ok(None);
     };
@@ -340,29 +359,21 @@ pub(super) fn router(
         ReceiverKind::Desk,
     )?);
     *shared.receiver.lock_ok() = Some(rx.clone());
+    // Each route's delay and what went wrong, to the Node, for its status and the Site
+    // Manager's.
+    let of = shared.card_engine.clone();
+    rx.playouts_from(move |tx| of.playout(tx));
     // Its need to the site and the site's floor for it (§A.14): the desk in line
     // with the other receivers of its sources.
-    if shared.cfg.adaptive {
-        rx.attach_mixer(input);
-    }
-    // Each route's lane lock to the Node, for its status and the Site Manager's.
-    {
-        let lanes = shared.lanes.clone();
-        rx.lanes_from(move |tx| {
-            // (A statement of its own: the figures are read with the map let go.)
-            let lane = lanes.lock_ok().get(tx).cloned();
-            lane.map(|l| l.stats())
-        });
-    }
+    let of = shared.card_engine.clone();
+    rx.need_from(move |floor| {
+        of.follow_floor(floor);
+        of.need_ms().map(|ms| ms.ceil() as u32)
+    });
     let routed = RoutedInputs {
-        lanes: shared.lanes.clone(),
         heard: shared.heard.clone(),
         talkers: shared.talkers.clone(),
-        arrivals: shared.arrivals.clone(),
-        input: input.clone(),
-        latency: shared.cfg.latency_ms,
-        adaptive: shared.cfg.adaptive,
-        targets: Mutex::default(),
+        engine: shared.card_engine.clone(),
     };
     let router = Router::start(
         node.clone(),
@@ -380,20 +391,13 @@ pub(super) fn router(
     router.map(Some)
 }
 
-/// What the router's callback keeps: each transmitter's lane and what is known of it.
-/// Called on the transmitters' lane threads; never waits on the desk.
+/// What the router's callback keeps: what is known of each transmitter. Called on the
+/// transmitters' receiving threads; never waits on the desk.
 struct RoutedInputs {
-    lanes: Arc<Mutex<BTreeMap<String, Arc<Lane>>>>,
     heard: Arc<Mutex<BTreeMap<String, Instant>>>,
     talkers: Arc<Mutex<Talkers>>,
-    arrivals: Arc<idn_open_protocol::audio::pace::Arrivals>,
-    input: Arc<Mixer>,
-    /// The desk's input latency (ms), unless the site sets the receiver's.
-    latency: u32,
-    /// Lanes adapt to their path (R.30).
-    adaptive: bool,
-    /// Each same-machine transmitter's target: (ms, last needed).
-    targets: Mutex<BTreeMap<String, (u32, Instant)>>,
+    /// Where every source is played by its numbers, its own or counted here.
+    engine: idn_audio::timed_desk::DeskCards,
 }
 
 impl RoutedInputs {
@@ -401,11 +405,9 @@ impl RoutedInputs {
         match ev {
             RouterEvent::Block(b) => self.on_block(b),
             RouterEvent::Gone(tx) => {
-                self.lanes.lock_ok().remove(tx);
-                self.targets.lock_ok().remove(tx);
+                self.engine.net_gone(tx);
                 self.heard.lock_ok().remove(tx);
                 self.talkers.lock_ok().remove(tx);
-                self.arrivals.forget(tx);
             }
             // Who is talking on a Voice channel (§M.28.3): kept for the
             // input's name, which the saver's next pass shows. Parsed here
@@ -420,7 +422,7 @@ impl RoutedInputs {
         }
     }
 
-    /// A block from a transmitter, into its lane (made for it the first time).
+    /// A block from a transmitter.
     fn on_block(&self, b: RoutedBlock<'_>) {
         // (The transmitter's name copied only the first time, here and below: nothing
         // allocated per block once it is known.)
@@ -433,87 +435,27 @@ impl RoutedInputs {
                 }
             }
         }
-        // Counted by its timecode (a lost block still counts) and timed
-        // when it arrived, not when handled here.
-        self.arrivals.note(
-            b.tx,
-            b.audio.header.timecode,
-            b.audio.channels.first().map_or(0, Vec::len) as u64,
-            b.audio.header.sample_rate,
-            b.audio.received,
-        );
-        // The desk's own, unless the site sets the receiver's (§A.12).
-        let want = b.latency_ms.unwrap_or(self.latency);
-        // A program on this machine (shared memory, the ASIO driver)
-        // runs on the desk's clock (R.26): its sound needs only its own
-        // block and a little room (the lane grows on an underrun).
-        // From its largest block of the last 10 s: up at once, down
-        // only after 10 s and by 2 ms or more. Each block's own made a
-        // source whose blocks vary (128 or 256 frames) refill its lane
-        // over and over: continuous crackle.
-        let want = if b.audio.via == "machine" && b.latency_ms.is_none() {
-            let rate = b.audio.header.sample_rate.max(1) as u64;
-            let frames = b.audio.channels.first().map_or(0, Vec::len) as u64;
-            let need = (frames * 1000).div_ceil(rate) as u32 + 3;
-            let now = Instant::now();
-            let mut t = self.targets.lock_ok();
-            let e = match t.get_mut(b.tx) {
-                Some(e) => e,
-                None => t.entry(b.tx.to_owned()).or_insert((need, now)),
-            };
-            if need > e.0 {
-                *e = (need, now);
-            } else if need + 2 > e.0 {
-                e.1 = now;
-            } else if now.duration_since(e.1) > Duration::from_secs(10) {
-                *e = (need, now);
-            }
-            want.min(e.0)
-        } else {
-            want
+        // Its blocks go into its rings by their numbers, and one that gives none has its
+        // samples counted. The site's latency for this receiver (§A.12), where set, is the
+        // least it is played at.
+        let (e, map) = (&self.engine, b.map);
+        let channels = Channels {
+            rows: &b.audio.channels,
+            numbers: b.numbers,
         };
-        // Adapting (R.30): a network source from its path's start, a
-        // program here from its own need (never under it); in line with
-        // the others either way. The site's latency still wins.
-        let here = b.audio.via == "machine";
-        let adaptive = self.adaptive;
-        // (The lane taken out and the map let go before the push: a status waited for the
-        // whole of it, and one put aside with the map held stopped every route.)
-        let known = self.lanes.lock_ok().get(b.tx).cloned();
-        let lane = known.unwrap_or_else(|| {
-            let lane = Arc::new(self.input.lane(&LaneConfig {
-                latency_ms: if adaptive && !here && b.latency_ms.is_none() {
-                    b.path.start_ms()
-                } else {
-                    want
-                },
-                max_correction_ppm: 1000.0,
-                adaptive,
-                min_ms: if here { want } else { 2 },
-                keep_start_level: false,
-                extra_ms: 0,
-                ..Default::default()
-            }));
-            self.lanes.lock_ok().insert(b.tx.to_owned(), lane.clone());
-            lane
-        });
-        if adaptive {
-            lane.follow_site(b.latency_ms);
-        } else {
-            lane.follow_latency(want);
-        }
-        // (Paced by the site clock, as the desk may be: passed through at once, §C.4.)
-        let (at, paced) = idn_open_protocol::audio::site_stamp(
-            b.audio.header.timestamp,
-            b.audio.header.metadata.as_deref(),
-        );
-        lane.push_timed_paced(
-            b.audio.header.sample_rate,
-            &b.audio.channels,
-            Some(b.map),
-            at,
-            paced,
-        );
+        match &b.audio.account {
+            Some(account) => {
+                let block = (account, b.audio.trip);
+                e.net_arrived(b.tx, block, channels, map, b.latency_ms)
+            }
+            None => {
+                let block = Unnumbered {
+                    rate: b.audio.header.sample_rate,
+                    stamp: stamp_of(b.audio.header.timestamp),
+                };
+                e.unnumbered_arrived(b.tx, block, channels, map, b.latency_ms)
+            }
+        };
     }
 }
 
@@ -533,11 +475,22 @@ pub(super) struct Threads {
 /// video, switchers' outputs (with a Node, or one to come), the X32, feedback detection. An
 /// offline desk has the first two only (it follows no switcher, reaches no X32, and has no
 /// room to feed back in), and its watch on a recording being made that it follows.
-pub(super) fn threads(shared: &Arc<Shared>, input: &Arc<Mixer>) -> io::Result<Threads> {
+pub(super) fn threads(shared: &Arc<Shared>) -> io::Result<Threads> {
     crate::said::ready();
+    #[cfg(test)]
+    if super::pretend::no_threads() {
+        return Ok(Threads {
+            clock: std::thread::spawn(|| ()),
+            watch: std::thread::spawn(|| ()),
+            follow: None,
+            switcher_outputs: None,
+            x32_watch: None,
+            feedback: None,
+            following: None,
+        });
+    }
     let clock = {
         let shared = shared.clone();
-        let input = input.clone();
         std::thread::Builder::new()
             .name("idn-mixer-clock".into())
             // Real-time where the system allows (as the plugin host's threads): at
@@ -548,13 +501,14 @@ pub(super) fn threads(shared: &Arc<Shared>, input: &Arc<Mixer>) -> io::Result<Th
             .spawn(move || {
                 let rt = idn_common::rt::audio_this_thread();
                 shared.realtime.store(rt, Ordering::Relaxed);
+                shared.realtime_refused.store(!rt, Ordering::Relaxed);
                 // Started again after a panic (a bug in a block's processing): the desk
                 // goes on, and the status says how often.
                 idn_common::heartbeat::keep_running(
                     "the desk's clock",
                     &shared.stop,
                     &shared.clock_beat,
-                    || run(&shared, &input),
+                    || run(&shared),
                 )
             })?
     };

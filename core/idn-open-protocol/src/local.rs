@@ -382,7 +382,7 @@ fn events(m: &MediaFrame, want: &Want, picture: bool, bits: u8) -> Vec<InputEven
     };
     let samples = channels.first().map_or(0, Vec::len);
     if samples > 0 {
-        ev.push(InputEvent::Audio(crate::input::AudioIn::new(
+        let mut block = crate::input::AudioIn::new(
             AudioHeader {
                 fourcc: AudioHeader::FOWT,
                 samples: samples as u32,
@@ -391,11 +391,14 @@ fn events(m: &MediaFrame, want: &Want, picture: bool, bits: u8) -> Vec<InputEven
                 timecode: m.timecode,
                 timestamp: m.timestamp,
                 metadata,
+                account: m.account,
             },
             channels,
             "local",
             received,
-        )));
+        );
+        block.trip = Some(idn_sound::time::Trip::HERE);
+        ev.push(InputEvent::Audio(block));
     }
     ev
 }
@@ -562,6 +565,41 @@ mod tests {
             ],
             "the two oldest pictures dropped, their sound kept, in order"
         );
+    }
+
+    /// A block's account comes with it, all channels or some, and with the sound kept of a
+    /// frame whose picture was dropped.
+    #[test]
+    fn a_blocks_account_comes_with_it() {
+        use idn_sound::time::{Account, Clock, Trip};
+        let account = Account::taken(96_000, 48_000, Clock::Own(7)).after(1_000);
+        let want = |channels| Want {
+            video: false,
+            max_size: None,
+            precise: false,
+            picture_rate: None,
+            every: None,
+            channels,
+            takes_420: true,
+            #[cfg(feature = "gpu")]
+            gpu: false,
+        };
+        for account in [None, Some(account)] {
+            let m = MediaFrame {
+                audio: crate::samples::Samples::share(vec![vec![0.5; 96]; 2]),
+                account,
+                ..Default::default()
+            };
+            let kept = crate::sender::audio_part(&m).unwrap();
+            for (m, channels) in [(&m, None), (&m, Some(vec![1])), (&*kept, None)] {
+                let ev = events(m, &want(channels), false, 8);
+                let [InputEvent::Audio(a)] = &ev[..] else {
+                    panic!("one block of sound");
+                };
+                assert_eq!(a.account, account);
+                assert_eq!(a.trip, Some(Trip::HERE));
+            }
+        }
     }
 
     #[test]

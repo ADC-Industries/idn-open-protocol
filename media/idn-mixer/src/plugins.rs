@@ -13,15 +13,16 @@ use idn_common::backoff::Backoff;
 use idn_common::paths::Helper;
 use idn_common::sync::LockOk as _;
 use idn_plugin_host::Host;
-use idn_plugin_host::protocol::ChainAudio;
+use idn_plugin_host::protocol::{ChainAudio, PluginCost};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 mod apply;
 mod blame;
+mod cost;
 mod errors;
 pub mod faults;
 mod heard;
@@ -30,6 +31,9 @@ mod latency;
 mod panel;
 mod states;
 
+#[cfg(test)]
+pub(crate) use cost::StripTime;
+pub(crate) use cost::{PluginTime, costliest, listed as listed_times, share_pct};
 pub(crate) use errors::Scope;
 pub use states::{ReadState, Refreshed, StateOld, store_states};
 
@@ -244,6 +248,11 @@ pub struct Plugins {
     /// Chains whose plugins or settings changed since the desk was last told which may
     /// sleep: they are run again first ([`Plugins::sleepers`]).
     changed: Arc<Mutex<BTreeSet<u32>>>,
+    /// What each chain's plugins cost, by place, as the host last told it.
+    costs: Arc<Mutex<BTreeMap<u32, Vec<PluginCost>>>>,
+    /// The share of a block's time past which one plugin's block counts as over (an f32's
+    /// bits; [`Settings::plugins_over_share`]).
+    over_share: AtomicU32,
 }
 
 /// Questions in a row a chain leaves unanswered before it is said: a plugin loading its
@@ -303,6 +312,8 @@ impl Plugins {
             moved: Arc::new(Mutex::new(Instant::now())),
             latency_asked: Mutex::new(Instant::now()),
             changed: Arc::default(),
+            costs: Arc::default(),
+            over_share: AtomicU32::new(crate::desk::PLUGINS_OVER_SHARE.to_bits()),
         }
     }
 
@@ -376,6 +387,7 @@ impl Plugins {
         self.not_started.lock_ok().retain(|&(c, _), _| c != id);
         self.unread.lock_ok().retain(|&(c, _), _| c != id);
         self.silent.lock_ok().remove(&id);
+        self.costs.lock_ok().remove(&id);
     }
 
     /// The host is gone, and every chain's windows and restarts that failed with it.
@@ -384,6 +396,7 @@ impl Plugins {
         self.not_started.lock_ok().clear();
         self.unread.lock_ok().clear();
         self.silent.lock_ok().clear();
+        self.costs.lock_ok().clear();
     }
 }
 

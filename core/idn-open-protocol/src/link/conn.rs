@@ -49,6 +49,7 @@ pub fn connect(
             }
         };
         let (send, recv) = conn.open_bi().await.map_err(|e| connect_error(&e))?;
+        crate::quic::window::trace(&conn, "(link, out)");
         let late = Arc::new(AtomicU64::new(0));
         tokio::spawn(receive_media(conn.clone(), limits, sink, late.clone()));
         // Keep the endpoint alive as long as the connection.
@@ -96,6 +97,7 @@ pub(super) async fn accept(
             return Err(io::Error::other(format!("{peer}: {e}")));
         }
     };
+    crate::quic::window::trace(&conn, "(link, in)");
     let (send, recv) = match tokio::time::timeout(CONTROL_TIMEOUT, conn.accept_bi()).await {
         Ok(Ok(s)) => s,
         _ => {

@@ -42,13 +42,24 @@ pub struct TappedFrame {
     pub frame_rate: (u32, u32),
     /// Timecode, 100 ns units.
     pub timecode: i64,
-    /// Timestamp, 100 ns since the Unix epoch.
+    /// Timestamp, 100 ns since the Unix epoch: the one the frame was sent with, by default (and
+    /// for a switcher's program) read anew for every frame from site time while the machine's
+    /// site clock is usable, else from the system's clock. So it follows a step of the clock it
+    /// is read from: one of the system's clock at once without a Node, within about a second
+    /// where the Node gives this machine's own clock, and not at all on the site's PTP clock,
+    /// whose own steps it follows. For a time that goes on across a step of over 50 ms, take
+    /// `timecode` (by default the output's own clock, [`Output::timecode_now`]).
     pub timestamp: i64,
     /// Planar float audio sent with it (may be empty); shared with the output's
     /// receivers, not a copy.
     pub audio: Vec<Samples>,
     /// Audio sample rate.
     pub sample_rate: u32,
+    /// Where the first sample of `audio` lies on the sample timeline, when it is known: as
+    /// it was given to the output ([`AudioOptions::account`]), or with
+    /// [`with_account`](Self::with_account). A recorder then places the sound by its number
+    /// and not by `timestamp`.
+    pub account: Option<idn_sound::time::Account>,
     /// Closed captions carried with the picture: A/53 `cc_data`
     /// ([`Output::caption_next`], [`crate::cea608`]); empty: none.
     pub captions: Vec<u8>,
@@ -89,6 +100,7 @@ impl TappedFrame {
             timestamp,
             audio: Vec::new(),
             sample_rate: 48_000,
+            account: None,
             captions: Vec::new(),
             #[cfg(feature = "gpu")]
             gpu: None,
@@ -122,6 +134,18 @@ impl TappedFrame {
     pub fn with_audio<S: Into<Samples>>(mut self, audio: Vec<S>, sample_rate: u32) -> TappedFrame {
         self.audio = audio.into_iter().map(Into::into).collect();
         self.sample_rate = sample_rate;
+        self
+    }
+
+    /// The same frame, its sound's place on the sample timeline said (`None`: not known).
+    ///
+    /// The number is of the moment the pictures' `timestamp` counts too: sound whose first
+    /// sample's number is that of a picture's timestamp is recorded at that picture. Where
+    /// pictures are stamped later than they were taken (a program's, with the moment it was
+    /// composed), the sound's number has to be moved by as much. What the account says was
+    /// added to the sound since is not looked at.
+    pub fn with_account(mut self, account: Option<idn_sound::time::Account>) -> TappedFrame {
+        self.account = account;
         self
     }
 }

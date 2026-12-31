@@ -30,7 +30,8 @@ impl Reading {
             .spawn(move || {
                 // (Checked again here: a source restored from a saved setup or show is held
                 // to the same rules as one set now.)
-                let read = src.read(&access);
+                // (A panic is an error too: without an answer it was never read again.)
+                let read = crate::guard::guarded("reading the data", || src.read(&access));
                 let _ = tx.send((id, src, read));
             });
         if let Err(e) = started {
@@ -539,17 +540,24 @@ pub(super) fn render_title(
     let texts = title.texts(&value);
     let frame = {
         let mut fonts = sh.titling.fonts.lock_ok();
-        let fonts = fonts.get_or_insert_with(crate::title::Fonts::new);
-        crate::title::render_with(
-            title,
-            sh.cfg.width,
-            sh.cfg.height,
-            fonts,
-            &crate::title::Lookups {
-                value: &value,
-                picture: &picture,
-            },
-        )
+        // (A font file of the machine's, or a text, that can't be drawn: this title's error.)
+        let drawn = crate::guard::guarded("drawing the title", || {
+            Ok(crate::title::render_with(
+                title,
+                sh.cfg.width,
+                sh.cfg.height,
+                fonts.get_or_insert_with(crate::title::Fonts::new),
+                &crate::title::Lookups {
+                    value: &value,
+                    picture: &picture,
+                },
+            ))
+        });
+        if drawn.is_err() {
+            // (Perhaps left half changed: loaded again for the next title.)
+            *fonts = None;
+        }
+        drawn?
     };
     Ok((Arc::new(frame), texts))
 }

@@ -17,6 +17,29 @@ impl Switcher {
         self.state_as(true)
     }
 
+    /// Of [`state_to_keep`](Self::state_to_keep) only what says what is on air: the buses, the
+    /// transitions, the stingers, the fade, and each input's `uid`. Little enough to be looked
+    /// at with every change, each frame of a transition.
+    pub(crate) fn on_air_to_keep(&self) -> Value {
+        let sh = &self.shared;
+        let s = sh.state.lock_ok().clone();
+        let inputs: Vec<Value> = sh
+            .inputs
+            .lock_ok()
+            .values()
+            .map(|i| json!({"id": i.id, "uid": *i.uid.lock_ok()}))
+            .collect();
+        json!({
+            "inputs": inputs,
+            "program": s.program,
+            "preview": s.preview,
+            "transition": program_transition(&s),
+            "mixes": mixes_state(&s),
+            "stingers": stingers_state(&s),
+            "ftb": t::Ftb { on: s.ftb, level: s.ftb_level as f64 },
+        })
+    }
+
     fn state_as(&self, to_keep: bool) -> Value {
         let sh = &self.shared;
         let s = sh.state.lock_ok().clone();
@@ -47,14 +70,7 @@ impl Switcher {
             .collect();
         let timers: Vec<Value> = timers_json(sh);
         let captions = captions_state(sh);
-        // The stream sound's input buffer (its underruns are gaps in the sound), with
-        // whether it is locked to its source (idn-clock.md §C.3): the heard input's (in a
-        // scene, its loudest input's), or, while the stream takes the sound routed to the
-        // program's pair (a desk's mix, §S.26), that sound's lane (null before: a lab
-        // check). Each routed lane too (the program's and the mixes' feeds), by sender.
         let heard = sh.sound.heard.lock_ok().clone();
-        let lane_json = program_lane_json(sh, &s, &heard);
-        let routed_lanes: Vec<Value> = routed_lanes_json(sh);
         let feeds: Vec<t::Feed> = feeds_state(sh);
         let mut state = json!({
             // (The public version: the timers' seconds moving on count, see `version`.)
@@ -73,24 +89,12 @@ impl Switcher {
             "inputs": inputs,
             "program": s.program,
             "preview": s.preview,
-            // A wipe's soft edge; a luma wipe's pattern input, soft edge and direction.
-            "transition": t::Transition {
-                kind: s.kind.name().to_owned(),
-                duration: s.duration as f64,
-                position: s.position as f64,
-                running: s.running,
-                soft: wipe_soft(s.kind),
-                luma: luma(s.kind),
-            },
+            "transition": program_transition(&s),
             "mixes": mixes_state(&s),
-            "stingers": s.stingers.iter().map(|st| st.as_ref().map(|st| t::Stinger {
-                input: st.input,
-                duration: st.duration as f64,
-                cut: st.cut as f64,
-            })).collect::<Vec<_>>(),
+            "stingers": stingers_state(&s),
             "global_layers": global_layers,
             "ftb": t::Ftb { on: s.ftb, level: s.ftb_level as f64 },
-            "audio": self.audio_state(&s, lane_json, routed_lanes, &heard),
+            "audio": self.audio_state(&s, &heard),
             // The desks' feeds taken (§S.26), by this switcher's output.
             // `linked`: the desk heard from in the last 5 s (§S.37: its loss an event).
             "feeds": feeds,
@@ -140,8 +144,6 @@ impl Switcher {
             "frame_ms_worst_10s": sh.clock.worst.lock_ok().last.0 as f64 / 1000.0,
             "start_late_ms_worst_10s": sh.clock.worst.lock_ok().last.1 as f64 / 1000.0,
             "late_frames": sh.clock.late.load(Ordering::Relaxed),
-            "late_sound_lost_ms": sh.clock.late_sound.load(Ordering::Relaxed) * 1000
-                / u64::from(sh.rate().max(1)),
             // What the frame clock follows: "site" (the site's time: frames at the same
             // moments and rate on every machine of the site) or "own".
             "clock_source": *sh.clock.source.lock_ok(),
@@ -157,21 +159,22 @@ impl Switcher {
         });
         // The preview output's pictures its thread had no time for.
         state["preview_dropped_frames"] = json!(sh.outs.preview_dropped.load(Ordering::Relaxed));
+        // Which clock the time is read from: the site's, or that as last heard, and for how
+        // many seconds.
+        let clock = idn_open_protocol::node::clock::in_use();
+        state["clock_in_use"] = json!(clock.name());
+        state["clock_held_s"] = json!(clock.held_s());
         // Its outputs take no receiver: the Node hasn't answered yet.
         state["waiting_for_node"] = json!(sh.waits_for_node());
         state
     }
 
-    /// The state's `audio`: where the stream's sound comes from and how it is taken,
-    /// with its lanes (`lane_json`, `routed_lanes`) and the inputs `heard`.
-    fn audio_state(
-        &self,
-        s: &State,
-        lane_json: Option<Value>,
-        routed_lanes: Vec<Value>,
-        heard: &[(u32, f32)],
-    ) -> Value {
+    /// The state's `audio`: where the stream's sound comes from and how it is taken, how the
+    /// making of it does, and the inputs `heard`.
+    fn audio_state(&self, s: &State, heard: &[(u32, f32)]) -> Value {
         let sh = &self.shared;
+        let from = heard.first().map(|h| json!({"input": h.0}));
+        let inputs = sh.inputs.lock_ok().clone();
         json!({
             "source": match &s.audio {
                 AudioSource::None => json!("none"),
@@ -187,12 +190,13 @@ impl Switcher {
             "delay_ms": s.delay_ms,
             "denoise": s.audio_denoise,
             "take_feed": s.take_feed,
-            // The stream sound's input buffer (its underruns are gaps in the sound)
-            // and whether it is locked to its source.
-            "lane": lane_json,
-            // Each sender's routed sound while it is taken (the program's, the mixes'
-            // feeds): locked, or corrected and by how much.
-            "routed_lanes": routed_lanes,
+            // How the program's sound, those beside it and their sources do.
+            "lane": sh.sound.timed.json(from.unwrap_or(Value::Null), &inputs),
+            // What the outputs' sound ends in (its counts are with each sound's in `lane`).
+            "last_stage": s.last_stage,
+            // How long a source's network may make the sound wait, and the figure for it.
+            "net_wait": s.net_wait.0,
+            "net_wait_ms": s.net_wait.1,
             // Each pair with sound routed to it, lined up with the picture: how late its
             // desk's processing has it, how long it is held back here, and what of the
             // lateness `delay_ms` was too short to take in.
@@ -476,57 +480,6 @@ fn captions_state(sh: &Shared) -> t::Captions {
     }
 }
 
-/// The stream sound's input buffer: the routed sound's lane while the stream takes it,
-/// else the heard input's (the first of `heard`); `None` before there is one.
-fn program_lane_json(sh: &Shared, s: &State, heard: &[(u32, f32)]) -> Option<Value> {
-    let routes = sh
-        .routing
-        .receiver
-        .lock_ok()
-        .as_ref()
-        .map(|rx| rx.routes())
-        .unwrap_or_default();
-    // (As the frame's sound takes it, `ProgramSound::frame`. The routed lanes' lock
-    // taken alone, after the inputs' are let go.)
-    let lane = if program_takes_routed(s, &routes) {
-        program_sender(&routes).and_then(|tx| {
-            let st = sh.routing.routed.lock_ok().get(tx)?.stats();
-            Some((json!({"routed": tx}), st))
-        })
-    } else {
-        heard.first().map(|h| h.0).and_then(|i| {
-            let slot = sh.inputs.lock_ok().get(&i).cloned()?;
-            let st = slot.sound.lane.lock_ok().as_ref()?.stats();
-            Some((json!({"input": i}), st))
-        })
-    };
-    lane.map(|(from, st)| {
-        json!({
-            "from": from,
-            "underruns": st.underruns, "pauses": st.pauses,
-            "held_silent": st.held_silent,
-            "target_ms": st.target_ms, "margin_ms": st.margin_ms,
-            "fill_ms": st.fill_ms, "source_block_ms": st.source_block_ms,
-            "dropped_ms": st.dropped_ms,
-            "by_time": st.by_time,
-            "lock": st.lock_state().json(),
-        })
-    })
-}
-
-/// Each sender's routed sound lane, locked or corrected.
-fn routed_lanes_json(sh: &Shared) -> Vec<Value> {
-    sh.routing
-        .routed
-        .lock_ok()
-        .iter()
-        .map(|(tx, l)| {
-            let st = l.stats();
-            json!({"from": tx, "by_time": st.by_time, "lock": st.lock_state().json()})
-        })
-        .collect()
-}
-
 /// A wipe's soft edge.
 fn wipe_soft(k: Kind) -> Option<f64> {
     match k {
@@ -559,6 +512,33 @@ fn feeds_state(sh: &Shared) -> Vec<t::Feed> {
             desk: f.desk.clone(),
             channels: [f.ch[0] as u32 + 1, f.ch[1] as u32 + 1],
             linked: desks.get(&f.desk).is_some_and(|(_, at)| heard_lately(*at)),
+        })
+        .collect()
+}
+
+/// The program's transition: a wipe's soft edge; a luma wipe's pattern input, soft edge and
+/// direction.
+fn program_transition(s: &State) -> t::Transition {
+    t::Transition {
+        kind: s.kind.name().to_owned(),
+        duration: s.duration as f64,
+        position: s.position as f64,
+        running: s.running,
+        soft: wipe_soft(s.kind),
+        luma: luma(s.kind),
+    }
+}
+
+/// The stinger slots (null: empty).
+fn stingers_state(s: &State) -> Vec<Option<t::Stinger>> {
+    s.stingers
+        .iter()
+        .map(|st| {
+            st.as_ref().map(|st| t::Stinger {
+                input: st.input,
+                duration: st.duration as f64,
+                cut: st.cut as f64,
+            })
         })
         .collect()
 }

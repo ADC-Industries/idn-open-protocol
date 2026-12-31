@@ -468,6 +468,7 @@ pub(super) fn watch(weak: std::sync::Weak<NodeCore>) {
                 link: core.link_troubles(),
             };
             core.watch_problems(&seen, clock_was_locked, &mut clock_said);
+            core.watch_own_faults();
             clock_was_locked |= now.locked;
         }
         // The site's options may not allow a remote session any more that began without

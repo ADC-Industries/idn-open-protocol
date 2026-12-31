@@ -271,3 +271,46 @@ fn a_slow_site_link_needs_attention() {
         "offline: no link to judge"
     );
 }
+
+/// Services that crashed lately, each by itself with how often, and the faults its programs
+/// report, counted; a service that only restarted, and no faults, are nothing.
+#[test]
+fn crashes_and_programs_faults_need_attention() {
+    let own = (ok_version(), "Build abc123".to_owned());
+    let problems = |inside: &str| {
+        let xml = format!(
+            r#"<idn_node_report name="FOH" version="{}">{inside}</idn_node_report>"#,
+            ok_version()
+        );
+        machine_problems("FOH", &report("aa", &xml), &own)
+    };
+    let p = problems(
+        r#"<service id="mixer" title="IDN Mixer" state="running" restarts_in_window="3"
+             crashes_in_window="2" window_s="3600" last_exit="signal 11"/>
+           <service id="listen" state="running" crashes_in_window="1" window_s="600"/>
+           <service id="x32" state="running" restarts_in_window="9" crashes_in_window="0"
+             window_s="3600"/>
+           <faults errors="1" warnings="2"/>"#,
+    );
+    let names: Vec<_> = p.iter().map(|p| p["problem"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        ["service_crashed", "service_crashed", "program_faults"]
+    );
+    assert_eq!(p[0]["service"], "mixer");
+    assert_eq!(p[0]["crashes"], 2);
+    assert_eq!(p[0]["last_exit"], "signal 11");
+    assert_eq!(
+        p[0]["text"],
+        "FOH: IDN Mixer crashed 2 times in the last 60 min"
+    );
+    assert_eq!(p[1]["text"], "FOH: listen crashed once in the last 10 min");
+    assert_eq!(p[2]["level"], "error");
+    assert_eq!(
+        p[2]["text"],
+        "FOH: its programs report 1 error and 2 warnings"
+    );
+    let p = problems(r#"<faults errors="0" warnings="1"/>"#);
+    assert_eq!(p[0]["level"], "warning");
+    assert!(problems(r#"<faults errors="0" warnings="0"/>"#).is_empty());
+}

@@ -52,6 +52,8 @@ impl Switcher {
             return Err(format!("at most {} fields", crate::title::MAX_FIELDS));
         }
         let sh = &self.shared;
+        // (Before any lock is held for it: a disk may take its time.)
+        read_title_pictures(sh, &title, &pictures)?;
         // The data run replaced (`Some`: what was there), put back if the title is refused.
         let replaced = {
             // A new source is read soon; the same one keeps its rows and place.

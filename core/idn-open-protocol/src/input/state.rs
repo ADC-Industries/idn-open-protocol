@@ -156,6 +156,19 @@ pub(super) struct Finding {
     pub(super) resume_from: Option<String>,
     pub(super) fast_until: Option<Instant>,
     pub(super) next_fast: Instant,
+    /// Listens for the source being announced: while it is silent or lost.
+    pub(super) watch: Option<announced::Watch>,
+    /// How it is announced now, not acted on yet.
+    pub(super) news: Option<announced::Announced>,
+    /// The announcement last followed (its address and run): not followed twice, or a source
+    /// that refuses this input would be tried without a pause.
+    pub(super) followed: Option<(SocketAddr, Option<String>)>,
+    /// The runs of its program this input had sessions with (their `x_idn_instance`), the
+    /// newest last: an announcement left over from an older one isn't followed.
+    pub(super) runs: Vec<String>,
+    /// Where the source's port has answered TCP, as the run the session was with. Elsewhere
+    /// a refusal says nothing: a firewall may pass the link's UDP and refuse TCP.
+    pub(super) answers: Option<SocketAddr>,
     /// When the source was last lost (cleared on reconnecting): for 30 s after, it is
     /// looked for every second rather than every 2 s.
     pub(super) lost_at: Option<Instant>,
@@ -180,6 +193,11 @@ impl Finding {
             resume_from: None,
             fast_until: None,
             next_fast: Instant::now(),
+            watch: None,
+            news: None,
+            followed: None,
+            runs: Vec::new(),
+            answers: None,
             lost_at: None,
             quick_drops: 0,
             refused_backoff: idn_common::backoff::Backoff::new(
@@ -187,6 +205,15 @@ impl Finding {
                 Duration::from_secs(30),
             ),
         }
+    }
+
+    /// Notes the run of the source's program a session is with.
+    pub(super) fn met(&mut self, instance: &str) {
+        self.runs.retain(|r| r != instance);
+        if self.runs.len() >= 8 {
+            self.runs.remove(0);
+        }
+        self.runs.push(instance.to_owned());
     }
 }
 

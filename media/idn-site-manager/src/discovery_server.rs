@@ -72,7 +72,7 @@ enum Input {
     Line(String),
     /// Standard input closed (no console): it keeps serving.
     Closed,
-    /// SIGTERM or Ctrl-C: it stops.
+    /// SIGTERM, Ctrl-C or (Windows) the Node's ask: it stops.
     Stop,
 }
 
@@ -90,6 +90,16 @@ fn inputs(console: bool) -> mpsc::Receiver<Input> {
                 }
             }
             let _ = t.send(Input::Closed);
+        });
+    }
+    // (Windows: asked to stop by the program that runs it, the Node.)
+    #[cfg(windows)]
+    if let Some(asked) = idn_common::ask_stop::Asked::listen() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            if asked.wait() {
+                let _ = tx.send(Input::Stop);
+            }
         });
     }
     std::thread::spawn(move || {

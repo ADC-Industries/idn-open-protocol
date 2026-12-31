@@ -528,8 +528,8 @@ impl Service {
 
     /// Where recordings go from the next one on, and how they are made:
     /// {"recordings_place": "library"|"folder", "timecode": "time_of_day"|"utc",
-    /// "iso_gives_way", "iso_gives_way_after_s", "iso_back_after_s"}, each if given. One under
-    /// way stays where it is.
+    /// "iso_gives_way", "iso_gives_way_after_s", "iso_back_after_s", "start_again",
+    /// "back_on_air"}, each if given. One under way stays where it is.
     pub(super) fn cmd_recordings(&self, v: &Value) -> Result<Value, String> {
         let own_only = match &v["recordings_place"] {
             Value::Null => None,
@@ -590,6 +590,8 @@ const SETTINGS: &[&str] = &[
     "iso_gives_way",
     "iso_gives_way_after_s",
     "iso_back_after_s",
+    "start_again",
+    "back_on_air",
 ];
 
 /// The settings `set` with those `v` gives.
@@ -603,6 +605,14 @@ fn settings_in(mut set: RecordingSettings, v: &Value) -> Result<RecordingSetting
     if !v["iso_gives_way"].is_null() {
         let on = v["iso_gives_way"].as_bool();
         set.iso_gives_way = on.ok_or("iso_gives_way: true or false")?;
+    }
+    if !v["start_again"].is_null() {
+        let on = v["start_again"].as_bool();
+        set.start_again = on.ok_or("start_again: true or false")?;
+    }
+    if !v["back_on_air"].is_null() {
+        let on = v["back_on_air"].as_bool();
+        set.back_on_air = on.ok_or("back_on_air: true or false")?;
     }
     let seconds = |key: &str, least: f64, most: f64, was: f64| match &v[key] {
         Value::Null => Ok(was),

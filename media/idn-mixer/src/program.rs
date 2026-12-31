@@ -2,7 +2,7 @@
 //! with an HTTP/JSON API and push channel on this machine (and, with a password, on the
 //! network). No UI of its own: the UI is the client's.
 //!
-//!   idn mixer [--name NAME] [--channels N] [--port N] [--latency MS] [--no-node]
+//!   idn mixer [--name NAME] [--channels N] [--port N] [--no-node]
 //!             [--lan-password - | --lan-password-env VAR] [--lan-port N] [--no-lan]
 
 use crate::{Console, ConsoleConfig};
@@ -13,7 +13,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 const USAGE: &str = "\
-usage: idn mixer [--name NAME] [--channels N] [--inputs N] [--outputs N] [--port N] [--latency MS] [--block 32|64|128|256] [--rate 44100|48000|96000] [--no-node]
+usage: idn mixer [--name NAME] [--channels N] [--inputs N] [--outputs N] [--port N] [--block 32|64|128|256] [--rate 44100|48000|96000] [--no-node]
                  [--lan-password - | --lan-password-env VAR] [--lan-port N] [--no-lan]
                  [--card-in DEVICE [--card-in-channels N] [--card-in-first CH]]
                  [--card-out DEVICE] [--list-cards] [--surface MIDI-PORT] [--list-midi]
@@ -41,7 +41,7 @@ usage: idn mixer [--name NAME] [--channels N] [--inputs N] [--outputs N] [--port
   on the network over HTTPS (port 29215); on a machine in a site, that port opens
   without a password too and takes the Site Manager's tokens (Authorization: Bearer
   idn1…; read-only or full control); --no-lan keeps it closed. Every change (API, OSC,
-  surface, cues) is written in audit.jsonl in the state directory (GET /api/v1/audit). --latency: each input's buffer (default 10 ms).
+  surface, cues) is written in audit.jsonl in the state directory (GET /api/v1/audit).
   --rate: the desk's sample rate (default: its own from Setup, else the machine's, else
   48000; §N.40).
   --block: samples a block, 32 (0.67 ms), 64 (1.33 ms), 128 (2.67 ms, the default;
@@ -51,7 +51,7 @@ usage: idn mixer [--name NAME] [--channels N] [--inputs N] [--outputs N] [--port
   --card-out: the desk's outputs on a sound card, in order (a stereo card: the main mix).
   DEVICE is a name from --list-cards, \"default\", or \"x32\" (a Behringer X32's X-USB
   card: --card-in x32 --card-out x32 takes its 32 channels each way). The desk's clock
-  follows the card (--card-out's, else --card-in's), else site time (PTP), else its own.
+  follows site time (PTP), else the card (--card-in's), else its own.
   --x32: the X32 whose preamps the desk controls over Ethernet (gain, 48 V, X32 polarity;
   OSC on UDP 10023): its IP address or host name, or \"auto\" (the first found on the
   LAN); kept as the desk's setting. A channel taking one of the X32's USB channels
@@ -184,11 +184,6 @@ fn parse_args() -> Option<Args> {
             "--inputs" => cfg.inputs = it.value(&arg),
             "--outputs" => cfg.outputs = it.value(&arg),
             "--port" => port = Some(it.value(&arg)),
-            "--latency" => {
-                // Asked for: held, not adapted.
-                cfg.latency_ms = it.value(&arg);
-                cfg.adaptive = false;
-            }
             // The desk's sample rate (§N.40): asked for (wins over its saved one), or the
             // machine's as its Node gave it (a Node service starts again on a new one).
             "--rate" => match idn_open_protocol::node::rate::parse(&it.value::<String>(&arg)) {

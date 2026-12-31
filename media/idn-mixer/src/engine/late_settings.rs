@@ -230,6 +230,7 @@ fn take_desk(sh: &Shared) -> Result<Option<Vec<String>>, String> {
     let mut kept = Vec::new();
     change_settings(sh, false, |s| {
         let now = value(s)?;
+        kept.clear();
         let all = merged(Some(&base), Some(&now), Some(&saved), "", &mut kept);
         *s = serde_json::from_value(all.unwrap_or(now)).map_err(|e| e.to_string())?;
         Ok(())
@@ -303,7 +304,8 @@ fn switchers_merged(
 }
 
 /// `saved` with what changed from `base` to `now`, value by value; the places of what stayed
-/// as it is now, against the file, in `kept`. A list whose length differs is one value, and
+/// as it is now, against the file, in `kept`. A list whose items have an `id` goes by it
+/// ([`merged_by_id`]); another whose length differs is one value, and
 /// so is a strip's `inserts` (a plugin's state goes with that plugin).
 fn merged(
     base: Option<&Value>,
@@ -312,8 +314,74 @@ fn merged(
     at: &str,
     kept: &mut Vec<String>,
 ) -> Option<Value> {
+    merged_by(base, now, saved, at, &mut |at, saved| {
+        // (Placed by its route as the desk started without knowing that it was parked.)
+        if at.ends_with(".shown") && saved.is_some_and(|v| !v.is_null()) {
+            return false;
+        }
+        kept.push(at.to_owned());
+        true
+    })
+}
+
+/// The items' ids, where each has one.
+fn ids(l: &[Value]) -> Option<Vec<&str>> {
+    l.iter().map(|v| v["id"].as_str()).collect()
+}
+
+/// [`merged_by`] for lists whose items each have an `id` (the IEM mixes, the endpoints): item
+/// by item, wherever each stands. One taken away on either side is gone, one added on either
+/// is there. `None`: not such lists, or in another order now, which is one value.
+fn merged_by_id(
+    base: &[Value],
+    now: &[Value],
+    saved: &[Value],
+    at: &str,
+    takes: &mut dyn FnMut(&str, Option<&Value>) -> bool,
+) -> Option<Vec<Value>> {
+    let (in_base, in_now, in_saved) = (ids(base)?, ids(now)?, ids(saved)?);
+    let still = in_base.iter().filter(|i| in_now.contains(i));
+    if !still.eq(in_now.iter().filter(|i| in_base.contains(i))) {
+        return None;
+    }
+    let find = |id: &str, ids: &[&str]| ids.iter().position(|i| *i == id);
+    let mut all = Vec::with_capacity(saved.len() + 1);
+    for (k, (id, s)) in in_saved.iter().zip(saved).enumerate() {
+        let at = format!("{at}[{k}]");
+        let was = find(id, &in_base).map(|k| &base[k]);
+        match find(id, &in_now).map(|k| &now[k]) {
+            None if was.is_some() && takes(&at, Some(s)) => {}
+            None => all.push(s.clone()),
+            is => all.extend(merged_by(was, is, Some(s), &at, takes)),
+        }
+    }
+    for (k, (id, n)) in in_now.iter().zip(now).enumerate() {
+        let new = !in_base.contains(id) && !in_saved.contains(id);
+        if new && takes(&format!("{at}[{k}]"), None) {
+            all.push(n.clone());
+        }
+    }
+    Some(all)
+}
+
+/// [`merged`], with `takes` asked for each value that changed whether it is taken: told its
+/// place and the one in `saved`, which stays otherwise.
+pub(super) fn merged_by(
+    base: Option<&Value>,
+    now: Option<&Value>,
+    saved: Option<&Value>,
+    at: &str,
+    takes: &mut dyn FnMut(&str, Option<&Value>) -> bool,
+) -> Option<Value> {
     if now == base || now == saved {
         return saved.cloned();
+    }
+    if let (Some(Value::Array(b)), Some(Value::Array(n)), Some(Value::Array(s))) =
+        (base, now, saved)
+        && !at.ends_with("inserts")
+        && let Some(all) = merged_by_id(b, n, s, at, takes)
+    {
+        return Some(Value::Array(all));
     }
     match (base, now, saved) {
         (Some(Value::Object(b)), Some(Value::Object(n)), Some(Value::Object(s))) => {
@@ -325,33 +393,66 @@ fn merged(
                 } else {
                     format!("{at}.{k}")
                 };
-                if let Some(v) = merged(b.get(k), n.get(k), s.get(k), &at, kept) {
+                if let Some(v) = merged_by(b.get(k), n.get(k), s.get(k), &at, takes) {
                     all.insert(k.clone(), v);
                 }
             }
             Some(Value::Object(all))
         }
+        // (Not one that goes by its items' ids: in another order now, the items in one place
+        // are not the same one.)
         (Some(Value::Array(b)), Some(Value::Array(n)), Some(Value::Array(s)))
-            if b.len() == n.len() && n.len() == s.len() && !at.ends_with("inserts") =>
+            if b.len() == n.len()
+                && n.len() == s.len()
+                && !at.ends_with("inserts")
+                && ids(n).is_none() =>
         {
             let each = (0..n.len()).filter_map(|i| {
                 let at = format!("{at}[{i}]");
-                merged(Some(&b[i]), Some(&n[i]), Some(&s[i]), &at, kept)
+                merged_by(Some(&b[i]), Some(&n[i]), Some(&s[i]), &at, takes)
             });
             Some(Value::Array(each.collect()))
         }
-        // (Placed by its route as the desk started without knowing that it was parked.)
-        _ if at.ends_with(".shown") && saved.is_some_and(|v| !v.is_null()) => saved.cloned(),
-        _ => {
-            kept.push(at.to_owned());
-            now.cloned()
-        }
+        _ if takes(at, saved) => now.cloned(),
+        _ => saved.cloned(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lists whose items have an `id` go by it: what one side adds, takes away or changes is
+    /// in the other's list as it stands, in whatever place.
+    #[test]
+    fn lists_go_by_their_items_ids() {
+        let item = |id: &str, db: i32| json!({"id": id, "db": db});
+        let base = json!([item("a", 0), item("b", 0), item("c", 0)]);
+        let merge = |now: Value, saved: Value| {
+            let all = &mut |_: &str, _: Option<&Value>| true;
+            merged_by(Some(&base), Some(&now), Some(&saved), "l", all).unwrap()
+        };
+        let changed = || json!([item("a", 0), item("b", -5), item("c", 0)]);
+        // Added, taken away, and both at once, there.
+        let more = json!([item("a", 0), item("b", 0), item("c", 0), item("d", 1)]);
+        let all = json!([item("a", 0), item("b", -5), item("c", 0), item("d", 1)]);
+        assert_eq!(merge(changed(), more), all);
+        let other = json!([item("b", 0), item("c", 0), item("d", 1)]);
+        let all = json!([item("b", -5), item("c", 0), item("d", 1)]);
+        assert_eq!(merge(changed(), other.clone()), all);
+        // One changed here and taken away there is gone.
+        let gone = json!([item("a", 0), item("c", 0)]);
+        assert_eq!(merge(changed(), gone.clone()), gone);
+        // Taken away and added here.
+        let now = json!([item("a", 0), item("c", 0), item("e", 2)]);
+        let all = json!([item("c", 0), item("d", 1), item("e", 2)]);
+        assert_eq!(merge(now, other.clone()), all);
+        // In another order now: one value.
+        let turned = json!([item("c", 0), item("b", 0), item("a", 0)]);
+        assert_eq!(merge(turned.clone(), other), turned);
+        // Also where one was changed there: no item is made of two.
+        assert_eq!(merge(turned.clone(), changed()), turned);
+    }
 
     fn console(dir: &std::path::Path) -> Console {
         Console::start(ConsoleConfig {

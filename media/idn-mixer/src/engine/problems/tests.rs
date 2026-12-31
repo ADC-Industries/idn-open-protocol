@@ -246,6 +246,9 @@ fn plugins_recorder_x32_cards_and_load() {
         code: None,
         ended: false,
         free: Some((50_000_000_000, 100_000_000_000)),
+        dropped: 0,
+        lag_s: 0.0,
+        buffer_s: 4,
     });
     assert!(w.round(&l, at(3)).is_empty());
     l.record.as_mut().unwrap().free = Some((3_000_000_000, 100_000_000_000));
@@ -319,6 +322,275 @@ fn plugins_recorder_x32_cards_and_load() {
     assert_eq!(names(&w.round(&l, at(38))), ["overloaded"]);
 }
 
+/// A desk that can't keep up names the three plugins with the largest mean time, the largest
+/// first, with their strip, time and share of the block; those that take none, or that the
+/// host hasn't told, are not named. The problem follows while blocks go on being late.
+#[test]
+fn an_overloaded_desk_names_its_costliest_plugins() {
+    use crate::plugins::PluginTime;
+    use idn_plugin_host::protocol::PluginCost;
+    let plugin = |strip: &str, index: usize, name: &str, mean_us: Option<f64>| PluginTime {
+        strip: strip.into(),
+        index,
+        name: name.into(),
+        key: format!("clap:/{name}#x"),
+        cost: mean_us.map(|mean_us| PluginCost {
+            mean_us,
+            // (Not what they are chosen by.)
+            worst_us: 3000.0 - mean_us,
+            ..Default::default()
+        }),
+    };
+    let desk = |reverb: f64| {
+        crate::plugins::costliest(
+            vec![
+                strip_of(
+                    3,
+                    vec![
+                        plugin("channel 3", 0, "Gate", Some(12.0)),
+                        plugin("channel 3", 1, "Reverb", Some(reverb)),
+                    ],
+                ),
+                strip_of(
+                    4,
+                    vec![
+                        plugin("channel 4", 0, "Asleep", Some(0.0)),
+                        plugin("channel 4", 1, "Unknown", None),
+                    ],
+                ),
+                strip_of(
+                    1000,
+                    vec![
+                        plugin("main", 0, "Limiter", Some(250.0)),
+                        plugin("main", 1, "EQ", Some(80.0)),
+                    ],
+                ),
+            ],
+            COSTLIEST,
+        )
+    };
+    let t0 = Instant::now();
+    let mut w = Watcher::default();
+    let mut l = Look {
+        period_ms: 2.0,
+        costliest: desk(900.0),
+        ..Default::default()
+    };
+    assert!(w.round(&l, t0).is_empty());
+    l.late_blocks = 5;
+    let e = w.round(&l, t0 + Duration::from_secs(1));
+    let named = |f: &Value| -> Vec<(String, f64, f64)> {
+        let all = f["plugins"].as_array().unwrap().iter();
+        all.map(|p| {
+            let n = |k: &str| p[k].as_f64().unwrap();
+            (s(p, "name").to_owned(), n("block_us"), n("load_pct"))
+        })
+        .collect()
+    };
+    let one = |name: &str, us: f64, pct: f64| (name.to_owned(), us, pct);
+    assert_eq!(
+        named(&e[0].3),
+        [
+            one("Reverb", 900.0, 45.0),
+            one("Limiter", 250.0, 12.5),
+            one("EQ", 80.0, 4.0)
+        ]
+    );
+    assert_eq!(e[0].3["plugins"][0]["strip"], "channel 3");
+    assert_eq!(e[0].3["plugins"][0]["index"], 1);
+    assert!(
+        e[0].2
+            .contains("Reverb on channel 3 900 µs (45% of a block)"),
+        "{}",
+        e[0].2
+    );
+    // Later than before, the reverb gone lighter: no new event, the problem's list follows.
+    l.late_blocks = 9;
+    l.costliest = desk(100.0);
+    assert!(w.round(&l, t0 + Duration::from_secs(2)).is_empty());
+    let p = w.problems();
+    assert_eq!(named(&p[0])[0], one("Limiter", 250.0, 12.5));
+    // Without plugins the text is as it was.
+    l.costliest.clear();
+    assert!(!overloaded(&l, LateBy::Work).0.contains("plugin"));
+}
+
+/// The desk's late blocks are put down to what most of the newest had, not to what there
+/// was before, and never to the plugins: those are beside it.
+#[test]
+fn an_overloaded_desk_says_its_own_reason() {
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let counts = |work: u64, not_run: u64, waited: u64| SlowCounts {
+        work,
+        not_run,
+        waited,
+        plugins: 0,
+    };
+    let mut w = Watcher::default();
+    let mut l = Look {
+        period_ms: 2.0,
+        slow_blocks: 500,
+        slow_by: counts(500, 0, 0),
+        costliest: vec![late_plugin("Reverb", 900.0)],
+        ..Default::default()
+    };
+    assert!(w.round(&l, at(0)).is_empty());
+    l.slow_blocks += 12;
+    l.slow_by = counts(502, 9, 1);
+    let e = w.round(&l, at(1));
+    assert_eq!(
+        (names(&e), &e[0].3["why"]),
+        (vec!["overloaded"], &json!("not_run"))
+    );
+    assert_eq!(
+        e[0].3["slow_blocks_by"],
+        json!({"work": 502, "not_run": 9, "waited": 1, "plugins": 0})
+    );
+    let (reason, beside) = e[0]
+        .2
+        .split_once("; plugins also use processor time: ")
+        .unwrap();
+    assert!(
+        reason.contains("its clock didn't run all through"),
+        "{reason}"
+    );
+    assert!(beside.starts_with("Reverb on channel 3"), "{beside}");
+    // The problem's reason follows.
+    let mut why = |l: &Look, s: u64| {
+        assert!(w.round(l, at(s)).is_empty());
+        w.problems()[0]["why"].clone()
+    };
+    l.slow_blocks += 10;
+    l.slow_by = counts(502, 9, 11);
+    assert_eq!(why(&l, 2), "waited");
+    l.slow_blocks += 10;
+    l.slow_by = counts(507, 14, 11);
+    assert_eq!(why(&l, 3), "work", "as many of both");
+    // Blocks left out, none of them over its time.
+    l.late_blocks = 4;
+    assert_eq!(why(&l, 4), "skipped");
+}
+
+/// A plugin of channel 3 that takes `mean_us` a block.
+fn late_plugin(name: &str, mean_us: f64) -> crate::plugins::PluginTime {
+    crate::plugins::PluginTime {
+        strip: "channel 3".into(),
+        index: 1,
+        name: name.into(),
+        key: format!("clap:/{name}#x"),
+        cost: Some(idn_plugin_host::protocol::PluginCost {
+            mean_us,
+            ..Default::default()
+        }),
+    }
+}
+
+/// A look at channel 3, whose plugins were late for `late` blocks so far.
+fn late_strip(late: u64) -> Look {
+    let at = StripLook {
+        late,
+        costliest: Some(late_plugin("Reverb", 900.0)),
+    };
+    Look {
+        period_ms: 2.0,
+        strips: [("channel 3".to_owned(), at)].into(),
+        ..Default::default()
+    }
+}
+
+/// A strip whose plugins are late is named with its costliest plugin, once, from the third
+/// block on; its numbers follow, and it is over by itself after the calm time. One block
+/// alone is nothing, nor what was late before the first look; the desk isn't overloaded.
+#[test]
+fn a_strip_with_late_plugins_is_a_problem_until_it_is_calm() {
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let mut w = Watcher::default();
+    assert!(w.round(&late_strip(40), at(0)).is_empty());
+    assert!(w.round(&late_strip(41), at(1)).is_empty(), "one alone");
+    assert!(w.round(&late_strip(41), at(11)).is_empty(), "forgotten");
+    assert!(w.round(&late_strip(43), at(12)).is_empty(), "two");
+    let e = w.round(&late_strip(44), at(13));
+    assert_eq!((names(&e), e[0].1), (vec!["plugins_late"], "warning"));
+    assert_eq!(
+        e[0].3,
+        json!({"strip": "channel 3", "new": 3, "late_blocks": 44,
+               "plugin": {"index": 1, "name": "Reverb", "key": "clap:/Reverb#x",
+                          "block_us": 900.0, "load_pct": 45.0}})
+    );
+    assert!(
+        e[0].2.starts_with("channel 3: ") && e[0].2.contains("Reverb 900 µs (45% of a block)"),
+        "{}",
+        e[0].2
+    );
+    assert!(w.round(&late_strip(50), at(14)).is_empty(), "told once");
+    let p = w.problems();
+    assert_eq!((p.len(), &p[0]["new"]), (1, &json!(9)));
+    assert!(w.round(&late_strip(50), at(23)).is_empty());
+    let e = w.round(&late_strip(50), at(24));
+    assert_eq!(
+        (e[0].1, &e[0].3),
+        (
+            "ok",
+            &json!({"strip": "channel 3", "late_blocks": 50, "over": true})
+        )
+    );
+    assert!(w.problems().is_empty());
+    // Late again, and its plugins taken off it.
+    assert_eq!(names(&w.round(&late_strip(60), at(25))), ["plugins_late"]);
+    let e = w.round(&Look::default(), at(26));
+    assert_eq!((names(&e), e[0].1), (vec!["plugins_late"], "ok"));
+    assert!(w.problems().is_empty());
+}
+
+/// Late plugins on a desk nothing goes through are only counted. On a strip that is out
+/// whole they are told by `plugin_failed` alone, also at the look it is back; a strip out at
+/// one look only was late, and is told as that.
+#[test]
+fn late_plugins_of_an_idle_desk_or_a_strip_that_is_out_are_not_told() {
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let late = |e: &[Ev]| -> Vec<&str> {
+        let own = e.iter().filter(|x| x.0 == "plugins_late");
+        own.map(|x| x.1).collect()
+    };
+    let idle = |n: u64| Look {
+        through: NOTHING,
+        ..late_strip(n)
+    };
+    let mut w = Watcher::default();
+    assert!(w.round(&idle(0), at(0)).is_empty());
+    assert!(w.round(&idle(20), at(1)).is_empty());
+    assert!(w.round(&late_strip(20), at(2)).is_empty(), "nor later");
+    assert_eq!(late(&w.round(&late_strip(30), at(3))), ["warning"]);
+    assert!(
+        w.round(&idle(40), at(4)).is_empty(),
+        "idle at this look only"
+    );
+    assert_eq!(late(&w.round(&idle(50), at(5))), ["ok"]);
+    let is_out = |n: u64| {
+        let mut l = late_strip(n);
+        let e = json!({"strip": "channel 3", "error": "stopped answering", "scope": "strip"});
+        l.plugin_errors.insert(("channel 3".to_owned(), None), e);
+        l
+    };
+    let mut w = Watcher::default();
+    w.round(&late_strip(0), at(0));
+    for s in 1..4 {
+        assert!(late(&w.round(&is_out(500 * s), at(s))).is_empty(), "{s}");
+    }
+    assert!(late(&w.round(&late_strip(1600), at(4))).is_empty());
+    assert!(late(&w.round(&late_strip(1600), at(5))).is_empty());
+    assert!(late(&w.round(&is_out(1700), at(6))).is_empty());
+    assert_eq!(late(&w.round(&late_strip(1800), at(7))), ["warning"]);
+}
+
+/// A strip's plugins as the desk lists them.
+fn strip_of(chain: u32, plugins: Vec<crate::plugins::PluginTime>) -> crate::plugins::StripTime {
+    crate::plugins::StripTime { chain, plugins }
+}
+
 /// A strip's plugin that fails is named by its place, name and key, in the event, in the
 /// problem and when it is over; two on one strip are told apart.
 #[test]
@@ -356,74 +628,6 @@ fn a_failed_plugin_is_named() {
     assert_eq!(w.problems().len(), 1);
 }
 
-/// The transmitter chosen as the clock and not followed: missing after the grace,
-/// over once followed; nothing while none is chosen.
-#[test]
-fn a_clock_device_not_followed_is_a_problem() {
-    let t0 = Instant::now();
-    let at = |s: u64| t0 + Duration::from_secs(s);
-    let mut w = Watcher::default();
-    let mut l = Look {
-        period_ms: 2.0,
-        clock_device: Some(("STAGE (Desk A)".into(), false)),
-        ..Default::default()
-    };
-    assert!(w.round(&l, at(0)).is_empty());
-    assert!(w.round(&l, at(1)).is_empty());
-    let e = w.round(&l, at(CLOCK_GRACE.as_secs()));
-    assert_eq!((e[0].0, e[0].1), ("clock_device_missing", "warning"));
-    assert_eq!(e[0].3["device"], "STAGE (Desk A)");
-    assert!(
-        w.problems()
-            .iter()
-            .any(|p| p["problem"] == "clock_device_missing")
-    );
-    l.clock_device = Some(("STAGE (Desk A)".into(), true));
-    let e = w.round(&l, at(10));
-    assert_eq!((e[0].0, e[0].1), ("clock_device_missing", "ok"));
-    assert!(w.problems().is_empty());
-    l.clock_device = None;
-    assert!(w.round(&l, at(11)).is_empty());
-}
-
-/// The missing transmitter replaced by another: over for the first, the new one its
-/// own grace and problem; another clock chosen: over for it too.
-#[test]
-fn a_clock_device_replaced_or_unchosen_is_over() {
-    let t0 = Instant::now();
-    let at = |s: u64| t0 + Duration::from_secs(s);
-    let mut w = Watcher::default();
-    let mut l = Look {
-        period_ms: 2.0,
-        clock_device: Some(("STAGE (Desk A)".into(), false)),
-        ..Default::default()
-    };
-    assert!(w.round(&l, at(0)).is_empty());
-    assert_eq!(names(&w.round(&l, at(6))), ["clock_device_missing"]);
-    // Another transmitter chosen, not followed either.
-    l.clock_device = Some(("STAGE (Desk B)".into(), false));
-    let e = w.round(&l, at(7));
-    assert_eq!(e.len(), 1);
-    assert_eq!((e[0].0, e[0].1), ("clock_device_missing", "ok"));
-    assert_eq!(e[0].3["device"], "STAGE (Desk A)");
-    assert!(w.problems().is_empty(), "the new one within its grace");
-    assert!(w.round(&l, at(12)).is_empty());
-    let e = w.round(&l, at(13));
-    assert_eq!(
-        (e[0].1, &e[0].3["device"]),
-        ("warning", &json!("STAGE (Desk B)"))
-    );
-    let p = w.problems();
-    assert_eq!(p.len(), 1);
-    assert_eq!(p[0]["device"], "STAGE (Desk B)");
-    // Another clock chosen (not a device): over for it.
-    l.clock_device = None;
-    let e = w.round(&l, at(14));
-    assert_eq!((e[0].0, e[0].1), ("clock_device_missing", "ok"));
-    assert_eq!(e[0].3["device"], "STAGE (Desk B)");
-    assert!(w.problems().is_empty());
-}
-
 /// The desk falling behind real time: one `behind` event when it starts (with `now`
 /// true), none while it goes on, one when it ends (`now` false) after it has stayed
 /// within the threshold for `BEHIND_SETTLE`; nothing for what came before the first round;
@@ -444,6 +648,7 @@ fn falling_behind_is_told_when_it_starts_and_when_it_stops() {
     l.behind.last_ms = 7.5;
     l.behind.worst_ms = 12.0;
     l.behind_round_worst_ms = 7.5;
+    l.behind_round_fell = (1, 7.5);
     l.samples_run = 48_000;
     let e = w.round(&l, at(2000));
     assert_eq!((names(&e), e[0].1), (vec!["behind"], "warning"));
@@ -460,9 +665,11 @@ fn falling_behind_is_told_when_it_starts_and_when_it_stops() {
     // Goes on (more times behind, then a round on time at last): nothing told.
     l.behind.count = 5;
     l.behind_round_worst_ms = 9.0;
+    l.behind_round_fell = (3, 21.0);
     assert!(w.round(&l, at(3000)).is_empty());
     l.behind.now = false;
     l.behind_round_worst_ms = 0.0;
+    l.behind_round_fell = (0, 0.0);
     assert!(w.round(&l, at(4000)).is_empty(), "settling");
     assert!(w.round(&l, at(4900)).is_empty(), "settling");
     // Stopped: within the threshold for the settle time.
@@ -475,7 +682,13 @@ fn falling_behind_is_told_when_it_starts_and_when_it_stops() {
     );
     assert_eq!(
         (f["lasted_ms"].as_f64(), f["episode_worst_ms"].as_f64()),
-        (Some(2000.0), Some(9.0))
+        (Some(28.5), Some(9.0))
+    );
+    assert_eq!(f["blocks"].as_u64(), Some(4));
+    assert_eq!(
+        e[0].2,
+        "the desk is on time again: 4 blocks late in the last episode, the worst 9.0 ms, \
+         28.5 ms behind in all"
     );
     assert_eq!(f["total_ms"].as_f64(), Some(0.0));
     assert!(w.round(&l, at(6000)).is_empty(), "told once");
@@ -485,6 +698,286 @@ fn falling_behind_is_told_when_it_starts_and_when_it_stops() {
     l.behind.now = true;
     let e = w.round(&l, at(7000));
     assert_eq!(e[0].3["now"].as_bool(), Some(true));
+}
+
+/// A round's blocks behind for the watch: `times` more times behind, `blocks` late, the
+/// latest `worst_ms`, the latest of each time `fell_ms` in all.
+fn late_round(l: &mut Look, times: u64, blocks: u64, worst_ms: f64, fell_ms: f64) {
+    l.behind.count += times;
+    if times > 0 {
+        l.behind.last_ms = worst_ms;
+    }
+    l.behind.worst_ms = l.behind.worst_ms.max(worst_ms);
+    l.behind_round_worst_ms = worst_ms;
+    l.behind_round_fell = (blocks, fell_ms);
+}
+
+/// One late block lasted as long as it was late, not as long as the watch took to see the
+/// desk on time again.
+#[test]
+fn one_late_block_lasts_as_long_as_it_was_late() {
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let (mut w, mut l) = (Watcher::default(), Look::default());
+    assert!(w.round(&l, at(0)).is_empty());
+    late_round(&mut l, 1, 1, 8.5, 8.5);
+    assert_eq!(w.round(&l, at(1))[0].3["now"], json!(true));
+    late_round(&mut l, 0, 0, 0.0, 0.0);
+    assert!(w.round(&l, at(2)).is_empty(), "settling");
+    let e = w.round(&l, at(3));
+    let f = &e[0].3;
+    assert_eq!(
+        (&f["now"], &f["times"], &f["blocks"]),
+        (&json!(false), &json!(1), &json!(1))
+    );
+    assert_eq!(
+        (&f["lasted_ms"], &f["episode_worst_ms"]),
+        (&json!(8.5), &json!(8.5))
+    );
+    assert_eq!(
+        e[0].2,
+        "the desk is on time again: 1 block late in the last episode, by 8.5 ms"
+    );
+}
+
+/// Two times behind apart: each with its own blocks, latest and sum, nothing of the one
+/// before.
+#[test]
+fn two_times_behind_apart_are_told_each_with_its_own() {
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let (mut w, mut l) = (Watcher::default(), Look::default());
+    assert!(w.round(&l, at(0)).is_empty());
+    let (mut stops, mut texts) = (Vec::new(), Vec::new());
+    for (start, times, blocks, worst, late) in [(1, 2, 3, 8.5, 14.5), (10, 1, 2, 6.0, 6.0)] {
+        late_round(&mut l, times, blocks, worst, late);
+        assert_eq!(w.round(&l, at(start))[0].3["now"], json!(true));
+        late_round(&mut l, 0, 0, 0.0, 0.0);
+        assert!(w.round(&l, at(start + 1)).is_empty(), "settling");
+        let (_, _, text, f) = w.round(&l, at(start + 2)).remove(0);
+        texts.push(text);
+        stops.push(f);
+    }
+    let of = |f: &Value| {
+        let n = |k: &str| f[k].as_f64().unwrap();
+        ["times", "blocks", "episode_worst_ms", "lasted_ms"].map(n)
+    };
+    assert_eq!(of(&stops[0]), [2.0, 3.0, 8.5, 14.5]);
+    assert_eq!(of(&stops[1]), [1.0, 2.0, 6.0, 6.0]);
+    // (In all only of more than one.)
+    assert!(
+        texts[0].ends_with(
+            "3 blocks late in the last episode, the worst 8.5 ms, 14.5 ms behind in all"
+        ),
+        "{}",
+        texts[0]
+    );
+    assert!(
+        texts[1].ends_with("2 blocks late in the last episode, the worst 6.0 ms"),
+        "{}",
+        texts[1]
+    );
+}
+
+/// A desk nothing goes through.
+const NOTHING: ThroughLook = ThroughLook {
+    silent_inputs: true,
+    silent_outputs: true,
+    recording: false,
+    export: false,
+};
+
+/// Any one thing that goes through the desk, or may, is something.
+#[test]
+fn nothing_goes_through_only_with_none_of_all() {
+    assert!(NOTHING.nothing());
+    assert!(!ThroughLook::default().nothing(), "not known: something");
+    let some: [fn(&mut ThroughLook); 4] = [
+        |t| t.silent_inputs = false,
+        |t| t.silent_outputs = false,
+        |t| t.recording = true,
+        |t| t.export = true,
+    ];
+    for (k, change) in some.iter().enumerate() {
+        let mut t = NOTHING;
+        change(&mut t);
+        assert!(!t.nothing(), "{k}: {t:?}");
+    }
+}
+
+/// What a running desk's look says goes through it: nothing once it has been silent, though
+/// it has an output card, a tap on its output and a channel in the IEM flow; a recording of
+/// silence is something.
+#[test]
+fn a_look_sees_what_goes_through_the_desk() {
+    let dir = idn_common::testing::TempDir::new("mixer-through");
+    let c = console("Through test", |cfg| {
+        cfg.recordings = Some(dir.path().to_owned());
+        // (None of that name: the desk goes on trying to open it.)
+        cfg.card_out = Some(crate::card::CardOut {
+            device: Some("no such card (through test)".into()),
+        });
+    });
+    let _tap = c.output().tap(|_| {});
+    c.command("channel", &json!({"n": 1, "iem": true})).unwrap();
+    let through = || look(&c.shared).through;
+    assert!(!through().nothing(), "not silent for long enough yet");
+    // 10 s of silence, run beside the clock's own blocks.
+    let (block, outputs) = (c.shared.said.block(), c.shared.said.io().1);
+    let mut out = vec![vec![0.0; block]; outputs];
+    for _ in 0..=10 * c.shared.rate as usize / block {
+        c.shared.desk.lock_ok().process(&[], &mut out);
+    }
+    assert_eq!(through(), NOTHING);
+    c.record_start(Some(vec![1]), Some("Take")).unwrap();
+    assert!(through().recording && !through().nothing());
+    c.record_stop().unwrap();
+    assert!(!through().recording);
+}
+
+/// A desk nothing goes through: a late block is counted, with no event and no problem, and
+/// isn't told later either. With sound on an input, or a recording with silent inputs, it is
+/// told as ever.
+#[test]
+fn an_idle_desk_late_is_only_counted() {
+    let sound = ThroughLook {
+        silent_inputs: false,
+        ..NOTHING
+    };
+    let recording = ThroughLook {
+        recording: true,
+        ..NOTHING
+    };
+    for busy in [sound, recording] {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut w = Watcher::default();
+        let mut l = Look {
+            through: NOTHING,
+            ..Default::default()
+        };
+        assert!(w.round(&l, at(0)).is_empty());
+        late_round(&mut l, 1, 1, 8.0, 8.0);
+        assert!(w.round(&l, at(1)).is_empty(), "idle");
+        assert!(w.problems().is_empty());
+        // Something goes through it: what was before isn't told.
+        l.through = busy;
+        late_round(&mut l, 0, 0, 0.0, 0.0);
+        assert!(w.round(&l, at(2)).is_empty(), "{busy:?}");
+        late_round(&mut l, 1, 1, 6.0, 6.0);
+        let e = w.round(&l, at(3));
+        assert_eq!((names(&e), e[0].1), (vec!["behind"], "warning"), "{busy:?}");
+        assert_eq!(e[0].3["count"], json!(2), "the idle one counted");
+        late_round(&mut l, 0, 0, 0.0, 0.0);
+        assert!(w.round(&l, at(4)).is_empty());
+        let e = w.round(&l, at(5));
+        assert_eq!(
+            (&e[0].3["times"], &e[0].3["lasted_ms"]),
+            (&json!(1), &json!(6.0))
+        );
+    }
+}
+
+/// The desk becomes idle while it is behind: the stop is told at once, though it is still
+/// late, so no start is left open; not at the first idle look, as something may have gone
+/// through since the one before. Still behind as something goes through again: a new start.
+#[test]
+fn a_desk_that_becomes_idle_ends_its_time_behind() {
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let (mut w, mut l) = (Watcher::default(), Look::default());
+    assert!(w.round(&l, at(0)).is_empty());
+    l.behind.now = true;
+    late_round(&mut l, 1, 2, 9.0, 9.0);
+    assert_eq!(w.round(&l, at(1))[0].1, "warning");
+    l.through = NOTHING;
+    late_round(&mut l, 0, 1, 7.0, 0.0);
+    assert!(w.round(&l, at(2)).is_empty(), "idle at this look only");
+    let e = w.round(&l, at(3));
+    assert_eq!((names(&e), e[0].1), (vec!["behind"], "ok"));
+    assert_eq!(e[0].3["now"], json!(false));
+    assert_eq!(e[0].3["lasted_ms"], json!(9.0));
+    assert!(
+        e[0].2
+            .starts_with("nothing goes through the desk any more: 4 blocks late"),
+        "{}",
+        e[0].2
+    );
+    assert!(w.round(&l, at(4)).is_empty(), "told once");
+    assert!(w.problems().is_empty());
+    l.through = ThroughLook::default();
+    let e = w.round(&l, at(5));
+    assert_eq!((e[0].1, &e[0].3["now"]), ("warning", &json!(true)));
+    // It is as far behind as it got, though it grew no more since.
+    l.behind.now = false;
+    late_round(&mut l, 0, 0, 0.0, 0.0);
+    assert!(w.round(&l, at(6)).is_empty(), "settling");
+    assert_eq!(w.round(&l, at(7))[0].3["lasted_ms"], json!(9.0));
+}
+
+/// Blocks skipped on a desk nothing goes through: counted, no overload, then or later; one
+/// there is as the desk becomes idle is over.
+#[test]
+fn an_idle_desk_is_not_overloaded() {
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let mut w = Watcher::default();
+    let mut l = Look {
+        through: NOTHING,
+        ..Default::default()
+    };
+    assert!(w.round(&l, at(0)).is_empty());
+    l.late_blocks = 20;
+    l.slow_blocks = 2 * SLOW_PER_ROUND;
+    assert!(w.round(&l, at(1)).is_empty());
+    assert!(w.problems().is_empty());
+    l.through = ThroughLook::default();
+    assert!(w.round(&l, at(2)).is_empty(), "not told later");
+    l.late_blocks = 21;
+    let e = w.round(&l, at(3));
+    assert_eq!((names(&e), e[0].1), (vec!["overloaded"], "warning"));
+    assert_eq!(e[0].3["late_blocks"], json!(21), "the idle ones counted");
+    l.through = NOTHING;
+    assert!(w.round(&l, at(4)).is_empty(), "idle at this look only");
+    assert_eq!(w.problems().len(), 1);
+    let e = w.round(&l, at(5));
+    assert_eq!((names(&e), e[0].1), (vec!["overloaded"], "ok"));
+    assert_eq!(e[0].3["over"], json!(true));
+    assert!(w.problems().is_empty());
+}
+
+/// The clock's thread woken late on a desk nothing goes through: logged, no problem, and
+/// not part of one later; a problem there is as the desk becomes idle is over.
+#[test]
+fn a_clock_woken_late_is_no_problem_on_an_idle_desk() {
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let mut w = Watcher::default();
+    let mut l = Look {
+        held_max: 1,
+        through: NOTHING,
+        ..Default::default()
+    };
+    assert!(w.round(&l, at(0)).is_empty());
+    l.held.count = 5;
+    l.held_round_worst = HeldAt { ms: 6.0, cpu: None };
+    assert!(w.round(&l, at(1)).is_empty());
+    assert!(w.held_line(at(1)).is_some(), "logged");
+    assert!(w.problems().is_empty());
+    l.through = ThroughLook::default();
+    l.held.count = 6;
+    assert!(w.round(&l, at(2)).is_empty(), "the idle ones don't count");
+    l.held.count = 7;
+    let e = w.round(&l, at(3));
+    assert_eq!((names(&e), e[0].1), (vec!["clock_held"], "warning"));
+    assert_eq!(e[0].3["times"], json!(2));
+    l.through = NOTHING;
+    assert!(w.round(&l, at(4)).is_empty());
+    assert_eq!(w.problems().len(), 1);
+    let e = w.round(&l, at(5));
+    assert_eq!((names(&e), e[0].1), (vec!["clock_held"], "ok"));
+    assert_eq!(e[0].3["over"], json!(true));
+    assert!(w.problems().is_empty());
 }
 
 /// The clock's thread woken late: a line for the log at most every 10 s, with how many and
@@ -528,6 +1021,7 @@ fn a_clock_woken_late_is_logged_and_often_is_a_problem() {
     assert_eq!((names(&e), e[0].1), (vec!["clock_held"], "warning"));
     assert_eq!(e[0].3["times"].as_u64(), Some(4));
     assert_eq!(e[0].3["last_cpu"].as_u64(), Some(3));
+    assert_eq!(e[0].3["timer"], Value::Null);
     l.held_round_worst = HeldAt::default();
     assert!(w.round(&l, at(80)).is_empty(), "told once");
     let p = w.problems();
@@ -536,6 +1030,33 @@ fn a_clock_woken_late_is_logged_and_often_is_a_problem() {
     let e = w.round(&l, at(91));
     assert_eq!((names(&e), e[0].1), (vec!["clock_held"], "ok"));
     assert!(w.problems().is_empty());
+}
+
+/// A coarse timer is named as the reason, in the log and the problem, and no other program.
+#[test]
+fn a_clock_woken_late_by_a_coarse_timer_is_told_so() {
+    let t0 = Instant::now();
+    let text = |timer: Timer| {
+        let mut w = Watcher::default();
+        let mut l = Look {
+            timer: Some(timer),
+            ..Default::default()
+        };
+        assert!(w.round(&l, t0).is_empty());
+        l.held.count = 1;
+        l.held_round_worst = HeldAt { ms: 7.8, cpu: None };
+        let e = w.round(&l, t0 + Duration::from_secs(1));
+        assert_eq!(e[0].3["timer"], json!(timer.name()));
+        let line = w.held_line(t0 + Duration::from_secs(1)).unwrap();
+        assert!(line.contains("7.8 ms late"), "{line}");
+        [e[0].2.clone(), line]
+    };
+    for t in text(Timer::Coarse) {
+        assert!(t.contains("timer") && !t.contains("program"), "{t}");
+    }
+    for t in text(Timer::HighResolution) {
+        assert!(t.contains("program") && !t.contains("timer"), "{t}");
+    }
 }
 
 /// A return within the threshold shorter than the settle time ends nothing: no stop
@@ -651,6 +1172,127 @@ fn a_recording_that_goes_on_isnt_said_stopped() {
     assert_eq!(w.problems().len(), 1);
 }
 
+fn recording(folder: &str, dropped: u64, lag_s: f64) -> Look {
+    Look {
+        record: Some(RecordLook {
+            folder: folder.into(),
+            path: format!("/rec/{folder}"),
+            dropped,
+            lag_s,
+            buffer_s: 4,
+            ..Default::default()
+        }),
+        record_late_s: 2.0,
+        record_late_clear: Duration::from_secs(30),
+        ..Default::default()
+    }
+}
+
+/// A recording's blocks lost to a slow disk: a problem from the first, its numbers following
+/// with no event, kept until 30 s after the last one; `new` counts from its start.
+#[test]
+fn a_recording_that_loses_blocks_is_a_problem_until_its_disk_keeps_up() {
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let mut w = Watcher::default();
+    assert!(w.round(&recording("Sunday", 0, 0.1), at(0)).is_empty());
+    let e = w.round(&recording("Sunday", 1, 4.02), at(1));
+    assert_eq!(names(&e), ["recorder_late"]);
+    assert_eq!(e[0].1, "warning");
+    assert_eq!(
+        e[0].3,
+        json!({"folder": "Sunday", "path": "/rec/Sunday", "dropped_blocks": 1, "new": 1,
+               "lag_s": 4.0})
+    );
+    assert!(e[0].2.contains("1 block was lost"), "{}", e[0].2);
+    assert!(e[0].2.contains("4.0 s behind"), "{}", e[0].2);
+    // More of them: the same problem, its numbers now.
+    assert!(w.round(&recording("Sunday", 2120, 5.0), at(8)).is_empty());
+    let p = w.problems();
+    assert_eq!(p.len(), 1);
+    assert_eq!(
+        (&p[0]["problem"], &p[0]["dropped_blocks"], &p[0]["lag_s"]),
+        (&json!("recorder_late"), &json!(2120), &json!(5.0))
+    );
+    // Caught up: kept for 30 s after the last look that was bad.
+    assert!(w.round(&recording("Sunday", 2120, 0.0), at(37)).is_empty());
+    assert_eq!(w.problems().len(), 1);
+    let e = w.round(&recording("Sunday", 2120, 0.0), at(38));
+    assert_eq!((e[0].0, e[0].1), ("recorder_late", "ok"));
+    assert_eq!(
+        (&e[0].3["dropped_blocks"], &e[0].3["over"]),
+        (&json!(2120), &json!(true))
+    );
+    assert!(w.problems().is_empty());
+    assert!(w.round(&recording("Sunday", 2120, 0.0), at(39)).is_empty());
+    // Again: `new` from here on.
+    let e = w.round(&recording("Sunday", 2123, 0.0), at(50));
+    assert_eq!(
+        (&e[0].3["dropped_blocks"], &e[0].3["new"]),
+        (&json!(2123), &json!(3))
+    );
+}
+
+/// A recording far behind is a problem before anything of it is lost; a little behind isn't.
+#[test]
+fn a_recording_far_behind_is_a_problem_before_it_loses_blocks() {
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let mut w = Watcher::default();
+    assert!(w.round(&recording("Sunday", 0, 1.9), at(0)).is_empty());
+    let e = w.round(&recording("Sunday", 0, 2.5), at(1));
+    assert_eq!((e[0].0, e[0].1), ("recorder_late", "warning"));
+    assert_eq!(e[0].3["new"], 0);
+    assert!(e[0].2.contains("2.5 s behind"), "{}", e[0].2);
+    // Still behind long after: still a problem, told once.
+    assert!(w.round(&recording("Sunday", 0, 3.0), at(60)).is_empty());
+    assert_eq!(w.problems().len(), 1);
+    let e = w.round(&recording("Sunday", 0, 0.0), at(90));
+    assert_eq!((e[0].1, &e[0].3["over"]), ("ok", &json!(true)));
+    assert!(w.problems().is_empty());
+    // The desk's own limits: later a problem, and sooner over.
+    let own = |lag_s: f64| Look {
+        record_late_s: 5.0,
+        record_late_clear: Duration::from_secs(10),
+        ..recording("Sunday", 0, lag_s)
+    };
+    assert!(w.round(&own(5.0), at(100)).is_empty());
+    assert_eq!(w.round(&own(5.1), at(101)).len(), 1);
+    assert!(w.round(&own(0.0), at(110)).is_empty());
+    assert_eq!(w.round(&own(0.0), at(111))[0].1, "ok");
+}
+
+/// The recording stopped, ended at an error or another one there: the problem is over at
+/// once, and the next one's count is its own.
+#[test]
+fn a_recordings_end_ends_its_late_problem() {
+    let now = Instant::now();
+    let mut w = Watcher::default();
+    assert_eq!(w.round(&recording("Sunday", 5, 4.0), now).len(), 1);
+    let e = w.round(&Look::default(), now);
+    assert_eq!((e[0].0, e[0].1), ("recorder_late", "ok"));
+    assert_eq!(e[0].3["dropped_blocks"], 5);
+    assert!(w.problems().is_empty());
+    assert!(w.round(&Look::default(), now).is_empty());
+    // Another recording, late at once: the first's over, then its own.
+    assert_eq!(w.round(&recording("Sunday", 5, 4.0), now).len(), 1);
+    let e = w.round(&recording("Monday", 7, 4.0), now);
+    assert_eq!((e[0].1, e[1].1), ("ok", "warning"));
+    assert_eq!(
+        (&e[0].3["folder"], &e[1].3["folder"], &e[1].3["new"]),
+        (&json!("Sunday"), &json!("Monday"), &json!(7))
+    );
+    // Ended at an error: that is the problem then, not the slow disk; its last numbers told.
+    let mut l = recording("Monday", 9, 0.0);
+    let r = l.record.as_mut().unwrap();
+    (r.ended, r.error) = (true, Some("No space left on device".into()));
+    let e = w.round(&l, now);
+    assert_eq!(names(&e), ["recorder_failed", "recorder_late"]);
+    assert_eq!((e[1].1, &e[1].3["dropped_blocks"]), ("ok", &json!(9)));
+    assert_eq!(w.problems().len(), 1);
+    assert!(w.round(&l, now).is_empty());
+}
+
 fn playing(recording: &str, underruns: u64) -> Look {
     Look {
         soundcheck: Some(SoundcheckLook {
@@ -738,4 +1380,437 @@ fn a_soundcheck_stopped_ends_its_late_problem() {
         (&json!("Monday"), &json!(4))
     );
     assert_eq!(w.problems().len(), 1);
+}
+
+/// A source whose numbers are `off_ms` old (less than 0: ahead) and not believed for it;
+/// `None`: believed.
+fn by_time(source: &str, off_ms: Option<f64>) -> NetState {
+    NetState {
+        source: source.into(),
+        blocks: 1,
+        delay_ms: 5.0,
+        needs_ms: 5.0,
+        net_ms: 0.0,
+        net_learned_ms: 0.0,
+        missing_samples: 0,
+        rises: 0,
+        slow_rises: 0,
+        clock_off_ms: off_ms,
+        clock_looks_right: false,
+        clock: if off_ms.is_some() {
+            "not_believed"
+        } else {
+            "measured"
+        },
+        way_or_clock_ms: None,
+        late_least_ms: off_ms,
+        clock_left_out: 0,
+        learned_from_kept_ms: None,
+        away: false,
+    }
+}
+
+/// A source whose clock isn't believed is a problem, told once and its numbers followed,
+/// until it is believed again; one no longer routed is forgotten.
+#[test]
+fn a_source_with_a_wrong_clock_is_a_problem() {
+    let t0 = Instant::now();
+    let mut w = Watcher::default();
+    let mut l = Look {
+        by_time: vec![by_time("BOOTH (Mic)", None), by_time("STAGE (Box)", None)],
+        ..Default::default()
+    };
+    assert!(w.round(&l, t0).is_empty());
+    l.by_time[0].clock_off_ms = Some(3000.4);
+    l.by_time[1] = by_time("STAGE (Box)", Some(-250.0));
+    // (Off by unlike amounts: each its own.)
+    let e = w.round(&l, t0);
+    assert_eq!(names(&e), ["source_clock_wrong", "source_clock_wrong"]);
+    assert_eq!(e[0].1, "warning");
+    assert_eq!(
+        e[0].3,
+        json!({"source": "BOOTH (Mic)", "label": "Mic", "off_ms": 3000.0, "way": "behind"})
+    );
+    assert_eq!(
+        (&e[1].3["off_ms"], &e[1].3["way"]),
+        (&json!(250.0), &json!("ahead"))
+    );
+    l.by_time[0].clock_off_ms = Some(3404.0);
+    assert!(w.round(&l, t0).is_empty(), "told once");
+    let p = w.problems();
+    assert_eq!(p.len(), 2);
+    assert_eq!(p[0]["problem"], "source_clock_wrong");
+    assert_eq!(p[0]["off_ms"], json!(3400.0), "its numbers follow");
+    // Believed again.
+    l.by_time[0] = by_time("BOOTH (Mic)", None);
+    let e = w.round(&l, t0);
+    assert_eq!((names(&e), e[0].1), (vec!["source_clock_wrong"], "ok"));
+    assert_eq!(e[0].3["source"], "BOOTH (Mic)");
+    assert_eq!(e[0].3["over"], json!(true));
+    // No longer routed.
+    l.by_time.pop();
+    assert!(w.round(&l, t0).is_empty());
+    assert!(w.problems().is_empty());
+}
+
+/// A clock that was set right is not told as wrong by nothing: until it is believed the
+/// problem says that it is watched, its own or this machine's.
+#[test]
+fn a_clock_that_looks_right_again_is_told_as_that() {
+    let t0 = Instant::now();
+    let mut w = Watcher::default();
+    let mut l = Look {
+        by_time: vec![by_time("BOOTH (Mic)", Some(1000.0))],
+        ..Default::default()
+    };
+    assert_eq!(names(&w.round(&l, t0)), ["source_clock_wrong"]);
+    assert!(w.problems()[0].get("looks_right").is_none());
+    let watched = |s: &mut NetState| (s.clock_off_ms, s.clock_looks_right) = (Some(2.0), true);
+    watched(&mut l.by_time[0]);
+    assert!(w.round(&l, t0).is_empty(), "no event of its own");
+    let p = w.problems();
+    assert_eq!((p.len(), &p[0]["looks_right"]), (1, &json!(true)));
+    assert_eq!(
+        p[0]["text"],
+        "Mic: its clock looks right again; it is watched for a while before it is believed, \
+         and played by when its sound arrives until then"
+    );
+    // All of them: it was this machine's, and one that is still off says it still is.
+    l.by_time.push(by_time("STAGE (Box)", Some(3.0)));
+    w.round(&l, t0);
+    assert!(w.problems()[0].get("looks_right").is_none());
+    watched(&mut l.by_time[1]);
+    w.round(&l, t0);
+    let p = w.problems();
+    assert_eq!(p[0]["problem"], "clock_here_wrong");
+    assert_eq!(p[0]["looks_right"], json!(true));
+    let text = p[0]["text"].as_str().expect("a text");
+    assert!(
+        text.starts_with("this machine's clock looks right again"),
+        "{text}"
+    );
+}
+
+/// What is told of a wrong clock can be read: a round figure that stands still while the
+/// source's lateness moves by a few milliseconds from look to look, and moves with the clock.
+#[test]
+fn the_figure_of_a_wrong_clock_stands_still() {
+    let t0 = Instant::now();
+    let mut w = Watcher::default();
+    let mut told = |off_ms: f64, or_way_ms: Option<f64>| {
+        let mut source = by_time("BOOTH (Mic)", Some(off_ms));
+        source.way_or_clock_ms = or_way_ms;
+        let l = Look {
+            by_time: vec![source],
+            ..Default::default()
+        };
+        w.round(&l, t0);
+        let p = w.problems().remove(0);
+        (p["off_ms"].as_f64(), p["text"].as_str().map(str::to_owned))
+    };
+    let first = told(503.4, None);
+    assert_eq!(first.0, Some(500.0));
+    assert_eq!(
+        first.1.as_deref(),
+        Some(
+            "Mic: its clock is wrong, 500 ms behind this machine's; it is played by when its \
+             sound arrives"
+        )
+    );
+    for off_ms in [505.0, 508.9, 499.1, 512.0, 545.0] {
+        assert_eq!(told(off_ms, None), first, "{off_ms}");
+    }
+    assert_eq!(told(566.0, None).0, Some(570.0));
+    // A little one: to the millisecond, and 5 ms count.
+    assert_eq!(told(22.6, None).0, Some(23.0));
+    assert_eq!(told(27.9, None).0, Some(23.0));
+    assert_eq!(told(28.2, None).0, Some(28.0));
+    // The other way.
+    let ahead = told(-250.0, None).1.expect("a text");
+    assert!(ahead.contains("250 ms ahead of this machine's"), "{ahead}");
+    // Not known how long its way here takes: both that may be wrong are named.
+    let either = told(96.0, Some(50.0)).1.expect("a text");
+    assert!(either.contains("96 ms after its time"), "{either}");
+    assert!(
+        either.contains("its clock is wrong, or its way here"),
+        "{either}"
+    );
+    assert!(either.contains("the 50 ms allowed"), "{either}");
+}
+
+/// All sources off by the same: this machine's clock is the problem, and no source's; a
+/// source's told before is over with it.
+#[test]
+fn a_wrong_clock_here_is_told_as_that() {
+    let t0 = Instant::now();
+    let mut w = Watcher::default();
+    let mut l = Look {
+        by_time: vec![by_time("BOOTH (Mic)", Some(3000.0))],
+        ..Default::default()
+    };
+    assert_eq!(names(&w.round(&l, t0)), ["source_clock_wrong"]);
+    l.by_time.push(by_time("STAGE (Box)", Some(3004.0)));
+    let e = w.round(&l, t0);
+    assert_eq!(names(&e), ["clock_here_wrong", "source_clock_wrong"]);
+    assert_eq!((e[0].1, e[1].1), ("warning", "ok"));
+    // The sources look old: the clock here is ahead.
+    assert_eq!(
+        e[0].3,
+        json!({"off_ms": 3000.0, "way": "ahead", "sources": 2})
+    );
+    assert_eq!(e[1].3["over"], json!(true));
+    assert!(w.round(&l, t0).is_empty(), "told once");
+    let p = w.problems();
+    assert_eq!(p.len(), 1);
+    assert_eq!(p[0]["problem"], "clock_here_wrong");
+    // The clock here set right: the sources are believed again.
+    l.by_time = vec![by_time("BOOTH (Mic)", None), by_time("STAGE (Box)", None)];
+    let e = w.round(&l, t0);
+    assert_eq!((names(&e), e[0].1), (vec!["clock_here_wrong"], "ok"));
+    assert_eq!(e[0].3["over"], json!(true));
+    assert!(w.problems().is_empty());
+}
+
+/// Real-time priority refused is a problem while it is, told once, with what to do; given
+/// later it is over.
+#[test]
+fn real_time_priority_refused_is_a_problem() {
+    let now = Instant::now();
+    let mut w = Watcher::default();
+    let refused = Look {
+        realtime_refused: true,
+        ..Default::default()
+    };
+    assert!(w.round(&Look::default(), now).is_empty());
+    let e = w.round(&refused, now);
+    assert_eq!((names(&e), e[0].1), (vec!["realtime_refused"], "warning"));
+    assert!(e[0].2.contains("start the desk again"), "{}", e[0].2);
+    assert!(w.round(&refused, now).is_empty(), "told once");
+    let p = w.problems();
+    assert_eq!(p.len(), 1);
+    assert_eq!(
+        (&p[0]["problem"], &p[0]["level"]),
+        (&json!("realtime_refused"), &json!("warning"))
+    );
+    let e = w.round(&Look::default(), now);
+    assert_eq!((e[0].1, &e[0].3["over"]), ("ok", &json!(true)));
+    assert!(w.problems().is_empty());
+}
+
+/// A desk whose clock was refused real-time priority runs, and has the problem; once the
+/// clock has it, one given up later (a desk behind its blocks) is no refusal.
+#[test]
+fn a_refused_desk_goes_live_and_says_so() {
+    let c = console("Refused test", |_| {});
+    // (The clock's thread writes what this machine answered as it starts: after that.)
+    idn_common::testing::wait_for("the clock", Duration::from_secs(10), || {
+        c.shared.clock_beat.started()
+    });
+    c.shared.realtime.store(false, Ordering::Relaxed);
+    c.shared.realtime_refused.store(true, Ordering::Relaxed);
+    assert!(look(&c.shared).realtime_refused);
+    let before = c.shared.behind.samples_run();
+    idn_common::testing::wait_for("more blocks", Duration::from_secs(10), || {
+        c.shared.behind.samples_run() > before
+    });
+    c.shared.realtime.store(true, Ordering::Relaxed);
+    assert!(!look(&c.shared).realtime_refused);
+    c.shared.realtime.store(false, Ordering::Relaxed);
+    assert!(!look(&c.shared).realtime_refused, "given up, not refused");
+}
+
+/// Each restart of the clock is an event with the counts; the problem stays for the set
+/// time after the last one, not after the first.
+#[test]
+fn a_clock_started_again_is_told_each_time() {
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let look = |n: u32| Look {
+        clock_restarts: n,
+        clock_restarted_keep: Duration::from_secs(600),
+        ..Default::default()
+    };
+    let mut w = Watcher::default();
+    assert!(w.round(&look(0), at(0)).is_empty());
+    let e = w.round(&look(1), at(1));
+    assert_eq!((names(&e), e[0].1), (vec!["clock_restarted"], "error"));
+    assert_eq!(e[0].3, json!({"times": 1, "recent": 1, "count": 1}));
+    assert!(w.round(&look(1), at(2)).is_empty());
+    // Two between two looks: one event for both.
+    let e = w.round(&look(3), at(300));
+    assert_eq!(e[0].3, json!({"times": 2, "recent": 3, "count": 3}));
+    assert!(e[0].2.contains("3 times"), "{}", e[0].2);
+    assert!(w.round(&look(3), at(899)).is_empty());
+    let p = w.problems();
+    assert_eq!((p.len(), &p[0]["recent"]), (1, &json!(3)));
+    let e = w.round(&look(3), at(900));
+    assert_eq!(
+        (e[0].1, &e[0].3),
+        ("ok", &json!({"count": 3, "over": true}))
+    );
+    assert!(w.problems().is_empty());
+    // A new one much later counts from 1 again.
+    let e = w.round(&look(4), at(5000));
+    assert_eq!(e[0].3, json!({"times": 1, "recent": 1, "count": 4}));
+}
+
+/// A look at one source with `count` missing so far.
+fn missing(count: u64, away: bool) -> Look {
+    let m = MissingLook {
+        count,
+        away,
+        rate: 48_000,
+        wait_too_short: None,
+    };
+    Look {
+        missing: [("STAGE (Mics)".to_owned(), m)].into(),
+        sound_missing_clear: Duration::from_secs(60),
+        ..Default::default()
+    }
+}
+
+/// Sound missing from a source that sends is a problem that says whose and how much, its
+/// numbers following without another event, until a minute without more. What was missing
+/// before the first look (the source's start) is none.
+#[test]
+fn sound_missing_from_a_source_is_a_problem_until_it_is_calm() {
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let mut w = Watcher::default();
+    assert!(w.round(&missing(960, false), at(0)).is_empty());
+    // (Seen at this look, told at the next: the source may just have stopped.)
+    assert!(w.round(&missing(1440, false), at(1)).is_empty());
+    let e = w.round(&missing(1440, false), at(2));
+    assert_eq!((names(&e), e[0].1), (vec!["sound_missing"], "warning"));
+    assert_eq!(
+        e[0].3,
+        json!({"source": "STAGE (Mics)", "count": 1440, "new": 480,
+               "counts": "samples", "missing_ms": 10.0})
+    );
+    assert!(e[0].2.contains("STAGE (Mics)") && e[0].2.contains("10.0 ms"));
+    assert!(w.round(&missing(1920, false), at(30)).is_empty());
+    assert!(w.round(&missing(1920, false), at(31)).is_empty());
+    let p = w.problems();
+    assert_eq!((p.len(), &p[0]["new"]), (1, &json!(960)));
+    assert!(w.round(&missing(1920, false), at(90)).is_empty());
+    let e = w.round(&missing(1920, false), at(91));
+    assert_eq!((e[0].1, &e[0].3["over"]), ("ok", &json!(true)));
+    assert!(w.problems().is_empty());
+}
+
+/// Where the wait for the network is set too short, the missing sound says so with both
+/// figures; the wait it finds by itself, or a figure that is enough, is no reason. Nor does
+/// the end of the problem give one.
+#[test]
+fn sound_missing_for_a_wait_set_too_short_says_so() {
+    let source = |net_ms: f64| NetState {
+        net_ms,
+        net_learned_ms: 18.0,
+        ..by_time("STAGE (Mics)", None)
+    };
+    let short = |net_ms: f64, wait: NetWait| {
+        missing_in(&[source(net_ms)], 48_000, wait)["STAGE (Mics)"].wait_too_short
+    };
+    assert_eq!(short(5.0, NetWait::Fixed(5_000_000)), Some((5.0, 18.0)));
+    assert_eq!(short(5.0, NetWait::Ceiling(5_000_000)), Some((5.0, 18.0)));
+    assert_eq!(short(18.0, NetWait::Ceiling(30_000_000)), None);
+    assert_eq!(short(5.0, NetWait::Auto), None);
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let look = |count: u64| {
+        let mut l = missing(count, false);
+        for m in l.missing.values_mut() {
+            m.wait_too_short = Some((5.0, 18.0));
+        }
+        l
+    };
+    let mut w = Watcher::default();
+    w.round(&look(0), at(0));
+    w.round(&look(480), at(1));
+    let e = w.round(&look(480), at(2));
+    assert_eq!(names(&e), ["sound_missing"]);
+    assert_eq!(
+        e[0].3,
+        json!({"source": "STAGE (Mics)", "count": 480, "new": 480, "counts": "samples",
+               "missing_ms": 10.0, "wait_set_ms": 5.0, "wait_needs_ms": 18.0})
+    );
+    assert!(
+        e[0].2.contains("is set to 5 ms, this source needs 18 ms"),
+        "{}",
+        e[0].2
+    );
+    let e = w.round(&look(480), at(62));
+    assert_eq!((e[0].1, e[0].3.get("wait_set_ms")), ("ok", None));
+}
+
+/// A source that stops, stays away and comes back: what is counted next to its silence is
+/// no missing sound.
+#[test]
+fn a_source_that_stops_has_no_sound_missing() {
+    let t0 = Instant::now();
+    let mut w = Watcher::default();
+    let steps = [
+        (0, false),
+        // Counted just before it is known to be away, while it is, and as it returns.
+        (4800, false),
+        (52_800, true),
+        (100_800, true),
+        (120_000, false),
+        (120_000, false),
+        (120_000, false),
+    ];
+    for (i, (count, away)) in steps.into_iter().enumerate() {
+        let now = t0 + Duration::from_secs(i as u64);
+        let e = w.round(&missing(count, away), now);
+        assert!(e.is_empty(), "{i}: {e:?}");
+    }
+    assert!(w.problems().is_empty());
+}
+
+/// A source gone while its missing sound is a problem: that still ends after the calm time.
+#[test]
+fn the_missing_sound_of_a_source_that_is_gone_is_over_in_its_time() {
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let mut w = Watcher::default();
+    w.round(&missing(96, false), at(0));
+    w.round(&missing(240, false), at(1));
+    let e = w.round(&missing(240, false), at(2));
+    assert_eq!(
+        (names(&e), &e[0].3["new"]),
+        (vec!["sound_missing"], &json!(144))
+    );
+    let gone = Look {
+        sound_missing_clear: Duration::from_secs(60),
+        ..Default::default()
+    };
+    assert!(w.round(&gone, at(3)).is_empty());
+    assert_eq!(w.problems().len(), 1);
+    assert_eq!(names(&w.round(&gone, at(62))), ["sound_missing"]);
+    assert!(w.problems().is_empty());
+}
+
+/// What the desk's sources count as missing is looked at by source, a program's own feed
+/// under the name it has among them.
+#[test]
+fn the_missing_sound_is_looked_at_by_source() {
+    let source = |name: &str, missing_samples: u64, away: bool| NetState {
+        missing_samples,
+        away,
+        ..by_time(name, None)
+    };
+    let sources = [
+        source("STAGE (Mics)", 480, false),
+        source("feed clip", 0, true),
+    ];
+    let of = missing_in(&sources, 96_000, NetWait::Auto);
+    let look = |count: u64, away: bool| MissingLook {
+        count,
+        away,
+        rate: 96_000,
+        wait_too_short: None,
+    };
+    assert_eq!(of.len(), 2);
+    assert_eq!(of["STAGE (Mics)"], look(480, false));
+    assert_eq!(of["feed clip"], look(0, true));
 }

@@ -114,6 +114,52 @@ fn receivers_on_this_machine_take_pictures_from_the_ring() {
     }
 }
 
+/// A block's account reaches an input with its own samples over the connection, through
+/// this machine's shared memory and within the program.
+#[test]
+fn a_blocks_account_comes_with_its_samples_every_way() {
+    use idn_sound::time::{Account, Clock};
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let out = Output::new(&publisher, OutputConfig::new("Accounts")).unwrap();
+    let start = Account::taken(1_000_000, 48_000, Clock::Site(7)).after(1_333_333);
+    for (machine, local) in [(false, false), (true, false), (false, true)] {
+        let input = Input::open(InputConfig {
+            machine,
+            local,
+            ..InputConfig::new(&format!("127.0.0.1:{}", out.port()))
+        })
+        .unwrap();
+        // Each block's samples are its running number.
+        let (mut sent, mut got) = (0usize, 0);
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end && got < 5 {
+            let _ = out.send_audio(
+                AudioBlock::new(48000, vec![vec![sent as f32; 96]]),
+                AudioOptions {
+                    account: Some(start.skip(sent * 96)),
+                    ..AudioOptions::default()
+                },
+            );
+            sent += 1;
+            while let Some(ev) = input.recv(Duration::from_millis(2)) {
+                if let InputEvent::Audio(a) = ev
+                    && (a.via == "machine") == machine
+                    && (a.via == "local") == local
+                {
+                    let block = a.channels[0][0].round() as usize;
+                    assert_eq!(a.account, Some(start.skip(block * 96)), "{}", a.via);
+                    got += 1;
+                }
+            }
+        }
+        assert_eq!(got.min(5), 5, "machine {machine}, local {local}");
+    }
+}
+
 #[test]
 fn a_desk_taking_only_sound_gets_it_from_the_ring_in_order() {
     // As the desk takes a source: no pictures asked for, short blocks, many channels.

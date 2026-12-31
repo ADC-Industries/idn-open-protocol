@@ -217,7 +217,7 @@ pub(super) fn still_planar(f: FrameRef) -> io::Result<PlanarFrame> {
 
 /// A decoded still as straight RGBA, sRGB-encoded and full range (a Y'CbCr picture by
 /// its own matrix): (width, height, `width * height * 4` bytes).
-fn still_rgba_of(f: FrameRef) -> io::Result<(usize, usize, Vec<u8>)> {
+pub(super) fn still_rgba_of(f: FrameRef) -> io::Result<(usize, usize, Vec<u8>)> {
     let (w, h) = f.size();
     let dst = Frame::alloc(w, h, ff::AVPixelFormat::AV_PIX_FMT_RGBA)?;
     let src = if f.is_rgb() { (false, true) } else { f.ycbcr() };
@@ -225,14 +225,39 @@ fn still_rgba_of(f: FrameRef) -> io::Result<(usize, usize, Vec<u8>)> {
     Ok((w, h, dst.to_plane(0, w * 4, h).data))
 }
 
-/// The first picture of a file (anything FFmpeg reads) through `make`.
-fn first_picture<T>(
+/// Refuses the decoded picture `f` of the file `shown` past `limits`: where the file's header
+/// gives no size, or another one, the decoder's own limit alone let it through, and that has
+/// some room.
+pub(super) fn within(limits: Option<PictureLimits>, shown: &str, f: FrameRef) -> io::Result<()> {
+    let (w, h) = f.size();
+    limits.map_or(Ok(()), |l| l.picture(shown, w, h))
+}
+
+/// The first picture of a file (anything FFmpeg reads) through `make`; with `limits` only one
+/// within them, and of a file on this machine nothing it names elsewhere. `held`: where that
+/// file's bytes are already, read before; they are taken from there, if FFmpeg knows them
+/// without the file's name.
+pub(super) fn first_picture<T>(
     path: impl AsRef<Path>,
+    held: Option<&str>,
+    limits: Option<PictureLimits>,
     make: impl Fn(FrameRef) -> io::Result<T>,
 ) -> io::Result<T> {
     let path = path.as_ref().to_string_lossy().into_owned();
-    let mut demux = Demuxer::open(&path)?;
-    demux.set_read_timeout(Some(address_wait()));
+    let mut demux = match limits.filter(|_| !path.contains("://")) {
+        Some(l) => match held.map(|h| Demuxer::open_local(h, Default::default())) {
+            Some(Ok(d)) => d,
+            _ => {
+                l.file(&path)?;
+                Demuxer::open_local(&path, Default::default())?
+            }
+        },
+        None => {
+            let mut d = Demuxer::open(&path)?;
+            d.set_read_timeout(Some(address_wait()));
+            d
+        }
+    };
     // (An address may hold a login or a key: hidden, as in the opening's errors.)
     let shown = crate::mux::redact(&path);
     let v = demux
@@ -240,13 +265,31 @@ fn first_picture<T>(
         .iter()
         .position(|s| s.video)
         .ok_or_else(|| io::Error::other(format!("{shown}: no picture")))?;
-    let mut dec = FileDecoder::open(&demux.streams[v], None)?;
+    let stream = &demux.streams[v];
+    let mut dec = match limits {
+        Some(l) => {
+            // (Without a size here, the decoder keeps to the limit.)
+            if stream.width > 0 && stream.height > 0 {
+                l.picture(&shown, stream.width, stream.height)?;
+            }
+            // (The decoder counts a row filled up to its own alignment, so it gets some
+            // room over the limit: a picture of exactly the limit was refused by it, as
+            // "no picture decoded".)
+            let room = (l.pixels / 8).max(1 << 16);
+            let most = l.pixels.saturating_add(room).min(i64::MAX as u64) as i64;
+            FileDecoder::open_bounded(stream, 4, most)?
+        }
+        None => FileDecoder::open(stream, None)?,
+    };
     // (A packet names FFmpeg's stream number, not the place in `streams`: a timecode
     // track first in a camera's file makes them differ.)
     let v_idx = demux.streams[v].index;
     let first = |dec: &mut FileDecoder| -> io::Result<Option<T>> {
         match dec.receive()? {
-            Some((f, _)) => make(f).map(Some),
+            Some((f, _)) => {
+                within(limits, &shown, f)?;
+                make(f).map(Some)
+            }
             None => Ok(None),
         }
     };
@@ -269,7 +312,7 @@ fn first_picture<T>(
 /// 4–10 pictures a second). BT.709, limited range; with its alpha (SHQ7)
 /// when the picture has one.
 pub fn still(path: impl AsRef<Path>) -> io::Result<PlanarFrame> {
-    first_picture(path, still_planar)
+    first_picture(path, None, None, still_planar)
 }
 
 /// A picture file as [`still`] reads it, as straight RGBA instead (sRGB-encoded, full
@@ -277,7 +320,7 @@ pub fn still(path: impl AsRef<Path>) -> io::Result<PlanarFrame> {
 /// bytes). For drawing it with other graphics (a title's logo), with no trip through
 /// Y'CbCr.
 pub fn still_rgba(path: impl AsRef<Path>) -> io::Result<(usize, usize, Vec<u8>)> {
-    first_picture(path, still_rgba_of)
+    first_picture(path, None, None, still_rgba_of)
 }
 
 /// A picture to send: 8 bits a sample, and the same planes above that beside it when it

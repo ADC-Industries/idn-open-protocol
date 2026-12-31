@@ -149,7 +149,7 @@ pub(super) fn connection(slot: &Arc<Slot>, shared: &std::sync::Weak<Shared>) {
         receive(slot, &input, shared, idle_after);
         *slot.status.lost.lock_ok() = None;
         // Disconnected: nothing of it kept (a frozen picture shown when it comes back
-        // into use), its sound lanes left to the frame clock to drop.
+        // into use).
         *slot.link.input.lock_ok() = None;
         drop(input);
         slot.link.active.store(false, Ordering::Relaxed);
@@ -493,7 +493,8 @@ pub(super) fn sync_on_for_test(slot: &Slot, t0: Instant, fps: (u64, u64)) {
 }
 
 /// An input's receiving while its connection is open (until it stops, or stays unused for
-/// `idle_after`): the newest picture kept; sound to its lane while it has one.
+/// `idle_after`): the newest picture kept; its sound into rings by its sample numbers, where
+/// every mix reads it.
 /// Pictures are made the input's (converted, filtered) on a thread of their own, the
 /// newest kept: a 4K file's picture with a filter took longer than its sound's blocks
 /// come, and the sound waited behind it (gaps in the program's sound).
@@ -503,8 +504,12 @@ fn receive(
     shared: &std::sync::Weak<Shared>,
     idle_after: Duration,
 ) {
-    // (Its sound goes to its lanes, resampled, on this thread.)
+    // (Its sound is resampled on this thread.)
     idn_common::rt::flush_denormals();
+    let Some(timed) = shared.upgrade().map(|sh| sh.sound.timed.clone()) else {
+        return;
+    };
+    let mut source = timed.source();
     let mailbox: Arc<Mailbox> = Arc::default();
     let maker = {
         let (slot, mailbox, shared) = (slot.clone(), mailbox.clone(), shared.clone());
@@ -531,8 +536,6 @@ fn receive(
                 }
             })
     };
-    // The level the last sound block ended at.
-    let mut gain_now = 1f32;
     // Coefficients reconstructed on the GPU here (a too-large picture by the compositor
     // alone). Once the GPU fails, no more coefficients are asked for: the input decodes
     // its pictures itself.
@@ -551,11 +554,6 @@ fn receive(
     let grid_pick = grid_pick_asked();
     let mut grid_last: Option<i128> = None;
     sync_off(slot, "a new connection");
-    // Its sound held back with the pictures its frame synchroniser holds: for its lanes, and
-    // for its own recording. Run from the synchroniser's first picture on, held back or not,
-    // so that a hold has the sound before to begin with.
-    let mut with_sync = false;
-    let (mut for_lanes, mut for_iso) = (HeldBack::default(), HeldBack::default());
     slot.sound.came_to.store(0, Ordering::Relaxed);
     let mut away = Away::default();
     while !slot.link.stop.load(Ordering::Relaxed) && !slot.link.reopen.load(Ordering::Relaxed) {
@@ -685,92 +683,26 @@ fn receive(
                 let two = how.and_then(|d| d.stereo(&a.channels));
                 let channels: &[Vec<f32>] = two.as_ref().map_or(&a.channels[..], |t| &t[..]);
                 slot.sound.meter.lock_ok().add(channels);
-                with_sync = with_sync || sync_works(slot);
-                let ms_of = |us: &std::sync::atomic::AtomicU32| {
-                    if with_sync {
-                        us.load(Ordering::Relaxed) as f32 / 1000.0
-                    } else {
-                        0.0
+                if let Some(left) = channels.first() {
+                    // (As it came: what holds its pictures back is in their age.)
+                    let sides = [left, channels.get(1).unwrap_or(left)].map(Vec::as_slice);
+                    let stamp = Some(a.header.timestamp);
+                    let (account, rate) = (a.account.as_ref(), a.header.sample_rate);
+                    // (When it came, not when this loop got to it: a slow picture before it
+                    // is no lateness of the network's.)
+                    let at = timed.clock.came(a.received);
+                    source.over(a.trip);
+                    if source.arrived(account, rate, stamp, sides, &at) {
+                        *slot.sound.tap.lock_ok() = Some(source.tap());
                     }
-                };
-                let sync_ms = ms_of(&slot.sound.sync_held_us);
-                let held = if with_sync {
-                    for_lanes.run(channels, sync_ms, a.header.sample_rate.max(1))
-                } else {
-                    channels
-                };
-                // The time just past it (the source's); held back, it is that much older.
+                }
+                // The time just past it (the source's).
                 let n = a.channels.first().map_or(0, Vec::len) as i64;
                 let end = a.header.timestamp + n * 10_000_000 / a.header.sample_rate.max(1) as i64;
-                let held_end = end - (sync_ms * 10_000.0) as i64;
-                // Into the monitor while it is heard there (§S.24; without pictures, so as it
-                // comes), and the Preview output while on preview (§S.25).
-                for (lane, channels, end) in [
-                    (&slot.sound.monitor_lane, channels, end),
-                    (&slot.sound.preview_lane, held, held_end),
-                ] {
-                    if let Some((lane, _, tail)) = lane.lock_ok().as_mut() {
-                        let at = idn_open_protocol::audio::site_time(
-                            a.header.timestamp,
-                            a.header.metadata.as_deref(),
-                        );
-                        lane.push_timed(a.header.sample_rate, channels, None, at);
-                        *tail = Some(end);
-                    }
-                }
-                // Its own sound for ISO recording, held back as its pictures are.
-                if !slot.rec.iso.lock_ok().is_empty() {
-                    let rate = a.header.sample_rate.max(1);
-                    let (hold, now) = (sound_hold(slot), Instant::now());
-                    let own = if with_sync {
-                        for_iso.run(channels, ms_of(&slot.rec.sync_held_us), rate)
-                    } else {
-                        channels
-                    };
-                    slot.rec.sound.lock_ok().push(own, rate, hold, now);
-                } else {
-                    for_iso.clear();
-                }
-                // Its sound into the sound-track recordings that take it.
-                for (_, lane, _, tail) in slot.sound.track_lanes.lock_ok().iter_mut() {
-                    let at = idn_open_protocol::audio::site_time(
-                        a.header.timestamp,
-                        a.header.metadata.as_deref(),
-                    );
-                    lane.push_timed(a.header.sample_rate, held, None, at);
-                    *tail = Some(held_end);
-                }
-                let lane = slot.sound.lane.lock_ok();
                 slot.sound.came_to.store(end, Ordering::Relaxed);
                 slot.sound
                     .came_mono
                     .store(idn_open_protocol::ptp::mono_ns(), Ordering::Relaxed);
-                if let Some(lane) = lane.as_ref() {
-                    let mut tail = slot.sound.audio_tail.lock_ok();
-                    let at = idn_open_protocol::audio::site_time(
-                        a.header.timestamp,
-                        a.header.metadata.as_deref(),
-                    );
-                    // At its level in the stream, a change ramped over the block (no click).
-                    let g = f32::from_bits(slot.sound.gain.load(Ordering::Relaxed));
-                    if g == 1.0 && gain_now == 1.0 {
-                        lane.push_timed(a.header.sample_rate, held, None, at);
-                    } else {
-                        let scaled: Vec<Vec<f32>> = held
-                            .iter()
-                            .map(|c| {
-                                let n = c.len().max(1) as f32;
-                                c.iter()
-                                    .enumerate()
-                                    .map(|(i, v)| v * (gain_now + (g - gain_now) * i as f32 / n))
-                                    .collect()
-                            })
-                            .collect();
-                        lane.push_timed(a.header.sample_rate, &scaled, None, at);
-                    }
-                    gain_now = g;
-                    *tail = Some(held_end);
-                }
             }
             // A desk's own output says how late its processing has each channel: its first
             // two are heard.
@@ -796,6 +728,9 @@ fn receive(
             }
             Some(InputEvent::State(st)) => {
                 let up = matches!(st, ConnectionState::Connected(_));
+                if up {
+                    source.connected();
+                }
                 // Why it was lost, while it is (§S.37's events).
                 match &st {
                     ConnectionState::Lost(why) => *slot.status.lost.lock_ok() = Some(why.clone()),
@@ -828,6 +763,7 @@ fn receive(
             _ => {}
         }
     }
+    *slot.sound.tap.lock_ok() = None;
     refused.flush();
     let (m, cv) = &*mailbox;
     m.lock_ok().1 = true;
@@ -1168,18 +1104,6 @@ pub(super) fn input_lined_up(slot: &Slot) -> LinedUp {
     )
 }
 
-/// How long an input's own sound is held back ([`input_lined_up`]).
-pub(super) fn sound_hold(slot: &Slot) -> Duration {
-    Duration::from_micros((input_lined_up(slot).held_ms * 1000.0).round() as u64)
-}
-
-/// The latency of a lane of an input's own sound, ms: the sound buffer's, and what its
-/// delays hold its sound back by ([`input_lined_up`]).
-/// The delay of the sound that comes without pictures (`State::delay_ms`) is not in it.
-pub(super) fn sound_latency_ms(slot: &Slot) -> u32 {
-    SOUND_BUFFER_MS + input_lined_up(slot).held_ms.round() as u32
-}
-
 /// The pictures an input holds back now, and their memory in bytes (here and on the GPU).
 pub(super) fn held_now(slot: &Slot) -> (usize, usize) {
     let held = slot.pics.held.lock_ok();
@@ -1204,8 +1128,7 @@ fn show(slot: &Slot, f: Arc<Frame>, raw: Arc<Frame>, ts: Option<i64>) {
 /// replaced between two looks). A picture's time is its hold after it came, the hold as
 /// it is now: a delay made shorter is in force at once (the pictures waited out the old
 /// one while the sound already had the new). Its timestamp is that
-/// much later too (the sound is stamped against the picture shown as against one that
-/// came then).
+/// much later too (the sound is placed by the picture shown as by one that came then).
 fn release(
     slot: &Slot,
     held: &mut std::collections::VecDeque<Held>,
@@ -1237,9 +1160,9 @@ fn release(
 /// What a held picture's time is moved by when it is shown after `all`, its input's hold
 /// being `wait`: what it waited, and no more than the hold. One sent on early has waited
 /// less. One the frame synchroniser placed has waited longer, up to a frame: that wait is
-/// not a delay that was asked for, and the sound held back with it keeps its time too
-/// (`SlotSound::audio_tail`), so a time moved by it put the program's sound that much too
-/// early for whoever lines sound and pictures up by their times.
+/// not a delay that was asked for, and the picture's age has it, by which its sound is placed:
+/// a time moved by it put the program's sound that much too early for whoever lines sound and
+/// pictures up by their times.
 fn stamped_wait(all: Duration, wait: Duration) -> Duration {
     all.min(wait)
 }
@@ -1366,9 +1289,9 @@ pub(super) fn filters_tick(sh: &Arc<Shared>) {
     }
 }
 
-/// The program size version of an input's newest picture (cached until a new one), its
-/// timestamp noted as shown: 4:2:2 (a 4:2:0 picture kept so for the CPU compositor,
-/// §S.2a, is written up for those that take this).
+/// The program size version of an input's newest picture (cached until a new one): 4:2:2 (a
+/// 4:2:0 picture kept so for the CPU compositor, §S.2a, is written up for those that take
+/// this).
 pub(super) fn fitted(slot: &Slot, w: usize, h: usize) -> Option<Arc<Frame>> {
     fitted_as(slot, w, h, crate::frame::Sampling::S422)
 }
@@ -1387,14 +1310,12 @@ pub(super) fn fitted_as(
         crate::frame::Sampling::S422 => slot.pics.fitted.lock_ok(),
         crate::frame::Sampling::S420 => slot.pics.fitted_420.lock_ok(),
     };
-    if let Some((n, f, ts)) = cache.as_ref()
+    if let Some((n, f)) = cache.as_ref()
         && *n == seq
     {
-        slot.sound.shown_ts.store(*ts, Ordering::Relaxed);
         return Some(f.clone());
     }
     let raw = shown(slot)?;
-    let ts = slot.sound.shown_ts.load(Ordering::Relaxed);
     let f = if (raw.width, raw.height) == (w, h) {
         // Coefficients (asked for while there was to be a GPU) as samples: the CPU's
         // compositing found no planes in them, so mixes, keys and fade to black did
@@ -1407,7 +1328,7 @@ pub(super) fn fitted_as(
     } else {
         Arc::new(raw.fitted_as(w, h, s))
     };
-    *cache = Some((seq, f.clone(), ts));
+    *cache = Some((seq, f.clone()));
     Some(f)
 }
 
@@ -1516,40 +1437,6 @@ pub(super) fn follow_worker(slot: &Arc<Slot>, shared: &std::sync::Weak<Shared>) 
             None => slot.status.connected.store(false, Ordering::Relaxed),
         }
     }
-}
-
-/// Keeps the inputs feeding `mixer` (each through the lane `lane_of` gives, at its
-/// latency) as `want`: lanes made for those that came, dropped for those that went.
-pub(super) fn follow(
-    mixer: &Arc<Mixer>,
-    inputs: &BTreeMap<u32, Arc<Slot>>,
-    lane_of: fn(&Slot) -> &InputLane,
-    want: Vec<(u32, u32)>,
-    from: &mut Vec<(u32, u32)>,
-) {
-    if want == *from {
-        return;
-    }
-    // Only the lanes that went dropped and those that came made, as the program's: a lane
-    // made again for an input still heard was silent until it filled.
-    for old in from.iter().filter(|o| !want.contains(o)) {
-        if let Some(slot) = inputs.get(&old.0) {
-            *lane_of(slot).lock_ok() = None;
-        }
-    }
-    for &(id, lat) in want.iter().filter(|l| !from.contains(l)) {
-        let lane = mixer.lane(&LaneConfig {
-            latency_ms: lat,
-            max_correction_ppm: 1000.0,
-            // (As the program's lanes: no step a few seconds in.)
-            keep_start_level: true,
-            // (A frame is taken at once: what that needs is held from the start.)
-            cover_start: true,
-            ..Default::default()
-        });
-        *lane_of(&inputs[&id]).lock_ok() = Some((lane, lat, None));
-    }
-    *from = want;
 }
 
 /// Forgets the preset a camera was last sent to: it may not be there (or no longer), and

@@ -6,6 +6,10 @@
 
 use idn_voice_audio::opus::{App, EncoderConfig};
 
+/// How far decoded sound lies behind the sound that was coded, samples at 48 kHz: the
+/// flow's coder's look-ahead ([`Encoder::look_ahead`]), which no packet says.
+pub const LOOK_AHEAD: usize = 120;
+
 /// Encodes one channel.
 pub struct Encoder {
     enc: idn_voice_audio::Encoder,
@@ -93,6 +97,7 @@ mod tests {
         let mut enc = Encoder::new(FRAME_SAMPLES, crate::BITRATE).unwrap();
         let mut dec = Decoder::new().unwrap();
         let delay = enc.look_ahead();
+        assert_eq!(delay, LOOK_AHEAD);
         let total = FRAME_SAMPLES * 200;
         let src = sine(1000.0, total, 0);
         let mut out = Vec::new();

@@ -153,6 +153,52 @@ pub(crate) fn machine_problems(
             json!({"service": id, "line": s.attr("line")}),
         ));
     }
+    // Services that crashed lately (§N.14.4): they run again, or are about to.
+    for s in e.children_named("service") {
+        let n = |k: &str| s.attr(k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let crashes = n("crashes_in_window");
+        if crashes == 0 {
+            continue;
+        }
+        let id = s.attr("id").unwrap_or("");
+        let times = match crashes {
+            1 => "once".to_owned(),
+            n => format!("{n} times"),
+        };
+        out.push(problem(
+            "service_crashed",
+            "warning",
+            &format!(
+                "{machine}: {} crashed {times} in the last {} min",
+                s.attr("title").filter(|t| !t.is_empty()).unwrap_or(id),
+                n("window_s").div_ceil(60)
+            ),
+            json!({"service": id, "crashes": crashes, "restarts": n("restarts_in_window"),
+                   "window_s": n("window_s"), "last_exit": s.attr("last_exit")}),
+        ));
+    }
+    // What its programs say is wrong now (§N.41.3), counted: each is in the Node's own
+    // `faults`.
+    if let Some(f) = e.child("faults") {
+        let n = |k: &str| f.attr(k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let (errors, warnings) = (n("errors"), n("warnings"));
+        if errors + warnings > 0 {
+            let words = |n: u64, one: &str| match n {
+                1 => format!("1 {one}"),
+                n => format!("{n} {one}s"),
+            };
+            out.push(problem(
+                "program_faults",
+                if errors > 0 { "error" } else { "warning" },
+                &format!(
+                    "{machine}: its programs report {} and {}",
+                    words(errors, "error"),
+                    words(warnings, "warning")
+                ),
+                json!({"errors": errors, "warnings": warnings}),
+            ));
+        }
+    }
     // An update that failed or was put back (idn-site-manager.md §SM.9).
     if let Some(u) = e.child("update") {
         out.extend(update_problem(

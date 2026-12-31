@@ -11,6 +11,7 @@
 
 pub mod clock;
 pub mod decode_queue;
+pub mod engine;
 pub mod events;
 pub mod health;
 mod jni;
@@ -19,7 +20,6 @@ pub mod offsite;
 pub mod player;
 pub mod screen;
 pub mod site;
-pub mod sound;
 pub mod thumb;
 
 #[cfg(target_os = "android")]
@@ -85,6 +85,11 @@ pub struct Config {
     /// left out: [`site::OUTBOX_MB`].
     #[serde(default)]
     pub outbox_max_mb: Option<i64>,
+    /// How long the screen itself takes to show a picture it is given, in ms (0 to 500),
+    /// which Android doesn't tell: picture and sound are lined up with it counted in. Left
+    /// out: as `IDN_DISPLAY_SCREEN_MS` says (0).
+    #[serde(default)]
+    pub screen_ms: Option<f64>,
 }
 
 fn lan_port() -> u16 {
@@ -121,6 +126,17 @@ impl Config {
                 format!("outbox_max_mb: {min} to {max} (MB), not {mb}"),
             )),
         }
+    }
+
+    /// How picture and sound are kept together ([`engine`]).
+    fn together(&self) -> idn_sound::together::Settings {
+        let screen_ms = self.screen_ms.or_else(|| {
+            idn_common::switches::value("IDN_DISPLAY_SCREEN_MS")?
+                .trim()
+                .parse()
+                .ok()
+        });
+        engine::settings(self.refresh_hz, screen_ms)
     }
 
     /// This receiver's name as sources see it: the device's name in capitals, `(Display)`.
@@ -285,15 +301,13 @@ impl Display {
             fingerprint: config.fingerprint.clone(),
             decode_limit,
             keepup: keepup::KeepUpSettings::default(),
+            together: config.together(),
         };
         #[cfg(target_os = "android")]
         let (video, player) = {
             let video = android::Video::default();
-            let player = Player::start(
-                pc,
-                Box::new(video.clone()),
-                Box::new(android::Audio::start()),
-            );
+            let audio = Box::new(android::Audio::start());
+            let player = Player::start(pc, Box::new(video.clone()), audio);
             (video, player)
         };
         #[cfg(not(target_os = "android"))]
@@ -594,12 +608,14 @@ fn secure_with(
 #[cfg(not(target_os = "android"))]
 mod host {
     //! Off Android (the workspace's tests): no decoder, no sound.
+    use crate::decode_queue::When;
     use crate::player::{AudioOut, VideoOut};
+    use idn_audio::timed::TimedIn;
     use idn_open_protocol::input::CompressedVideo;
 
     pub struct NoVideo;
     impl VideoOut for NoVideo {
-        fn frame(&mut self, _: CompressedVideo) -> std::io::Result<()> {
+        fn frame(&mut self, _: CompressedVideo, _: When) -> std::io::Result<()> {
             Ok(())
         }
         fn poll(&mut self) -> Option<((u32, u32), u16)> {
@@ -614,7 +630,9 @@ mod host {
 
     pub struct NoAudio;
     impl AudioOut for NoAudio {
-        fn block(&mut self, _: &[f32], _: u32, _: Option<i64>) {}
+        fn open(&mut self) -> Option<TimedIn> {
+            None
+        }
         fn stop(&mut self) {}
     }
 }

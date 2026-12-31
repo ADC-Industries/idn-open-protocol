@@ -2,14 +2,15 @@
 
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::color::{AlphaMode, ColorConfig, Transfer};
-use idn_open_protocol::input::{Input, InputConfig, InputEvent};
+use idn_open_protocol::input::{ConnectionState, Input, InputConfig, InputEvent};
 use idn_open_protocol::shq::Plane;
-use idn_open_protocol::sync::{SyncSound, SyncStats};
+use idn_sound::delay::NetWait;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 mod card;
+mod engine;
 mod handlers;
 use handlers::*;
 
@@ -20,6 +21,19 @@ pub struct Picture {
     pub width: u32,
     pub height: u32,
     pub kind: Kind,
+}
+
+impl Picture {
+    /// About how much memory it takes, here or on the GPU.
+    fn bytes(&self) -> usize {
+        let (w, h) = (self.width as usize, self.height as usize);
+        match &self.kind {
+            Kind::Planes { y, cb, cr, .. } => y.len() + cb.len() + cr.len(),
+            Kind::Rgba(v) => v.len(),
+            Kind::Gpu { chroma, .. } => w * h + 2 * chroma.0 as usize * chroma.1 as usize,
+            Kind::GpuRgba(_) => w * h * 4,
+        }
+    }
 }
 
 impl Drop for Picture {
@@ -266,6 +280,8 @@ pub struct Link {
     pub sound: Mutex<Option<(Vec<u16>, f32)>>,
     /// Whether the sound makes its group's pictures wait.
     pub hold: Mutex<Hold>,
+    /// How long the network is waited for, for picture and sound.
+    pub net_wait: Mutex<NetWait>,
 }
 
 /// Whether a wall's pictures wait until this screen's sound can be on time with them
@@ -298,77 +314,12 @@ pub struct Seen {
     /// Pictures that came but couldn't be shown: HDR on the GPU that could be neither
     /// tone-mapped there nor read back.
     pub unshown: u64,
-    /// The sound's lane on the card, about once a second while sound comes: whether it
-    /// plays by time, its latency, how it is locked to the source.
-    pub sound: Option<idn_open_protocol::audio::LaneStats>,
+    /// How the sound plays on the card, about once a second while sound comes.
+    pub sound: Option<idn_display_proto::proto::SoundStats>,
     /// The sound card, when one is asked for: open, or why not.
     pub sound_card: Option<idn_display_proto::proto::SoundCardStats>,
-}
-
-/// The sound's latency on the card, ms: by the card's level, as it always was, or by time
-/// (each sample this long after its site time) for a block on this machine's grandmaster.
-const SOUND_MS: u32 = 40;
-
-/// How early a synced input (a wall, §E.14) hands sound over before its moment: the
-/// latency a lane by level holds, so sound played by level is heard at the moment, and
-/// sound played by time is in its lane that long before it is due.
-const SOUND_LEAD: Duration = Duration::from_millis(SOUND_MS as u64);
-
-/// A lane's latency within this of what it should be is left as it is (a source whose
-/// moments follow its arrivals moves them by its jitter: set again with every block, the
-/// lane would cut or pad each time).
-const SOUND_SLACK_MS: u32 = 2;
-
-/// The latency the sound's lane holds for a block, ms, given what it holds `now`. `ours`:
-/// the block is on this machine's grandmaster (`audio::site_time`); `present_site_us`:
-/// its moment on a synced input; `timestamp`: its timestamp (100 ns).
-///
-/// Unsynced, [`SOUND_MS`], by time when the block is ours (two displays of one source
-/// play the same sample together), else by level as before.
-///
-/// Synced, the picture is shown at the block's timestamp plus the group's delay (its
-/// moment). The input used to hold sound until that moment and the lane added its own
-/// 40 ms on top: the sound came 40 ms after the picture. Now the input hands it over
-/// [`SOUND_LEAD`] early, and a block that is ours plays by time with the group's delay as
-/// the lane's latency (its moment less its timestamp): each sample is heard at its
-/// picture's moment, the card's own delay counted in, on every screen of the wall alike.
-/// One not ours plays by level at [`SOUND_MS`]: handed over that much early, it is heard
-/// at about its moment (plus the card's delay, as before). A delay out of range (a clock
-/// step: the moment is "now") leaves the latency as it is.
-fn lane_ms(now: u32, ours: bool, present_site_us: Option<i64>, timestamp: i64) -> u32 {
-    let Some(moment) = present_site_us.filter(|_| ours) else {
-        return SOUND_MS;
-    };
-    let delay_us = moment.saturating_sub(timestamp / 10);
-    if !(0..=10_000_000).contains(&delay_us) {
-        return now;
-    }
-    let ms = ((delay_us + 500) / 1000).max(1) as u32;
-    if ms.abs_diff(now) <= SOUND_SLACK_MS {
-        now
-    } else {
-        ms
-    }
-}
-
-/// What a lane by time that needs `card` of the group's delay ([`idn_audio::Lane::card_need`])
-/// has the input measure, with `hold` as set; and how far the delay is still from what the
-/// sound needs, ms, by `sync`, the input's figures (for [`idn_audio::Lane::cover_margin`]):
-/// `None` where the delay isn't made for the sound, or it isn't known yet.
-fn sound_and_delay(
-    card: Option<Duration>,
-    hold: Hold,
-    sync: Option<&SyncStats>,
-) -> (Option<SyncSound>, Option<f64>) {
-    let sound = card.map(|card| SyncSound {
-        card,
-        hold_pictures: hold.on,
-        hold_max: hold.max,
-    });
-    let short = sync
-        .filter(|_| card.is_some() && hold.on)
-        .and_then(|s| Some((s.sound_need_ms? - s.delay_ms).max(0.0)));
-    (sound, short)
+    /// How long pictures wait for their moment.
+    pub waits: Option<crate::together::Waits>,
 }
 
 /// What to receive and where its sound goes.
@@ -394,7 +345,8 @@ pub struct Config {
     pub sync: Option<idn_open_protocol::sync::SyncConfig>,
     /// Synced pictures shown by time (§D.8.7): handed over this early and put with their
     /// moment ([`Latest::put_timed`]), each shown at its refresh. `None`: handed over at
-    /// their moment and shown as they come, as before.
+    /// their moment and shown as they come. An unsynced feed's too, by the delay it shares
+    /// with its sound ([`crate::together`]).
     pub lead: Option<Duration>,
 }
 
@@ -422,7 +374,7 @@ fn receive(
     stop: &Arc<AtomicBool>,
     woken: &impl Fn(),
 ) {
-    // (Its sound goes to the card's lane, resampled, on this thread.)
+    // (Its sound goes to the card's playing end, resampled, on this thread.)
     idn_common::rt::flush_denormals();
     let sound = link.sound.lock_ok().clone();
     let mut asked = channels_asked(cfg.audio.is_some(), sound.as_ref());
@@ -440,11 +392,10 @@ fn receive(
     }
     // The sound card, opened (and again: an HDMI output or a USB card there late).
     let card = card::Card::keep(&cfg.audio, link);
-    // When the lane's figures were last put in what was seen, and when the last
+    // When the sound's figures were last put in what was seen, and when the last
     // sound block came.
     let mut sound_said: Option<std::time::Instant> = None;
     let mut sound_last: Option<std::time::Instant> = None;
-    let mut picked = Picked::default();
     // (An error from before this receiver isn't its work's.)
     cfg.gpu_errors.lock_ok().take();
     // A picture too large for the GPU's buffers on the CPU alone; every one once the
@@ -461,20 +412,21 @@ fn receive(
             )))),
             None => idn_shq_gpu::OrCpu::new(None),
         },
+        engine: engine::Engine::new(cfg),
     };
     while !stop.load(Ordering::Relaxed) {
         if let Some(i) = input.take_identify() {
             identify(&cfg.source, i);
         }
         // The sound stopped (the pictures may go on): its figures are no longer
-        // said (§D.8.7: only while it plays; a lane that wasn't there was shown
-        // locked and playing).
+        // said (§D.8.7: only while it plays).
         if sound_stopped(sound_last, std::time::Instant::now()) {
             sound_last = None;
             sound_said = None;
             link.seen.lock_ok().sound = None;
             // (Nor does the group wait for it any more.)
             input.set_sync_sound(None);
+            pics.engine.sound_gone();
         }
         // Other channels chosen, or the card closed or opened: asked for from now on.
         let want = channels_asked(
@@ -485,7 +437,12 @@ fn receive(
             input.set_audio_channels(want.clone());
             asked = want;
         }
-        match input.recv(Duration::from_millis(200)) {
+        // The pictures whose moment has come, and when the next one's does.
+        pics.engine.say(&cfg.source);
+        pics.engine.tell(link);
+        pics.engine.follow_wait(link);
+        let wait = pics.engine.hand_over(latest, woken);
+        match input.recv(wait) {
             Some(InputEvent::Video(v)) => {
                 on_video(v, cfg, &input, &mut pics, link, latest, woken);
             }
@@ -503,18 +460,17 @@ fn receive(
                         .push(t.elapsed().as_secs_f64() * 1e3);
                 }
             }
-            Some(InputEvent::State(st)) => on_state(st, link),
+            Some(InputEvent::State(st)) => {
+                if matches!(st, ConnectionState::Connected(_)) {
+                    pics.engine.connected();
+                }
+                on_state(st, link);
+            }
             Some(InputEvent::Audio(a)) => {
-                let lane = card.as_ref().and_then(|c| c.lane());
-                on_audio(
-                    a,
-                    lane.as_deref(),
-                    &input,
-                    link,
-                    &mut picked,
-                    &mut sound_last,
-                    &mut sound_said,
-                );
+                let e = &mut pics.engine;
+                if e.sound(&a, card.as_ref(), &input, link, &mut sound_said) {
+                    sound_last = Some(std::time::Instant::now());
+                }
             }
             _ => {}
         }
@@ -596,18 +552,6 @@ fn block_index(c: u16, have: Option<&[u16]>) -> Option<usize> {
     }
 }
 
-/// The chosen channels in a block of `n` holding `have` (as [`block_index`]): each
-/// one there as (its index in the block, the card output it plays on), in the order
-/// chosen. A chosen channel the block lacks leaves its output silent; the ones after it
-/// keep theirs (they moved one output down).
-fn picks(chosen: &[u16], have: Option<&[u16]>, n: usize) -> Vec<(usize, u16)> {
-    chosen
-        .iter()
-        .enumerate()
-        .filter_map(|(k, &c)| Some((block_index(c, have).filter(|&i| i < n)?, k as u16)))
-        .collect()
-}
-
 /// How long without a sound block before the sound counts as stopped and its figures
 /// leave the status (§D.8.7): well over a block's time, and over the 1 s they are said at.
 const SOUND_GONE: Duration = Duration::from_secs(2);
@@ -645,8 +589,8 @@ mod tests {
         assert_eq!(to(), None);
     }
 
-    /// The sound's figures go about 2 s after its last block (they stayed
-    /// for the rest of the feed, a lane shown locked and playing that wasn't there).
+    /// The sound's figures go about 2 s after its last block (they stayed for the rest of
+    /// the feed).
     #[test]
     fn the_sound_counts_as_stopped_2_s_after_its_last_block() {
         let t = Instant::now();
@@ -659,76 +603,6 @@ mod tests {
         assert!(sound_stopped(Some(t), t + SOUND_GONE));
         // A block after the moment asked about: not stopped.
         assert!(!sound_stopped(Some(t + Duration::from_secs(1)), t));
-    }
-
-    #[test]
-    fn a_chosen_channel_missing_keeps_the_others_outputs() {
-        // Chosen 3 then 0; the source sends 0 and 1: channel 0 on the second output.
-        assert_eq!(picks(&[3, 0], None, 2), [(0, 1)]);
-        assert_eq!(picks(&[3, 0], Some(&[0]), 1), [(0, 1)]);
-        assert_eq!(picks(&[1, 0], None, 2), [(1, 0), (0, 1)]);
-        assert_eq!(picks(&[4, 9], Some(&[4, 9]), 2), [(0, 0), (1, 1)]);
-    }
-
-    #[test]
-    fn synced_sound_on_our_clock_waits_the_groups_delay_in_its_lane() {
-        // A timestamp (100 ns) and moments 120 ms and 121.4 ms after it (µs).
-        let ts = 17_650_000_000_000_000_i64;
-        let at = |ms: f64| Some(ts / 10 + (ms * 1000.0) as i64);
-        // Unsynced: 40 ms, by time or by level.
-        assert_eq!(lane_ms(SOUND_MS, true, None, ts), SOUND_MS);
-        assert_eq!(lane_ms(SOUND_MS, false, None, ts), SOUND_MS);
-        // Synced, ours: the group's delay (its moment less its timestamp).
-        assert_eq!(lane_ms(SOUND_MS, true, at(120.0), ts), 120);
-        // A ms or two off what it holds: left as it is.
-        assert_eq!(lane_ms(120, true, at(121.4), ts), 120);
-        assert_eq!(lane_ms(120, true, at(126.0), ts), 126);
-        // Synced, not ours: by level at 40 ms (handed over 40 ms early), whatever it held.
-        assert_eq!(lane_ms(120, false, at(120.0), ts), SOUND_MS);
-        // A clock step (the moment before the timestamp, or seconds after): unchanged.
-        assert_eq!(lane_ms(120, true, at(-5_000.0), ts), 120);
-        assert_eq!(lane_ms(120, true, at(20_000.0), ts), 120);
-        // No delay at all: the least a lane holds.
-        assert_eq!(lane_ms(SOUND_MS, true, at(0.0), ts), 1);
-        // The lead is the latency by level: sound by level is heard at its moment.
-        assert_eq!(SOUND_LEAD.as_millis(), u128::from(SOUND_MS));
-    }
-
-    #[test]
-    fn the_groups_delay_is_made_for_the_sound_only_when_asked() {
-        let card_ms = Duration::from_millis(27);
-        let card = Some(card_ms);
-        let hold = |on| Hold {
-            on,
-            max: Duration::from_millis(60),
-        };
-        let stats = |delay_ms, sound_need_ms| SyncStats {
-            delay_ms,
-            sound_need_ms,
-            ..Default::default()
-        };
-        let before = stats(20.0, Some(43.0));
-        // Off: measured, the lane's margin its own.
-        let (sound, short) = sound_and_delay(card, hold(false), Some(&before));
-        let sound = sound.unwrap();
-        assert_eq!((sound.card, sound.hold_pictures), (card_ms, false));
-        assert_eq!(sound.hold_max, Duration::from_millis(60));
-        assert_eq!(short, None);
-        // On: 23 ms to go, then none, also where another display needs more.
-        let (sound, short) = sound_and_delay(card, hold(true), Some(&before));
-        assert!(sound.unwrap().hold_pictures);
-        assert_eq!(short, Some(23.0));
-        for delay in [43.0, 120.0] {
-            let there = stats(delay, Some(43.0));
-            assert_eq!(sound_and_delay(card, hold(true), Some(&there)).1, Some(0.0));
-        }
-        // Not measured yet; no lane by time.
-        let unknown = stats(20.0, None);
-        assert_eq!(sound_and_delay(card, hold(true), Some(&unknown)).1, None);
-        assert_eq!(
-            sound_and_delay(None, hold(true), Some(&before)),
-            (None, None)
-        );
     }
 
     #[test]

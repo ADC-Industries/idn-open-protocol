@@ -4,11 +4,12 @@
 //! idn-ffmpeg (`voice-feed`, `voice-out`).
 //!
 //! - [`opus`]: Opus encoders and decoders as each user configures them.
-//! - [`jitter`]: one talker's sequence jitter buffer; how it treats a gap is its
-//!   [`jitter::Policy`] (a handset's reliable link jumps it, a live desk input conceals it).
-//! - [`talker`]: one talker played: its jitter buffer, its decoder, catching up when more
-//!   waits than its target, fades; mono or stereo out.
-//! - [`limit`]: talkers summed held under full scale (a smoothed limiter, a soft clip).
+//! - [`jitter`]: a talker's packets counted (their numbers, what became of them) and how long
+//!   its gaps, pauses and backlogs may be.
+//! - [`timed`]: one talker received and played, on the sound engine's parts: its timed ring,
+//!   its one decision for the delay, its converter and its last stage; what is missing made
+//!   up, what waits caught up on; mono or stereo out.
+//! - [`limit`]: talkers summed held under full scale (a soft clip).
 //! - [`frame`]: the sound frame's 13-byte header from the server, and the client's.
 //! - [`data`]: app data's rules: a topic's form, a long message's pieces.
 //! - [`hello`]: the timings and limits in `hello`'s `link` block; [`have`]: a resume's
@@ -16,8 +17,6 @@
 //!   server's and the handset library's one copy).
 //! - `message` (the feature of that name): the server's JSON messages and the commands of the
 //!   Voice programs, as types; `feed` (the same): those programs' connection.
-//! - [`resample`]: a small streaming sample-rate converter (a 44.1 kHz microphone to
-//!   48 kHz, a mix to a sound card's rate).
 //! - [`ogg`]: Ogg Opus streams written page by page (Voice's recordings and exports) or
 //!   made at once with an exact end (a media library's recording played in a browser, a
 //!   segment at a time), and read back; an Opus packet's own length
@@ -26,7 +25,7 @@
 //!   what the askers and a host's transcriber share, and an asker's queue of jobs.
 //!
 //! With the features the phones use it depends on nothing but libopus (opusic-c), so it builds for Android and iOS; with
-//! the default feature `opus` off, `opus` and `talker` are left out and nothing of C is
+//! the default feature `opus` off, `opus` and `timed` are left out and nothing of C is
 //! built (the Site Manager's Voice, which needs only the frame's header).
 
 pub mod data;
@@ -45,30 +44,18 @@ pub mod ogg;
 #[cfg(feature = "opus")]
 pub mod opus;
 pub mod reason;
-pub mod resample;
 #[cfg(feature = "opus")]
-pub mod talker;
+pub mod timed;
 #[cfg(feature = "transcribe")]
 pub mod transcribe;
 
 pub use frame::AudioFrame;
-pub use jitter::{Gap, Jitter, Policy, Pop};
-pub use limit::{Limiter, soft_clip};
+pub use limit::soft_clip;
 pub use ogg::packet_samples;
 #[cfg(feature = "opus")]
 pub use opus::{App, Decoder, Encoder, EncoderConfig, StreamEncoder};
-pub use resample::Resampler;
-#[cfg(feature = "opus")]
-pub use talker::{Talker, TalkerPolicy};
 
 /// Opus's rate, and every Voice stream's: 48 kHz.
 pub const RATE: u32 = 48_000;
 /// Samples in a millisecond at [`RATE`].
 pub const SAMPLES_PER_MS: u32 = RATE / 1000;
-
-/// Milliseconds as frames of `unit` samples at 48 kHz, rounded up (at least one).
-pub fn frames(ms: u32, unit: u32) -> u32 {
-    ms.saturating_mul(SAMPLES_PER_MS)
-        .div_ceil(unit.max(1))
-        .max(1)
-}

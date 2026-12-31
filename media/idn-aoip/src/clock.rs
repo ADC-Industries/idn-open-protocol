@@ -1,9 +1,9 @@
 //! Media time from the Node's site clock (idn-aoip-device.md §8.1: the device needs no
 //! PTP of its own; media time = site time × rate). The Node's mapping is followed every
-//! 100 ms; the clock unusable for 2 s is "lost": nothing is sent and the heartbeat says
-//! no clock until it is back. A Node that says nothing at all for 30 s (it sends its clock
-//! every 10 s) leaves the clock not followed: said, the sound goes on by the last mapping,
-//! and after ten minutes, when that may be off by a block, the clock is lost.
+//! 100 ms; no clock for 2 s is "lost": nothing is sent and the heartbeat says no clock until
+//! it is back. A Node that says no usable one for 30 s (it is gone, or has no lock; it sends
+//! its clock every 10 s) leaves the clock not followed: said, the sound goes on by the last
+//! mapping, and after ten minutes, when that may be off by a block, the clock is lost.
 
 use idn_aoip_device::engine::MediaClock;
 use idn_open_protocol::ptp::Mapping;
@@ -36,9 +36,8 @@ pub const LOST_AFTER: Duration = Duration::from_secs(2);
 
 /// The Node not heard for this long: the clock isn't followed any more.
 const UNHEARD: Duration = Duration::from_secs(30);
-/// And for this long: the last mapping is given up, both ways silent (a part in a million
-/// off is 0.6 ms by then).
-const LET_GO: Duration = Duration::from_secs(600);
+/// And for this long: the last mapping is given up, both ways silent.
+const LET_GO: Duration = idn_open_protocol::node::clock::LET_GO;
 
 /// What the clock last heard is still good for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,7 +141,7 @@ impl SiteClock {
                     {
                         if unheard {
                             eprintln!(
-                                "idn-aoip: the Node hasn't said its site clock for {} s: not followed; the sound goes on by the last one, silent after {} min of it",
+                                "idn-aoip: the Node hasn't said a usable site clock for {} s: not followed; the sound goes on by the last one, silent after {} min of it",
                                 UNHEARD.as_secs(),
                                 LET_GO.as_secs() / 60
                             );

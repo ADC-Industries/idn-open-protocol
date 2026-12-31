@@ -157,6 +157,20 @@ fn read_until_deadline(
     }
 }
 
+/// Which run of a sender's program answers at `addr` (`x_idn_instance`, §E.4): a sender says
+/// its `ndi_version` first, before it is told anything. The connection may take `within` to
+/// be made, what is said a second after it. `None`: it says no version, or no instance.
+pub(crate) fn instance_at(
+    addr: std::net::SocketAddr,
+    within: std::time::Duration,
+) -> io::Result<Option<String>> {
+    let mut s = TcpStream::connect_timeout(&addr, within)?;
+    let wait = std::time::Duration::from_secs(1);
+    let end = std::time::Instant::now() + wait;
+    let (_, version) = read_until(&mut s, "ndi_version", wait, end)?;
+    Ok(version.and_then(|v| v.attr("x_idn_instance").map(str::to_owned)))
+}
+
 /// How long a sender keeps a refused connection open before closing it.
 #[doc(hidden)]
 pub const REFUSAL_HOLD: std::time::Duration = std::time::Duration::from_secs(2);

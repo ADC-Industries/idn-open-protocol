@@ -801,8 +801,7 @@ let a = SiteManager::start(Config {
 ## 2. Hosting the mixing desk
 
 `idn_mixer::Console::start(ConsoleConfig)` returns a running desk. `ConsoleConfig` has a
-`Default` (name "Mixer", 32 channels, 64 inputs, 64 outputs, 10 ms input buffers, adaptive
-lanes on). Set `node` to the machine's IDN Node (`Arc<idn_open_protocol::node::Node>`) for
+`Default` (name "Mixer", 32 channels, 64 inputs, 64 outputs). Set `node` to the machine's IDN Node (`Arc<idn_open_protocol::node::Node>`) for
 inputs from the routing matrix, `state_dir` to keep the desk and its snapshots (`None`:
 in memory only), and `mdns: Some(false)` for a headless test. The plugin host is
 `plugin_host`, else the one `IDN_PLUGIN_HOST` names, else the helper `idn-plugin-host` (§6). It
@@ -919,7 +918,7 @@ The bus strips, in the order of `bus_late`, `bus_gr` and `bus_lufs` (`idn_mixer:
 
 - `audio.transmitters` and `audio.receivers`: this machine's, names without the machine's
   name; each receiver's `routes: [{ch, tx, tx_ch, state, signal, via, cast, transport,
-  lock, cost}]`.
+  playout}]`.
 - `desk: {receiver, transmitter}`: the desk's own among them.
 - `network: [{name, channels}]`: the network's sources by their full names, `HOST (name)`.
 
@@ -1350,18 +1349,23 @@ them before you start the part that reads them. The ones a host most likely meet
 | `IDN_TUNNEL`, `IDN_TUNNEL_TOKEN`, `IDN_TUNNEL_HOST`, `IDN_CLOUDFLARED` | The tunnel, through `link_from_env` and the remote access setting. |
 | `IDN_PLUGIN_HOST`, `IDN_DESK_BLOCK` | The desk's plugin host; its default block size. |
 | `IDN_MEDIA_WORKER` | The program that reads and makes media files, started with `media-worker` (§6). |
+| `IDN_STOP_WORD` | Set by IDN itself for each program it runs, not by you: the file it makes before it stops one for good. A program told to end without it was not stopped by anybody (the one that ran it ended, or is updated): a switcher goes back on air at its next start then. |
+| `IDN_STOP_WAIT_MS` | How long a program of IDN's that is stopped may take to end cleanly before it is ended, in ms (default 2000, 100 to 60000). |
 | `IDN_NODE` | The Node's endpoint that IDN's programs and `running_node()` look at. |
 | `IDN_MALLOC_TUNE`, `IDN_MALLOC_ARENAS`, `IDN_MALLOC_MMAP_KB` | What `idn_common::memory::tune()` sets on Linux ("Memory over days" below): `off` leaves glibc's own behaviour; the most arenas (default 4, 1 to 64); the mmap threshold in KiB (default 256, 16 to 32768). |
 | `IDN_VAAPI_DEVICE` | The render node VA-API uses, on a machine with more than one GPU. |
 | `IDN_SWITCHER_SOFTWARE_GPU` | On: the switcher may use a software GPU. |
 | `IDN_ROUTING_LOG` | On: each audio route's notes in the log. |
 | `IDN_LINK_CC` | The site link's congestion control. |
+| `IDN_SOURCE_ASK_MS`, `IDN_SOURCE_GONE_MS` | Every input on an IDN link: how long it may hear nothing, in ms, before the source is asked for a sign of life (default 500, 100 to 2000), and before it counts as lost although it was asked (default 3000, 1000 to 6000). INTEGRATION.md, "Reconnects". |
 
 On/off switches take `0`, `off`, `false` or `no` (any case) as off.
 
 **IDN's programs beside yours.** Some parts start one of IDN's own programs rather than
 run in your process: IDN Voice's channels as sources (`voice-out`, phone talkback to the
-desk) and its IEM feeds, and the Site Manager's site media, run `idn-codec`, and so do a
+desk) and its IEM feeds, the Site Manager's site media, and the switcher's stream, file and list
+inputs and all its pictures (stills, slides, titles' pictures, masks; but for streams, unless
+`ServiceConfig::clips_in_process`) run `idn-codec`, and so do a
 library's thumbnails and preview copies and the desk's encoded exports (section 6); a storage
 location that is a Google Drive, an SMB share or a raw rclone remote runs rclone
 (`IDN_RCLONE`, else `rclone` in the programs folder; only the version IDN pins is run).

@@ -41,7 +41,7 @@ impl Console {
         ago_ms: Option<u64>,
         by: Option<&str>,
     ) -> Result<Marker, String> {
-        // (The recorder let go before the file is written: the clock takes it every block.)
+        // (The recorder let go before the file is written: the state and a stop take it.)
         let (store, now) = {
             let r = self.shared.recorder.lock_ok();
             let r = r.as_ref().ok_or("not recording")?;

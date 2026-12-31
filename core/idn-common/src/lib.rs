@@ -15,8 +15,11 @@
 //! and serde_json (saved files): nothing here is worth a heavy dependency. `STYLE.md`
 //! lists the shared helpers and when to use each.
 
+#[cfg(windows)]
+pub mod ask_stop;
 pub mod backoff;
 pub mod body;
+pub mod clock_mark;
 pub mod cmd;
 pub mod code;
 pub mod compat;
@@ -25,6 +28,7 @@ pub mod entry;
 pub mod epoch;
 pub mod err;
 pub mod ffmpeg;
+pub mod fine_wait;
 pub mod font5x7;
 pub mod fsutil;
 pub mod gpu_load;

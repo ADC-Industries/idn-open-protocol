@@ -40,20 +40,25 @@ impl LinkClient {
 
     /// Hands the latest settings to `on_config`, if set.
     fn hand_over_config(&self) {
-        let Some(f) = self.0.config.on_config.lock_ok().clone() else {
+        if self.0.config.on_config.lock_ok().is_none() {
             return;
-        };
+        }
         // On a thread of its own, the latest settings, one at a time: a reload restarts
         // modules and waits for the outbox's disk, and ran on one of the link's two
         // runtime threads.
-        let me = self.0.clone();
-        let _ = std::thread::Builder::new()
-            .name("idn-config".into())
-            .spawn(move || {
+        let (me, client) = (self.0.clone(), self.clone());
+        crate::blocking::detached(
+            "handing over the site's settings",
+            move || client.stopped(),
+            move || {
                 let _one = me.config.one.lock_ok();
+                let Some(f) = me.config.on_config.lock_ok().clone() else {
+                    return;
+                };
                 let latest = me.config.now.lock_ok().clone();
                 f(&latest);
-            });
+            },
+        );
     }
 
     /// The Site Manager's latest settings for this machine.
@@ -141,15 +146,20 @@ impl LinkClient {
             // Off the runtime's threads (it waits for the Node's settings lock and the
             // disk); the latest list only, if several come before one is kept.
             *self.0.site.urls_to_keep.lock_ok() = Some((site.slot.clone(), urls));
-            let me = self.0.clone();
+            let (me, client) = (self.0.clone(), self.clone());
             // (Not awaited: it finishes on its own.)
-            drop(runtime().spawn_blocking(move || {
-                let _one = me.site.urls_keeping.lock_ok();
-                let latest = me.site.urls_to_keep.lock_ok().take();
-                if let Some((slot, urls)) = latest {
-                    me.sites.keep_urls(&slot, &urls);
-                }
-            }));
+            crate::blocking::detached(
+                "keeping the site's addresses",
+                move || client.stopped(),
+                move || {
+                    let _rt = runtime().enter();
+                    let _one = me.site.urls_keeping.lock_ok();
+                    let latest = me.site.urls_to_keep.lock_ok().take();
+                    if let Some((slot, urls)) = latest {
+                        me.sites.keep_urls(&slot, &urls);
+                    }
+                },
+            );
         }
         // A newer revocation list: kept in the site's slot for the next connections, with
         // what the ones before it name beside it.
@@ -172,20 +182,25 @@ impl LinkClient {
                 // Off the runtime's threads as the addresses are (it writes to disk and
                 // takes the Node's settings and member locks); one at a time, each keeping
                 // the newest list held then, so an older one can't land last.
-                let me = self.0.clone();
+                let (me, client) = (self.0.clone(), self.clone());
                 // (Not awaited: it finishes on its own.)
-                drop(runtime().spawn_blocking(move || {
-                    let _one = me.site.crl_keeping.lock_ok();
-                    let der = me
-                        .site
-                        .now
-                        .lock_ok()
-                        .as_ref()
-                        .filter(|s| s.slot == slot)
-                        .map(|s| s.crl.clone())
-                        .unwrap_or(der);
-                    me.sites.keep_crl(&slot, &der);
-                }));
+                crate::blocking::detached(
+                    "keeping the site's revocation list",
+                    move || client.stopped(),
+                    move || {
+                        let _rt = runtime().enter();
+                        let _one = me.site.crl_keeping.lock_ok();
+                        let der = me
+                            .site
+                            .now
+                            .lock_ok()
+                            .as_ref()
+                            .filter(|s| s.slot == slot)
+                            .map(|s| s.crl.clone())
+                            .unwrap_or(der);
+                        me.sites.keep_crl(&slot, &der);
+                    },
+                );
             }
         }
         Ok(())

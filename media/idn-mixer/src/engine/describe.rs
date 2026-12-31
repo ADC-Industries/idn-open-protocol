@@ -2,7 +2,7 @@
 //! the state: the strips in order with where each is changed and metered (`strips`), the
 //! desk's sizes (`desk_sizes`), a matrix mix's sources in order (`matrix_sources`), and
 //! values worked out from the settings (`buttons_lit`, `any_solo`, `dsp_load_pct`,
-//! `latency_ms`, `pending_restart`, `restart_for`).
+//! `plugins_load_pct`, `latency_ms`, `pending_restart`, `restart_for`).
 
 use crate::desk::{
     AUX, BUS_STRIPS, BUTTONS, DCA, DUCKERS, EQ_BANDS, FX, GROUPS, MATRIX, MATRIX_SOURCES,
@@ -254,6 +254,13 @@ pub(super) fn describe(v: &mut Value, s: &Settings) {
     let block_ms = block * 1000.0 / rate;
     let load = v["block_ms"].as_f64().unwrap_or(0.0) / block_ms * 100.0;
     v["dsp_load_pct"] = json!(load.clamp(0.0, 100.0).round() as u32);
+    // The plugins' time beside it: not part of it (they run in the plugin host, each strip's
+    // on a thread of their own).
+    v["plugins_load_pct"] = json!(
+        v["plugins"]["block_us"]
+            .as_f64()
+            .map(|us| (us / 1000.0 / block_ms * 100.0).round() as u32)
+    );
     let denoise = channels_denoise_latency(s, rate as u32, |i| {
         v["active"][i].as_bool().unwrap_or(false)
     });

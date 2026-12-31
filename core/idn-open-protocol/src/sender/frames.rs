@@ -354,7 +354,9 @@ fn sound_message(f: &Arc<MediaFrame>, w: &Wants, cache: &EncodeCache) -> Option<
         return None;
     }
     // Made once for every receiver that takes the block the same way.
-    let key = (w.audio_f32, w.plain, w.channels.clone());
+    // (A block without an account is the same for both kinds.)
+    let with_account = w.account && f.account.is_some();
+    let key = (w.audio_f32, w.plain, w.channels.clone(), with_account);
     cache.sound.sent_for(f, key, || pcm_sound_message(f, w))
 }
 
@@ -374,6 +376,7 @@ fn hx_sound_message(
         timecode: f.timecode,
         timestamp: f.timestamp,
         metadata: None,
+        account: None,
     };
     Frame {
         kind: kind::AUDIO,
@@ -395,6 +398,7 @@ fn aac_sound_message(f: &MediaFrame, w: &Wants, c: &crate::codec::CodedAudio) ->
         timecode: f.timecode,
         timestamp: f.timestamp,
         metadata: None,
+        account: None,
     };
     let packet = crate::hx::CompressedPacket {
         fourcc: crate::hx::FOURCC_AAC,
@@ -409,7 +413,8 @@ fn aac_sound_message(f: &MediaFrame, w: &Wants, c: &crate::codec::CodedAudio) ->
 }
 
 /// The block as float (`audio-f32/1`, §E.6) or FOWT (§2.5), with the channels the
-/// receiver asked for. `None`: every listed channel is one the source lacks.
+/// receiver asked for, and the block's account for one that takes it (`audio-account/1`).
+/// `None`: every listed channel is one the source lacks.
 fn pcm_sound_message(f: &MediaFrame, w: &Wants) -> Option<Vec<u8>> {
     let (audio, metadata) = pick_channels(&f.audio, w);
     // The block's own metadata (the site clock's tag, §C.3) goes with the channel list.
@@ -428,6 +433,7 @@ fn pcm_sound_message(f: &MediaFrame, w: &Wants) -> Option<Vec<u8>> {
         timecode: f.timecode,
         timestamp: f.timestamp,
         metadata,
+        account: f.account.filter(|_| w.account),
     };
     Some(
         Frame {
@@ -513,6 +519,8 @@ pub(super) fn parse_wants(e: &crate::control::Element, low: bool) -> Wants {
         tcp,
         multicast,
         audio_f32,
+        // (By what both ends listed, not by what is asked here: `wants_now`.)
+        account: false,
         squic,
         frames,
         size,

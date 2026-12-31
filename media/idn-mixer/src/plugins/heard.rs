@@ -4,6 +4,7 @@
 use super::Plugins;
 use super::faults::Fault;
 use idn_common::sync::LockOk as _;
+use idn_plugin_host::protocol::{PluginCost, cost_read};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -19,6 +20,7 @@ pub(super) struct Heard {
     stuck_since: Arc<Mutex<BTreeMap<u32, Instant>>>,
     not_started: Arc<Mutex<BTreeMap<(u32, usize), String>>>,
     changed: Arc<Mutex<BTreeSet<u32>>>,
+    costs: Arc<Mutex<BTreeMap<u32, Vec<PluginCost>>>>,
 }
 
 impl Heard {
@@ -76,6 +78,11 @@ impl Heard {
             Some("plugin_running") => {
                 self.not_started.lock_ok().remove(&at);
             }
+            // What every chain's plugins cost, all at once.
+            Some("cost") => {
+                let all = cost_read(e).into_iter().map(|c| (c.chain, c.plugins));
+                *self.costs.lock_ok() = all.collect();
+            }
             _ => {}
         }
     }
@@ -92,6 +99,7 @@ impl Plugins {
             stuck_since: self.stuck_since.clone(),
             not_started: self.not_started.clone(),
             changed: self.changed.clone(),
+            costs: self.costs.clone(),
         }
     }
 }

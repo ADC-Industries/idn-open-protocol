@@ -1,15 +1,19 @@
 //! What is kept of the program itself between runs (`program.json`): its transition, its
 //! stingers, its sound and its captions' settings, given back at every start. What is on
-//! program and preview is not: after a stop or a crash the program starts black. Only a
-//! restart the switcher makes itself (a new format) hands it on ([`keep_on_air`]).
+//! air ([`on_air`]) comes back after a crash, or a restart the switcher makes itself (a new
+//! format), and not after a deliberate stop: then the program starts black
+//! ([`after_crash`]).
 
+use super::after_crash::{
+    Last, OFF, ON_AIR_FILE, TOO_LONG_AGO, TOO_OFTEN, more_than_mixes, offered_for, too_long_ago,
+};
 use super::*;
+use crate::LastStage;
+use crate::engine::NET_WAIT;
 use std::collections::BTreeMap;
 
 /// The program's transition, stingers, sound and captions' settings.
 pub(super) const PROGRAM_FILE: &str = "program.json";
-/// What was on program and preview as the switcher restarted itself: read once.
-const ON_AIR_FILE: &str = "on-air.json";
 /// The settings are looked at no more often than this (the state changes with each frame
 /// of a transition).
 const LOOK_EVERY: Duration = Duration::from_millis(500);
@@ -46,21 +50,65 @@ fn stands_in(live: &Value, part: Part) -> bool {
     }
 }
 
-/// What is on program and preview, by uid, and whether it is faded to black.
-fn on_air(sw: &Switcher) -> Value {
-    let st = sw.state_to_keep();
-    json!({
-        "program": setups::uid_of(&st, &st["program"]),
-        "preview": setups::uid_of(&st, &st["preview"]),
-        "ftb": st["ftb"]["on"],
-        "at": idn_common::epoch::now().as_secs(),
-    })
+/// What is on air in `st`, the state to keep: the scenes on program and preview, by uid,
+/// whether it is faded to black, and the mixes' own buses, by the mixes' names. A transition
+/// half done is as finished. `None`: nothing is on air. (The layers shown, the global ones
+/// too, are the scenes': [`Service::save_shown_layers`].)
+pub(super) fn on_air(st: &Value) -> Option<Value> {
+    let buses = |of: &Value| {
+        let (program, preview) = finished(of, &st["stingers"]);
+        (setups::uid_of(st, program), setups::uid_of(st, preview))
+    };
+    let (program, preview) = buses(st);
+    let mut mixes = serde_json::Map::new();
+    // (One that follows the program has its buses.)
+    let own = st["mixes"].as_array().into_iter().flatten();
+    for m in own.filter(|m| m["follows_program"] != true) {
+        let (program, preview) = buses(m);
+        if let Some(name) = m["name"].as_str()
+            && !(program.is_null() && preview.is_null())
+        {
+            let own = json!({"program": program, "preview": preview});
+            mixes.insert(name.to_owned(), own);
+        }
+    }
+    let ftb = st["ftb"]["on"] == true;
+    let something = !program.is_null() || !preview.is_null() || ftb || !mixes.is_empty();
+    something.then(|| json!({"program": program, "preview": preview, "ftb": ftb, "mixes": mixes}))
 }
 
-/// Leaves what is on air for the start that follows at once: written just before the
-/// switcher restarts itself, never otherwise.
-pub(super) fn keep_on_air(sw: &Switcher, store: &store::Store) {
-    store.keep(ON_AIR_FILE, &on_air(sw));
+/// The program and preview of `of` (the state, or a mix of it) once its transition is
+/// finished. A stinger past its cut point has swapped them already.
+fn finished<'a>(of: &'a Value, stingers: &Value) -> (&'a Value, &'a Value) {
+    let t = &of["transition"];
+    let position = t["position"].as_f64().unwrap_or(0.0) as f32;
+    let (program, preview) = (&of["program"], &of["preview"]);
+    if t["running"] != true && position <= 0.0 {
+        return (program, preview);
+    }
+    let past_cut = || {
+        let n: usize = t["kind"].as_str()?.strip_prefix("stinger-")?.parse().ok()?;
+        let s = &stingers[n.checked_sub(1)?];
+        let (duration, cut) = (s["duration"].as_f64()? as f32, s["cut"].as_f64()? as f32);
+        Some(position > 0.0 && position * duration >= cut)
+    };
+    match past_cut() {
+        Some(true) => (program, preview),
+        _ => (preview, program),
+    }
+}
+
+/// Which layers of which scenes are shown, in `st`, the state to keep.
+fn shown_layers(st: &Value) -> Vec<(Value, Value, Value)> {
+    let inputs = st["inputs"].as_array().into_iter().flatten();
+    let layers = inputs.flat_map(|i| {
+        let items = i["source"]["scene"]["items"].as_array();
+        items
+            .into_iter()
+            .flatten()
+            .map(move |l| (i["uid"].clone(), l["id"].clone(), l["visible"].clone()))
+    });
+    layers.collect()
 }
 
 impl Service {
@@ -95,6 +143,17 @@ impl Service {
             "source": source, "gain_db": audio["gain_db"], "delay_ms": audio["delay_ms"],
             "denoise": audio["denoise"], "take_feed": audio["take_feed"],
         });
+        // (Kept when set to something else than it starts with.)
+        let last = self.sw.last_stage_set();
+        if last != LastStage::default() {
+            live["audio"]["last_stage"] = json!(last);
+        }
+        // (Only where one is set: as a file from before it reads.)
+        let (mode, ms) = self.sw.net_wait();
+        if (mode, ms) != NET_WAIT {
+            live["audio"]["net_wait"] = json!(mode);
+            live["audio"]["net_wait_ms"] = json!(ms);
+        }
         live["captions"] = json!({
             "on": captions["on"], "clear_after": captions["clear_after"], "from": captions["from"],
         });
@@ -121,15 +180,64 @@ impl Service {
         }
     }
 
-    /// Keeps `program.json` up to date as the state changes, and gives the waiting parts
-    /// back once they can be (their input came, the Node is there).
+    /// Saves the scenes when a layer was shown or hidden since `seen`, by whatever did it: a
+    /// trigger does so without a command, which saves them itself.
+    fn save_shown_layers(&self, st: &Value, seen: &mut Option<Vec<(Value, Value, Value)>>) {
+        let now = shown_layers(st);
+        if seen.as_ref().is_some_and(|was| *was != now) {
+            // (Not in the middle of a setup's load, which saves them when it is done: at the
+            // next look.)
+            let one = self.restoring.try_lock();
+            if matches!(one, Err(std::sync::TryLockError::WouldBlock)) {
+                return;
+            }
+            self.save_scenes();
+        }
+        *seen = Some(now);
+    }
+
+    /// Keeps what is on air up to date, at each change: a cut the moment before a crash is
+    /// what comes back. On a thread of its own, woken by the engine, which waits for no disk.
+    /// (Many changes, one write: a transition counts as finished from its first frame on.)
+    pub(super) fn keep_on_air_saved(self: &Arc<Self>) -> std::io::Result<()> {
+        let what = "the saving of what is on air";
+        let mut version = 0;
+        self.keep_thread(
+            "idn-switcher-air",
+            "on_air",
+            what,
+            move |service, rounds| {
+                while let Some(api) = service.upgrade() {
+                    api.save_on_air(&api.sw.on_air_to_keep());
+                    let failed = api.store.why_unsaved(ON_AIR_FILE).is_some();
+                    rounds.done();
+                    drop(api);
+                    // (A disk that takes nothing isn't asked again with every frame.)
+                    if failed {
+                        std::thread::sleep(LOOK_EVERY);
+                    }
+                    let Some(v) = wait_change_weak(service, version, Duration::from_secs(5)) else {
+                        return;
+                    };
+                    version = v;
+                }
+            },
+        )
+    }
+
+    /// Keeps `program.json` up to date as the state changes, and gives
+    /// the waiting parts back once they can be (their input came, the Node is there). (And
+    /// what runs: a stream or recording that failed by itself no longer does.)
     pub(super) fn keep_program_saved(self: &Arc<Self>) -> std::io::Result<()> {
         let what = "the saving of the switcher's program";
-        let mut version = 0;
+        let (mut version, mut layers) = (0, None);
         self.keep_thread("program-save", "program", what, move |service, rounds| {
             while let Some(api) = service.upgrade() {
                 api.place_waiting();
                 api.save_program();
+                let st = api.sw.state_to_keep();
+                api.save_shown_layers(&st, &mut layers);
+                api.save_running();
                 rounds.done();
                 // (Waited without the service held, as the mixes' thread.)
                 drop(api);
@@ -268,6 +376,22 @@ impl Service {
             let _ = self
                 .sw
                 .take_feed(audio["take_feed"].as_bool().unwrap_or(false));
+            let last = &audio["last_stage"];
+            if !last.is_null() {
+                let given = serde_json::from_value::<LastStage>(last.clone())
+                    .map_err(|e| e.to_string())
+                    .and_then(|l| self.sw.last_stage(l));
+                if let Err(e) = given {
+                    notes.push(format!("the program's last stage: {e}"));
+                }
+            }
+            let mode = audio["net_wait"].as_str().unwrap_or(NET_WAIT.0);
+            let ms = audio["net_wait_ms"]
+                .as_u64()
+                .map_or(NET_WAIT.1, |ms| u32::try_from(ms).unwrap_or(u32::MAX));
+            if let Err(e) = self.sw.audio_net_wait(mode, ms) {
+                notes.push(format!("the wait for the network: {e}"));
+            }
         }
         let captions = &doc["captions"];
         if captions.is_object() {
@@ -301,40 +425,221 @@ impl Service {
         kept
     }
 
-    /// Puts back what was on program and preview if the switcher restarted itself no
-    /// longer than `within` ago; else the program stays black. The file goes either way: it
-    /// serves one start.
-    pub(super) fn restore_on_air(&self, within: Duration) {
-        let Some(was) = self.store.value(ON_AIR_FILE) else {
+    /// Puts back what was on air if the switcher restarted itself no longer than
+    /// `restart_within` ago, or crashed no longer than `crash_within` ago (which is told, and
+    /// not done with the setting `back_on_air` off); else the program stays black, and what
+    /// was on air is offered to the host, as is what the last run offered already.
+    pub(super) fn restore_on_air(&self, restart_within: Duration, crash_within: Duration) {
+        let now = idn_common::epoch::secs();
+        let air = &self.back.air;
+        let last = air.take(&self.store, now, restart_within, crash_within);
+        let again = self.offer_on_air_again(&air.offered(), now, offered_for(crash_within));
+        let Some((was, at)) = air.left() else {
             return;
         };
-        if let Err(e) = self.store.remove(ON_AIR_FILE) {
-            idn_open_protocol::log::log(&format!("switcher: {ON_AIR_FILE}: {e}"));
-        }
-        let now = idn_common::epoch::now().as_secs();
-        if was["at"]
-            .as_u64()
-            .is_none_or(|at| now.abs_diff(at) > within.as_secs())
-        {
-            return;
-        }
-        // (Black first: what was faded out isn't seen for a moment.)
-        if was["ftb"] == true {
-            self.sw.black_at_once();
-        }
-        type Put = fn(&Switcher, u32) -> Result<(), String>;
-        let buses: [(&str, Put); 2] = [
-            ("program", Switcher::program),
-            ("preview", Switcher::preview),
-        ];
-        for (bus, put) in buses {
-            if let Some(id) = self.by_uid(&was[bus])
-                && let Err(e) = put(&self.sw, id)
-            {
-                idn_open_protocol::log::log(&format!("switcher: the {bus} as it was: {e}"));
+        let on = self.streams.settings.lock_ok().back_on_air;
+        // (With the program still offered, mixes alone are neither back on air nor lost: they
+        // come back at every start.)
+        let tells = !again || more_than_mixes(&was);
+        let not_back = |level: &str, why: &str| {
+            if !tells {
+                return;
+            }
+            let text = format!("what was on air isn't put back: {why}");
+            idn_open_protocol::log::log(&format!("switcher: {text}"));
+            let fields = json!({ "error": why });
+            self.events.emit("not_back_on_air", level, &text, fields);
+        };
+        match last {
+            Last::Restart(was) => {
+                let put = self.put_on_air(&was);
+                self.tell_on_air(&was, &put, false);
+            }
+            Last::Crash(was) if on => {
+                let put = self.put_on_air(&was);
+                self.tell_on_air(&was, &put, tells);
+            }
+            Last::TooOften => {
+                not_back(
+                    "error",
+                    "the switcher ended again soon after each of its last starts",
+                );
+                self.offer_on_air(was, at, if on { TOO_OFTEN } else { OFF });
+            }
+            Last::TooOld(ago) if on => {
+                not_back("info", &too_long_ago(ago));
+                self.offer_on_air(was, at, TOO_LONG_AGO);
+            }
+            Last::Crash(_) | Last::TooOld(_) | Last::Nothing => {
+                self.offer_on_air(was, at, OFF);
             }
         }
     }
+
+    /// Puts what `was` on air (as [`on_air`] has it) back: what can be, the rest said in the
+    /// log and in what this answers.
+    pub(super) fn put_on_air(&self, was: &Value) -> PutBack {
+        let mut put = PutBack {
+            ftb: was["ftb"] == true,
+            ..PutBack::default()
+        };
+        // (Black first: what was faded out isn't seen for a moment.)
+        if put.ftb {
+            self.sw.black_at_once();
+        }
+        let mut one = |mix: Option<&str>, bus: &str, uid: &Value| {
+            let done = self.find_bus(mix, uid.as_str()?).and_then(|(mix, id)| {
+                match (mix, bus) {
+                    (None, "program") => self.sw.program(id),
+                    (None, _) => self.sw.preview(id),
+                    (Some(mix), "program") => self.sw.mix_program(mix, id),
+                    (Some(mix), _) => self.sw.mix_preview(mix, id),
+                }?;
+                Ok((mix, id))
+            });
+            match done {
+                Ok(done) => Some(done),
+                Err(e) => {
+                    let lost = Lost::new(mix, bus, e);
+                    idn_open_protocol::log::log(&format!(
+                        "switcher: not put back on air as it was: {lost}"
+                    ));
+                    put.missing.push(lost);
+                    None
+                }
+            }
+        };
+        let program = one(None, "program", &was["program"]);
+        let preview = one(None, "preview", &was["preview"]);
+        // (The mixes are here, with their buses as saved: before a transition half done.)
+        let mut mixes = Vec::new();
+        for (name, own) in was["mixes"].as_object().into_iter().flatten() {
+            let name = Some(name.as_str());
+            let on = one(name, "program", &own["program"]);
+            one(name, "preview", &own["preview"]);
+            mixes.extend(on.and_then(|(mix, _)| mix));
+        }
+        put.program = program.map(|(_, id)| id);
+        put.preview = preview.map(|(_, id)| id);
+        put.mixes = mixes;
+        put
+    }
+
+    /// The mix `name` (`None`: the program's own buses) and the input `uid`, by their numbers
+    /// in this run; or which of the two isn't here.
+    pub(super) fn find_bus(
+        &self,
+        name: Option<&str>,
+        uid: &str,
+    ) -> Result<(Option<u32>, u32), String> {
+        let mix = match name {
+            None => None,
+            Some(name) => {
+                let mixes = self.sw.mix_names();
+                let mix = mixes.into_iter().find(|(_, n)| n == name);
+                Some(mix.ok_or("the mix isn't here any more")?.0)
+            }
+        };
+        let id = self.sw.input_by_uid(uid);
+        Ok((mix, id.ok_or("its input isn't here any more")?))
+    }
+
+    /// Says what of what `was` on air is `put` back, by one event: `back_on_air`, or
+    /// `not_back_on_air` when the program was on and is empty now, or nothing is back. When
+    /// all of it is back only with `always` (after a crash, or when the host asked for it).
+    pub(super) fn tell_on_air(&self, was: &Value, put: &PutBack, always: bool) {
+        let empty = was["program"].is_string() && put.program.is_none();
+        let nothing =
+            !put.ftb && put.program.is_none() && put.preview.is_none() && put.mixes.is_empty();
+        if put.missing.is_empty() && (nothing || !always) {
+            return;
+        }
+        let label = put.program.map(|id| self.label_of(id));
+        let mut fields = put.to_json(label.as_deref());
+        let (event, level, mut text) = if empty || nothing {
+            // (The program's comes first.)
+            let error = put.missing.first().map(|l| l.error.clone());
+            fields["error"] = json!(error);
+            let text = match empty {
+                true => "the program is empty after a restart",
+                false => "what was on air isn't back after a restart",
+            };
+            let level = if empty { "error" } else { "warning" };
+            ("not_back_on_air", level, text.to_owned())
+        } else {
+            let mut text = "back on air after a restart".to_owned();
+            if let Some(label) = &label {
+                text += &format!(": {label} on program");
+            }
+            ("back_on_air", "warning", text)
+        };
+        if put.ftb {
+            text += ", faded to black";
+        }
+        if !put.missing.is_empty() {
+            let lost: Vec<String> = put.missing.iter().map(Lost::to_string).collect();
+            text += &format!("; not put back: {}", lost.join(", "));
+        }
+        idn_open_protocol::log::log(&format!("switcher: {text}"));
+        self.events.emit(event, level, &text, fields);
+    }
+}
+
+/// What of what was on air is back ([`Service::put_on_air`]).
+#[derive(Default)]
+pub(super) struct PutBack {
+    program: Option<u32>,
+    preview: Option<u32>,
+    ftb: bool,
+    /// The mixes whose program is.
+    mixes: Vec<u32>,
+    missing: Vec<Lost>,
+}
+
+impl PutBack {
+    /// `label`: the program's.
+    pub(super) fn to_json(&self, label: Option<&str>) -> Value {
+        json!({"program": self.program, "label": label, "preview": self.preview,
+            "ftb": self.ftb, "mixes": self.mixes, "missing": lost_json(&self.missing)})
+    }
+
+    pub(super) fn program(&self) -> Option<u32> {
+        self.program
+    }
+}
+
+/// A bus that couldn't be put back.
+pub(super) struct Lost {
+    /// The mix's name; `None`: the program's own.
+    mix: Option<String>,
+    /// `program` or `preview`.
+    bus: String,
+    error: String,
+}
+
+impl Lost {
+    pub(super) fn new(mix: Option<&str>, bus: &str, error: String) -> Lost {
+        Lost {
+            mix: mix.map(str::to_owned),
+            bus: bus.to_owned(),
+            error,
+        }
+    }
+}
+
+impl std::fmt::Display for Lost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(mix) = &self.mix {
+            write!(f, "the mix {mix}'s ")?;
+        }
+        write!(f, "{} ({})", self.bus, self.error)
+    }
+}
+
+/// As the events and the state have them.
+pub(super) fn lost_json(all: &[Lost]) -> Value {
+    let one = |l: &Lost| json!({"bus": l.bus, "mix": l.mix, "error": l.error});
+    all.iter().map(one).collect()
 }
 
 #[cfg(test)]
@@ -353,17 +658,16 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let empty = on_air(&sw);
-        assert_eq!(
-            (&empty["program"], &empty["preview"], &empty["ftb"]),
-            (&Value::Null, &Value::Null, &json!(false))
-        );
+        // (Looked at in passing, at each change: the same.)
+        let same = || assert_eq!(on_air(&sw.on_air_to_keep()), on_air(&sw.state_to_keep()));
+        same();
+        assert_eq!(on_air(&sw.state_to_keep()), None);
         let a = sw.add_input("A", crate::Source::Scene).unwrap();
         let b = sw.add_input("B", crate::Source::Scene).unwrap();
         sw.program(a).unwrap();
         sw.preview(b).unwrap();
         sw.ftb().unwrap();
-        let kept = on_air(&sw);
+        let kept = on_air(&sw.state_to_keep()).unwrap();
         assert!(kept["program"].is_string() && kept["preview"].is_string());
         let id = |v: &Value| sw.input_by_uid(v.as_str().unwrap());
         assert_eq!(
@@ -371,5 +675,30 @@ mod tests {
             (Some(a), Some(b))
         );
         assert_eq!(kept["ftb"], true);
+        same();
+        let mix = sw.add_mix("Side", 320, 180).unwrap();
+        sw.mix_program(mix, b).unwrap();
+        sw.tbar(0.4).unwrap();
+        same();
+        sw.cut().unwrap();
+        same();
+    }
+
+    /// A transition under way, or held half way, counts as finished; a stinger past its cut
+    /// point has swapped the scenes already.
+    #[test]
+    fn a_transition_half_done_counts_as_finished() {
+        let stingers = json!([null, {"input": 9, "duration": 2.0, "cut": 1.0}]);
+        let on = |kind: &str, position: f64, running: bool| {
+            let of = json!({"program": 1, "preview": 2, "transition":
+                {"kind": kind, "position": position, "running": running}});
+            finished(&of, &stingers).0.as_u64()
+        };
+        assert_eq!(on("mix", 0.0, false), Some(1));
+        assert_eq!(on("mix", 0.0, true), Some(2));
+        assert_eq!(on("mix", 0.4, false), Some(2), "the T-bar");
+        assert_eq!(on("stinger-2", 0.4, true), Some(2));
+        assert_eq!(on("stinger-2", 0.6, true), Some(1), "swapped");
+        assert_eq!(on("stinger-1", 0.6, true), Some(2), "an empty slot");
     }
 }

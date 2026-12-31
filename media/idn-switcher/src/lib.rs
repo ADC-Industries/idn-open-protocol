@@ -14,6 +14,8 @@ mod address;
 #[cfg(feature = "card")]
 pub mod card;
 pub mod chroma;
+#[cfg(feature = "ffmpeg")]
+pub mod clips;
 pub mod clock;
 pub mod compose;
 pub mod data;
@@ -31,6 +33,7 @@ pub mod gpu_filter;
 pub(crate) mod gpu_hdr;
 #[cfg(feature = "gpu")]
 pub mod gpu_scene;
+mod guard;
 mod json_num;
 pub mod show;
 /// The GPU reconstruction of SpeedHQ pictures (in `idn-shq-gpu`, shared with the OBS
@@ -50,7 +53,7 @@ pub mod title;
 
 pub use compose::{Direction, Kind};
 pub use engine::{
-    AudioSource, EngineEnd, FileStamp, InputTap, MAX_GLOBAL_LAYERS, MAX_SLIDES, MIXES,
+    AudioSource, EngineEnd, FileStamp, InputTap, LastStage, MAX_GLOBAL_LAYERS, MAX_SLIDES, MIXES,
     PictureLoader, STINGERS, SlideAction, Slideshow, Source, Stinger, Switcher, SwitcherConfig,
     TapLevel, TimerAction, TimerMode, TitlePictureLoader, TitlePictureStamp, TracksTap, Trigger,
     TriggerAction, TriggerEvent, View,

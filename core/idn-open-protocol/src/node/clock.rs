@@ -14,8 +14,10 @@
 use crate::ptp::{Mapping, Ns, State, Status, identity_str, mono_ns};
 use crate::xml::Element;
 use idn_common::sync::RwLockOk as _;
+use idn_sound::time::Clock;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+use std::time::Duration;
 
 /// The clock as a program last heard it from the Node.
 #[derive(Debug, Clone, PartialEq)]
@@ -122,17 +124,109 @@ impl ClockInfo {
     }
 }
 
-/// The clock as last heard, and when ([`mono_ns`]): the Node sends it at least every 10 s.
+/// The clock as last heard: the Node sends it at least every 10 s.
 struct Heard {
-    info: ClockInfo,
+    /// As the Node says it; `None` once the Node in this process has stopped.
+    info: Option<ClockInfo>,
+    used: Option<Used>,
+}
+
+/// The clock programs go by: the last usable one the Node said. It is held, and runs on by
+/// this machine's monotonic clock at the rate it had, while the Node looks for its clock
+/// ([`runs_unlocked`]: it was started again, or lost its lock). The mapping it gives
+/// meanwhile is not right yet and wanders; and without any, sound that plays would go to
+/// another clock and back, and be silent in between. So too while the Node in this process
+/// is stopped and started again, for [`LET_GO`].
+#[derive(Debug, Clone, PartialEq)]
+struct Used {
+    mapping: Mapping,
+    /// When the Node last said it as usable ([`mono_ns`]).
     at: i64,
+    /// [`ClockInfo::site_usable`].
+    ptp: bool,
+    grandmaster: String,
+    /// Not in force from then on ([`mono_ns`]): the Node has stopped. [`FOR_GOOD`]: no end.
+    until: i64,
+}
+
+/// How long the last mapping is still good for without a Node: a part in a million off is
+/// 0.6 ms by then.
+pub const LET_GO: Duration = Duration::from_secs(600);
+
+/// [`Used::until`] while there is a Node.
+const FOR_GOOD: i64 = i64::MAX;
+
+/// Whether what holds `until` then is over at `now`, which is asked for only where there is
+/// an end.
+fn over(until: i64, now: impl FnOnce() -> i64) -> bool {
+    until != FOR_GOOD && now() >= until
+}
+
+impl Heard {
+    /// `info`, heard at `at`, after what went before.
+    fn after(before: Option<&mut Heard>, info: ClockInfo, at: i64) -> Heard {
+        let used = match info.mapping.filter(|_| info.usable()) {
+            Some(mapping) => Some(Used {
+                mapping,
+                at,
+                ptp: info.site_usable(),
+                grandmaster: info.grandmaster.clone(),
+                until: FOR_GOOD,
+            }),
+            // (What a Node that stopped had left is this one's to hold, unless it was over.)
+            None if runs_unlocked(&info.state, info.locked) => before
+                .and_then(|b| b.used.take())
+                .filter(|u| !over(u.until, || at))
+                .map(|u| Used {
+                    until: FOR_GOOD,
+                    ..u
+                }),
+            // None to look for (switched off): nothing holds.
+            None => None,
+        };
+        Heard {
+            info: Some(info),
+            used,
+        }
+    }
+
+    /// The Node stopped at `at`: it says nothing any more, and its last usable clock is in
+    /// force for [`LET_GO`] from the first time it is told so (a Node that can't be started
+    /// again doesn't make it longer each time).
+    fn stopped(&mut self, at: i64) {
+        self.info = None;
+        if let Some(u) = &mut self.used {
+            u.until = u.until.min(at.saturating_add(LET_GO.as_nanos() as i64));
+        }
+    }
+
+    /// Which clock is gone by at `now` ([`in_use`]).
+    fn in_use(&self, now: i64) -> InUse {
+        let Some(used) = self.in_force(|| now) else {
+            return InUse::None;
+        };
+        if !used.ptp {
+            return InUse::Own;
+        }
+        let for_ns = now.saturating_sub(used.at);
+        let said = self.info.as_ref().is_some_and(ClockInfo::usable) && for_ns < GONE_NS;
+        match said {
+            true => InUse::Site,
+            false => InUse::Held { for_ns },
+        }
+    }
+
+    /// The clock in force ([`Used`]).
+    fn in_force(&self, now: impl FnOnce() -> i64) -> Option<&Used> {
+        self.used.as_ref().filter(|u| !over(u.until, now))
+    }
 }
 
 static HEARD: RwLock<Option<Heard>> = RwLock::new(None);
 
 /// [`HEARD`]'s numbers for the sound's threads, which read them several times a block: a
 /// read waits for nobody. (A writer waiting for one slow reader of the lock held up every
-/// clock and lane behind it.) Written with `HEARD` held for writing.
+/// clock and playout behind it.) Written with `HEARD` held for writing.
 static QUICK: Quick = Quick::new();
 
 /// Two copies of the numbers, one read while the other is written.
@@ -148,29 +242,58 @@ struct Copied {
     words: [AtomicU64; WORDS],
 }
 
-const WORDS: usize = 7;
+const WORDS: usize = 8;
 
 /// What [`Quick`] holds.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct Numbers {
-    /// The mapping, when site time is usable ([`ClockInfo::usable`]).
+    /// The mapping programs go by ([`Used`]), if there is one.
     mapping: Option<Mapping>,
-    /// When it was heard.
+    /// When it was last heard as usable.
     at: i64,
     /// [`ClockInfo::site_usable`].
     ptp: bool,
     /// The grandmaster ([`gm_mark`]).
     gm: u64,
+    /// [`Used::until`].
+    until: i64,
 }
 
 impl Numbers {
     fn of(h: &Heard) -> Numbers {
-        Numbers {
-            mapping: h.info.mapping.filter(|_| h.info.usable()),
-            at: h.at,
-            ptp: h.info.site_usable(),
-            gm: gm_mark(&h.info.grandmaster),
+        h.used.as_ref().map_or_else(Numbers::default, |u| Numbers {
+            mapping: Some(u.mapping),
+            at: u.at,
+            ptp: u.ptp,
+            gm: gm_mark(&u.grandmaster),
+            until: u.until,
+        })
+    }
+
+    /// These, or none once they are over.
+    fn in_force(self, now: impl FnOnce() -> i64) -> Numbers {
+        match self.mapping.is_some() && over(self.until, now) {
+            true => Numbers::default(),
+            false => self,
         }
+    }
+
+    /// The mapping and whose clock it is, both from this one copy.
+    fn sound_clock(&self) -> Option<SoundClock> {
+        self.mapping.map(|mapping| SoundClock {
+            mapping,
+            // (Usable and not the site's: the machine's own, state `machine`.)
+            clock: if self.ptp {
+                Clock::Site(self.gm)
+            } else {
+                Clock::Own(self.gm)
+            },
+        })
+    }
+
+    /// The clock's name for sound, when it is the site's and `gm` its grandmaster.
+    fn site_clock_of(&self, gm: &str) -> Option<Clock> {
+        (self.ptp && self.gm == gm_mark(gm)).then_some(Clock::Site(self.gm))
     }
 
     fn words(&self) -> [u64; WORDS] {
@@ -187,6 +310,7 @@ impl Numbers {
             m.rate.to_bits(),
             self.at as u64,
             self.gm,
+            self.until as u64,
         ]
     }
 
@@ -200,6 +324,7 @@ impl Numbers {
             at: w[5] as i64,
             ptp: w[0] & 2 != 0,
             gm: w[6],
+            until: w[7] as i64,
         }
     }
 }
@@ -265,17 +390,28 @@ pub(crate) fn gm_mark(gm: &str) -> u64 {
     })
 }
 
+/// The numbers in force now. (The time is looked at only once the Node has stopped.)
+fn numbers() -> Numbers {
+    QUICK.get().in_force(mono_ns)
+}
+
 /// The grandmaster's [`gm_mark`] when site time is usable.
 pub(crate) fn usable_gm_mark() -> Option<u64> {
-    let n = QUICK.get();
+    let n = numbers();
     n.mapping.map(|_| n.gm)
 }
 
 /// Whether `gm` is the grandmaster this machine follows, by the site's PTP clock
 /// ([`ptp_grandmaster`]): no copy and no wait, for a sound thread.
 pub fn is_ptp_grandmaster(gm: &str) -> bool {
-    let n = QUICK.get();
-    n.ptp && n.gm == gm_mark(gm)
+    site_clock_of(gm).is_some()
+}
+
+/// The site's clock as sound is counted by it ([`sound_clock`]), when `gm` is the
+/// grandmaster this machine follows ([`is_ptp_grandmaster`]): both from one look, so
+/// never another grandmaster's name. No copy and no wait, for a sound thread.
+pub fn site_clock_of(gm: &str) -> Option<Clock> {
+    numbers().site_clock_of(gm)
 }
 
 /// The clock not heard for this long (ns): the Node is gone (three of its 10 s sends
@@ -290,22 +426,35 @@ pub(crate) fn heard(e: &Element) {
 /// Takes the clock from the Node running in this very process (`idn_node::host::start`,
 /// and the Node itself): its programs' senders and receivers here read site time as
 /// those in other processes hear it.
+///
+/// One that is not usable leaves the last usable one in force while the Node looks for its
+/// clock: a Node that is started again is heard as no change by what plays.
 pub fn set_here(info: ClockInfo) {
-    let new = Heard {
-        info,
-        at: mono_ns(),
-    };
     // (The one before freed with the lock let go.)
     let _was = {
         let mut h = HEARD.write_ok();
+        let new = Heard::after(h.as_mut(), info, mono_ns());
         QUICK.put(Numbers::of(&new));
         h.replace(new)
     };
 }
 
-/// The Node running in this process stopped ([`set_here`]): no clock heard, so
-/// [`site_now`] says `None` rather than extrapolating from the last mapping.
+/// The Node running in this process stopped ([`set_here`]): [`status`] is `None`. The last
+/// usable clock stays in force, by this machine's steady clock at the rate it had, so that
+/// what plays goes on: until a Node started again here says a usable one or that it has none
+/// (`off`), as while it looks for its clock; or, with no Node, for [`LET_GO`], and from then
+/// on [`site_now`] is `None`.
 pub fn clear_here() {
+    if let Some(h) = HEARD.write_ok().as_mut() {
+        h.stopped(mono_ns());
+        QUICK.put(Numbers::of(h));
+    }
+}
+
+/// Nothing heard and nothing in force, at once: for tests, which begin and end without a
+/// clock.
+#[doc(hidden)]
+pub fn forget_here() {
     let _was = {
         let mut h = HEARD.write_ok();
         QUICK.put(Numbers::default());
@@ -313,15 +462,55 @@ pub fn clear_here() {
     };
 }
 
-/// The clock as last heard from the Node; `None` when this program doesn't use the Node
-/// or the Node has no clock (an older one).
+/// The clock as last heard from the Node, usable or not (what programs go by meanwhile may
+/// be the one before: [`heard_mapping`]); `None` when this program doesn't use the Node, the
+/// Node has no clock (an older one), or the Node in this process has stopped.
 pub fn status() -> Option<ClockInfo> {
-    HEARD.read_ok().as_ref().map(|h| h.info.clone())
+    HEARD.read_ok().as_ref()?.info.clone()
 }
 
-/// `f` of the clock last heard, when site time is usable ([`ClockInfo::usable`]).
-fn when_usable<R>(f: impl FnOnce(&Heard) -> R) -> Option<R> {
-    HEARD.read_ok().as_ref().filter(|h| h.info.usable()).map(f)
+/// Which clock the time is read from in this program ([`in_use`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InUse {
+    /// The site's, as the Node says it.
+    Site,
+    /// The site's as the Node last said it as usable, so long ago (ns), run on by this
+    /// machine's steady clock: the Node looks for its clock, or hasn't been heard for 30 s.
+    Held {
+        /// How long ago it was last said as usable, in nanoseconds.
+        for_ns: i64,
+    },
+    /// This machine's own, as the Node gives it (state `machine`).
+    Own,
+    /// None is known from a Node: this machine's steady clock, which is no other program's.
+    None,
+}
+
+impl InUse {
+    /// The name a state gives it: `site`, `held`, `own` or `none`.
+    pub fn name(self) -> &'static str {
+        match self {
+            InUse::Site => "site",
+            InUse::Held { .. } => "held",
+            InUse::Own => "own",
+            InUse::None => "none",
+        }
+    }
+
+    /// For how long it has been held, in whole seconds, while it is.
+    pub fn held_s(self) -> Option<u64> {
+        match self {
+            InUse::Held { for_ns } => Some(for_ns.max(0) as u64 / 1_000_000_000),
+            _ => None,
+        }
+    }
+}
+
+/// Which clock the time is read from in this program now ([`sound_clock`]), for its state:
+/// [`status`] says what the Node says, which may be another while one is held.
+pub fn in_use() -> InUse {
+    let h = HEARD.read_ok();
+    h.as_ref().map_or(InUse::None, |h| h.in_use(mono_ns()))
 }
 
 /// A usable mapping of the clock with when it was heard ([`heard_mapping`]): each user
@@ -330,7 +519,7 @@ fn when_usable<R>(f: impl FnOnce(&Heard) -> R) -> Option<R> {
 pub struct HeardMapping {
     /// Monotonic time to site time.
     pub mapping: Mapping,
-    /// When the Node last said it ([`mono_ns`]).
+    /// When the Node last said it as usable ([`mono_ns`]).
     pub heard_at: i64,
     /// It is the site's PTP clock ([`ClockInfo::site_usable`]), not this machine's own
     /// clock given in its place.
@@ -349,17 +538,35 @@ impl HeardMapping {
     }
 }
 
-/// The mapping of the clock last heard, when site time is usable ([`ClockInfo::usable`]),
-/// however long ago that was, and when: the one place every reader of the mapping goes
-/// through. No allocation and no lock, for clocks that look at it every block on a real-time
-/// thread.
+/// The mapping of the clock last heard as usable ([`ClockInfo::usable`]), however long ago
+/// that was, and when: the one place every reader of the mapping goes through. It stays in
+/// force while the Node is gone, and while it is back and looks for its clock (`listening`,
+/// a `slave` that is not locked, `faulty`), until it says another usable one or that it has
+/// none; and for [`LET_GO`] once the Node in this process has stopped. No allocation and no
+/// lock, for clocks that look at it every block on a real-time thread.
 pub fn heard_mapping() -> Option<HeardMapping> {
-    let n = QUICK.get();
+    let n = numbers();
     n.mapping.map(|mapping| HeardMapping {
         mapping,
         heard_at: n.at,
         ptp: n.ptp,
     })
+}
+
+/// The clock sound is counted by on this machine ([`sound_clock`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SoundClock {
+    /// Monotonic time to the clock's time.
+    pub mapping: Mapping,
+    /// Whose clock it is: the site's, named by its grandmaster, or this machine's own.
+    pub clock: Clock,
+}
+
+/// The mapping of [`heard_mapping`] and the clock it belongs to, read together: never one
+/// clock's mapping with another's name. `None` while no usable mapping was heard. Of any
+/// age, and held as that one is. No allocation and no lock: for sound threads, every block.
+pub fn sound_clock() -> Option<SoundClock> {
+    numbers().sound_clock()
 }
 
 /// [`heard_mapping`] of any age: once the Node is gone, its last mapping is kept (sound and
@@ -370,8 +577,9 @@ pub fn usable_mapping() -> Option<Mapping> {
 
 /// [`heard_mapping`] while the clock is the site's PTP clock ([`ClockInfo::site_usable`])
 /// and the Node is there: `None` on this machine's own clock (state `machine`), and once
-/// the Node hasn't been heard for 30 s (gone: [`usable_mapping`] keeps the last mapping,
-/// which then no longer follows the site). A Node restarting within that is not a change.
+/// the Node hasn't said a usable one for 30 s (gone, or without a lock: [`usable_mapping`]
+/// keeps the last mapping, which then no longer follows the site). A Node restarting within
+/// that is not a change.
 /// Read as cheaply.
 pub fn site_usable_mapping() -> Option<Mapping> {
     heard_mapping()
@@ -379,8 +587,8 @@ pub fn site_usable_mapping() -> Option<Mapping> {
         .within(GONE_NS, mono_ns())
 }
 
-/// Site time now (TAI ns since the PTP epoch), when the machine's Node is master or a
-/// locked slave; else `None`. Cheap: no request to the Node.
+/// Site time now (TAI ns since the PTP epoch), by [`usable_mapping`]: once the machine's
+/// Node was master or a locked slave. Cheap: no request to the Node.
 pub fn site_now() -> Option<Ns> {
     usable_mapping().map(|m| m.site(mono_ns()))
 }
@@ -394,7 +602,9 @@ pub fn grandmaster() -> Option<String> {
 /// `f` of the grandmaster's identity when site time is usable: [`grandmaster`] without
 /// copying it, for what looks at it every frame.
 pub fn with_grandmaster<R>(f: impl FnOnce(&str) -> R) -> Option<R> {
-    when_usable(|h| f(h.info.grandmaster.as_str()))
+    let h = HEARD.read_ok();
+    let used = h.as_ref()?.in_force(mono_ns)?;
+    Some(f(used.grandmaster.as_str()))
 }
 
 /// Whether a block's or frame's metadata says its timestamp is site time from the
@@ -402,16 +612,16 @@ pub fn with_grandmaster<R>(f: impl FnOnce(&str) -> R) -> Option<R> {
 /// (`<x_idn_clock gm>`, idn-clock.md §C.3): then its timestamp and this machine's site
 /// time are one clock.
 pub fn on_our_clock(metadata: Option<&str>) -> bool {
-    our_clock_mark(metadata).is_some()
+    crate::ext::parse_clock_metadata(metadata)
+        .is_some_and(|gm| usable_gm_mark() == Some(gm_mark(&gm)))
 }
 
-/// [`on_our_clock`], and what the mark says of the sender's pacing: `None` when the
-/// metadata doesn't name the grandmaster this machine follows (or site time isn't usable
-/// here), else whether the sender's blocks were cut by that clock too (`paced="site"`,
-/// idn-clock.md §C.3). One look at the metadata.
-pub fn our_clock_mark(metadata: Option<&str>) -> Option<bool> {
-    let (gm, paced) = crate::ext::parse_clock_mark(metadata)?;
-    (usable_gm_mark()? == gm_mark(&gm)).then_some(paced)
+/// A received block's or frame's site time: its timestamp (100 ns since 1970, UTC) as
+/// site time, when its metadata says it was taken on the grandmaster this machine follows
+/// (`<x_idn_clock gm>`, idn-clock.md §C.3); else `None`.
+pub fn site_time(timestamp: i64, metadata: Option<&str>) -> Option<Ns> {
+    on_our_clock(metadata)
+        .then(|| timestamp as Ns * 100 + crate::ptp::UTC_OFFSET_S as Ns * 1_000_000_000)
 }
 
 /// For tests: this machine's site clock usable, master on grandmaster `gm`, in step with
@@ -438,13 +648,19 @@ pub(crate) fn set_test(gm: &str) {
 }
 
 /// [`grandmaster`] when it is a PTP clock's (not this machine's own clock, state
-/// `machine`): what AES67 and other PTP equipment may be told (`ts-refclk:ptp=…`).
+/// `machine`): what AES67 and other PTP equipment may be told (`ts-refclk:ptp=…`). While
+/// the Node looks for its clock, the one before, for 30 s.
 pub fn ptp_grandmaster() -> Option<String> {
-    HEARD
-        .read_ok()
-        .as_ref()
-        .filter(|h| h.info.site_usable())
-        .map(|h| h.info.grandmaster.clone())
+    let h = HEARD.read_ok();
+    ptp_leader(h.as_ref()?, mono_ns()).map(str::to_owned)
+}
+
+/// [`ptp_grandmaster`] of what was heard, at monotonic time `now`.
+fn ptp_leader(h: &Heard, now: i64) -> Option<&str> {
+    let used = h.in_force(|| now).filter(|u| u.ptp)?;
+    let good =
+        h.info.as_ref().is_some_and(ClockInfo::usable) || now.saturating_sub(used.at) < GONE_NS;
+    good.then_some(used.grandmaster.as_str())
 }
 
 #[cfg(test)]
@@ -537,6 +753,276 @@ mod tests {
         );
     }
 
+    /// A sound thread is told whose clock the mapping is of: the site's (a master, a locked
+    /// slave) or the machine's own, by its grandmaster's mark; nothing without a mapping to
+    /// use.
+    #[test]
+    fn a_sound_thread_is_told_whose_clock_it_reads() {
+        let mapping = Mapping {
+            mono_ns: 5,
+            site_ns: 1_761_400_000_000_000_000,
+            rate: 1.000_01,
+        };
+        let q = Quick::new();
+        assert_eq!(q.get().sound_clock(), None, "none heard");
+        let read = |state: &str, locked: bool, gm: &str, mapping: Option<Mapping>| {
+            let info = ClockInfo {
+                state: state.into(),
+                locked,
+                grandmaster: gm.into(),
+                offset_ns: 0.0,
+                delay_ns: 0.0,
+                mapping,
+            };
+            q.put(Numbers::of(&Heard::after(None, info, 9)));
+            q.get().sound_clock()
+        };
+        let (site, own) = ("00-1d-00-00-00-00-00-07", "machine-0123456789abcdef");
+        let of = |clock| Some(SoundClock { mapping, clock });
+        assert_eq!(
+            read("master", true, site, Some(mapping)),
+            of(Clock::Site(gm_mark(site)))
+        );
+        assert_eq!(
+            read("slave", true, site, Some(mapping)),
+            of(Clock::Site(gm_mark(site)))
+        );
+        // Asked for by its grandmaster it has the same name; another's has none.
+        assert_eq!(
+            q.get().site_clock_of(site),
+            q.get().sound_clock().map(|c| c.clock)
+        );
+        assert_eq!(q.get().site_clock_of(own), None);
+        assert_eq!(
+            read("machine", true, own, Some(mapping)),
+            of(Clock::Own(gm_mark(own)))
+        );
+        assert_eq!(q.get().site_clock_of(own), None, "not the site's");
+        assert_eq!(read("slave", false, site, Some(mapping)), None);
+        assert_eq!(read("listening", false, site, Some(mapping)), None);
+        assert_eq!(read("master", true, site, None), None);
+    }
+
+    /// The Node is started again: gone, then listening by a clock of its own, then following
+    /// with a mapping that wanders by milliseconds for ten seconds, then locked. What sound
+    /// is counted by keeps its name all the while and never steps.
+    #[test]
+    fn a_node_that_is_started_again_changes_nothing_until_it_is_locked() {
+        const S: i64 = 1_000_000_000;
+        const SITE: Ns = 1_761_400_000_000_000_000;
+        let (site, own) = ("00-1d-00-00-00-00-00-07", "00-1d-00-00-00-00-00-01");
+        // The site's clock at `mono`, 10 parts in a million faster than this machine's, said
+        // wrong by `by`.
+        let said = |state: &str, locked: bool, gm: &str, mono: i64, by: Ns| ClockInfo {
+            state: state.into(),
+            locked,
+            grandmaster: gm.into(),
+            offset_ns: 0.0,
+            delay_ns: 0.0,
+            mapping: Some(Mapping {
+                mono_ns: mono,
+                site_ns: SITE + Ns::from(mono) + Ns::from(mono / 100_000) + by,
+                rate: 1.000_01,
+            }),
+        };
+        let begun = 100 * S;
+        let mut heard = Heard::after(None, said("slave", true, site, begun, 0), begun);
+        for tenth in 1..200 {
+            let now = begun + tenth * S / 10;
+            let info = match tenth {
+                // Nothing is heard for a second.
+                ..=9 => None,
+                10..=39 => Some(said("listening", false, own, now, -SITE / 40)),
+                40..=139 => {
+                    let wanders = Ns::from(tenth % 7 - 3) * 1_000_000;
+                    Some(said("slave", false, site, now, wanders))
+                }
+                _ => Some(said("slave", true, site, now, 0)),
+            };
+            if let Some(info) = info {
+                heard = Heard::after(Some(&mut heard), info, now);
+            }
+            let by = Numbers::of(&heard).sound_clock().expect("a clock");
+            assert_eq!(by.clock, Clock::Site(gm_mark(site)), "{tenth}");
+            let right = SITE + Ns::from(now) + Ns::from(now / 100_000);
+            let off = by.mapping.site(now) - right;
+            assert!(off.abs() < 1_000, "{tenth}: off by {off} ns");
+            assert_eq!(ptp_leader(&heard, now), Some(site), "{tenth}");
+            // What the Node says is told as it is.
+            let usable = heard.info.as_ref().is_some_and(ClockInfo::usable);
+            assert_eq!(usable, !(10..=139).contains(&tenth), "{tenth}");
+        }
+    }
+
+    /// The Node in this process is stopped and started again: its last usable clock is in
+    /// force all the while, under its name and without a step, though the Node says nothing;
+    /// for ten minutes when none is started, counted from the first stop. One started after
+    /// that has nothing to hold, and one that is switched off ends it.
+    #[test]
+    fn a_node_stopped_in_this_process_leaves_its_clock_for_a_while() {
+        const S: i64 = 1_000_000_000;
+        const SITE: Ns = 1_761_400_000_000_000_000;
+        let (site, own) = ("00-1d-00-00-00-00-00-07", "00-1d-00-00-00-00-00-01");
+        let said = |state: &str, locked: bool, gm: &str, mono: i64, by: Ns| ClockInfo {
+            state: state.into(),
+            locked,
+            grandmaster: gm.into(),
+            offset_ns: 0.0,
+            delay_ns: 0.0,
+            mapping: (state != "off").then(|| Mapping {
+                mono_ns: mono,
+                site_ns: SITE + Ns::from(mono) + Ns::from(mono / 100_000) + by,
+                rate: 1.000_01,
+            }),
+        };
+        // What a sound thread reads at `now`, and that it is the site's time by its name.
+        let reads = |h: &Heard, now: i64| Numbers::of(h).in_force(|| now).sound_clock();
+        let goes_on = |h: &Heard, now: i64| {
+            let by = reads(h, now).expect("a clock");
+            assert_eq!(by.clock, Clock::Site(gm_mark(site)));
+            let off = by.mapping.site(now) - SITE - Ns::from(now) - Ns::from(now / 100_000);
+            assert!(off.abs() < 10_000, "{now}: off by {off} ns");
+            assert!(h.in_force(|| now).is_some(), "the lock's readers too");
+        };
+        let locked = || Heard::after(None, said("slave", true, site, 100 * S, 0), 100 * S);
+        let stopped = || {
+            let mut h = locked();
+            h.stopped(105 * S);
+            h
+        };
+
+        // Stopped for four seconds, then started: listening, following, locked again.
+        let mut heard = stopped();
+        assert_eq!(heard.in_use(108 * S).held_s(), Some(8));
+        assert_eq!(heard.info, None, "no Node says anything");
+        for s in 105..109 {
+            goes_on(&heard, s * S);
+        }
+        for s in 109..130 {
+            let info = match s {
+                ..112 => said("listening", false, own, s * S, -SITE / 40),
+                112..122 => said("slave", false, site, s * S, Ns::from(s % 5) * 1_000_000),
+                _ => said("slave", true, site, s * S, 0),
+            };
+            heard = Heard::after(Some(&mut heard), info, s * S);
+            goes_on(&heard, s * S);
+        }
+        assert_eq!(heard.used.as_ref().map(|u| u.until), Some(FOR_GOOD));
+        assert_eq!(heard.in_use(129 * S), InUse::Site);
+
+        // No Node any more: over ten minutes after the first stop, also where one that
+        // couldn't start was stopped once more meanwhile.
+        let mut heard = stopped();
+        goes_on(&heard, 704 * S);
+        heard.stopped(400 * S);
+        goes_on(&heard, 704 * S);
+        assert_eq!(reads(&heard, 705 * S), None);
+        assert!(heard.in_force(|| 705 * S).is_none());
+        assert_eq!(heard.in_use(705 * S), InUse::None);
+        // Other equipment is told its leader for 30 s, as while a Node looks for its clock.
+        assert_eq!(ptp_leader(&heard, 129 * S), Some(site));
+        assert_eq!(ptp_leader(&heard, 130 * S), None);
+
+        // Started again within the ten minutes and never locked: held for as long as it
+        // looks for its clock. After them there is nothing to hold.
+        let looks = |at: i64| {
+            let info = said("listening", false, own, at, 0);
+            Heard::after(Some(&mut stopped()), info, at)
+        };
+        goes_on(&looks(700 * S), 2_000 * S);
+        assert_eq!(reads(&looks(705 * S), 706 * S), None);
+
+        // Another leader's takes its place at once, and a clock switched off ends it.
+        let other = "00-1d-00-00-00-00-00-08";
+        let info = said("slave", true, other, 110 * S, 0);
+        let is = Heard::after(Some(&mut stopped()), info, 110 * S);
+        let by = reads(&is, 110 * S).map(|c| c.clock);
+        assert_eq!(by, Some(Clock::Site(gm_mark(other))));
+        let info = said("off", false, "", 110 * S, 0);
+        let is = Heard::after(Some(&mut stopped()), info, 110 * S);
+        assert_eq!(reads(&is, 110 * S), None);
+
+        // Stopped without ever having had one: none.
+        let mut none = Heard::after(None, said("listening", false, own, S, 0), S);
+        none.stopped(2 * S);
+        assert_eq!(reads(&none, 2 * S), None);
+    }
+
+    /// The last usable clock is held only while the Node looks for one: another it has
+    /// locked to, or its own, takes its place at once, one switched off ends it, and before
+    /// any was usable there is none. Other equipment is told its leader for 30 s of it.
+    #[test]
+    fn a_clock_is_held_only_while_the_node_looks_for_one() {
+        const S: i64 = 1_000_000_000;
+        let (one, two) = ("00-1d-00-00-00-00-00-07", "00-1d-00-00-00-00-00-08");
+        let said = |state: &str, locked: bool, gm: &str| ClockInfo {
+            state: state.into(),
+            locked,
+            grandmaster: gm.into(),
+            offset_ns: 0.0,
+            delay_ns: 0.0,
+            mapping: (!matches!(state, "off" | "faulty")).then_some(Mapping {
+                mono_ns: 0,
+                site_ns: 1_761_400_000_000_000_000,
+                rate: 1.0,
+            }),
+        };
+        let clock = |h: &Heard| Numbers::of(h).sound_clock().map(|c| c.clock);
+        let first = Heard::after(None, said("slave", false, one), 0);
+        assert_eq!(clock(&first), None, "none was usable yet");
+        for (state, locked, gm, then) in [
+            ("listening", false, two, Some(Clock::Site(gm_mark(one)))),
+            ("slave", false, two, Some(Clock::Site(gm_mark(one)))),
+            ("faulty", false, two, Some(Clock::Site(gm_mark(one)))),
+            ("slave", true, two, Some(Clock::Site(gm_mark(two)))),
+            ("master", true, two, Some(Clock::Site(gm_mark(two)))),
+            ("machine", true, two, Some(Clock::Own(gm_mark(two)))),
+            ("off", false, "", None),
+        ] {
+            let mut was = Heard::after(None, said("slave", true, one), 0);
+            let is = Heard::after(Some(&mut was), said(state, locked, gm), S);
+            assert_eq!(clock(&is), then, "{state} {locked}");
+        }
+        let mut was = Heard::after(None, said("slave", true, one), 0);
+        let is = Heard::after(Some(&mut was), said("slave", false, two), S);
+        assert_eq!(ptp_leader(&is, 29 * S), Some(one));
+        assert_eq!(ptp_leader(&is, 30 * S), None);
+        assert_eq!(clock(&is), Some(Clock::Site(gm_mark(one))), "still held");
+    }
+
+    /// The state names the clock that is gone by, not the one the Node says: the site's,
+    /// the site's as last heard and for how long (also of a Node that is gone, for as long
+    /// as it is), this machine's own, or none.
+    #[test]
+    fn the_state_names_the_clock_in_use() {
+        const S: i64 = 1_000_000_000;
+        let said = |state: &str, locked: bool| ClockInfo {
+            state: state.into(),
+            locked,
+            grandmaster: "00-1d-00-00-00-00-00-07".into(),
+            offset_ns: 0.0,
+            delay_ns: 0.0,
+            mapping: (state != "off").then_some(Mapping {
+                mono_ns: 0,
+                site_ns: 1_761_400_000_000_000_000,
+                rate: 1.0,
+            }),
+        };
+        let is = |h: &Heard, now: i64| (h.in_use(now).name(), h.in_use(now).held_s());
+        let mut h = Heard::after(None, said("slave", false), 0);
+        assert_eq!(is(&h, 0), ("none", None));
+        h = Heard::after(Some(&mut h), said("slave", true), S);
+        assert_eq!(is(&h, 30 * S), ("site", None));
+        assert_eq!(is(&h, 31 * S), ("held", Some(30)));
+        assert_eq!(is(&h, 100_000 * S), ("held", Some(99_999)));
+        h = Heard::after(Some(&mut h), said("listening", false), 8 * S);
+        assert_eq!(is(&h, 9 * S), ("held", Some(8)));
+        h = Heard::after(Some(&mut h), said("machine", true), 10 * S);
+        assert_eq!(is(&h, 11 * S), ("own", None));
+        h = Heard::after(Some(&mut h), said("off", false), 12 * S);
+        assert_eq!(is(&h, 12 * S), ("none", None));
+    }
+
     /// The numbers the sound's threads read come out as they were put, and a read while they
     /// are written is never half of one and half of another.
     #[test]
@@ -550,6 +1036,7 @@ mod tests {
             at: k,
             ptp: k % 2 == 0,
             gm: k as u64,
+            until: k.wrapping_mul(-7),
         };
         let q = Quick::new();
         assert_eq!(q.get().mapping, None);

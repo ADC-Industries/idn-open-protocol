@@ -17,9 +17,6 @@ pub(super) struct DeskClock {
     frames: AtomicU64,
     at: AtomicI64,
     rate: AtomicU32,
-    /// The latency for the desk's sound once it clocks the program: one buffer of the
-    /// program's, the desk's 2 ms block and 1 ms (ms; 0 before the clock starts).
-    pub(super) want_ms: AtomicU32,
 }
 
 impl DeskClock {

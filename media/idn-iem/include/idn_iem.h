@@ -62,7 +62,8 @@ typedef void (*IdnIemEventCallback)(void *user, const char *json);
  * Connects (blocks up to connect_timeout_ms in all, 5 s by default).
  * config_json: {"desk": "HOST[:PORT]", "token": "idn1...", "mix": "drums",
  *               "transport": "auto"|"unicast"|"multicast",
- *               "buffer_ms": 15, "min_buffer_ms": 10, "max_buffer_ms": 100,
+ *               "buffer_ms": 15,
+ *               "net_wait": "auto"|"ceiling"|"fixed", "net_wait_ms": 95,
  *               "multicast_wait_ms": 1500, "multicast_interface": "192.168.1.30",
  *               "udp_port": 29224, "connect_timeout_ms": 5000,
  *               "ca_sha256": "AB:CD:...", "machine": "ab12...", "plain": false}
@@ -104,7 +105,8 @@ int32_t idn_iem_set_master(const IdnIemReceiver *h, float db);
 char *idn_iem_mix_json(const IdnIemReceiver *h);      /* {"id","name","master_db","channels":{...}} or null */
 char *idn_iem_mixes_json(const IdnIemReceiver *h);    /* [{"id","name"}]: the mixes it may play */
 char *idn_iem_channels_json(const IdnIemReceiver *h); /* [{"id","name","color","pair","side"}] */
-char *idn_iem_status_json(const IdnIemReceiver *h);   /* {"connected","transport","buffer_ms","loss_pct","latency_ms",...} */
+char *idn_iem_status_json(const IdnIemReceiver *h);   /* {"connected","transport","buffer_ms","net_ms","net_learned_ms","loss_pct","latency_ms",
+                                                         "clock":"measured"|"estimated"|"not_believed"|"","clock_off_ms","way_or_clock_ms",...} */
 
 /* Meters: the desk's level of each flow channel (after its processing, before its fader),
    sent over the push channel at the desk's iem_meter_hz while on (on: non-zero), and this
@@ -128,7 +130,9 @@ char *idn_iem_next_event(const IdnIemReceiver *h, uint32_t timeout_ms);
 int32_t idn_iem_set_event_callback(const IdnIemReceiver *h, IdnIemEventCallback cb,
                                    void *user);
 
-/* The app's sound output latency (ms), counted in the status's latency_ms. */
+/* The app's sound output latency (ms): how long after a call what idn_iem_render fills is
+   heard. Said before the first call, and again when it changes; counted in the status's
+   latency_ms. */
 int32_t idn_iem_set_output_latency_ms(const IdnIemReceiver *h, float ms);
 /* A new token (before the old one expires). */
 int32_t idn_iem_set_token(const IdnIemReceiver *h, const char *token);

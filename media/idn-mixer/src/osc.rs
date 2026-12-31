@@ -10,9 +10,14 @@
 //! than [`PUSH_EVERY`] go together); `/subscribe "meters"` the meters as well, ten times
 //! a second. Everything sent to one address, answers and pushes alike, is held to its
 //! budget ([`ANSWER_BYTES_PER_S`]); a query takes from it whatever it finds, one packet
-//! has at most 256 messages done, and one address at most four subscriptions. `/ch/N/preamp/gain`, `…/phantom`
-//! and `…/invert` are the X32 preamp behind channel N (§M.23.1: the `preamp` command, not
-//! a desk setting; `invert` is the X32 polarity, on the X32's own channel strip).
+//! has at most 256 messages done, and one address at most four subscriptions.
+//! `/ch/N/preamp/gain`, `…/phantom` and `…/invert` are the X32 preamp behind channel N
+//! (§M.23.1: the `preamp` command, not a desk setting; `invert` is the X32 polarity, on the
+//! X32's own channel strip).
+//!
+//! What a packet's messages change is one change of the desk, from one sample, and so is
+//! what several packets change that came while the desk was busy with the one before. Of a
+//! setting that came again meanwhile the newest value is done ([`Waiting`]).
 //!
 //! Who is on the port (§M.38): each sender listened to, from its first message until
 //! the desk's `osc_client_keep_s` after its last (or while it subscribes), and the
@@ -36,11 +41,13 @@ pub use idn_open_protocol::osc::{Arg, Message, PACKET, decode, encode, packets};
 
 mod address;
 mod clients;
+mod waiting;
 use address::*;
 pub use address::{OSC_COMMANDS, command_for, flatten, query};
 pub(crate) use clients::Port;
 use clients::*;
 pub use clients::{ANSWER_BURST, ANSWER_BYTES_PER_S};
+use waiting::{Packet, Waiting};
 
 /// How long a subscription lasts without being renewed.
 pub const SUBSCRIPTION: Duration = Duration::from_secs(10);
@@ -291,12 +298,14 @@ impl Osc {
         socket
             .set_read_timeout(Some(Duration::from_millis(200)))
             .map_err(|e| e.to_string())?;
+        // (As much room as the system gives, for the moments the reading thread isn't run.)
+        let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(1 << 20);
         let port = socket.local_addr().map_err(|e| e.to_string())?.port();
         let shared = Arc::new(Shared::new(console, socket, port, allow));
         let rx = {
             let sh = shared.clone();
             std::thread::Builder::new()
-                .name("idn-mixer-osc".into())
+                .name("idn-mixer-osc-in".into())
                 .spawn(move || {
                     let mut buf = vec![0u8; 65536];
                     while !sh.stop.load(Ordering::Relaxed) {
@@ -309,13 +318,25 @@ impl Osc {
                             continue;
                         }
                         match decode(&buf[..n]) {
-                            Ok(msgs) => {
-                                sh.packet(&msgs, from);
-                            }
+                            Ok(msgs) => sh.arrived(from, msgs),
                             Err(e) => {
                                 sh.heard(from, None, Instant::now());
                                 sh.answer(from, &[Message::new("/error", vec![Arg::Str(e)])]);
                             }
+                        }
+                    }
+                })
+                .map_err(|e| e.to_string())?
+        };
+        let doing = {
+            let sh = shared.clone();
+            std::thread::Builder::new()
+                .name("idn-mixer-osc".into())
+                .spawn(move || {
+                    while !sh.stop.load(Ordering::Relaxed) {
+                        let packets = sh.waiting.take(Duration::from_millis(200));
+                        if !packets.is_empty() {
+                            sh.packets(&packets);
                         }
                     }
                 })
@@ -334,7 +355,7 @@ impl Osc {
         shared.console.touch();
         Ok(Osc {
             shared,
-            threads: vec![rx, tx],
+            threads: vec![rx, doing, tx],
             port,
         })
     }

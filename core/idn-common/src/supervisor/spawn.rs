@@ -9,7 +9,8 @@
 //! - ending with this process, a crash included: Linux, `PR_SET_PDEATHSIG` (the child is
 //!   started from one thread that lives as long as the process, since the signal follows
 //!   the thread that started it); Windows, a job that kills its processes when this
-//!   process ends.
+//!   process ends. SIGTERM is how a stop is asked for too: the child tells the two apart
+//!   by [`stop_was_asked`](super::stop_was_asked).
 //!
 //! [`Kind::Secret`]: crate::switches::Kind::Secret
 
@@ -30,6 +31,10 @@ pub fn spawn_owned(cmd: &mut Command) -> io::Result<Child> {
     }
     let mut cmd = std::mem::replace(cmd, Command::new(""));
     scrub_secrets(&mut cmd);
+    // (This program's own word, not its children's.)
+    if !cmd.get_envs().any(|(k, _)| k == super::word::VARIABLE) {
+        cmd.env_remove(super::word::VARIABLE);
+    }
     let child = start(cmd)?;
     #[cfg(windows)]
     in_job(&child);

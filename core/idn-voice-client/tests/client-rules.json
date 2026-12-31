@@ -76,7 +76,7 @@
   },
 
   "jitter": {
-    "about": "One talker's jitter buffer, step by step. `push`: frames come, by seq (`push_run`: from, to). `pop`: what each frame's turn gives: `silence`, `play SEQ`, `lost SEQ` (concealed once, SEQ plays next), `stall N` (nothing yet, the Nth frame of the wait). `silences`: that many. `stalls`, `plays`: a run, from, to. `end`: a replay's end. `limits`: new start and maximum, ms. `target`, `excess`, `waiting`: frames. `counters`: those named.",
+    "about": "One talker's jitter buffer in the browser library, step by step (the native library plays by time instead: idn_voice_audio::timed). `push`: frames come, by seq (`push_run`: from, to). `pop`: what each frame's turn gives: `silence`, `play SEQ`, `lost SEQ` (concealed once, SEQ plays next), `stall N` (nothing yet, the Nth frame of the wait). `silences`: that many. `stalls`, `plays`: a run, from, to. `end`: a replay's end. `limits`: new start and maximum, ms. `target`, `excess`, `waiting`: frames. `counters`: those named.",
     "cases": [
       {
         "name": "starts at its target, in order whatever the arrival; late ones and duplicates dropped",

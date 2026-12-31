@@ -4,7 +4,7 @@
 use idn_common::sync::LockOk as _;
 use idn_common::testing::{wait_for, wait_until};
 use idn_open_protocol::api::{
-    Output, OutputConfig, PlanarFrame, Publisher, PublisherConfig, VideoFrame,
+    Output, OutputConfig, PlanarFrame, Publisher, PublisherConfig, VideoFrame, timestamp_now,
 };
 use idn_open_protocol::color::AlphaMode;
 use idn_open_protocol::input::{Input, InputConfig, InputEvent};

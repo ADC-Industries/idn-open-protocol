@@ -220,6 +220,8 @@ impl Streams {
             dropped: d.dropped,
             skipped_pictures: d.skipped_pictures + self.iso_of(d.id).map_or(0, |i| i.2),
             sound_move_ms: f64::from(d.sound_move_us) / 1000.0,
+            sound_left_out: d.sound_left_out,
+            sound_moved: u64::from(d.sound_moved),
             reduced: iso
                 .filter(|_| state == "live")
                 .and_then(|_| self.iso_reduced())
@@ -295,6 +297,21 @@ impl Streams {
             let _ = (dest, url);
             false
         }
+    }
+
+    /// The streams and recordings that run now (not one that ended or failed), by id, and
+    /// whether each is paused.
+    pub(super) fn running(&self) -> std::collections::BTreeMap<u64, bool> {
+        #[cfg(feature = "ffmpeg")]
+        {
+            self.statuses()
+                .iter()
+                .filter(|(d, _, _)| !matches!(state_name(&d.state), "failed" | "done"))
+                .map(|(d, _, _)| (d.id, d.paused))
+                .collect()
+        }
+        #[cfg(not(feature = "ffmpeg"))]
+        std::collections::BTreeMap::new()
     }
 
     /// Whether an encoder skips pictures now (§S.37: the switcher overloaded).
@@ -443,7 +460,49 @@ impl Streams {
         allowed_roots(&self.roots, self.node.get().map(|n| &**n))
     }
 
-    pub(super) fn add(&self, sw: &Switcher, v: &Value) -> Result<Value, String> {
+    /// The file that `cmd` (`stream_add`, `iso_add`) with the body `v` records in, made
+    /// (`None`: it records nothing), for [`add`](Self::add) or [`iso_add`](Self::iso_add).
+    /// Its disk may take seconds to answer, or never do: with nothing held.
+    pub(super) fn file_for(
+        &self,
+        sw: &Switcher,
+        cmd: &str,
+        v: &Value,
+    ) -> Result<Option<NewFile>, String> {
+        #[cfg(feature = "ffmpeg")]
+        {
+            // (What the command would refuse makes no file.)
+            let file = if cmd == "iso_add" {
+                Some(iso_in(sw, v)?.1)
+            } else {
+                known_fields("stream_add", v, STREAM_ADD_FIELDS, STREAM_ADD_HINTS)?;
+                one_target(v)?;
+                program_tracks(v)?;
+                match v["url"].as_str() {
+                    Some(u) => {
+                        stream_destination(u).ok_or(URL_KINDS)?;
+                        record_in(v)
+                    }
+                    None => v["file"].as_str(),
+                }
+            };
+            file.map(|f| self.new_recording(f)).transpose()
+        }
+        // (The command says why it does nothing.)
+        #[cfg(not(feature = "ffmpeg"))]
+        {
+            let _ = (sw, cmd, v);
+            Ok(None)
+        }
+    }
+
+    /// `stream_add` with the body `v`; `made`: its file ([`file_for`](Self::file_for)).
+    pub(super) fn add(
+        &self,
+        sw: &Switcher,
+        v: &Value,
+        made: Option<NewFile>,
+    ) -> Result<Value, String> {
         // A key it doesn't take is an error, not skipped (`width` gave the program's size).
         known_fields("stream_add", v, STREAM_ADD_FIELDS, STREAM_ADD_HINTS)?;
         one_target(v)?;
@@ -452,16 +511,15 @@ impl Streams {
             use idn_ffmpeg::gateway::Destination;
             // A recording with extra sound tracks (each chosen input's own sound): its own
             // encoder, fed the program's pictures and the sound with its tracks.
-            let tracks = tracks_of(v)?;
-            if !tracks.is_empty() && !v["mix"].is_null() {
-                return Err("tracks: for the program's recording, not a mix's".into());
-            }
+            let tracks = program_tracks(v)?;
+            let mut made = made;
+            let mut file_at = |f: &str| made.take().map_or_else(|| self.new_recording(f), Ok);
             // (A file made for a recording that then can't start goes again.)
             let mut file = None;
             let dest = if let Some(u) = v["url"].as_str() {
-                stream_destination(u).ok_or("url: rtmp://, rtmps:// or srt://")?
+                stream_destination(u).ok_or(URL_KINDS)?
             } else if let Some(f) = v["file"].as_str() {
-                let made = self.new_recording(f)?;
+                let made = file_at(f)?;
                 let path = made.path().to_path_buf();
                 file = Some(made);
                 Destination::MadeFile(path, container_of(f))
@@ -492,16 +550,12 @@ impl Streams {
                 }
                 None => None,
             };
-            let record = match v["record"]
-                .as_str()
-                .map(str::trim)
-                .filter(|r| !r.is_empty())
-            {
+            let record = match record_in(v) {
                 Some(_) if dest.is_file() => {
                     return Err("record: for a stream".into());
                 }
                 // Its file checked before the stream starts (§S.17a).
-                Some(r) => Some((r.to_owned(), self.new_recording(r)?)),
+                Some(r) => Some((r.to_owned(), file_at(r)?)),
                 None => None,
             };
             let id = self.add_one(sw, dest, opts, v)?;
@@ -558,7 +612,7 @@ impl Streams {
         }
         #[cfg(not(feature = "ffmpeg"))]
         {
-            let _ = (sw, v);
+            let _ = (sw, v, made);
             Err("built without FFmpeg: no streams".into())
         }
     }
@@ -842,21 +896,26 @@ impl Streams {
     /// Records one input on its own (ISO), beside the program: its own encoder and file,
     /// a picture every program frame with the program's stamps (so it lines up in an
     /// editor), with its own sound. Optional `split_s`/`split_mb` as for `stream_add`.
-    pub(super) fn iso_add(&self, sw: &Switcher, v: &Value) -> Result<Value, String> {
+    /// `made`: its file ([`file_for`](Self::file_for)).
+    pub(super) fn iso_add(
+        &self,
+        sw: &Switcher,
+        v: &Value,
+        made: Option<NewFile>,
+    ) -> Result<Value, String> {
         #[cfg(feature = "ffmpeg")]
         {
             use idn_ffmpeg::gateway::Destination;
-            // (Out of range is an error, not another input.)
-            let input = u32::try_from(v["input"].as_u64().ok_or("input: an input id")?)
-                .map_err(|_| "input: no such input")?;
-            let f = v["file"].as_str().ok_or("file: a .mp4 or .mkv path")?;
             // (Before its file is made.)
-            let label = sw.label_of(input).ok_or("input: no such input")?;
+            let (input, f, label) = iso_in(sw, v)?;
             // The file written (" (2)" after a name already taken; in the recordings
             // folder without one of its own; only in the allowed folders, §S.17a).
-            let made = self.new_recording(f)?;
+            let made = made.map_or_else(|| self.new_recording(f), Ok)?;
             let path = made.path().to_path_buf();
             let gateway = self.new_gateway();
+            // (An input's own sound comes at the switcher's rate, and is placed by its
+            // numbers only at the file's own.)
+            gateway.set_rate(sw.rate());
             let mut settings = site_settings(sw);
             if self.settings.lock_ok().iso_gives_way {
                 settings.file_buffer_mb = super::give_way::iso_buffer_mb(settings.file_buffer_mb);
@@ -902,7 +961,7 @@ impl Streams {
         }
         #[cfg(not(feature = "ffmpeg"))]
         {
-            let _ = (sw, v);
+            let _ = (sw, v, made);
             Err("built without FFmpeg: no recordings".into())
         }
     }
@@ -967,6 +1026,38 @@ fn settings_of(
         st.video_mbps = m.clamp(0.1, 200.0);
     }
     Ok(st)
+}
+
+/// What a stream's address may be.
+#[cfg(feature = "ffmpeg")]
+const URL_KINDS: &str = "url: rtmp://, rtmps:// or srt://";
+
+/// The file `stream_add`'s `record` names, if any.
+#[cfg(feature = "ffmpeg")]
+fn record_in(v: &Value) -> Option<&str> {
+    let record = v["record"].as_str().map(str::trim);
+    record.filter(|r| !r.is_empty())
+}
+
+/// `iso_add`'s input, its file as given and the input's label.
+#[cfg(feature = "ffmpeg")]
+fn iso_in<'v>(sw: &Switcher, v: &'v Value) -> Result<(u32, &'v str, String), String> {
+    // (Out of range is an error, not another input.)
+    let input = u32::try_from(v["input"].as_u64().ok_or("input: an input id")?)
+        .map_err(|_| "input: no such input")?;
+    let file = v["file"].as_str().ok_or("file: a .mp4 or .mkv path")?;
+    let label = sw.label_of(input).ok_or("input: no such input")?;
+    Ok((input, file, label))
+}
+
+/// [`tracks_of`] the program's recording: a mix's has none.
+#[cfg(feature = "ffmpeg")]
+fn program_tracks(v: &Value) -> Result<Vec<u32>, String> {
+    let tracks = tracks_of(v)?;
+    if !tracks.is_empty() && !v["mix"].is_null() {
+        return Err("tracks: for the program's recording, not a mix's".into());
+    }
+    Ok(tracks)
 }
 
 /// The input ids in `stream_add`'s `tracks` (none given: none).

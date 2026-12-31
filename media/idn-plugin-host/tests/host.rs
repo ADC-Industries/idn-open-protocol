@@ -794,6 +794,42 @@ fn a_plugin_that_refuses_its_restart_comes_back_with_a_later_one() {
     assert!(settled(&host, 3, 1, 1.0).data.iter().all(|&v| v == 0.5));
 }
 
+/// Once asked, the host tells what each plugin costs: a chain that plays has a time, and one
+/// taken away is told no more.
+#[test]
+fn the_plugins_cost_is_told_once_asked_for() {
+    use idn_plugin_host::protocol::cost_read;
+    let (host, _) = host_with_test_chain();
+    let events = host.events();
+    let t = Duration::from_secs(10);
+    host.request(json!({"cmd": "cost", "every_ms": 50, "over_share": 0.5}), t)
+        .unwrap();
+    let end = Instant::now() + t;
+    let mut seq = 0;
+    let mut told = |play: bool, done: &dyn Fn(&[idn_plugin_host::protocol::ChainCost]) -> bool| {
+        while Instant::now() < end {
+            if play {
+                seq += 1;
+                block(&host, seq, 1, 1.0);
+            }
+            if let Ok(e) = events.recv_timeout(Duration::from_millis(5))
+                && e["event"] == "cost"
+                && done(&cost_read(&e))
+            {
+                return true;
+            }
+        }
+        false
+    };
+    assert!(told(true, &|all| all.len() == 1
+        && all[0].chain == 1
+        && all[0].plugins.len() == 1
+        && all[0].plugins[0].worst_us > 0.0));
+    host.request(json!({"cmd": "remove", "chain": 1}), t)
+        .unwrap();
+    assert!(told(false, &|all| all.is_empty()));
+}
+
 /// A plugin that asks for a restart each time it is started is started once for its asking,
 /// not every second for ever.
 #[test]

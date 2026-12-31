@@ -23,6 +23,12 @@
 //! - `idn-codec media-worker`: one job of a media file for the program that started it (a
 //!   library's thumbnails and preview copies, the desk's encoded exports;
 //!   `idn_ffmpeg::media::worker`). In no usage text: its job comes on standard input.
+//! - `idn-codec clip-player`: a file or a playlist as a source, for the program that started
+//!   it (the switcher's file inputs), which tells it what to do on its standard input
+//!   (`idn_ffmpeg::player::Command`). In no usage text either.
+//! - `idn-codec picture`: one picture file read for the program that started it (the
+//!   switcher's pictures, slides and logos), which names it on its standard input
+//!   (`idn_ffmpeg::player::PictureAsk`). In no usage text either.
 //!
 //! Needs access to the GPU's render node (the `render` group).
 
@@ -46,6 +52,7 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "gpu")]
 mod bench;
 mod capture;
+mod clip_player;
 mod convert;
 mod ingest;
 mod link;
@@ -125,6 +132,10 @@ fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some(idn_common::media_worker::ARGUMENT) {
         return idn_ffmpeg::media::worker::main_with(std::env::args().skip(2));
     }
+    // Nor in the one that reads a picture.
+    if std::env::args().nth(1).as_deref() == Some(idn_ffmpeg::player::PICTURE) {
+        return idn_ffmpeg::player::picture_main();
+    }
     // The library's log lines (gateway states, decoder choices, the screen share's buffer
     // layout) go to the error output: into this program's log file and, run by the IDN
     // Node, its log (standard output is only kept as the bridge's last status line, so
@@ -140,6 +151,7 @@ fn main() -> ExitCode {
         Some("send") => send(args),
         Some("recv") => recv(args),
         Some("play") => play(args),
+        Some(idn_ffmpeg::player::CLIP_PLAYER) => clip_player::clip_player(args),
         Some("capture") => capture(args),
         Some("link") => link(args),
         Some("ingest") => ingest(args),

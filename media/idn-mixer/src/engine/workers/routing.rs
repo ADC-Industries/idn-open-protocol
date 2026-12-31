@@ -332,21 +332,38 @@ pub(in crate::engine) fn update_routed(sh: &Shared) {
         on(&from_switcher) || on(&waiting)
     });
     let n = sh.said.shape().0;
-    // (The lists made before the desk is taken: only filled with it held.)
-    let [mut before, mut active_now, mut after] = [(); 3].map(|()| Vec::<bool>::with_capacity(n));
-    let s = {
-        let mut d = sh.desk.lock_ok();
-        before.extend((0..n).map(|i| d.active(i)));
-        if let Some(routed) = routed {
-            d.set_routed(routed);
-            // (Which inputs sound is told by the routes: not known without them.)
-            if have_routing {
-                d.set_live(live);
-            }
-        }
-        active_now.extend((0..n).map(|i| d.active(i)));
-        d.settings_arc()
+    // (The lists made here: the desk only fills them. Which inputs sound is told by the
+    // routes: not known without them.)
+    let live = (routed.is_some() && have_routing).then_some(live);
+    let told = Ask::Routed {
+        routed,
+        live,
+        before: Vec::with_capacity(n),
+        after: Vec::with_capacity(n),
     };
+    let (before, active_now) = match asks::tell(sh, told) {
+        Some(Ask::Routed { before, after, .. }) => (before, after),
+        // (The clock's thread ended with it: told again at the next look.)
+        _ => {
+            let active = asks::seen(sh).active;
+            (active.clone(), active)
+        }
+    };
+    let s = sh.said.settings();
+    // A channel's input and its backup input: sources on the two are played at one
+    // delay, so one takes over from the other at the same place in the sound.
+    let pairs: Vec<(u16, u16)> = s
+        .channels
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let a = c.source.unwrap_or(i + 1).checked_sub(1)?;
+            let b = c.input_b.checked_sub(1)?;
+            Some((u16::try_from(a).ok()?, u16::try_from(b).ok()?))
+        })
+        .collect();
+    sh.card_engine.set_pairs(&pairs);
+    sh.card_engine.set_net_wait(s.network_wait());
     let shown_before: Vec<Option<bool>> = s.channels.iter().map(|c| c.shown).collect();
     // Manual parking (the default): a channel not yet placed stays
     // parked until the first time its input is routed (or it is added by hand), then goes
@@ -409,7 +426,7 @@ pub(in crate::engine) fn update_routed(sh: &Shared) {
     let place = to_place(sh.said.settings().auto_park, &shown_now, &active_now);
     if let Some(now) = place {
         let _ = change_settings(sh, false, |s| {
-            for (c, on) in s.channels.iter_mut().zip(now) {
+            for (c, on) in s.channels.iter_mut().zip(now.iter().copied()) {
                 if on {
                     c.shown.get_or_insert(true);
                 }
@@ -417,11 +434,8 @@ pub(in crate::engine) fn update_routed(sh: &Shared) {
             Ok(())
         });
     }
-    let s = {
-        let d = sh.desk.lock_ok();
-        after.extend((0..n).map(|i| d.active(i)));
-        d.settings_arc()
-    };
+    let after = asks::seen(sh).active;
+    let s = sh.said.settings();
     let shown_after: Vec<Option<bool>> = s.channels.iter().map(|c| c.shown).collect();
     if renamed || before != after || shown_before != shown_after {
         sh.version.bump();
@@ -503,9 +517,7 @@ pub(in crate::engine) fn send_feeds(sh: &Shared) {
 /// How late the desk's own processing makes each desk output's sound now
 /// ([`Desk::outputs_late`](crate::desk::Desk::outputs_late)), ms to a hundredth.
 pub(in crate::engine) fn outputs_late_ms(sh: &Shared) -> Vec<f64> {
-    // (Room made with the desk let go.)
-    let mut late = Vec::with_capacity(crate::desk::OUTPUTS);
-    sh.desk.lock_ok().outputs_late(&mut late);
+    let late = asks::seen(sh).outputs_late;
     late.iter()
         .map(|&n| (n as f64 * 100_000.0 / f64::from(sh.rate)).round() / 100.0)
         .collect()

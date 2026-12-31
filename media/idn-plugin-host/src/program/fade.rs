@@ -10,9 +10,11 @@
 //! With no latency there is no delay, only the mix. Once in or out, nothing extra is kept
 //! or computed.
 
+use super::cost::Cost;
 use super::{Dry, Processor};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long the plugin's sound and the passing one take to change places.
 const MIX: Duration = Duration::from_millis(20);
@@ -150,6 +152,8 @@ pub(super) struct Place {
     /// Asked for meanwhile: the other way again, once `fade` is over (turned round in the
     /// middle, the sound would jump).
     next: Option<Fade>,
+    /// How long its plugin takes.
+    cost: Arc<Cost>,
 }
 
 impl Place {
@@ -159,7 +163,13 @@ impl Place {
             bypass,
             fade: None,
             next: None,
+            cost: Arc::new(Cost::new()),
         }
+    }
+
+    /// Its cost, for who tells it.
+    pub(super) fn cost(&self) -> Arc<Cost> {
+        self.cost.clone()
     }
 
     /// The sound passes it from now on (`on`), or goes through it again.
@@ -212,6 +222,13 @@ impl Place {
     /// Whether its plugin is to run.
     pub(super) fn runs(&self) -> bool {
         !self.bypass || self.fade.is_some()
+    }
+
+    /// [`Self::process`], for a block that lasts `period`: how long it took is noted.
+    pub(super) fn process_timed(&mut self, io: &mut [Vec<f32>], frames: usize, period: Duration) {
+        let began = Instant::now();
+        self.process(io, frames);
+        self.cost.note(began, Instant::now(), period);
     }
 
     /// A block through its plugin ([`Self::runs`]).

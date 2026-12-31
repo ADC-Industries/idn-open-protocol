@@ -1,6 +1,8 @@
 //! A group: one encode (video and audio) and the destinations it feeds.
 
+use super::numbered::{self, Goes, Judged, Limits, Place};
 use super::*;
+use idn_sound::time::{SampleNo, at_rate};
 use std::borrow::Cow;
 
 impl Group {
@@ -22,6 +24,9 @@ struct Sound<'a> {
     rate: u32,
     /// The sound's own time against the frame's, 100 ns.
     shift: i64,
+    /// The number of its first sample at `rate`, when the sound says it: its place then,
+    /// and not the frame's time.
+    first: Option<SampleNo>,
 }
 
 /// `f` with its picture dropped and its sound kept (the encoder fell behind): changed in
@@ -37,7 +42,8 @@ fn drop_picture_keep_sound(f: &mut Arc<TappedFrame>) {
             f.frame_rate,
             f.timecode,
             f.timestamp,
-        );
+        )
+        .with_account(f.account);
         *f = Arc::new(sound);
     }
 }
@@ -96,22 +102,9 @@ impl Group {
             let Some(f) = self.next_frame() else {
                 continue;
             };
-            let sound = self.to_48k(&mut st, &f);
-            if !live {
-                self.keyframe.store(true, Ordering::Relaxed);
-                // Nobody to encode for: no stop of the output's to take out after it.
-                st.latest = None;
+            let Some(t0) = self.take_sound(&mut st, &f, live, Instant::now()) else {
                 continue;
-            }
-            let t0 = st.origin(&f, self.settings.cut_stops, Instant::now());
-            // A second's grace before silence stands in: the sound may come apart from
-            // the pictures, and a little after them.
-            let heard = *st.last_audio.get_or_insert_with(Instant::now);
-            let rate = self.sound_rate(&mut st, &sound);
-            self.open_sound_early(&mut st, &f, t0, rate);
-            if !self.encode_audio(&mut st, &f, &sound, t0, heard, rate) {
-                continue;
-            }
+            };
             if f.planes.is_empty() {
                 continue;
             }
@@ -132,6 +125,171 @@ impl Group {
             }
             self.encode_picture(&mut st, &f, (w, h), t0, ff.cpu_fallback());
         }
+    }
+
+    /// `f`, which came at `now`, put on the output's time line and its sound encoded: the
+    /// output's origin. `None`: the frame goes no further (nobody to encode for, its sound
+    /// alone and left out, or no encoder for it).
+    fn take_sound(
+        &self,
+        st: &mut EncodeState,
+        f: &TappedFrame,
+        live: bool,
+        now: Instant,
+    ) -> Option<i64> {
+        self.judge_number(st, f, now);
+        if !live {
+            // (Its converters go on with the sound.)
+            let _ = self.to_48k(st, f);
+            self.keyframe.store(true, Ordering::Relaxed);
+            // Nobody to encode for: no stop of the output's to take out after it.
+            st.latest = None;
+            return None;
+        }
+        if st.left_out && f.planes.is_empty() {
+            // (Nor does its stamp move the time line.)
+            return None;
+        }
+        let t0 = st.origin(f, self.settings.cut_stops, now);
+        let t0 = self.follow_numbers(st, f, t0, now);
+        let sound = self.to_48k(st, f);
+        // A second's grace before silence stands in: the sound may come apart from
+        // the pictures, and a little after them.
+        let heard = *st.last_audio.get_or_insert_with(Instant::now);
+        let rate = self.sound_rate(st, &sound);
+        self.open_sound_early(st, f, t0, rate);
+        let numbered = sound.first.is_some();
+        if !self.encode_audio(st, f, &sound, t0, heard, rate) {
+            return None;
+        }
+        if numbered {
+            let end = st.aenc.as_ref().and_then(|a| Some((a.next_in()?, a.rate)));
+            st.sound_end = end.map(|(end, rate)| (end, rate, now));
+        }
+        Some(t0)
+    }
+
+    /// Whether the number of `f`'s sound can be right ([`numbered::Numbers`]): sound whose
+    /// number can't is left out ([`EncodeState::left_out`]), counted and said.
+    fn judge_number(&self, st: &mut EncodeState, f: &TappedFrame, now: Instant) {
+        st.left_out = false;
+        let picture = !f.planes.is_empty();
+        let len = f.audio.first().map_or(0, |c| c.len());
+        let Some(account) = f.account.filter(|_| len > 0) else {
+            st.picture_since |= picture;
+            return;
+        };
+        let limits = self.number_limits();
+        let block = (account.first, len);
+        match st
+            .numbers
+            .judge(block, f.sample_rate, f.timestamp, now, &limits)
+        {
+            Judged::Taken => st.picture_since = false,
+            Judged::Followed => st.picture_since |= picture,
+            Judged::LeftOut => {
+                st.picture_since |= picture;
+                st.left_out = true;
+                let n = self.sound_left_out.fetch_add(1, Ordering::Relaxed) + 1;
+                st.numbers_said.log(
+                    &format!(
+                        "gateway: a block of sound left out: its number is far from the sound \
+                         before it ({n} so far)"
+                    ),
+                    "left out",
+                );
+            }
+        }
+    }
+
+    fn number_limits(&self) -> Limits {
+        Limits {
+            stay: self.settings.sound_step,
+            ..Limits::default()
+        }
+    }
+
+    /// The numbers of `f`'s sound stayed far from those before and are followed from this
+    /// block on: where they go in the output's time line, whose origin is `t0`. Gives the
+    /// origin, which moves only when the sound's whole clock did and no picture came to say
+    /// so. Elsewhere nothing changes, but that numbers held in their place against the
+    /// pictures' are taken as they are again once they fit.
+    fn follow_numbers(&self, st: &mut EncodeState, f: &TappedFrame, t0: i64, now: Instant) -> i64 {
+        let Some(account) = f.account.filter(|_| !st.left_out && !f.audio.is_empty()) else {
+            return t0;
+        };
+        let shift = st.numbers.shift();
+        let moved = st.numbers.moved();
+        if moved.is_none() && shift == 0 {
+            return t0;
+        }
+        let raw = f.sample_rate;
+        // The rate the track is written at.
+        let rate = if self.streams.load(Ordering::Relaxed) {
+            48_000
+        } else {
+            raw
+        };
+        let limits = self.number_limits();
+        let long = |t| numbered::samples(t, rate);
+        let place = |n: SampleNo| numbered::pts(at_rate(n, raw, rate), t0, rate);
+        let own = place(account.first);
+        let next = st
+            .aenc
+            .as_ref()
+            .filter(|a| a.rate == rate)
+            .and_then(|a| a.next_in());
+        let Some(agreed) = moved else {
+            if next.is_some_and(|n| own.saturating_sub(n).saturating_abs() <= long(limits.stamp)) {
+                st.numbers.set_shift(0);
+                st.numbered_48k.forget();
+            }
+            return t0;
+        };
+        let stamp = numbered::number_at(f.timestamp, raw).saturating_add(agreed);
+        let stamped = place(stamp);
+        // Where this block would go, had the sound gone on all the while.
+        let len = f.audio.first().map_or(0, |c| c.len()) as i64;
+        let track = next.map(|next| {
+            let due = match st.sound_end {
+                Some((end, r, at)) if r == rate => {
+                    let passed = numbered::samples(now.saturating_duration_since(at), rate);
+                    end + passed - at_rate(len, raw, rate)
+                }
+                _ => next,
+            };
+            (next, due.max(next))
+        });
+        let near = (long(limits.near), long(limits.stamp), long(limits.ahead));
+        let mut origin = t0;
+        let shift = match (numbered::choose((own, stamped), track, near), track) {
+            (Goes::ByStamp, _) => stamp.saturating_sub(account.first),
+            (Goes::ByNumber, _) | (_, None) => 0,
+            (Goes::OnTrack, Some((_, due))) => {
+                let by = due.saturating_sub(own);
+                if own.saturating_sub(stamped).saturating_abs() <= near.1 && !st.picture_since {
+                    origin = st.move_origin(t0, by, rate);
+                    0
+                } else {
+                    at_rate(by, rate, raw)
+                }
+            }
+        };
+        st.numbers.set_shift(shift);
+        st.numbered_48k.forget();
+        self.sound_moved.fetch_add(1, Ordering::Relaxed);
+        let how = if origin != t0 {
+            "the time line goes on by them"
+        } else if shift != 0 {
+            "the sound stays where it was against the pictures"
+        } else {
+            "as they are"
+        };
+        st.moves_said.log(
+            &format!("gateway: the numbers of the sound moved and stayed there: followed, {how}"),
+            "such",
+        );
+        origin
     }
 
     /// Whether any destination is still live; `None` when the group has ended.
@@ -175,13 +333,32 @@ impl Group {
     /// recordings only while the sound is at 48 kHz): the sound converted when it
     /// comes at another rate, with its own time against the frame's.
     fn to_48k<'a>(&self, st: &mut EncodeState, f: &'a TappedFrame) -> Sound<'a> {
+        // (Sound left out for its number: none.)
+        let audio: &[Samples] = if st.left_out { &[] } else { f.audio.as_slice() };
         let mut sound = Sound {
-            audio: Cow::Borrowed(f.audio.as_slice()),
+            audio: Cow::Borrowed(audio),
             rate: f.sample_rate,
             shift: 0,
+            first: f
+                .account
+                .filter(|_| !audio.is_empty())
+                .map(|a| a.first.saturating_add(st.numbers.shift())),
         };
         if self.streams.load(Ordering::Relaxed) && f.sample_rate != 48_000 && f.sample_rate > 0 {
-            if !f.audio.is_empty() {
+            if let Some(first) = sound.first {
+                let made = st
+                    .numbered_48k
+                    .push(&f.audio, f.sample_rate, first, FILL_MOST_S);
+                // (No converter for such a rate: by its timestamp, below.)
+                sound.first = made.as_ref().map(|m| m.0);
+                if let Some((_, out)) = made {
+                    st.to_48k.reset();
+                    sound.audio = Cow::Owned(Samples::share(out));
+                    sound.rate = 48_000;
+                    return sound;
+                }
+            }
+            if !audio.is_empty() {
                 // The block out starts where its sound was taken: before the input's end by
                 // what the converter holds and its filter's delay (stamped as
                 // the input, 0–480 frames read as drift, eased, and the sound settled ~5 ms
@@ -240,7 +417,7 @@ impl Group {
             && !f.planes.is_empty()
             && let Ok((mut a, mut more)) = self.open_aac(st.tracks, rate)
         {
-            let start = in_samples(f.timestamp - t0, rate);
+            let start = in_samples(f.timestamp - t0, rate).max(0);
             a.sync_to(start, 0);
             for e in &mut more {
                 e.sync_to(start, 0);
@@ -280,12 +457,17 @@ impl Group {
                 }
             }
         }
+        if let Some(first) = sound.first {
+            self.encode_numbered(st, sound, first, t0, rate);
+            return true;
+        }
         let pts = in_samples(f.timestamp + sound.shift - t0, rate);
         // No sound from the output for a second: silence, so platforms get audio.
         let silence;
         let mut eased: Vec<Vec<f32>> = Vec::new();
         let channels: Vec<&[f32]> = if sound.audio.is_empty() {
             let a = st.aenc.as_mut().unwrap();
+            let pts = pts.max(0);
             let fps = f.frame_rate.0 as f64 / f.frame_rate.1.max(1) as f64;
             // The sound stopped a second ago and silence starts now: that second is
             // silence too. (The clock jumped over it instead: a hole of a second in
@@ -304,6 +486,7 @@ impl Group {
             // The 48 kHz conversion started again with the sound (what
             // it held came out ahead of the sound's new start).
             st.to_48k.reset();
+            st.numbered_48k.forget();
             st.realign = true;
             self.sound_move_us.store(0, Ordering::Relaxed);
             vec![&silence, &silence]
@@ -311,6 +494,11 @@ impl Group {
             st.last_audio = Some(Instant::now());
             self.heard_sound.store(true, Ordering::Relaxed);
             let (realigned, skip) = st.line_up_sound(pts, rate);
+            // All of the block is from before its place (sound that began before the first
+            // picture): the next one's start is left out too, until the sound is there.
+            if skip > sound.audio.first().map_or(0, |c| c.len()) {
+                st.realign = true;
+            }
             // Easing: the sound a thousandth longer or shorter (1.7 cents; at 1%,
             // 17 cents was heard on held notes): 1 ms a second.
             if !realigned
@@ -343,6 +531,60 @@ impl Group {
         };
         self.push_sound(st, &channels);
         true
+    }
+
+    /// Sound that says the number of its first sample, `first` (`rate` is the encoders'):
+    /// placed by that alone, every track alike. Nothing is eased or lined up: the numbers
+    /// are exact.
+    fn encode_numbered(
+        &self,
+        st: &mut EncodeState,
+        sound: &Sound<'_>,
+        first: SampleNo,
+        t0: i64,
+        rate: u32,
+    ) {
+        let now = Instant::now();
+        self.heard_sound.store(true, Ordering::Relaxed);
+        self.sound_move_us.store(0, Ordering::Relaxed);
+        st.easing.clear(now);
+        // (Sound without numbers after this is lined up afresh.)
+        st.realign = true;
+        let Some(a) = st.aenc.as_ref() else { return };
+        let (next, left) = (a.next_in(), a.left_in_frame());
+        let len = sound.audio.first().map_or(0, |c| c.len());
+        let at = numbered::pts(first, t0, rate);
+        let skip = match numbered::place(next, at, len, FILL_MOST_S * i64::from(rate)) {
+            // (Sound that isn't written doesn't keep the silence away that stands in.)
+            Place::There => return,
+            Place::On { silence, skip } => {
+                self.push_silence(st, silence);
+                skip
+            }
+            Place::Jump => {
+                // What is queued keeps its place: its frame is filled up first.
+                self.push_silence(st, left);
+                for e in st.aenc.iter_mut().chain(&mut st.extra) {
+                    e.jump_to(at);
+                }
+                0
+            }
+        };
+        st.last_audio = Some(now);
+        let channels: Vec<&[f32]> = sound
+            .audio
+            .iter()
+            .map(|c| &c[skip.min(c.len())..])
+            .collect();
+        self.push_sound(st, &channels);
+    }
+
+    /// `n` samples of silence into every track.
+    fn push_silence(&self, st: &mut EncodeState, n: usize) {
+        if n > 0 {
+            let quiet = vec![0f32; n];
+            self.push_sound(st, &[&quiet[..], &quiet[..]]);
+        }
     }
 
     /// One block of sound into every track's encoder (the later tracks first) and its
@@ -809,9 +1051,11 @@ impl Group {
     }
 }
 
-/// A time since the output's origin (100 ns; before it, the origin) in samples at `rate`.
+/// A time since the output's origin (100 ns) in samples at `rate`, below zero before it. (Sound
+/// from before the origin was taken for sound of the origin: all of it was that much late, and
+/// brought back by 1 ms a second.)
 fn in_samples(t: i64, rate: u32) -> i64 {
-    t.max(0) * rate as i64 / 10_000_000
+    (i128::from(t) * i128::from(rate)).div_euclid(10_000_000) as i64
 }
 
 /// Silence starting where the sound stopped a while ago: the samples missed since, to
@@ -854,6 +1098,18 @@ struct EncodeState {
     /// rate converted for them (a sinc filter: not the nearest-sample conversion a
     /// preview uses). A gateway only recording keeps its rate.
     to_48k: crate::opus_feed::To48k,
+    /// The same for sound that says its numbers.
+    numbered_48k: numbered::To48k,
+    /// Whether the sound's numbers can be right, and what was said of those that can't.
+    numbers: numbered::Numbers,
+    numbers_said: idn_open_protocol::log::Throttle,
+    moves_said: idn_open_protocol::log::Throttle,
+    /// The sound of the frame in hand is left out for its number.
+    left_out: bool,
+    /// A picture came since the last sound taken for its number.
+    picture_since: bool,
+    /// Where the track was after the last numbered sound (samples at a rate), and when.
+    sound_end: Option<(i64, u32, Instant)>,
     /// Sound to be lined up exactly with its timestamp: the first, and after silence.
     realign: bool,
     last_audio: Option<Instant>,
@@ -1152,6 +1408,13 @@ impl EncodeState {
             easing: Easing::new(Instant::now()),
             sound_rate: None,
             to_48k: crate::opus_feed::To48k::default(),
+            numbered_48k: numbered::To48k::default(),
+            numbers: numbered::Numbers::default(),
+            numbers_said: idn_open_protocol::log::Throttle::new(Duration::from_secs(10)),
+            moves_said: idn_open_protocol::log::Throttle::new(Duration::from_secs(10)),
+            left_out: false,
+            picture_since: false,
+            sound_end: None,
             realign: true,
             last_audio: None,
             last_vpts: -1,
@@ -1266,6 +1529,25 @@ impl EncodeState {
             None => ts,
         };
         self.last_picture_ts = Some(latest);
+        t0
+    }
+
+    /// The sound's clock went elsewhere, and no picture came to say so
+    /// ([`origin`](Self::origin) goes by the pictures): the origin `t0` moved so that what
+    /// is stamped now lies `by` samples at `rate` later in the output, and every stamp
+    /// remembered with it, so that the next picture of the new clock moves nothing again.
+    fn move_origin(&mut self, t0: i64, by: i64, rate: u32) -> i64 {
+        let by = (i128::from(by) * 10_000_000 / i128::from(rate.max(1))) as i64;
+        let t0 = t0 - by;
+        self.t0 = Some(t0);
+        for stamp in [
+            &mut self.last_picture_ts,
+            &mut self.sound_ts,
+            &mut self.sound_to,
+        ] {
+            *stamp = stamp.map(|s| s - by);
+        }
+        self.latest = self.latest.map(|(s, at)| (s - by, at));
         t0
     }
 

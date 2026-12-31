@@ -8,7 +8,8 @@ use crate::play::source::{Bytes, OUT_RATE, Source, part};
 use crate::play::{Pick, Session};
 use crate::proxy::make::MediaTools;
 use crate::server::LibraryServer;
-use idn_common::media_worker::Samples;
+use idn_common::code::Code;
+use idn_common::media_worker::{Samples, UNREADABLE};
 use idn_common::sync::LockOk as _;
 use idn_voice_audio::{Decoder, ogg, packet_samples};
 use std::io;
@@ -235,7 +236,7 @@ impl<S: Stretches> Pcm for Chunked<S> {
         let mut n = 0;
         while n < out.len() {
             if self.from >= self.buf.len() {
-                match self.s.next()? {
+                match self.s.next().map_err(damaged)? {
                     Some(b) => {
                         self.buf = b;
                         self.from = 0;
@@ -251,6 +252,15 @@ impl<S: Stretches> Pcm for Chunked<S> {
         }
         Ok(n)
     }
+}
+
+/// A failure of a file's own bytes (not of the disk or the bucket), said as one of a file
+/// that can't be read.
+fn damaged(e: io::Error) -> io::Error {
+    if e.kind() != io::ErrorKind::InvalidData {
+        return e;
+    }
+    Code::Unsupported.io_as(e.kind(), format!("{UNREADABLE}: {e}"))
 }
 
 /// A WAV file (on the disk, or in the bucket by ranged reads) at its own rate, its
@@ -443,7 +453,8 @@ impl Stretches for OpusRead {
             })?;
             self.frame.resize(n, 0.0);
             self.dec
-                .decode_mono(Some(p.as_slice()), false, &mut self.frame)?;
+                .decode_mono(Some(p.as_slice()), false, &mut self.frame)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
             let mut s = &self.frame[..];
             let d = self.skip.min(s.len());
             s = &s[d..];

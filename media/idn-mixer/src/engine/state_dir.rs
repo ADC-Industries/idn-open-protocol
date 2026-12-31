@@ -87,6 +87,9 @@ pub(super) const SNAPSHOTS_FILE: &str = "snapshots.json";
 /// The name of the snapshot last saved or recalled.
 pub(super) const SNAPSHOT_FILE: &str = "snapshot.txt";
 
+/// What was learned of the network sources' delays ([`kept_delays`]).
+pub(super) const DELAYS_FILE: &str = "network-delays.json";
+
 /// The channel count for the next start (§M.28, `channel_count`).
 pub(super) const SHAPE_FILE: &str = "desk-shape.json";
 

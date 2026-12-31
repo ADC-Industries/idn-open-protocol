@@ -6,7 +6,7 @@
 
 use super::*;
 use idn_dsp::denoise::RateDenoiser;
-use idn_dsp::low_delay::LowDelay;
+use idn_dsp::low_delay::{Learned, LowDelay};
 
 /// The delay a kind of noise suppression adds at `hz`, in samples.
 pub fn denoise_latency(kind: DenoiseKind, hz: u32) -> usize {
@@ -139,18 +139,35 @@ const NO_LOW_DELAY: &str = "noise learning: the strip's noise suppression isn't 
                             denoise_kind \"low_delay\" (the speech kind has no use for it)";
 const TOO_SHORT: &str = "noise learning: less than half a second of sound heard yet (it goes on)";
 
-/// A suppressor a settings change turns on that isn't made yet
-/// ([`Desk::denoisers_needed`]).
+/// Room for what a stop of learning gives ([`Desk::learn_stop_into`]): what each side of the
+/// strip heard. Made, and its print, off the desk's thread.
+pub struct LearnRoom([Learned; 2]);
+
+impl LearnRoom {
+    /// Empty, for a desk at `hz`.
+    pub fn new(hz: u32) -> LearnRoom {
+        LearnRoom([Learned::with_room(hz), Learned::with_room(hz)])
+    }
+
+    /// The room as learned: of two sides, the mean. (None when nothing was.)
+    pub fn print(&self) -> NoisePrint {
+        let learned = self.0.iter().filter_map(Learned::print);
+        NoisePrint(learned.reduce(|a, b| a.with(&b)))
+    }
+}
+
+/// A suppressor a settings change turns on that isn't made yet ([`Desk::needed_into`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DenoiserNeed {
+pub(super) struct DenoiserNeed {
     whose: Whose,
     kind: DenoiseKind,
 }
 
-/// One made with the desk let go ([`Prepared::make`]), with its delay lines.
-pub struct MadeDenoiser {
+/// One made off the desk's thread ([`Prepared::make`]), with its delay lines; afterwards
+/// what it replaced, or all of it where there was one already.
+pub(super) struct MadeDenoiser {
     need: DenoiserNeed,
-    unit: Unit,
+    unit: Option<Unit>,
     rest: Delay,
     dry: Option<Delay>,
 }
@@ -159,7 +176,7 @@ impl MadeDenoiser {
     pub(super) fn new(need: DenoiserNeed, hz: u32) -> MadeDenoiser {
         MadeDenoiser {
             need,
-            unit: Unit::new(need.kind, hz, need.whose.place()),
+            unit: Some(Unit::new(need.kind, hz, need.whose.place())),
             rest: Delay::with_room(hz, 0),
             // (A channel has its own from the start.)
             dry: matches!(need.whose, Whose::Bus(..)).then(|| Delay::with_room(hz, 0)),
@@ -250,19 +267,20 @@ impl Suppress {
         want.on && self.slots[slot_of(want.kind)].unit.is_none()
     }
 
-    /// Takes in one made ahead, where there is none.
-    fn take(&mut self, made: MadeDenoiser) {
+    /// Takes in one made ahead, where there is none: nothing made or freed here.
+    fn take(&mut self, made: &mut MadeDenoiser) {
         let slot = &mut self.slots[slot_of(made.need.kind)];
         if slot.unit.is_none() {
-            (slot.unit, slot.rest) = (Some(made.unit), made.rest);
+            slot.unit = made.unit.take();
+            std::mem::swap(&mut slot.rest, &mut made.rest);
             if let Some(Unit::LowDelay(d)) = &mut slot.unit {
                 d.set_print(self.print.0.clone());
             }
         }
         if self.dry.buf.is_empty()
-            && let Some(dry) = made.dry
+            && let Some(dry) = &mut made.dry
         {
-            self.dry = dry;
+            std::mem::swap(&mut self.dry, dry);
         }
     }
 
@@ -276,11 +294,19 @@ impl Suppress {
 
     /// The settings' `print` given to its low-delay kind (nothing done while it is the
     /// same); learning given up once that kind isn't asked for.
+    ///
+    /// A print is always held as the settings in force hold it: the ones before, handed back
+    /// with the change, are then the last to hold theirs, and it isn't freed here.
     fn settle(&mut self, want: Want, print: &NoisePrint) {
         if self.print != *print {
             self.print = print.clone();
             if let Some(d) = self.low_delay() {
                 d.set_print(print.0.clone());
+            }
+        } else {
+            self.print = print.clone();
+            if let Some(d) = self.low_delay() {
+                d.hold_print(print.0.as_ref());
             }
         }
         if !want.low_delay()
@@ -504,9 +530,9 @@ pub(super) fn bus_suppress(
 }
 
 impl Desk {
-    /// The suppressors `s` turns on that aren't made yet: made by the caller with the desk
-    /// let go ([`Prepared::make`]).
-    pub fn denoisers_needed(&self, s: &Settings) -> Vec<DenoiserNeed> {
+    /// The suppressors `s` turns on that aren't made yet, into a list made before (room for
+    /// one a strip's side takes no memory here).
+    pub(super) fn denoisers_needed_into(&self, s: &Settings, needs: &mut Vec<DenoiserNeed>) {
         let need = |whose, nr: &Suppress, want: Want| {
             nr.lacks(want).then_some(DenoiserNeed {
                 whose,
@@ -529,17 +555,21 @@ impl Desk {
                 let sides = st.nr.iter().enumerate();
                 sides.filter_map(move |(side, nr)| need(Whose::Bus(k, side), nr, want))
             });
-        channels.chain(buses).collect()
+        needs.clear();
+        needs.extend(channels.chain(buses));
     }
 
-    /// The suppressors `s` turns on put in their places: those made ahead, and any still
-    /// missing made here (not on the clock thread).
-    pub(super) fn take_denoisers(&mut self, s: &Settings, made: Vec<MadeDenoiser>) {
+    /// The suppressors `s` turns on put in their places: those made ahead (`made` keeps what
+    /// wasn't taken, to be freed elsewhere), and any still missing made here (none, where
+    /// the caller asked what is needed).
+    pub(super) fn take_denoisers(&mut self, s: &Settings, made: &mut [MadeDenoiser]) {
         for m in made {
             self.take_denoiser(m);
         }
-        for need in self.denoisers_needed(s) {
-            self.take_denoiser(MadeDenoiser::new(need, self.hz));
+        let mut missing = Vec::new();
+        self.denoisers_needed_into(s, &mut missing);
+        for need in missing {
+            self.take_denoiser(&mut MadeDenoiser::new(need, self.hz));
         }
     }
 
@@ -561,7 +591,7 @@ impl Desk {
     }
 
     /// The low-delay suppressors of `strip`: both sides of a linked pair or a bus.
-    fn learners(&mut self, strip: LearnStrip) -> Vec<&mut LowDelay> {
+    fn learners(&mut self, strip: LearnStrip) -> [Option<&mut LowDelay>; 2] {
         match strip {
             LearnStrip::Channel(i) => {
                 let s = self.settings.clone();
@@ -572,33 +602,34 @@ impl Desk {
                     1
                 };
                 let strips = self.chans.strips.iter_mut().skip(lead).take(sides);
-                strips.filter_map(|st| st.nr.low_delay()).collect()
+                let mut of = strips.map(|st| st.nr.low_delay());
+                [of.next().flatten(), of.next().flatten()]
             }
             LearnStrip::Bus(k) => match self.bus_state_mut(k) {
-                Some(st) => st.nr.iter_mut().filter_map(Suppress::low_delay).collect(),
-                None => Vec::new(),
+                Some(st) => st.nr.each_mut().map(Suppress::low_delay),
+                None => [None, None],
             },
         }
     }
 
     /// The room is learned on `strip` from here on; refused where its low-delay kind isn't
     /// on, and on a channel that isn't in use.
-    pub fn learn_start(&mut self, strip: LearnStrip) -> Result<(), String> {
+    pub fn learn_start(&mut self, strip: LearnStrip) -> Result<(), &'static str> {
         let s = self.settings.clone();
         let want = match strip {
             LearnStrip::Channel(i) if i < s.channels.len() => {
                 Want::channel(&s.channels[s.lead_of(i)])
             }
-            LearnStrip::Channel(_) => return Err("no such channel".into()),
+            LearnStrip::Channel(_) => return Err("no such channel"),
             LearnStrip::Bus(k) => Want::bus(s.bus(k).ok_or("no such bus")?),
         };
         if !want.low_delay() {
-            return Err(NO_LOW_DELAY.into());
+            return Err(NO_LOW_DELAY);
         }
         if matches!(strip, LearnStrip::Channel(i) if !self.active(i)) {
-            return Err("noise learning: the channel is parked or has no input".into());
+            return Err("noise learning: the channel is parked or has no input");
         }
-        for d in self.learners(strip) {
+        for d in self.learners(strip).into_iter().flatten() {
             d.learn_start();
         }
         Ok(())
@@ -606,38 +637,63 @@ impl Desk {
 
     /// The room as learned on `strip`: of two sides, the mean. Refused when it isn't
     /// learning, or heard too little yet (it goes on then).
-    pub fn learn_stop(&mut self, strip: LearnStrip) -> Result<NoisePrint, String> {
+    pub fn learn_stop(&mut self, strip: LearnStrip) -> Result<NoisePrint, &'static str> {
+        let mut room = LearnRoom::new(self.hz);
+        self.learn_stop_into(strip, &mut room)?;
+        Ok(room.print())
+    }
+
+    /// [`Desk::learn_stop`] with what each side heard put into `room`, the print to be made
+    /// from it elsewhere ([`LearnRoom::print`]): no memory is taken here.
+    pub fn learn_stop_into(
+        &mut self,
+        strip: LearnStrip,
+        room: &mut LearnRoom,
+    ) -> Result<(), &'static str> {
         let mut sides = self.learners(strip);
-        if !sides.iter().any(|d| d.learning()) {
-            return Err("noise learning: it wasn't started on this strip".into());
+        if !sides.iter().flatten().any(|d| d.learning()) {
+            return Err("noise learning: it wasn't started on this strip");
         }
-        let learned = sides.iter_mut().filter_map(|d| d.learn_stop());
-        let print = learned.reduce(|a, b| a.with(&b)).ok_or(TOO_SHORT)?;
+        let mut any = false;
+        for (d, heard) in sides.iter_mut().flatten().zip(&mut room.0) {
+            any |= d.learn_stop_into(heard);
+        }
+        if !any {
+            return Err(TOO_SHORT);
+        }
         // (A side that heard nothing.)
-        for d in sides {
+        for d in sides.into_iter().flatten() {
             d.learn_cancel();
         }
-        Ok(NoisePrint(Some(print)))
+        Ok(())
     }
 
     /// Learning on `strip` given up, if it is under way.
     pub fn learn_cancel(&mut self, strip: LearnStrip) {
-        for d in self.learners(strip) {
+        for d in self.learners(strip).into_iter().flatten() {
             d.learn_cancel();
         }
     }
 
     /// Whether each strip learns the room now: the channels, then the bus strips.
     pub fn learning(&self) -> Vec<bool> {
+        let mut learning = Vec::new();
+        self.learning_into(&mut learning);
+        learning
+    }
+
+    /// [`Desk::learning`] into a list made before.
+    pub fn learning_into(&self, learning: &mut Vec<bool>) {
         let channels = self.chans.strips.iter().take(self.settings.channels.len());
         let buses = (0..BUS_STRIPS).map(|k| {
             let sides = self.bus_state(k).map(|st| &st.nr);
             sides.is_some_and(|nr| nr.iter().any(Suppress::learning))
         });
-        channels.map(|st| st.nr.learning()).chain(buses).collect()
+        learning.clear();
+        learning.extend(channels.map(|st| st.nr.learning()).chain(buses));
     }
 
-    fn take_denoiser(&mut self, made: MadeDenoiser) {
+    fn take_denoiser(&mut self, made: &mut MadeDenoiser) {
         let nr = match made.need.whose {
             Whose::Channel(i) => self.chans.strips.get_mut(i).map(|st| &mut st.nr),
             Whose::Bus(k, side) => self.bus_state_mut(k).map(|st| &mut st.nr[side]),
@@ -683,15 +739,16 @@ impl Desk {
     /// How much later than it came in the desk's own processing makes each desk output's
     /// sound, in samples, as of the last block, into `late`: the channels' wait for their
     /// noise suppression, the plugins, and the bus's own noise suppression; for a matrix
-    /// mix, the latest of its sources' too. Not the delays asked for (an output's, a
-    /// channel's input's): those are meant.
+    /// mix, the latest of its sources' too; and the outputs' last stage. Not the delays
+    /// asked for (an output's, a channel's input's): those are meant.
     pub fn outputs_late(&self, late: &mut Vec<usize>) {
+        let last = self.last_delay();
         let suppressed = self.denoise_latency();
         let (channels, buses) = self.export_latency();
         late.clear();
         late.extend((0..self.outputs).map(|o| {
             let tap = self.patching.patch.1.get(o).copied();
-            match tap.unwrap_or(Tap::None) {
+            last + match tap.unwrap_or(Tap::None) {
                 Tap::Bus(j) => buses + self.export_bus_denoise(j) + self.sources_denoise(j),
                 Tap::Pre(_) | Tap::Post(_) => channels,
                 Tap::PreEq(_) | Tap::PostEq(_) => suppressed,

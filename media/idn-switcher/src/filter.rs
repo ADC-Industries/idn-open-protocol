@@ -526,8 +526,10 @@ impl Chain {
                             .and_then(|b| {
                                 String::from_utf8(b).map_err(|_| format!("{file}: not text"))
                             })?;
-                    let cube = Cube::parse(&text).map_err(|e| format!("{file}: {e}"))?;
-                    Step::Lut(cube.ycc_table(*amount))
+                    let table = crate::guard::guarded("reading the table", || {
+                        Ok(Cube::parse(&text)?.ycc_table(*amount))
+                    });
+                    Step::Lut(table.map_err(|e| format!("{file}: {e}"))?)
                 }
                 Filter::Sharpen { amount } => Step::Sharpen(amount * 2.0),
                 Filter::Mask { file, invert } => {

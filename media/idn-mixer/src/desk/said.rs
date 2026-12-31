@@ -29,6 +29,8 @@ pub struct Said {
     channel_plugins: AtomicU32,
     /// How late the channels are for their noise suppression, as of the last block.
     denoise_latency: AtomicU32,
+    /// How much later the outputs' last stage makes them, as of the last block.
+    last_delay: AtomicU32,
     /// The last block's. The clock only ever tries this one: while a reader copies them,
     /// that block's are left out.
     meters: Mutex<Meters>,
@@ -47,6 +49,7 @@ impl Said {
             plugin_latency: AtomicU32::new(0),
             channel_plugins: AtomicU32::new(0),
             denoise_latency: AtomicU32::new(0),
+            last_delay: AtomicU32::new(0),
             meters: Mutex::default(),
         }
     }
@@ -69,6 +72,13 @@ impl Said {
 
     pub(super) fn put_denoise_latency(&self, samples: usize) {
         self.denoise_latency.store(
+            u32::try_from(samples).unwrap_or(u32::MAX),
+            Ordering::Release,
+        );
+    }
+
+    pub(super) fn put_last_delay(&self, samples: usize) {
+        self.last_delay.store(
             u32::try_from(samples).unwrap_or(u32::MAX),
             Ordering::Release,
         );
@@ -111,6 +121,11 @@ impl Said {
     /// As [`Desk::denoise_latency`], as of the last block.
     pub fn denoise_latency(&self) -> usize {
         self.denoise_latency.load(Ordering::Acquire) as usize
+    }
+
+    /// As [`Desk::last_delay`], as of the last block.
+    pub fn last_delay(&self) -> usize {
+        self.last_delay.load(Ordering::Acquire) as usize
     }
 
     /// How late a channel's sound is at the end of its processing, in samples, as of the

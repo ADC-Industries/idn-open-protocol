@@ -2,7 +2,7 @@
 //! noise suppression, its plugins) makes a sound late is taken off the delay that sound is
 //! held back by here, so that it meets the picture as it would without that processing.
 //! What can't be taken off, the delay being shorter, is in the state, and the sound is
-//! stamped that much earlier, as the switcher's own noise suppression has it.
+//! placed that much earlier.
 
 use super::*;
 use idn_open_protocol::node::routing::Route;
@@ -53,11 +53,6 @@ impl LinedUp {
             held_ms: left.max(0.0),
             short_ms: (-left).max(0.0),
         }
-    }
-
-    /// How much earlier than its picture the sound is stamped (100 ns).
-    pub(super) fn stamp(&self) -> i64 {
-        (self.short_ms * 10_000.0).round() as i64
     }
 
     /// `v` with its figures, to a hundredth of a ms.
@@ -114,68 +109,9 @@ pub(super) fn desk_sound_json(sh: &Shared, s: &State) -> Vec<Value> {
         .collect()
 }
 
-/// One channel held back by a time that may change while it plays: it crossfades to its new
-/// place over 10 ms, with no gap (its last seconds are kept).
-#[derive(Default)]
-pub(super) struct HoldLine {
-    /// The last samples, a ring (made with the first).
-    ring: Vec<f32>,
-    /// Where the next one goes.
-    at: usize,
-    /// Samples held back now; those before, while `fade` samples of the crossfade are left.
-    hold: usize,
-    from: usize,
-    fade: usize,
-}
-
-impl HoldLine {
-    /// `x`, the next samples at `rate`, held back `ms` in place.
-    pub(super) fn run<'a>(&mut self, x: impl Iterator<Item = &'a mut f32>, ms: f32, rate: u32) {
-        self.run_within(x, ms, SOUND_DELAY_MOST as u32, rate);
-    }
-
-    /// As [`run`](Self::run), never held back more than `most_ms`: that much is kept.
-    pub(super) fn run_within<'a>(
-        &mut self,
-        x: impl Iterator<Item = &'a mut f32>,
-        ms: f32,
-        most_ms: u32,
-        rate: u32,
-    ) {
-        let most = most_ms as usize * rate as usize / 1000;
-        let hold = ((ms * rate as f32 / 1000.0).round() as usize).min(most);
-        let over = (rate as usize / 100).max(1);
-        if self.ring.len() != most + 1 {
-            *self = HoldLine {
-                ring: vec![0.0; most + 1],
-                hold,
-                ..HoldLine::default()
-            };
-        } else if self.fade == 0 && hold != self.hold {
-            // (One changed again in mid-fade: with the block after the fade's end.)
-            (self.from, self.hold, self.fade) = (self.hold, hold, over);
-        }
-        let len = self.ring.len();
-        for v in x {
-            self.ring[self.at] = *v;
-            let back = |n: usize| self.ring[(self.at + len - n) % len];
-            *v = if self.fade > 0 {
-                let was = self.fade as f32 / over as f32;
-                back(self.hold) * (1.0 - was) + back(self.from) * was
-            } else {
-                back(self.hold)
-            };
-            self.fade = self.fade.saturating_sub(1);
-            self.at = (self.at + 1) % len;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const RATE: u32 = 48_000;
 
     fn route(ch: u16, tx: &str, tx_ch: u16) -> Route {
         Route {
@@ -183,13 +119,6 @@ mod tests {
             tx: tx.into(),
             tx_ch,
         }
-    }
-
-    /// `n` samples of a ramp from `from`, through `line` held back `ms`.
-    fn ramp(line: &mut HoldLine, from: usize, n: usize, ms: f32) -> Vec<f32> {
-        let mut x: Vec<f32> = (from..from + n).map(|i| i as f32).collect();
-        line.run(x.iter_mut(), ms, RATE);
-        x
     }
 
     #[test]
@@ -229,48 +158,23 @@ mod tests {
         assert_eq!([late(3), late(4)], [0.0, 0.0]);
     }
 
-    /// The lateness comes off the delay; what the delay is too short for is said, and is in
-    /// the stamps, the sound never held a time below zero.
+    /// The lateness comes off the delay; what the delay is too short for is said, the sound
+    /// never held a time below zero.
     #[test]
     fn the_lateness_comes_off_the_delay() {
         let of = |delay, late| {
             let l = LinedUp::of(delay, late);
-            (l.held_ms, l.short_ms, l.stamp())
+            (l.held_ms, l.short_ms)
         };
-        assert_eq!(of(80, 0.0), (80.0, 0.0, 0));
-        assert_eq!(of(80, 20.0), (60.0, 0.0, 0));
-        assert_eq!(of(20, 20.0), (0.0, 0.0, 0));
-        assert_eq!(of(5, 20.0), (0.0, 15.0, 150_000));
-        assert_eq!(of(0, 20.0), (0.0, 20.0, 200_000));
+        assert_eq!(of(80, 0.0), (80.0, 0.0));
+        assert_eq!(of(80, 20.0), (60.0, 0.0));
+        assert_eq!(of(20, 20.0), (0.0, 0.0));
+        assert_eq!(of(5, 20.0), (0.0, 15.0));
+        assert_eq!(of(0, 20.0), (0.0, 20.0));
         let v = LinedUp::of(0, 5.33).into_json(json!({"to": "program"}));
         assert_eq!(
             v,
             json!({"to": "program", "late_ms": 5.33, "held_ms": 0.0, "short_ms": 5.33})
         );
-    }
-
-    /// Held back to the sample; changed while it plays, it moves to its new place in 10 ms
-    /// without a step or a gap, shorter and longer, also from no delay at all.
-    #[test]
-    fn a_changed_delay_moves_without_a_step() {
-        let mut line = HoldLine::default();
-        let x = ramp(&mut line, 0, 9600, 80.0);
-        assert_eq!((x[3839], x[3841], x[9599]), (0.0, 1.0, 5759.0));
-        let mut at = 9600;
-        let mut last = x[9599];
-        for ms in [60.0, 80.0, 0.0, 20.0] {
-            let was = at as f32 - last;
-            let x = ramp(&mut line, at, 1600, ms);
-            let hold = ms * 48.0;
-            // (The most a sample of the ramp moves on: the way there over 480 samples, and
-            // its own step.)
-            let most = (was - hold).abs() / 480.0 + 1.1;
-            for &v in &x {
-                assert!((v - last).abs() <= most, "{ms} ms: {last} to {v}");
-                last = v;
-            }
-            at += 1600;
-            assert_eq!(last, (at - 1) as f32 - hold, "{ms} ms");
-        }
     }
 }

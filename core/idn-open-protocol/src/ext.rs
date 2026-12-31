@@ -8,6 +8,7 @@
 //! | Fast resume | A restarted source reconnects in about a second | [`Departure`], [`InputStats::reconnects`](crate::input::InputStats::reconnects) |
 //! | Health statistics | Each side reports frames, losses, timing | [`ReceiverReport`], [`SenderReport`], [`InputStats::rtt_ms`](crate::input::InputStats::rtt_ms) |
 //! | Lossless audio | Bit-exact float audio, by default (not previews or multicast) | [`InputConfig::lossless_audio`](crate::input::InputConfig::lossless_audio) |
+//! | Place of sound | Each block of sound may say where on the sample timeline it was taken | [`AudioIn::account`](crate::input::AudioIn::account) |
 //! | Colour and precision | Colour space, range, bit depth; 10-bit/HDR | [`ColorInfo`] |
 //! | Encryption | With a shared passphrase | [`secure`](crate::secure) |
 //! | Identify | A source or receiver asked to show where it is | [`Identify`] |
@@ -26,6 +27,8 @@ pub const SUPPORTED: &[(&str, u32)] = &[
     ("resume", 1),
     ("stats", 1),
     ("audio-f32", 1),
+    // Where a block of sound lies on the sample timeline, after the metadata in its header.
+    ("audio-account", 1),
     ("color", 1),
     ("channels", 1),
     // A device asked to identify itself, either way along a connection (§E.29).
@@ -118,8 +121,8 @@ pub fn clock_metadata(gm: &str) -> String {
 }
 
 /// A clock mark ([`clock_metadata`]'s) saying too that the sender's blocks were cut by
-/// that clock (`paced="site"`, idn-clock.md §C.3: its pacer follows site time), so a lane
-/// on a consumer paced by it too may pass the samples through at once (§C.4):
+/// that clock (`paced="site"`, idn-clock.md §C.3: its pacer follows site time), so a
+/// receiver paced by it too knows that the samples need no converting (§C.4):
 /// `<x_idn_clock gm="…" paced="site"/>`.
 #[doc(hidden)]
 pub fn with_paced(mut tag: String) -> String {
@@ -300,6 +303,29 @@ impl Active {
 pub fn instance_id() -> &'static str {
     static ID: OnceLock<String> = OnceLock::new();
     ID.get_or_init(|| idn_common::hex::hex(&crate::random::secure_random::<8>()))
+}
+
+/// The name of [`run_token`], and how much of the sender identity it holds.
+const RUN: &str = "idnrun";
+const RUN_LEN: usize = 8;
+
+/// The token by which a sender says in discovery which run of its program announces it
+/// (§E.2.2): `idnrun/` and the first 8 digits of [`instance_id`] (short: a TXT string holds
+/// 255 bytes, all tokens together). A receiver with a silent source knows by it that the
+/// program has started again. Never offered or negotiated on a connection.
+#[doc(hidden)]
+pub fn run_token() -> String {
+    format!("{RUN}/{}", &instance_id()[..RUN_LEN])
+}
+
+/// The run `s` was announced by ([`run_token`]); `None`: not said, or cut short.
+pub(crate) fn run_announced(s: &crate::discovery::Source) -> Option<&str> {
+    s.announced(RUN).filter(|r| r.len() == RUN_LEN)
+}
+
+/// Whether `run`, as announced, is another one than that of the sender identity `instance`.
+pub(crate) fn another_run(run: &str, instance: &str) -> bool {
+    !instance.starts_with(run)
 }
 
 /// For tests: `IDN_TEST_PLAIN_NDI=1` makes this program's unencrypted inputs announce
@@ -837,6 +863,9 @@ mod tests {
     #[test]
     fn negotiation_needs_both_sides() {
         assert!(Active::negotiate(Some("resume/1 stats/1 audio-f32/1")).has("resume"));
+        assert!(Active::negotiate(Some("audio-f32/1 audio-account/1")).has("audio-account"));
+        assert!(!Active::negotiate(Some("audio-f32/1")).has("audio-account"));
+        assert!(!Active::negotiate(Some("audio-account/2")).has("audio-account"));
         assert!(!Active::negotiate(Some("stats/2")).has("stats"));
         assert!(!Active::negotiate(None).has("resume"));
         assert!(!Active::negotiate(Some("resume stats/x /1 resume/0")).has("resume"));
@@ -853,9 +882,9 @@ mod tests {
         assert_eq!(
             v.attr("x_idn_ext"),
             Some(if machine_off() {
-                "resume/1 stats/1 audio-f32/1 color/1 channels/1"
+                "resume/1 stats/1 audio-f32/1 audio-account/1 color/1 channels/1"
             } else {
-                "resume/1 stats/1 audio-f32/1 color/1 channels/1 machine/1"
+                "resume/1 stats/1 audio-f32/1 audio-account/1 color/1 channels/1 machine/1"
             })
         );
         assert_eq!(v.attr("x_idn_instance"), Some(instance_id()));
@@ -1293,5 +1322,28 @@ mod hint_tests {
         assert!(!announced(false).contains("secure"));
         assert!(parse_hint("").is_empty());
         assert!(parse_hint("some vendor text").is_empty());
+    }
+
+    /// The run is read back from a hint, and one cut short counts as not said.
+    #[test]
+    fn a_hint_says_which_run_announces() {
+        let source = |list: &str| crate::discovery::Source {
+            name: "HOST (Cam)".into(),
+            addr: None,
+            port: 1,
+            host: String::new(),
+            groups: Vec::new(),
+            routing: false,
+            listing_port: None,
+            idn_ext: parse_hint(&hint(list)),
+        };
+        let all = format!("{} {}", announced(true), run_token());
+        let s = source(&all);
+        let run = run_announced(&s).expect("said");
+        assert!(!another_run(run, instance_id()));
+        assert!(another_run(run, "zz"));
+        assert!(s.offers("secure"), "the others are read as before");
+        assert_eq!(run_announced(&source(&all[..all.len() - 1])), None);
+        assert_eq!(run_announced(&source("resume/1")), None);
     }
 }

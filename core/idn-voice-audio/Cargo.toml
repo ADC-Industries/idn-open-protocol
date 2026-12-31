@@ -1,6 +1,6 @@
 [package]
 name = "idn-voice-audio"
-description = "IDN Voice's sound, shared by the handset library (idn-voice-client), the phone IEM library (idn-iem) and the Voice programs (idn-ffmpeg's voice-feed and voice-out): Opus coding, the sequence jitter buffer, a talker's playing and catching up, the limiter, the sound frame's header and a small resampler"
+description = "IDN Voice's sound, shared by the handset library (idn-voice-client), the phone IEM library (idn-iem) and the Voice programs (idn-ffmpeg's voice-feed and voice-out): Opus coding, a talker's playing and catching up, the soft clip and the sound frame's header"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
 version.workspace = true
@@ -10,10 +10,10 @@ publish = false
 
 [features]
 default = ["opus"]
-# Opus coding and the talker that plays it (`opus`, `talker`): libopus, a C build. Off,
-# the rest (the frame's header, the jitter buffer, the limiter, the resampler) is pure
-# Rust: Voice's server built without its own `opus` takes the frame's header so.
-opus = ["dep:opusic-c"]
+# Opus coding (libopus, a C build) and a talker played on the sound engine's parts
+# (`opus`, `timed`). Off, the rest (the frame's header, the soft clip) is
+# pure Rust: Voice's server built without its own `opus` takes the frame's header so.
+opus = ["dep:opusic-c", "dep:idn-sound"]
 # The link's frames (`link`): one definition for the Voice server and the handset library;
 # tokio's I/O traits only (no runtime).
 link = ["dep:tokio"]
@@ -28,10 +28,12 @@ feed = ["message", "dep:tungstenite"]
 # off.
 transcribe = ["dep:idn-common", "dep:serde", "dep:serde_json"]
 
-# With `transcribe` off, nothing of IDN's own and nothing but libopus: it builds for aarch64-linux-android with
+# With `transcribe` off, of IDN's own only the sound engine's parts (idn-sound: plain Rust,
+# no dependency), and nothing else but libopus: it builds for aarch64-linux-android with
 # the NDK (and iOS), as the phone libraries that use it.
 [dependencies]
 idn-common = { path = "../idn-common", optional = true }
+idn-sound = { path = "../idn-sound", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 tokio = { version = "1", default-features = false, features = ["io-util"], optional = true }

@@ -5,7 +5,9 @@
 use crate::common;
 use common::free_port;
 
-use idn_open_protocol::api::{Output, OutputConfig, Publisher, PublisherConfig, VideoFrame};
+use idn_open_protocol::api::{
+    AudioBlock, AudioOptions, Output, OutputConfig, Publisher, PublisherConfig, VideoFrame,
+};
 use idn_open_protocol::color::AlphaMode;
 use idn_open_protocol::ext::{Departure, Identify, IdentifyError};
 use idn_open_protocol::frame::{Frame, Limits, kind, read_frame};
@@ -57,14 +59,20 @@ fn stats_flow_both_ways_between_idn_peers() {
     })
     .unwrap();
     let end = Instant::now() + Duration::from_secs(4);
+    let mut trip = None;
     while Instant::now() < end {
-        input.recv(Duration::from_millis(100));
+        let sound = AudioBlock::new(48_000, vec![vec![0.1; 480]]);
+        let _ = out.send_audio(sound, AudioOptions::default());
+        if let Some(InputEvent::Audio(a)) = input.recv(Duration::from_millis(100)) {
+            trip = a.trip;
+        }
     }
     let st = input.stats();
     // Two IDN peers: the session runs over the IDN link (§E.11), encrypted.
     assert_eq!(
         st.extensions,
         [
+            "audio-account/1",
             "audio-f32/1",
             "channels/1",
             "color/1",
@@ -79,6 +87,9 @@ fn stats_flow_both_ways_between_idn_peers() {
     let sr = st.sender_report.expect("sender stats arrived");
     assert!(sr.v_tx > 20 && sr.q == 92 && sr.mbps > 0.0, "{sr:?}");
     assert!(st.rtt_ms.is_some_and(|r| r < 50.0), "{:?}", st.rtt_ms);
+    // It goes with the sound too.
+    let trip = trip.expect("measured").ns();
+    assert!((1..50_000_000).contains(&trip), "{trip} ns");
     let reports = out.receiver_reports();
     assert_eq!(reports.len(), 1);
     assert!(

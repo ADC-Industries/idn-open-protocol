@@ -40,6 +40,7 @@ fn a_program_s_outputs_reach_the_network() {
         inputs: 2,
         outputs: 2,
         latency_ms: 10,
+        latency_by_hand: false,
     });
     d.init(None, Some(false)).unwrap();
     d.set_rate(48_000).unwrap();
@@ -167,6 +168,7 @@ fn two_drivers_stopping_each_other_from_their_callbacks() {
         inputs: 0,
         outputs: 2,
         latency_ms: 10,
+        latency_by_hand: false,
     };
     let (a, b) = (Driver::new(config("ASIO A")), Driver::new(config("ASIO B")));
     a.create_buffers(64).unwrap();
@@ -240,6 +242,7 @@ fn each_instance_its_own_settings_and_name() {
         (c.name.as_str(), c.inputs, c.outputs, c.latency_ms),
         ("Reaper", 8, 4, 20)
     );
+    assert!(c.latency_by_hand);
     let c = Config::load_instance(Some(dir.path()), "Reaper", "IDN 2");
     assert_eq!(
         (c.name.as_str(), c.inputs, c.outputs, c.latency_ms),
@@ -255,6 +258,7 @@ fn each_instance_its_own_settings_and_name() {
     .unwrap();
     let c = Config::load(Some(dir.path()), "Reaper");
     assert_eq!((c.name.as_str(), c.inputs, c.outputs), ("Reaper", 8, 6));
+    assert_eq!((c.latency_ms, c.latency_by_hand), (10, false));
     // One the file doesn't name: the top level's, under its own name.
     let c = Config::load_instance(Some(dir.path()), "Reaper", "Other");
     assert_eq!((c.name.as_str(), c.outputs), ("Reaper Other", 4));

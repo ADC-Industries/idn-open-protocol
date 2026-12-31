@@ -127,14 +127,14 @@ pub struct RoutedBlock<'a> {
     /// (index into `audio.channels`, receiver channel) for every route the block
     /// serves; a block channel may feed several receiver channels.
     pub map: &'a [(usize, u16)],
-    /// The receiver's latency the site set (§A.12), in ms: the lane playing this
-    /// transmitter should hold it (`Lane::follow_site`); `None`: the program's own.
+    /// Which of the transmitter's channels (from 0) each of the block's is; `None`: the
+    /// block says nothing, and holds all of them in order. Another set comes with the block
+    /// from which on the transmitter follows a route that was added or removed: a channel
+    /// is known by this number, not by its place in the block.
+    pub numbers: Option<&'a [u16]>,
+    /// The receiver's latency the site set (§A.12), in ms: the delay this transmitter's sound
+    /// should be played at; `None`: the program's own.
     pub latency_ms: Option<u32>,
-    /// What lies between the transmitter and this machine (R.30), as the system's routes
-    /// say once it connected: where an adapting lane starts ([`Path::start_ms`]).
-    ///
-    /// [`Path::start_ms`]: idn_common::net::Path::start_ms
-    pub path: idn_common::net::Path,
 }
 
 /// How a [`Router`] receives.
@@ -165,8 +165,8 @@ impl Default for RouterConfig {
 /// router's around it.
 type Callback = Arc<dyn Fn(RouterEvent) + Send + Sync>;
 
-/// Each routed transmitter's input while its lane is open, by transmitter; `None` while
-/// its lane won't open (tried again after a wait).
+/// Each routed transmitter's input while it is open, by transmitter; `None` while it
+/// won't open (tried again after a wait).
 type Inputs = Arc<Mutex<BTreeMap<String, Option<Arc<crate::input::Input>>>>>;
 
 /// What one transmitter's input has seen.
@@ -223,8 +223,7 @@ impl Router {
     /// one at a time and in their order. Events of different transmitters come at the
     /// same time, with no lock of the router's around the handler: what the handler
     /// shares between transmitters it guards itself, and holds for as short as it can (a
-    /// map of lanes for the lookup only, never for the push: see
-    /// [`RoutedLanes::play_in`](crate::audio::RoutedLanes::play_in)). A
+    /// map of sources for the lookup only, never while a block is taken in). A
     /// [`RouterEvent::Gone`] comes from the router's own thread once that transmitter's
     /// thread has ended: nothing of the transmitter comes after it, until it is routed
     /// again. (One lock around the handler served every transmitter: one thread put aside
@@ -394,9 +393,9 @@ fn route_loop(
                 (r.ch, st, sig && st == RouteState::Ok, via)
             })
             .collect();
-        // The attached mixer: the site's floor applied, its need told with the states
-        // (when it changed by 2 ms or more, and every 2 s).
-        let need = rx.sync_mixer();
+        // What the receiver needs, the site's floor told to it: told with the states (when it
+        // changed by 2 ms or more, and every 2 s).
+        let need = rx.sync_need();
         let need_moved = match (need, last_need) {
             (Some(a), Some(b)) => a.abs_diff(b) >= 2,
             (a, b) => a.is_some() != b.is_some(),
@@ -405,23 +404,20 @@ fn route_loop(
             || need_moved
             || reported_at.elapsed() >= Duration::from_secs(2)
         {
-            // Each playing route's lane lock and cost, as the program's lanes say (with
-            // the states, never a report of their own: they move all the time).
-            let mut locks = BTreeMap::new();
-            let mut of_tx: BTreeMap<
-                &str,
-                Option<(crate::audio::LaneLock, crate::audio::LaneCost)>,
-            > = BTreeMap::new();
+            // How each playing route is played, as the program says (with the states, never a
+            // report of their own: they move all the time).
+            let mut playouts = BTreeMap::new();
+            let mut playout_of: BTreeMap<&str, Option<RoutePlayout>> = BTreeMap::new();
             for (r, s) in routes.iter().zip(&states) {
                 if s.1 == RouteState::Ok
-                    && let Some(l) = *of_tx
+                    && let Some(p) = *playout_of
                         .entry(r.tx.as_str())
-                        .or_insert_with(|| rx.lane_of(&r.tx))
+                        .or_insert_with(|| rx.playout_of(&r.tx))
                 {
-                    locks.insert(r.ch, l);
+                    playouts.insert(r.ch, p);
                 }
             }
-            rx.report_need(&states, need, &locks);
+            rx.report_need(&states, need, &playouts);
             last_report = Some(states);
             last_need = need;
             reported_at = now;
@@ -473,7 +469,7 @@ fn open_lane(
         std::thread::Builder::new()
             .name("idn-router-rx".into())
             .spawn(move || {
-                // (The handler resamples into its lane on this thread.)
+                // (The handler works on the sound on this thread.)
                 idn_common::rt::flush_denormals();
                 let mut block_map: Vec<(usize, u16)> = Vec::new();
                 // The routed channels with sound in a block (reused).
@@ -483,10 +479,10 @@ fn open_lane(
                 // one's peak.
                 let note = idn_common::switches::on("IDN_ROUTING_LOG");
                 let (mut next_note, mut peaks) = (std::time::Instant::now(), Vec::<f32>::new());
-                // Real-time on every path: arrivals handed to the lane late eat its buffer,
-                // and the handler may share a short lock with the other routes' threads (one
-                // at normal priority, set aside while it held it, kept the real-time ones
-                // waiting).
+                // Real-time on every path: arrivals handed on late eat the delay they are
+                // played at, and the handler may share a short lock with the other routes'
+                // threads (one at normal priority, set aside while it held it, kept the
+                // real-time ones waiting).
                 // Where RealtimeKit has to be asked, another thread asks: this one receives.
                 {
                     let tx = tx.clone();
@@ -498,8 +494,6 @@ fn open_lane(
                     });
                 }
                 let mut pause = idn_common::pause::Pause::new();
-                // The path to the transmitter, once connected (looked up once a connection).
-                let mut path = idn_common::net::Path::Unknown;
                 // When an identify request was last passed on: at most one a second.
                 let mut identify_at: Option<std::time::Instant> = None;
                 // The transmitter's metadata passed on, within its limits.
@@ -614,9 +608,9 @@ fn open_lane(
                                     tx: &tx,
                                     audio: &a,
                                     map: &block_map,
+                                    numbers: held.as_deref(),
                                     latency_ms: Some(latency.load(Ordering::Relaxed))
                                         .filter(|&ms| ms > 0),
-                                    path,
                                 }));
                             }
                         }
@@ -638,8 +632,8 @@ fn open_lane(
                             if std::mem::replace(&mut seen.lock_ok().lost, false) {
                                 crate::log::log_later(format!("routing: {tx}: back"));
                             }
-                            path = idn_common::net::path_to(addr.ip());
                             if note {
+                                let path = idn_common::net::path_to(addr.ip());
                                 crate::log::log_later(format!("routing: {tx}: path {}", path.name()));
                             }
                         }

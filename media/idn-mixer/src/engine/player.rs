@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::player::track::Cache;
-use crate::player::{Player, PlayerConfig, PlayerEvent, Route};
+use crate::player::{Player, PlayerConfig, PlayerEvent, PlayerFeed, Route};
 
 #[cfg(test)]
 mod tests;
@@ -87,7 +87,11 @@ impl Console {
     pub fn player_load(&self, tracks: &[String]) -> Result<(), String> {
         let sh = &self.shared;
         if tracks.is_empty() {
-            let old = sh.player.lock_ok().take();
+            let old = {
+                let mut slot = sh.player.lock_ok();
+                beside::player(sh, None);
+                slot.take()
+            };
             drop(old);
             self.bump();
             return Ok(());
@@ -112,9 +116,12 @@ impl Console {
             }),
         )?;
         p.set_routes(p.routes_for(&self.player_patch_now()));
-        // The one before let go outside the lock: its drop joins its threads, and the
-        // clock takes this lock every block.
-        let old = sh.player.lock_ok().replace(Arc::new(p));
+        // The one before let go outside the lock: its drop joins its threads.
+        let old = {
+            let mut slot = sh.player.lock_ok();
+            beside::player(sh, Some(&p));
+            slot.replace(Arc::new(p))
+        };
         drop(old);
         self.bump();
         Ok(())
@@ -324,13 +331,9 @@ impl ClockFeed {
         &self.quiet
     }
 
-    /// This block: the player's put on `planar` (the desk inputs), on the channels as last
-    /// looked at. Takes the player's lock.
-    pub(super) fn run(&self, sh: &Shared, planar: &mut [Vec<f32>]) {
-        let g = sh.player.lock_ok();
-        let Some(p) = g.as_ref() else {
-            return;
-        };
+    /// This block: the player's (`p`) put on `planar` (the desk inputs), on the channels as
+    /// last looked at.
+    pub(super) fn run(&self, p: &mut PlayerFeed, planar: &mut [Vec<f32>]) {
         let ins = &self.inputs;
         p.tick(|routes, lanes| place(routes, lanes, ins, planar));
     }

@@ -14,8 +14,8 @@ struct Background {
     last_purge: Option<Instant>,
     /// The system clock (Unix seconds) at the last purge, or one put off.
     clock: Option<(Instant, u64)>,
-    /// Fonts whose names can't be read.
-    no_names: std::collections::BTreeSet<String>,
+    /// Fonts whose names can't be read, by item: each file as it was then.
+    no_names: BTreeMap<String, FileThen>,
     probe_waits: make::ProbeWaits,
     /// Items whose thumbnail couldn't be made for now ([`make::Thumb::Later`]).
     thumb_waits: make::ProbeWaits,
@@ -167,7 +167,7 @@ impl Background {
 
     /// A font that has no names yet (one added before they were read at once): read
     /// from its file, one at a time, outside the lock. One that can't be read is not
-    /// tried again while this runs.
+    /// tried again while this runs, unless its file is another or elsewhere.
     fn font(&mut self, s: Arc<LibraryServer>) -> Option<Arc<LibraryServer>> {
         let waits = s.hash_waits();
         let nameless = s
@@ -178,20 +178,19 @@ impl Background {
                 e.kind == "font"
                     && e.font.is_none()
                     && e.archived.is_none()
-                    && !self.no_names.contains(&e.id)
+                    && self.no_names.get(&e.id).is_none_or(|then| !then.is(e))
                     && !waits.has(e)
             })
-            .map(|e| (e.id.clone(), e.path.clone(), e.size, e.mtime));
-        let Some((id, path, size, mtime)) = nameless else {
+            .map(|e| (e.id.clone(), FileThen::of(e)));
+        let Some((id, then)) = nameless else {
             return Some(s);
         };
-        let file = s.index.lock_ok().full(&path).unwrap_or_default();
+        let file = s.index.lock_ok().full(&then.path).unwrap_or_default();
         match crate::filekinds::font_names(&file) {
             Some(n) => {
                 let mut ix = s.index.lock_ok();
                 if let Some(e) = ix.items.get_mut(&id)
-                    && (e.size, e.mtime) == (size, mtime)
-                    && e.path == path
+                    && then.is(e)
                     && e.font.is_none()
                 {
                     e.font = Some(n);
@@ -200,15 +199,16 @@ impl Background {
                 }
             }
             None => {
-                self.no_names.insert(id);
+                self.no_names.insert(id, then);
             }
         }
         None
     }
 
     /// One file probed (a host that reads facts), outside the locks. One whose probe ran
-    /// out of time (a slow share, a disk spinning up) waits, longer each time, rather than
-    /// being kept without details.
+    /// out of time (a slow share, a disk spinning up) or whose file isn't there (renamed since
+    /// the last look at the folder) waits, longer each time, rather than being kept without
+    /// details.
     fn probe(&mut self, s: Arc<LibraryServer>) -> Option<Arc<LibraryServer>> {
         let prober = s.known.prober.lock_ok().clone();
         let Some(p) = prober else {
@@ -239,9 +239,9 @@ impl Background {
         drop(s);
         make::forget_probe_timeout();
         let got = unharmed(&path, || p(&file)).flatten();
-        let timed_out = got.is_none() && make::probe_timed_out();
+        let later = got.is_none() && (make::probe_timed_out() || !file.exists());
         let s = self.lib.upgrade()?;
-        if timed_out {
+        if later {
             self.probe_waits.timed_out(&id, (size, mtime));
             return None;
         }

@@ -290,7 +290,7 @@ fn a_node_hosted_in_this_process_starts_answers_and_stops() {
     let check = hosted.token_check("app:host-test");
     assert!(!check.available());
     hosted.stop().expect("the hosted preset stops");
-    // The clock this process heard from it is gone with it (no extrapolating).
+    // What this process heard it say of its clock is gone with it.
     assert!(idn_open_protocol::node::clock::status().is_none());
     assert!(!check.available(), "no membership once stopped");
 

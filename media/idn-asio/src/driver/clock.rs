@@ -68,17 +68,16 @@ impl Driver {
         // What times the buffers (R.26): the desk on this machine, else site time, else
         // this machine's clock.
         let desk = self.net.lock_ok().as_ref().map(|n| n.desk.clone());
-        if let Some(d) = &desk {
-            let buffer_ms = (frames as u64 * 1000).div_ceil(rate.max(1) as u64) as u32;
-            d.want_ms.store(buffer_ms + 3, Ordering::Relaxed);
-        }
         let reference: Option<idn_open_protocol::audio::pace::ClockRef> =
             desk.map(|d| Arc::new(move || d.read()) as _);
-        let input = self
-            .net
-            .lock_ok()
-            .as_ref()
-            .map(|n| n.input.lock_ok().clone());
+        // What plays the inputs, and how many there are (none without a network side).
+        let (routed, inputs) = match self.net.lock_ok().as_ref() {
+            Some(n) => (
+                Some(n.routed.clone()),
+                usize::from(self.config.inputs.max(1)),
+            ),
+            None => (None, 0),
+        };
         // The program's sound out: through a channel to the sender, so a slow network never
         // holds up the program's next buffer. Bounded: a sender stuck that long loses
         // blocks rather than the machine its memory (12 MB/s grew).
@@ -105,7 +104,7 @@ impl Driver {
         // shared sound buffers).
         let pool = SamplePool::new(2 * blocks * outputs.max(1));
         // The clock follows site time: the buffers are cut by the site clock, which the
-        // inputs' lanes and the sound's clock marks are told (idn-clock.md §C.3, §C.4).
+        // sound's clock marks are told (idn-clock.md §C.3).
         let paced = Arc::new(AtomicBool::new(false));
         let paced_tx = paced.clone();
         let sender = std::thread::Builder::new()
@@ -166,9 +165,9 @@ impl Driver {
                 // A block taken back from a full channel (kept across restarts), and the
                 // inputs' interleaving room (made here, not in the loop).
                 let mut spare: Option<Vec<Vec<f32>>> = None;
-                let mut interleaved: Vec<f32> = Vec::with_capacity(
-                    frames * input.as_ref().map_or(0, |m| m.channels() as usize),
-                );
+                let mut interleaved: Vec<f32> = Vec::with_capacity(frames * inputs);
+                // What plays the inputs: this thread's own while it runs.
+                let mut pulled = routed.as_ref().and_then(|r| r.take());
                 idn_common::heartbeat::keep_running(
                     "the IDN ASIO driver's clock",
                     &stop2,
@@ -205,6 +204,9 @@ impl Driver {
                             ));
                             position.samples() / frames as u64 + 1
                         };
+                        if let Some(p) = &mut pulled {
+                            p.begin_anew();
+                        }
                         while !stop2.load(Ordering::Relaxed) {
                             beat.beat();
                             // (Buffers behind their time run with no sleep between.)
@@ -215,9 +217,6 @@ impl Driver {
                             let on_site =
                                 pacer.source() == idn_open_protocol::audio::pace::Source::Site;
                             paced.store(on_site, Ordering::Relaxed);
-                            if let Some(m) = &input {
-                                m.set_site_paced(on_site);
-                            }
                             let due = base
                                 + Duration::from_nanos(
                                     due_mono.saturating_sub(base_mono).max(0) as u64
@@ -230,6 +229,9 @@ impl Driver {
                             } else if Instant::now() - due > period * 8 {
                                 // Far behind (a stall): on from now rather than rushing.
                                 k += ((Instant::now() - due).as_nanos() / period.as_nanos()) as u64;
+                                if let Some(p) = &mut pulled {
+                                    p.skipped();
+                                }
                                 continue;
                             }
                             let half = ((k0 + k) % 2) as usize;
@@ -239,15 +241,17 @@ impl Driver {
                                 break;
                             };
                             // The inputs from the routing matrix.
-                            if let Some(m) = &input
-                                && m.channels() > 0
-                            {
-                                let n = m.channels() as usize;
-                                interleaved.resize(frames * n, 0.0);
-                                m.fill(&mut interleaved);
+                            if inputs > 0 {
+                                interleaved.resize(frames * inputs, 0.0);
+                                interleaved.fill(0.0);
+                                // (The program has it at the switch, which was due then:
+                                // the time its outputs are stamped with too.)
+                                if let Some(p) = &mut pulled {
+                                    p.add_due(&mut interleaved, due_mono, 0);
+                                }
                                 for (c, ch) in b.inputs.iter_mut().enumerate() {
                                     for (i, v) in ch[half].iter_mut().enumerate() {
-                                        *v = interleaved[i * n + c.min(n - 1)];
+                                        *v = interleaved[i * inputs + c.min(inputs - 1)];
                                     }
                                 }
                             }
@@ -293,6 +297,10 @@ impl Driver {
                         }
                     },
                 );
+                // (Before the sender ends, which the next start waits for.)
+                if let (Some(r), Some(p)) = (&routed, pulled) {
+                    r.give_back(p);
+                }
                 drop(tx);
             });
         let thread = match thread {

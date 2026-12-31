@@ -676,14 +676,41 @@ pub struct AppsSetting {
     /// Linux: the display service run by the Node from boot instead, with no one logged
     /// on and no desktop: the screens driven directly (KMS, idn-display.md §D.8.9).
     pub display_boot: bool,
+    /// How far back a program's restarts and crashes are counted and shown, seconds
+    /// (`None`: an hour, [`AppsSetting::window`]).
+    pub restart_window: Option<u32>,
 }
 
 /// The autostart setting names (`apps.KEY`).
-pub const APPS_KEYS: [&str; 4] = ["switcher", "mixer", "display", "display_boot"];
+pub const APPS_KEYS: [&str; 5] = [
+    "switcher",
+    "mixer",
+    "display",
+    "display_boot",
+    "restart_window",
+];
+
+/// `apps.restart_window`'s limits, seconds: a minute to a day.
+const RESTART_WINDOW_RANGE: std::ops::RangeInclusive<u32> = 60..=86_400;
 
 impl AppsSetting {
-    /// Changes `switcher`, `mixer`, `display` or `display_boot` (true/false).
+    /// Changes `switcher`, `mixer`, `display` or `display_boot` (true/false), or
+    /// `restart_window` (seconds; empty: the default).
     pub fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
+        if key == "restart_window" {
+            self.restart_window = match value.trim() {
+                "" => None,
+                v => Some(
+                    v.parse::<u32>()
+                        .ok()
+                        .filter(|n| RESTART_WINDOW_RANGE.contains(n))
+                        .ok_or_else(|| {
+                            format!("apps.restart_window: 60 to 86400 seconds, not {v:?}")
+                        })?,
+                ),
+            };
+            return Ok(());
+        }
         let v = on_off_setting(&format!("apps.{key}"), value)?;
         match key {
             "switcher" => self.switcher = v,
@@ -695,14 +722,27 @@ impl AppsSetting {
         Ok(())
     }
 
-    /// `<apps switcher=… mixer=… display=… display_boot=…/>`.
+    /// How far back restarts are counted ([`AppsSetting::restart_window`], or its default).
+    pub fn window(&self) -> std::time::Duration {
+        self.restart_window
+            .map_or(idn_common::supervisor::RESTART_WINDOW, |s| {
+                std::time::Duration::from_secs(s.into())
+            })
+    }
+
+    /// `<apps switcher=… mixer=… display=… display_boot=… restart_window=…/>` (the last
+    /// where set).
     pub fn to_element(&self) -> Element {
         let b = |x: bool| if x { "true" } else { "false" };
-        Element::new("apps")
+        let e = Element::new("apps")
             .with_attr("switcher", b(self.switcher))
             .with_attr("mixer", b(self.mixer))
             .with_attr("display", b(self.display))
-            .with_attr("display_boot", b(self.display_boot))
+            .with_attr("display_boot", b(self.display_boot));
+        match self.restart_window {
+            Some(s) => e.with_attr("restart_window", &s.to_string()),
+            None => e,
+        }
     }
 
     /// The setting of an `<apps>` element (bad values are left unset).

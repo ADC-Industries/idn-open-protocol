@@ -38,7 +38,7 @@ fn hello_and_settings_say_the_latency_and_frame_length() {
     );
     assert!(sh.path.lock_ok().datagram);
     // The link block's jitter settings for every stream (a call's too).
-    assert_eq!(sh.speaker.lock_ok().site_limits(), (20, 1000));
+    assert_eq!(sh.speaker.site_limits(), (20, 1000));
     // Never connected (so not over QUIC): the reliable way, held while away.
     sh.send_mic(1, &[0xf8, 1, 2]);
     assert_eq!(sh.outbox.lock_ok().held(), 1, "held while away");
@@ -56,7 +56,7 @@ fn hello_and_settings_say_the_latency_and_frame_length() {
     sh.send_mic(1, &[0xf8, 1, 2]);
     assert_eq!(sh.outbox.lock_ok().held(), 2, "held while away");
     assert_eq!(sh.state.lock_ok().frame_ms, 20);
-    assert_eq!(sh.speaker.lock_ok().site_limits(), (20, 1000), "kept");
+    assert_eq!(sh.speaker.site_limits(), (20, 1000), "kept");
     assert!(!sh.path.lock_ok().datagram);
 }
 

@@ -4,8 +4,8 @@
 //! - Its **outputs** are an IDN source named after the program (`HOST (Reaper)`), which
 //!   the routing matrix routes anywhere.
 //! - Its **inputs** are a routable receiver of the same name on this machine's IDN Node:
-//!   whatever the matrix routes to it plays there, each transmitter through its own lane
-//!   (buffer and drift correction), by site time where the site clock runs.
+//!   whatever the matrix routes to it plays there by its samples' numbers (counted here
+//!   where a source gives none), each transmitter at a delay of its own.
 //! - Both wait for the **Node**: while it doesn't answer the program runs, its inputs silent
 //!   and its outputs not on the network, never unencrypted. With `IDN_NODE=off` there is
 //!   none to wait for: outputs only, unencrypted.

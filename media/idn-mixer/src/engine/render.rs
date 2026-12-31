@@ -158,7 +158,7 @@ impl<'a> Running<'a> {
     /// One of the recording in `dir`, begun between two changes of the desk (a change
     /// under way is done first).
     pub(super) fn begin(sh: &'a Shared, dir: &Path) -> Running<'a> {
-        let _turn = sh.editing.lock_ok();
+        let _turn = sh.editing.alone();
         *sh.render.of.lock_ok() = Some(dir.to_owned());
         Running(&sh.render)
     }

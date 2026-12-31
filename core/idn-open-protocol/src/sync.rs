@@ -88,6 +88,75 @@ pub enum SyncClock {
     System,
 }
 
+/// When a sender that names this machine's site clock (`<x_idn_clock gm>`, idn-clock.md
+/// §C.3) is no longer believed for it (§E.14.3).
+///
+/// Both ends then stamp with one time, so the offset between them is zero, without
+/// measuring. The answers to pings carry the clock the sender stamps with all the same: one
+/// that is off by more than the measurement can err is not that time (not yet set, set by
+/// hand, or following another leader than it says), here or there. The measured offset is
+/// used then, as for a sender without a site clock. Every display of the group measures the
+/// same sender, so they stay in step, and a display whose own clock is wrong is put right
+/// the same way.
+///
+/// Only where the pictures themselves were stamped by the clock the answers carry: a
+/// program that passes on another machine's pictures with their first time stamps answers
+/// with its own clock. What says so is how old the pictures were as they left, by the
+/// answered clock (their age here, moved by the offset, less half the round trip). Less
+/// than nothing can't be: that clock didn't stamp them, and the mark goes on being
+/// believed. So it does where the sender's clock is ahead and the pictures' own times are
+/// possible as they are.
+///
+/// The names are those of the sound engine's rule ([`idn_sound::ends::TrustSettings`]),
+/// which judges sound by its arrivals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncTrust {
+    /// What two machines on one clock may differ by, and no more: an offset counts only
+    /// past this and what the measurement can err by (its spread, or half the round trip if
+    /// that is more). [`Duration::MAX`]: every mark is believed.
+    pub early_most: Duration,
+    /// For how long the sender's clock must have been ahead before it is no longer
+    /// believed.
+    pub early_for: Duration,
+    /// The same for a sender's clock that is behind.
+    pub late_for: Duration,
+    /// For how long it must have been right, within three quarters of
+    /// [`early_most`](Self::early_most), before it is believed again. Anything else starts
+    /// that time anew, so a clock near the limit is taken one way and stays there.
+    pub right_for: Duration,
+}
+
+impl Default for SyncTrust {
+    fn default() -> Self {
+        SyncTrust {
+            early_most: Duration::from_millis(20),
+            early_for: Duration::from_millis(250),
+            late_for: Duration::from_secs(1),
+            right_for: Duration::from_secs(10),
+        }
+    }
+}
+
+impl SyncTrust {
+    /// As set on this machine: `IDN_SYNC_CLOCK_EARLY_MOST_MS` (default 20, 1 to 10 000),
+    /// `IDN_SYNC_CLOCK_EARLY_FOR_MS` (250, 0 to 60 000), `IDN_SYNC_CLOCK_LATE_FOR_MS`
+    /// (1000, 0 to 60 000) and `IDN_SYNC_CLOCK_RIGHT_FOR_S` (10, 1 to 600).
+    pub fn as_set() -> Self {
+        static SET: OnceLock<SyncTrust> = OnceLock::new();
+        *SET.get_or_init(|| SyncTrust {
+            early_most: Duration::from_millis(whole("IDN_SYNC_CLOCK_EARLY_MOST_MS", 20, 1, 10_000)),
+            early_for: Duration::from_millis(whole("IDN_SYNC_CLOCK_EARLY_FOR_MS", 250, 0, 60_000)),
+            late_for: Duration::from_millis(whole("IDN_SYNC_CLOCK_LATE_FOR_MS", 1000, 0, 60_000)),
+            right_for: Duration::from_secs(whole("IDN_SYNC_CLOCK_RIGHT_FOR_S", 10, 1, 600)),
+        })
+    }
+
+    /// [`early_most`](Self::early_most) in microseconds, small enough to count with.
+    fn most_us(&self) -> i64 {
+        self.early_most.as_micros().min(1 << 50) as i64
+    }
+}
+
 /// Frame-accurate presentation for one input (§E.14). `None` in
 /// [`InputConfig::sync`](crate::input::InputConfig::sync) is off.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +186,9 @@ pub struct SyncConfig {
     /// fed ahead of the moment, idn-display.md §D.9.2): counted in this display's need
     /// for the group's automatic delay, so the delay leaves it that time.
     pub decode_allowance: Duration,
+    /// When a sender that names this machine's site clock is no longer believed for it
+    /// ([`SyncConfig::new`] gives [`SyncTrust::as_set`]).
+    pub trust: SyncTrust,
 }
 
 impl SyncConfig {
@@ -129,6 +201,7 @@ impl SyncConfig {
             lead: Duration::ZERO,
             audio_lead: Duration::ZERO,
             decode_allowance: Duration::ZERO,
+            trust: SyncTrust::as_set(),
         }
     }
 
@@ -152,6 +225,13 @@ impl SyncConfig {
         self.decode_allowance = d;
         self
     }
+
+    /// The same, with this rule for a sender whose site clock is wrong (see
+    /// [`trust`](Self::trust)).
+    pub fn with_trust(mut self, trust: SyncTrust) -> Self {
+        self.trust = trust;
+        self
+    }
 }
 
 /// How a synced input's sound is played by time on a card here ([`Input::set_sync_sound`]).
@@ -160,9 +240,8 @@ impl SyncConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SyncSound {
     /// How long before its first sample is to be heard a block must be handed over: the
-    /// card's block and output delay and what is held on the way
-    /// ([`Lane::card_need`](crate::audio::Lane::card_need)). Never anything made from the
-    /// group's delay: the delay is made from this.
+    /// card's block and output delay and what is held on the way. Never anything made from
+    /// the group's delay: the delay is made from this.
     pub card: Duration,
     /// The sound's need counts in this display's, for the group's automatic delay (§E.14.4):
     /// every picture of the group waits until this display's sound can be on time with its
@@ -191,6 +270,14 @@ pub struct SyncStats {
     /// follows (`<x_idn_clock>`, idn-clock.md §C.3): its offset was taken as zero, not
     /// [`offset_us`](Self::offset_us) (§E.14.3).
     pub site_clock: bool,
+    /// The source names this machine's site clock but isn't believed for it
+    /// ([`SyncTrust`]): its clock minus this one as measured, in microseconds (more than 0:
+    /// it is ahead). Its pictures and sound are presented by that offset. `None`: believed,
+    /// or it names no clock of ours.
+    pub source_clock_off_us: Option<i64>,
+    /// With `source_clock_off_us`: its clock is within what is believed again, and is
+    /// watched for a while ([`SyncTrust::right_for`]) before it is believed.
+    pub source_clock_looks_right: bool,
     /// What this display needs (auto mode's input), in milliseconds.
     pub need_ms: Option<f64>,
     /// The delay this display's sound needs to be heard at its pictures' moments, in
@@ -318,6 +405,43 @@ struct Held {
     at: Instant,
     seq: u64,
     event: InputEvent,
+    /// [`PICTURES`] or [`SOUND`].
+    stream: usize,
+    /// It named this machine's site clock.
+    marked: bool,
+    /// The offset its moment was worked out with. Where that was from its arrival, the one by
+    /// which it was stamped just as it arrived.
+    offset: Option<i64>,
+    /// Its moment is right, whatever is found of the source's clock from here on: it was
+    /// stamped before that clock was set.
+    fixed: bool,
+}
+
+impl Held {
+    /// Moves it by `by_us`.
+    fn shift(&mut self, by_us: i64) {
+        let by = Duration::from_micros(by_us.unsigned_abs());
+        let moved = |at: Instant| {
+            if by_us >= 0 {
+                at + by
+            } else {
+                at.checked_sub(by).unwrap_or(at)
+            }
+        };
+        let later = |wall: i64| wall.saturating_add(by_us);
+        self.at = moved(self.at);
+        match &mut self.event {
+            InputEvent::Video(v) => {
+                v.present_at = v.present_at.map(moved);
+                v.present_site_us = v.present_site_us.map(later);
+            }
+            InputEvent::Audio(a) => {
+                a.present_at = a.present_at.map(moved);
+                a.present_site_us = a.present_site_us.map(later);
+            }
+            _ => {}
+        }
+    }
 }
 
 impl PartialEq for Held {
@@ -351,6 +475,16 @@ struct Timed<'a> {
     /// Pictures: how late this one is counts in the need, with this much more (ms). `None`:
     /// it doesn't count (sound).
     lateness: Option<f64>,
+    /// Sound: how long the block is, in microseconds. (A picture lasts its frame's period.)
+    length_us: i64,
+}
+
+/// What an event of [`Receiver::schedule`] is stamped with, and when it arrived.
+struct Stamped {
+    timestamp: i64,
+    frame_rate: Option<(u32, u32)>,
+    field_id: u32,
+    received: Instant,
 }
 
 /// When something is presented.
@@ -374,6 +508,237 @@ enum Due {
     FromArrival,
 }
 
+/// The stretch over which the least of the pictures' ages is kept (told for one to two).
+const AGE_OVER: Duration = Duration::from_secs(1);
+/// So many of the newest offset samples, all apart from those before, say that a clock was
+/// set.
+const SET_ANEW: usize = 3;
+/// So many pings go out quickly, [`PING_SOON`] apart, once stamps have jumped.
+const QUICK_PINGS: u32 = 2 * SET_ANEW as u32;
+pub(crate) const PING_SOON: Duration = Duration::from_millis(200);
+
+/// The stretch over which the least age of a [`Stream`] is kept: longer than a network is
+/// busy without a break, shorter than two clocks take to drift apart by much.
+const FLOOR_OVER: Duration = Duration::from_secs(30);
+
+/// The two that are stamped each in a row of its own ([`Stream`]).
+const PICTURES: usize = 0;
+const SOUND: usize = 1;
+
+/// The least age of what arrived, by its time stamps as they are, in microseconds.
+#[derive(Default)]
+struct Ages {
+    /// In this stretch and in the one before.
+    least: [Option<i64>; 2],
+    /// When this one began.
+    since: Option<Instant>,
+}
+
+impl Ages {
+    /// Something was `age_us` old as it arrived; `over`: how long a stretch is.
+    fn note(&mut self, age_us: i64, over: Duration, now: Instant) {
+        let ran = self.since.map(|t| now.saturating_duration_since(t));
+        if ran.is_none_or(|r| r >= over) {
+            // (After a pause the stretch before says nothing any more.)
+            let last = self.least[0].filter(|_| ran.is_some_and(|r| r < over * 2));
+            self.least = [None, last];
+            self.since = Some(now);
+        }
+        self.least[0] = Some(self.least[0].map_or(age_us, |a| a.min(age_us)));
+    }
+
+    /// The least age of both stretches.
+    fn known(&self) -> Option<i64> {
+        self.least.iter().flatten().min().copied()
+    }
+}
+
+/// What a jump of a [`Stream`]'s stamps says of the clock they are by.
+#[derive(Debug, PartialEq)]
+enum Jump {
+    /// It was set, by so many microseconds.
+    Set(i64),
+    /// That isn't sure: the pings are to say.
+    Perhaps,
+    /// No jump, but it was silent, and what comes now is older than before: its clock was set
+    /// back meanwhile, or all of it was held up on the way. The pings are to say.
+    Silence,
+}
+
+/// A source's pictures, or its sound: stamped in a row, by which a clock that was set is
+/// seen at once.
+#[derive(Default)]
+struct Stream {
+    /// How old it was as it arrived, and since when that is known.
+    ages: Ages,
+    first: Option<Instant>,
+    /// The last stamp, how long after it the next one is due, in microseconds, and when it
+    /// arrived.
+    last: Option<(i64, i64, Instant)>,
+    /// When its stamps last jumped.
+    told: Option<Instant>,
+    /// By how much they have since the offset in use was measured: added to it until it is
+    /// measured anew ([`Peer::before`]).
+    carried: i64,
+}
+
+impl Stream {
+    /// Something stamped `stamp` has arrived, `age` old by its stamp, and what follows it is
+    /// due `length` later. Says whether the clock it is stamped by was set by more than
+    /// `most`: the stamps have jumped, and it came as before. `measured`: the offset in use,
+    /// and by how much that can err. (All in microseconds.)
+    ///
+    /// Ahead, it is younger than anything was for long, and its stamp further on than what
+    /// was due. So it is too where all came late for long and then in time, with some lost at
+    /// the change. By the offset in use only a set clock has it here before it was sent.
+    ///
+    /// Back, it is older, and its stamp lies before the last one's; what only comes late does
+    /// not do that. But if the offset is of the new clock already, what it was set by, added
+    /// again, would have it here before it was sent.
+    ///
+    /// A source that sends nothing until its clock is again where it was before it was set back
+    /// goes on with stamps that don't jump. It only comes later, as after a network that stood
+    /// still.
+    fn came(
+        &mut self,
+        stamp: i64,
+        length: i64,
+        age: i64,
+        most: i64,
+        measured: Option<(i64, i64)>,
+        now: Instant,
+    ) -> Option<Jump> {
+        // (After a long pause nothing from before it counts: the clocks have drifted apart, or
+        // one was set and the pings have found it.)
+        let paused = |l: (i64, i64, Instant)| now.saturating_duration_since(l.2) >= FLOOR_OVER;
+        if self.last.is_some_and(paused) {
+            self.ages = Ages::default();
+            self.first = None;
+            self.last = None;
+        }
+        let last = self.last.replace((stamp, length, now));
+        let first = *self.first.get_or_insert(now);
+        // (The first moments of a connection say little.)
+        let long = now.saturating_duration_since(first) >= AGE_OVER;
+        let known = self.ages.known().filter(|_| long);
+        let jump = known.zip(last).and_then(|(least, (was, length, at))| {
+            let most = most.max(length);
+            let by_age = least.saturating_sub(age);
+            let by_stamp = stamp.saturating_sub(was).saturating_sub(length);
+            let ahead = by_age > most && by_stamp > most;
+            let back = by_age < -most && by_stamp < -most;
+            if !ahead && !back {
+                let after = now.saturating_duration_since(at).as_micros() as i64;
+                let silent = after.saturating_sub(length) > most;
+                return (silent && by_age < -most).then_some(Jump::Silence);
+            }
+            // (By the stamps alone every display finds the same; not where some are missing.)
+            let alike = by_stamp.saturating_sub(by_age).saturating_abs() <= most;
+            let by = if alike { by_stamp } else { by_age };
+            let sure = measured.is_none_or(|(offset, err)| {
+                let on_its_way = age.saturating_add(offset);
+                if ahead {
+                    on_its_way < -err
+                } else {
+                    on_its_way.saturating_add(by) >= -err
+                }
+            });
+            Some(if sure { Jump::Set(by) } else { Jump::Perhaps })
+        });
+        if matches!(jump, Some(Jump::Set(_) | Jump::Perhaps)) {
+            self.ages = Ages::default();
+        }
+        if matches!(jump, Some(Jump::Set(_))) {
+            self.first = Some(now);
+        }
+        self.ages.note(age, FLOOR_OVER, now);
+        jump
+    }
+}
+
+/// Whether a source that names this machine's site clock is believed ([`SyncTrust`]).
+#[derive(Default)]
+struct Trust {
+    /// Not believed: timed by the measured offset.
+    doubted: bool,
+    /// Since when the measurement has spoken against the way the source is taken now
+    /// (wrong while believed, right while doubted), without a break.
+    against: Option<Instant>,
+    /// How old its pictures were as they arrived.
+    age: Ages,
+}
+
+impl Trust {
+    /// Looks at the measured `offset` (sender minus this clock) with its `spread` and half
+    /// the round trip (`way`), all in microseconds. Says whether the source is taken the
+    /// other way from here on.
+    fn judge(
+        &mut self,
+        (offset, spread): (i64, i64),
+        way: i64,
+        set: &SyncTrust,
+        now: Instant,
+    ) -> bool {
+        let Some(age) = self.age.known() else {
+            return false;
+        };
+        let most = set.most_us();
+        // How old the pictures were as they left, by the sender's clock and by this one.
+        // (The way here is taken off, so every display finds the same.)
+        let left = age.saturating_add(offset).saturating_sub(way);
+        let left_here = age.saturating_sub(way);
+        let against = if self.doubted {
+            offset.saturating_abs() <= most / 4 * 3
+                || left < -most.saturating_mul(2)
+                || (offset > 0 && left_here >= 0)
+        } else {
+            offset.saturating_abs() > most.saturating_add(spread.max(way))
+                // Stamped by the clock that answers: not after they left.
+                && left >= -most
+                // Ahead: only where the pictures' own times can't be.
+                && (offset < 0 || left_here < -most)
+        };
+        if !against {
+            self.against = None;
+            return false;
+        }
+        let since = *self.against.get_or_insert(now);
+        let needed = match (self.doubted, offset > 0) {
+            (true, _) => set.right_for,
+            (false, true) => set.early_for,
+            (false, false) => set.late_for,
+        };
+        if now.saturating_duration_since(since) < needed {
+            return false;
+        }
+        self.doubted = !self.doubted;
+        self.against = None;
+        true
+    }
+}
+
+/// An answer to a ping has spoken against the offset in use, or none has said yet whether it
+/// is right: how late things are by that offset isn't known until the next answers are in.
+#[derive(Default)]
+struct Asked {
+    /// The source is taken as being on the site clock because it says so, and its clock isn't
+    /// measured yet ([`Receiver::unmeasured`]).
+    unmeasured: bool,
+    /// The answers since, that one among them.
+    answers: usize,
+    /// When the first picture after it came.
+    since: Option<Instant>,
+    /// How late the pictures were since, and what the sound would have needed, as
+    /// [`Peer::lateness`] and [`Peer::sound`]: counted there if the offset was right.
+    late: [VecDeque<(Instant, f64)>; 2],
+}
+
+/// How long the answers are waited for ([`Asked`]). Without them it is lateness.
+const ASKED_FOR: Duration = Duration::from_secs(2);
+/// The same from the first picture on, for the first answer that tells of the source's clock:
+/// a display that has just begun may be slow to send its first ping and to read the answer.
+const MEASURED_FOR: Duration = Duration::from_secs(5);
+
 /// What a synced input keeps of the session it is in: a new session is a new one of these.
 #[derive(Default)]
 pub(crate) struct Peer {
@@ -383,19 +748,69 @@ pub(crate) struct Peer {
     pings: VecDeque<(u64, i64)>,
     /// (round trip µs, offset µs), newest last.
     samples: VecDeque<(i64, i64)>,
+    /// The offset as it was measured before the source's stamps jumped: in use, with what
+    /// each stream's jumped by ([`Stream::carried`]), until [`SET_ANEW`] answers have come
+    /// since. They say whether its clock was set, or only the stamps are others.
+    before: Option<i64>,
+    /// When stamps last jumped, and how many pings are still to go out quickly for it.
+    set_at: Option<Instant>,
+    quick: u32,
+    /// A clock step was the last thing found, and nothing was timed by its stamp since: the
+    /// quick pings for it are asked for. (Once: stamps that are far off for good would have
+    /// them go on for ever.)
+    stepped: bool,
+    /// Its pictures and its sound.
+    streams: [Stream; 2],
+    /// Whether it was believed for the site clock, and the offsets measured for both
+    /// streams, as what is held was last moved by.
+    settled: Option<(bool, [Option<i64>; 2])>,
     /// The group's delay as the sender announced it (auto).
     announced_ms: Option<f64>,
     /// The last first field's timestamp, for the second field's half-frame offset.
     field1_ts: Option<i64>,
-    /// The last frame was timed on the site clock ([`Receiver::frame_offset`]).
+    /// The last frame named the site clock this machine follows.
+    marked: bool,
+    /// The last frame was timed on the site clock ([`Receiver::frame_offset`]): it named
+    /// it, and is believed.
     site: bool,
+    /// Whether the source is believed for the site clock it names.
+    trust: Trust,
     /// How late frames were when ready, in ms, with when.
     lateness: VecDeque<(Instant, f64)>,
     /// The delay sound blocks would have needed to be heard on time, in ms, with when.
     sound: VecDeque<(Instant, f64)>,
+    /// While it isn't known whether what is late is, or the source's clock was set back.
+    asked: Option<Asked>,
     /// When the first picture was timed: those of the [`settle_time`] after it don't count
     /// in the need.
     first_timed: Option<Instant>,
+}
+
+impl Peer {
+    /// Where the lateness of `stream` is noted: aside, while the answers are waited for.
+    fn late(&mut self, stream: usize) -> &mut VecDeque<(Instant, f64)> {
+        match &mut self.asked {
+            Some(asked) => &mut asked.late[stream],
+            None if stream == PICTURES => &mut self.lateness,
+            None => &mut self.sound,
+        }
+    }
+
+    /// The offset was right: what was put aside was late.
+    fn late_after_all(&mut self) {
+        if let Some(Asked { late, .. }) = self.asked.take() {
+            let [pictures, sound] = late;
+            self.lateness.extend(pictures);
+            self.sound.extend(sound);
+        }
+    }
+
+    /// How late the pictures and the sound were says nothing any more.
+    fn forget_late(&mut self) {
+        self.lateness.clear();
+        self.sound.clear();
+        self.asked = None;
+    }
 }
 
 /// One synced input's state: clock offset, delay, held frames.
@@ -420,6 +835,8 @@ pub(crate) struct Receiver {
     sound: Option<SyncSound>,
     /// When the last sound block held was, or is, to be handed over.
     sound_out: Option<Instant>,
+    /// What it was last said to need was no need: the sender is to hear so at once.
+    withdrawn: bool,
 }
 
 /// What a display needs of its group's delay, in milliseconds.
@@ -490,6 +907,7 @@ impl Receiver {
             rise: rise_after(),
             sound: None,
             sound_out: None,
+            withdrawn: false,
         }
     }
 
@@ -499,9 +917,13 @@ impl Receiver {
     /// as any connection's). What is held is still shown, each at its moment.
     pub(crate) fn new_session(&mut self, same_source: bool) {
         let last = std::mem::take(&mut self.peer);
+        self.withdrawn = false;
+        self.change_held(|h| h.fixed = true);
         if same_source {
             self.peer.lateness = last.lateness;
             self.peer.sound = last.sound;
+            // (Its clock is as wrong as it was.)
+            self.peer.trust.doubted = last.trust.doubted;
         }
     }
 
@@ -510,9 +932,16 @@ impl Receiver {
     /// group's delay for the good one after it). What is held is still shown, each at its
     /// moment.
     pub(crate) fn forget_lateness(&mut self) {
-        self.peer.lateness.clear();
-        self.peer.sound.clear();
+        self.forget_late();
         self.peer.first_timed = None;
+    }
+
+    /// How late the pictures and the sound were says nothing any more, and what was needed for
+    /// it was no need: it is taken back ([`report`](Self::report)), so that the group's delay
+    /// isn't held for it.
+    fn forget_late(&mut self) {
+        self.withdrawn |= self.cfg.delay == SyncDelay::Auto && self.need_ms().is_some();
+        self.peer.forget_late();
     }
 
     /// How its sound is played by time here; `None`: it isn't (any more), and what it needed
@@ -521,25 +950,36 @@ impl Receiver {
         self.sound = sound;
         if sound.is_none() {
             self.peer.sound.clear();
+            self.peer.late(SOUND).clear();
         }
     }
 
     /// A sound block stamped `timestamp` is ready: the delay it would have needed, counted as
     /// the pictures' lateness is, once those of a new connection count. Its age now and what
     /// its card needs, both whatever the group's delay is (what is held for the delay comes
-    /// after this), so the delay made from it doesn't grow by itself. Only sound on this
-    /// machine's site clock: the card plays that by time, any other by its own level.
+    /// after this), so the delay made from it doesn't grow by itself. Only sound that names
+    /// this machine's site clock: the card plays that by time, any other by its own level.
+    /// From a source not believed for it, the age is by the measured offset, as its
+    /// pictures' is.
     fn note_sound(&mut self, timestamp: i64, now: Instant, now_wall: i64) {
         let Some(s) = self.sound else { return };
-        if !self.peer.site {
+        let offset = if self.peer.site {
+            Some(0)
+        } else if self.peer.marked {
+            self.offset_of(SOUND)
+        } else {
             self.peer.sound.clear();
             return;
-        }
+        };
+        let Some(offset) = offset.filter(|_| !self.in_question()) else {
+            return;
+        };
         let first = self.peer.first_timed;
         if first.is_some_and(|t| now.saturating_duration_since(t) >= self.settle) {
-            let age = now_wall.saturating_sub(timestamp / 10) as f64 / 1000.0;
+            let taken = (timestamp / 10).saturating_sub(offset);
+            let age = now_wall.saturating_sub(taken) as f64 / 1000.0;
             let card = s.card.as_secs_f64() * 1000.0;
-            self.peer.sound.push_back((now, age + card));
+            self.peer.late(SOUND).push_back((now, age + card));
         }
         drop_old(&mut self.peer.sound, now);
     }
@@ -553,8 +993,20 @@ impl Receiver {
         self.peer.clocked
     }
 
+    /// Whether the next ping is to go out [`PING_SOON`] after the last: the source's stamps
+    /// have jumped, and what its clock is now isn't measured yet.
+    pub(crate) fn ping_soon(&self) -> bool {
+        self.peer.quick > 0
+    }
+
     pub(crate) fn ping_sent(&mut self, id: u64) {
-        self.peer.pings.push_back((id, wall_us()));
+        self.ping_sent_at(id, wall_us());
+    }
+
+    /// The same at the time `wall` on this machine's clock.
+    fn ping_sent_at(&mut self, id: u64, wall: i64) {
+        self.peer.quick = self.peer.quick.saturating_sub(1);
+        self.peer.pings.push_back((id, wall));
         while self.peer.pings.len() > 32 {
             self.peer.pings.pop_front();
         }
@@ -575,10 +1027,179 @@ impl Receiver {
         else {
             return;
         };
+        self.doubt_lateness(rtt_us, offset);
         self.peer.samples.push_back((rtt_us, offset));
         while self.peer.samples.len() > 16 {
             self.peer.samples.pop_front();
         }
+        let set = self.forget_old_clock();
+        if let Some(asked) = &self.peer.asked {
+            if set {
+                // By the offset until now all was late by what the clock was set back.
+                self.forget_late();
+            } else if asked.answers >= SET_ANEW && !asked.unmeasured {
+                self.peer.late_after_all();
+            }
+        }
+        self.measured();
+    }
+
+    /// An answer that says `offset`, after a round trip of `rtt_us`: once one lies apart from
+    /// the offset in use by more than the two can err by, what is late isn't counted as late
+    /// until enough answers have come to say which of them is right. (A source set back that
+    /// was silent for as long shows no jump. What its clock had been ahead by was taken for
+    /// lateness, and the whole group waited that much longer, for most of a minute.)
+    ///
+    /// Not while it is measured anew, what the stamps jumped by being added; nor for a source
+    /// taken as being on the site clock, whose offset isn't used ([`Trust`]).
+    fn doubt_lateness(&mut self, rtt_us: i64, offset: i64) {
+        if let Some(asked) = &mut self.peer.asked {
+            asked.answers += 1;
+            return;
+        }
+        if self.peer.site || self.peer.before.is_some() {
+            return;
+        }
+        let Some((used, _)) = self.offset() else {
+            return;
+        };
+        let err = self
+            .cfg
+            .trust
+            .most_us()
+            .saturating_add(rtt_us / 2)
+            .saturating_add(self.half_trip());
+        if offset.saturating_sub(used).saturating_abs() > err {
+            self.peer.quick = QUICK_PINGS;
+            self.peer.asked = Some(Asked {
+                answers: 1,
+                ..Asked::default()
+            });
+        }
+    }
+
+    /// Once enough answers have come since the stamps jumped, the offset is what they say.
+    fn measured(&mut self) {
+        if self.peer.before.is_some() && self.peer.samples.len() >= SET_ANEW {
+            self.forget_jump();
+        }
+    }
+
+    fn forget_jump(&mut self) {
+        self.peer.before = None;
+        for s in &mut self.peer.streams {
+            s.carried = 0;
+        }
+    }
+
+    /// Something of `stream` stamped `stamp` has arrived ([`Stream::came`]). A clock that was
+    /// set is followed from the first stamp that says so: by the old offset, what comes until
+    /// new answers are in would be shown too late by what the clock was off, or not at all.
+    /// Says whether it was set so far that it is a clock step, for [`moment`](Self::moment).
+    fn look_for_a_jump(
+        &mut self,
+        stream: usize,
+        stamp: i64,
+        length: i64,
+        age: i64,
+        now: Instant,
+    ) -> bool {
+        if !self.clocked() || self.cfg.clock == SyncClock::System {
+            return false;
+        }
+        let most = self.cfg.trust.most_us();
+        let err = most.saturating_add(self.half_trip());
+        let measured = self.offset_of(stream).map(|o| (o, err));
+        let seen = self.peer.streams[stream].last.map(|l| l.2);
+        let jump = self.peer.streams[stream].came(stamp, length, age, most, measured, now);
+        let by = match jump {
+            None => return false,
+            Some(Jump::Perhaps | Jump::Silence) => {
+                self.peer.quick = QUICK_PINGS;
+                return false;
+            }
+            Some(Jump::Set(by)) => by,
+        };
+        // The other stream may have told of the same: just now, or while this one was silent.
+        let told = self.peer.streams[stream].told.replace(now);
+        let same = self.peer.set_at.is_some_and(|t| {
+            let near = now.saturating_duration_since(t) < AGE_OVER;
+            told.is_none_or(|told| told < t) && (near || seen.is_some_and(|seen| seen < t))
+        });
+        // (By what it was set by, which all displays find alike. `moment` itself finds a clock
+        // set back only once a picture is more than 2 s late, the delay counted twice: anything
+        // less is followed here.)
+        let delay_us = (self.delay_ms() * 1000.0) as i64;
+        if !same {
+            self.peer.set_at = Some(now);
+            if by.saturating_abs() > STEP_US.saturating_add(delay_us.saturating_mul(2)) {
+                return true;
+            }
+            self.measure_anew(by);
+        }
+        self.change_held(|h| h.fixed |= h.stream == stream);
+        if self.peer.before.is_some() {
+            let s = &mut self.peer.streams[stream];
+            s.carried = s.carried.saturating_add(by);
+        }
+        false
+    }
+
+    /// Half of the longest round trip the offset was taken from ([`offset`](Self::offset)): it
+    /// errs by so much where all of that was on one of the two ways. (0 while it is measured
+    /// anew.)
+    fn half_trip(&self) -> i64 {
+        let mut trips: Vec<i64> = self.peer.samples.iter().map(|s| s.0).collect();
+        trips.sort_unstable();
+        trips.truncate(8);
+        trips.last().map_or(0, |t| t / 2)
+    }
+
+    /// The source's clock is to be measured anew: its stamps have jumped by `by`. Believed for
+    /// the site clock, it is taken as it is until the answers speak against it ([`Trust`]).
+    fn measure_anew(&mut self, by: i64) {
+        self.peer.quick = QUICK_PINGS;
+        if self.peer.site {
+            return;
+        }
+        let Some((old, _)) = self.offset() else {
+            return;
+        };
+        // (The jump explains the answer that spoke against the offset: followed from here on.)
+        self.peer.late_after_all();
+        // (Asked before, answered who knows when.)
+        self.peer.pings.clear();
+        let new = old.saturating_add(by);
+        let again = self.peer.before.is_some();
+        // What was answered by the new clock already counts.
+        let far = |o: i64, from: i64| o.saturating_sub(from).saturating_abs();
+        self.peer
+            .samples
+            .retain(|&(_, o)| !again && far(o, new) < far(o, old));
+        self.peer.before = Some(old);
+    }
+
+    /// Lets go of the samples from before one of the two clocks was set: the newest
+    /// [`SET_ANEW`] all lie apart from them, by more than their round trips explain. (The
+    /// median followed a set clock only once most samples were new, after 8 s or more.) Says
+    /// whether they did.
+    fn forget_old_clock(&mut self) -> bool {
+        let most = self.cfg.trust.most_us();
+        let Some(old) = self.peer.samples.len().checked_sub(SET_ANEW) else {
+            return false;
+        };
+        let mut before: Vec<i64> = self.peer.samples.iter().take(old).map(|s| s.1).collect();
+        before.sort_unstable();
+        let Some(&was) = before.get(old / 2) else {
+            return false;
+        };
+        let new = || self.peer.samples.iter().skip(old);
+        let set = new().all(|(rtt, o)| o.saturating_sub(rtt / 2) > was.saturating_add(most))
+            || new().all(|(rtt, o)| o.saturating_add(rtt / 2) < was.saturating_sub(most));
+        if set {
+            self.peer.samples.drain(..old);
+        }
+        set
     }
 
     /// The offset (sender minus this clock) and its spread: the median of the eight
@@ -586,6 +1207,9 @@ impl Receiver {
     fn offset(&self) -> Option<(i64, i64)> {
         if self.cfg.clock == SyncClock::System {
             return Some((0, 0));
+        }
+        if let Some(before) = self.peer.before {
+            return Some((before, 0));
         }
         if self.peer.samples.is_empty() {
             return None;
@@ -598,21 +1222,124 @@ impl Receiver {
         Some((offs[offs.len() / 2], offs[offs.len() - 1] - offs[0]))
     }
 
-    /// The offset (sender minus this clock) for a frame with `metadata`: zero when it
+    /// The measured offset for `stream`, with what its stamps have jumped by since.
+    fn offset_of(&self, stream: usize) -> Option<i64> {
+        let carried = self.peer.streams[stream].carried;
+        self.offset().map(|(o, _)| o.saturating_add(carried))
+    }
+
+    /// The offset (sender minus this clock) for a frame of `stream` with `metadata`: zero when it
     /// says its timestamp is site time from the grandmaster this machine follows, while
     /// site time is usable here (`<x_idn_clock gm>`, idn-clock.md §C.3): both ends stamp
     /// with the same site time, and [`wall_us`] is that time here. Else the measured one
-    /// ([`offset`](Self::offset)). `None` while the source isn't clocked or nothing is
-    /// measured yet.
-    fn frame_offset(&mut self, metadata: Option<&str>) -> Option<i64> {
+    /// ([`offset`](Self::offset)), as for a source that says so but isn't believed
+    /// ([`SyncTrust`]). `None` while the source isn't clocked or nothing is measured yet.
+    /// `age_us`: how old the frame was as it arrived, by its time stamp as it is, where that
+    /// is to be judged by.
+    fn frame_offset(
+        &mut self,
+        stream: usize,
+        metadata: Option<&str>,
+        age_us: Option<i64>,
+        now: Instant,
+    ) -> Option<i64> {
         if !self.clocked() {
             return None;
         }
-        self.peer.site = crate::node::clock::on_our_clock(metadata);
+        self.peer.marked = crate::node::clock::on_our_clock(metadata);
+        if self.peer.marked {
+            self.judge(age_us, now);
+        }
+        self.peer.site = self.peer.marked && !self.peer.trust.doubted;
+        self.settle_held();
         if self.peer.site {
             return Some(0);
         }
-        self.offset().map(|(o, _)| o)
+        self.offset_of(stream)
+    }
+
+    /// Whether the source goes on being taken as it is. Taken the other way, how late its
+    /// pictures and sound were says nothing any more. (What is held moves with those that
+    /// follow: [`settle_held`](Self::settle_held).)
+    fn judge(&mut self, age_us: Option<i64>, now: Instant) {
+        if let Some(age) = age_us {
+            self.peer.trust.age.note(age, AGE_OVER, now);
+        }
+        let Some(measured) = self.offset() else {
+            return;
+        };
+        let way = self.way();
+        if self.peer.trust.judge(measured, way, &self.cfg.trust, now) {
+            self.forget_late();
+        }
+    }
+
+    /// Half of the shortest round trip measured.
+    fn way(&self) -> i64 {
+        self.peer.samples.iter().map(|s| s.0).min().unwrap_or(0) / 2
+    }
+
+    /// The source is taken as being on the site clock, as it says, and no answer has told yet
+    /// whether it is: there is none, or its clock seems wrong by no more than the answers can
+    /// err by. (What the clock is off by was counted as lateness until the first answer was
+    /// there: the group's delay went up by all of it, and was held there.)
+    fn unmeasured(&self) -> bool {
+        if !self.peer.site {
+            return false;
+        }
+        let Some((offset, spread)) = self.offset() else {
+            return true;
+        };
+        let (off, most) = (offset.saturating_abs(), self.cfg.trust.most_us());
+        off > most && off <= most.saturating_add(spread.max(self.way()))
+    }
+
+    /// The source is believed, but its measured clock speaks against it: how late its
+    /// pictures are isn't known until that is settled. (Counted, the error of its clock
+    /// raised the whole group's delay.)
+    fn in_question(&self) -> bool {
+        let t = &self.peer.trust;
+        self.peer.marked && !t.doubted && t.against.is_some()
+    }
+
+    /// Changes everything held, and keeps it in order.
+    fn change_held(&mut self, change: impl FnMut(&mut Held)) {
+        let mut held = std::mem::take(&mut self.held).into_vec();
+        held.iter_mut().for_each(change);
+        self.held = held.into();
+    }
+
+    /// Moves what is held with the offset in use, whatever changed it (the source is taken
+    /// the other way, or its clock was measured anew, or for the first time): timed by the old
+    /// one, or from its arrival, what follows would overtake it, or come on top of it.
+    fn settle_held(&mut self) {
+        let doubted = self.peer.trust.doubted;
+        let offsets = [self.offset_of(PICTURES), self.offset_of(SOUND)];
+        let is = Some((doubted, offsets));
+        if std::mem::replace(&mut self.peer.settled, is) == is || self.held.is_empty() {
+            return;
+        }
+        let mut sound_moved = false;
+        self.change_held(|h| {
+            let to = if h.marked && !doubted {
+                Some(0)
+            } else {
+                offsets[h.stream]
+            };
+            if h.fixed {
+                return;
+            }
+            if let (Some(from), Some(to)) = (h.offset, to) {
+                let by = from.saturating_sub(to);
+                h.shift(by);
+                h.offset = Some(to);
+                sound_moved |= h.stream == SOUND;
+            }
+        });
+        if sound_moved {
+            let sound = self.held.iter().filter(|h| h.stream == SOUND);
+            self.sound_out = sound.map(|h| h.at).max();
+        }
     }
 
     /// The group's announced delay (auto mode, §E.14.4).
@@ -690,6 +1417,7 @@ impl Receiver {
             field_id: 0,
             received,
             lateness: Some(allowance),
+            length_us: 0,
         };
         let m = self.moment(&timed, Instant::now(), wall_us());
         if matches!(m.due, Due::In(wait) if wait < 0) {
@@ -710,7 +1438,18 @@ impl Receiver {
         }
         let delay_us = (self.delay_ms() * 1000.0) as i64;
         // Unclocked, or no offset measured yet: the delay from arrival.
-        let Some(offset) = self.frame_offset(t.metadata) else {
+        let since = now.saturating_duration_since(t.received).as_micros() as i64;
+        let age = now_wall
+            .saturating_sub(since)
+            .saturating_sub(t.timestamp / 10);
+        let (stream, length) = match t.lateness {
+            Some(_) => (PICTURES, (self.frame_ms * 1000.0) as i64),
+            None => (SOUND, t.length_us),
+        };
+        let far = self.look_for_a_jump(stream, t.timestamp / 10, length, age, now);
+        // (Pictures say how old they are; sound only while there are none.)
+        let age = (stream == PICTURES || self.peer.first_timed.is_none()).then_some(age);
+        let Some(offset) = self.frame_offset(stream, t.metadata, age, now) else {
             let at = t.received + Duration::from_micros(delay_us.max(0) as u64);
             let wall = match at.checked_duration_since(now) {
                 Some(ahead) => now_wall.saturating_add(ahead.as_micros() as i64),
@@ -731,8 +1470,29 @@ impl Receiver {
         }
         if let Some(more) = t.lateness {
             let first = *self.peer.first_timed.get_or_insert(now);
-            if now.saturating_duration_since(first) >= self.settle {
-                self.peer.lateness.push_back((
+            let unmeasured =
+                self.unmeasured() && now.saturating_duration_since(first) < MEASURED_FOR;
+            if unmeasured {
+                self.peer.asked.get_or_insert_with(|| Asked {
+                    unmeasured: true,
+                    ..Asked::default()
+                });
+            }
+            // (Measured and found wrong, it is settled by whether it goes on being believed.)
+            let open = unmeasured || self.in_question();
+            if let Some(asked) = &mut self.peer.asked {
+                let since = *asked.since.get_or_insert(now);
+                let known = if asked.unmeasured {
+                    !open
+                } else {
+                    now.saturating_duration_since(since) >= ASKED_FOR
+                };
+                if known {
+                    self.peer.late_after_all();
+                }
+            }
+            if now.saturating_duration_since(first) >= self.settle && !self.in_question() {
+                self.peer.late(PICTURES).push_back((
                     now,
                     now_wall.saturating_sub(local_ts) as f64 / 1000.0 + more,
                 ));
@@ -742,17 +1502,29 @@ impl Receiver {
         }
         let wall = local_ts.saturating_add(delay_us);
         let wait = wall.saturating_sub(now_wall);
-        if wait.unsigned_abs() > (STEP_US + delay_us).unsigned_abs() {
-            // A clock step: at once, and measure again.
-            self.peer.samples.clear();
-            self.peer.lateness.clear();
-            self.peer.sound.clear();
+        if far || wait.unsigned_abs() > (STEP_US + delay_us).unsigned_abs() {
+            // A clock step: at once, and measure again. (Not where the offset was taken as
+            // zero: what is measured then says whose clock it is, and cleared at every
+            // picture it never could.) At once, too: until then each display goes by arrival.
+            if !std::mem::replace(&mut self.peer.stepped, true)
+                && self.cfg.clock != SyncClock::System
+            {
+                self.peer.quick = QUICK_PINGS;
+            }
+            if !self.peer.site {
+                self.peer.samples.clear();
+                // (Asked before, answered who knows when.)
+                self.peer.pings.clear();
+                self.forget_jump();
+            }
+            self.forget_late();
             return Moment {
                 at: now,
                 wall: now_wall,
                 due: Due::Step,
             };
         }
+        self.peer.stepped = false;
         let away = Duration::from_micros(wait.unsigned_abs());
         let at = if wait >= 0 {
             now + away
@@ -776,32 +1548,57 @@ impl Receiver {
     /// order holds even when the worker hasn't let those go yet.
     pub(crate) fn schedule(
         &mut self,
-        mut event: InputEvent,
+        event: InputEvent,
         video: bool,
         timestamp: i64,
         frame_rate: Option<(u32, u32)>,
         field_id: u32,
         received: Instant,
     ) -> Option<InputEvent> {
-        let now = Instant::now();
-        let now_wall = wall_us();
+        let stamped = Stamped {
+            timestamp,
+            frame_rate,
+            field_id,
+            received,
+        };
+        self.schedule_at(event, video, &stamped, Instant::now(), wall_us())
+    }
+
+    /// The same at the moment `now`, which is `now_wall` on the clock frames are stamped with.
+    fn schedule_at(
+        &mut self,
+        mut event: InputEvent,
+        video: bool,
+        stamped: &Stamped,
+        now: Instant,
+        now_wall: i64,
+    ) -> Option<InputEvent> {
+        let length_us = match &event {
+            InputEvent::Audio(a) => {
+                let samples = a.channels.first().map_or(0, Vec::len) as i64;
+                samples * 1_000_000 / i64::from(a.header.sample_rate.max(1))
+            }
+            _ => 0,
+        };
         let metadata = match &event {
             InputEvent::Video(v) => v.header.metadata.as_deref(),
             InputEvent::Audio(a) => a.header.metadata.as_deref(),
             _ => None,
         };
         let timed = Timed {
-            timestamp,
+            timestamp: stamped.timestamp,
             metadata,
-            frame_rate,
-            field_id,
-            received,
+            frame_rate: stamped.frame_rate,
+            field_id: stamped.field_id,
+            received: stamped.received,
             lateness: video.then_some(0.0),
+            length_us,
         };
         let Moment { at, wall, due } = self.moment(&timed, now, now_wall);
         if !video && due != Due::Step {
-            self.note_sound(timestamp, now, now_wall);
+            self.note_sound(stamped.timestamp, now, now_wall);
         }
+        let timed_by_arrival = due == Due::FromArrival;
         match due {
             // What was held goes first, in order. All of it is due now: the instants worked
             // out with the old offset mean nothing any more.
@@ -852,10 +1649,23 @@ impl Receiver {
             return Some(event);
         }
         self.seq += 1;
+        let stream = if video { PICTURES } else { SOUND };
+        let offset = match self.peer.site {
+            _ if timed_by_arrival => {
+                let since = now.saturating_duration_since(stamped.received).as_micros() as i64;
+                Some((stamped.timestamp / 10).saturating_sub(now_wall.saturating_sub(since)))
+            }
+            true => Some(0),
+            false => self.offset_of(stream),
+        };
         self.held.push(Held {
             at: hand_over,
             seq: self.seq,
             event,
+            stream,
+            marked: self.peer.marked,
+            offset,
+            fixed: false,
         });
         None
     }
@@ -866,7 +1676,7 @@ impl Receiver {
     fn sound_lead(&self) -> Duration {
         let card = self
             .sound
-            .filter(|s| s.hold_pictures && self.peer.site)
+            .filter(|s| s.hold_pictures && self.peer.marked)
             .map_or(Duration::ZERO, |s| s.card);
         self.cfg.audio_lead.max(card)
     }
@@ -891,7 +1701,10 @@ impl Receiver {
 
     /// The held events whose time has come, in order.
     pub(crate) fn due(&mut self) -> Vec<InputEvent> {
-        let now = Instant::now();
+        self.due_at(Instant::now())
+    }
+
+    fn due_at(&mut self, now: Instant) -> Vec<InputEvent> {
         let mut out = Vec::new();
         while self.held.peek().is_some_and(|h| h.at <= now) {
             out.push(self.held.pop().expect("peeked").event);
@@ -899,17 +1712,21 @@ impl Receiver {
         out
     }
 
-    /// The report to the sender (§E.14.4), about once a second, while it does `sync/1`.
+    /// The report to the sender (§E.14.4), about once a second, while it does `sync/1`. A need
+    /// that was none is taken back at once: by a report without one.
     pub(crate) fn report(&mut self) -> Option<String> {
-        if !self.clocked() || self.last_report.elapsed() < Duration::from_secs(1) {
+        let every = Duration::from_secs(1);
+        if !self.clocked() || (!self.withdrawn && self.last_report.elapsed() < every) {
             return None;
         }
+        let withdrawn = std::mem::take(&mut self.withdrawn);
         self.last_report = Instant::now();
         let mut e = crate::xml::Element::new("x_idn_sync")
             .with_attr("group", &self.cfg.group)
             .with_attr("delay_ms", &format!("{:.1}", self.delay_ms()))
             .with_attr("frame_ms", &format!("{:.3}", self.frame_ms));
         if self.cfg.delay == SyncDelay::Auto
+            && !withdrawn
             && let Some(n) = self.need_ms()
         {
             e = e.with_attr("need_ms", &format!("{n:.1}"));
@@ -920,6 +1737,7 @@ impl Receiver {
     pub(crate) fn stats(&self) -> SyncStats {
         let offset = self.offset().filter(|_| self.clocked());
         let need = self.need();
+        let doubted = self.peer.marked && self.peer.trust.doubted;
         SyncStats {
             mode: match (self.clocked(), self.cfg.delay) {
                 (false, _) => "unclocked",
@@ -931,6 +1749,11 @@ impl Receiver {
             offset_us: offset.map(|o| o.0),
             offset_spread_us: offset.map(|o| o.1),
             site_clock: self.clocked() && self.peer.site,
+            source_clock_off_us: offset.filter(|_| doubted).map(|o| o.0),
+            // (What speaks against a source that isn't believed is that it is right.)
+            source_clock_looks_right: doubted
+                && offset.is_some()
+                && self.peer.trust.against.is_some(),
             need_ms: need.all,
             sound_need_ms: need.sound,
             sound_adds_ms: need.sound_adds,
@@ -1045,14 +1868,17 @@ struct Group {
     /// The member with the largest need at the last tick: when it leaves (or stops
     /// reporting), `own_ms` falls to the largest need left at once (§E.14.4).
     setter: Option<u64>,
+    /// That member has taken its need back (it reports, and without one): it was no need, and
+    /// `own_ms` falls as if the member had left.
+    withdrawn: bool,
 }
 
 impl Group {
     /// Follows the largest need now, `need` ms of member `top`: up at once; down once no
     /// need has asked for the delay for `hold`, every [`FALL_EVERY`] by a quarter of what
     /// it is above the need, at least a frame (`step`, ms), never below the need. At once
-    /// when the member that led is gone (`here`). (A frame per half minute only, a delay
-    /// that an outage raised to 2 s took half an hour to come back.)
+    /// when the member that led is gone (`here`) or has taken its need back. (A frame per half
+    /// minute only, a delay that an outage raised to 2 s took half an hour to come back.)
     fn follow(
         &mut self,
         (top, need): (u64, f64),
@@ -1062,7 +1888,8 @@ impl Group {
         hold: Duration,
     ) {
         // The member whose need set the delay is gone: no reason to wait for it.
-        let setter_gone = self.setter.replace(top).is_some_and(|s| !here(s));
+        let withdrawn = std::mem::take(&mut self.withdrawn);
+        let setter_gone = self.setter.replace(top).is_some_and(|s| !here(s)) || withdrawn;
         let past = |t: Option<Instant>, d: Duration| t.is_none_or(|t| now.duration_since(t) >= d);
         match self.own_ms {
             Some(d) if need < d - 0.5 && !setter_gone => {
@@ -1148,6 +1975,13 @@ pub(crate) fn report(
     );
     let mut held = REGISTRY.lock_ok();
     let reg = held.get_or_insert_with(Registry::default);
+    let needed = |m: &Member| m.group == group && m.need_ms.is_some();
+    if need_ms.is_none()
+        && reg.members.get(&id).is_some_and(needed)
+        && let Some(g) = reg.groups.get_mut(&group)
+    {
+        g.withdrawn |= g.setter == Some(id);
+    }
     let known = reg.members.get(&id).map(|m| m.outbox.clone());
     let fresh = known.is_none();
     let outbox = known.unwrap_or_else(|| Outbox::new(writer));

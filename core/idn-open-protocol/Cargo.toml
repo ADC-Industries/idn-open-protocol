@@ -16,9 +16,11 @@ idn-common = { path = "../idn-common", features = ["tokio"] }
 idn-pin = { path = "../idn-pin" }
 # Release files (`release`): below this library, re-exported as it was.
 idn-release-file = { path = "../idn-release-file" }
+# The sample timeline and the account a block of sound carries (`audio-account/1`).
+idn-sound = { path = "../idn-sound" }
 argon2 = "0.6"
-# Windowed-sinc resampling for audio drift correction (audio::Mixer); the FFT resamplers
-# aren't used.
+# Windowed-sinc resampling (audio::resample: a capture's drift, a file's rate); the FFT
+# resamplers aren't used.
 rubato = { version = "0.16", default-features = false }
 hkdf = "0.13"
 libc = "0.2.191"

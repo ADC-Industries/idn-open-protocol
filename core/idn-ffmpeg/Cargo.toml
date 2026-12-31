@@ -14,13 +14,15 @@ publish = false
 idn-common = { path = "../idn-common" }
 idn-open-protocol = { path = "../idn-open-protocol" }
 idn-doctor = { path = "../idn-doctor" }
+# The sample timeline: recordings and streams place sound by its number (gateway/numbered.rs).
+idn-sound = { path = "../idn-sound" }
 idn-web = { path = "../idn-web" }
 # Keyboard and mouse of a screen the site's receivers control (R.25, idn-codec capture).
 idn-input = { path = "../idn-input", optional = true }
 ffmpeg-sys-next = { version = "9", default-features = false, features = ["avcodec", "avformat", "swscale", "swresample"] }
 # This computer's own sound with a screen (`idn capture --sound`, remote sessions), with
 # the `sound` feature (idn-codec; not the per-user helper's remote support capture).
-idn-audio = { path = "../../media/idn-audio", default-features = false, optional = true }
+idn-audio = { path = "../../media/idn-audio", default-features = false, features = ["cards"], optional = true }
 # libavdevice (screens and webcams, R.19) is loaded at run time: only three of its
 # functions are needed, and it isn't everywhere FFmpeg is.
 libloading = "0.9"
@@ -28,7 +30,7 @@ serde_json = "1"
 # Browser viewing over WebRTC (WHEP, R.12): sans-IO, pure Rust crypto (no OpenSSL).
 # IDN Voice's sound (voice_out.rs, voice_feed.rs, opus_feed.rs): libopus itself, for loss
 # concealment and FEC (FFmpeg's decoder has neither) and an encoder whose frame length may
-# change between packets; the jitter buffer and talker shared with idn-voice-client. Its
+# change between packets; a talker's playing, shared with idn-voice-client. Its
 # `feed`: Voice's messages and the WebSocket client.
 idn-voice-audio = { path = "../idn-voice-audio", optional = true }
 str0m = { version = "0.26", default-features = false, features = ["rust-crypto"], optional = true }

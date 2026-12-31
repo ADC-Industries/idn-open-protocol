@@ -23,13 +23,25 @@
 
 use idn_common::sync::{CondvarOk as _, LockOk as _};
 mod list;
-pub use list::{ListConfig, ListItem, ListPlayer, ListStatus, Skipped};
+mod picture;
+mod remote;
+pub use list::{
+    ListConfig, ListItem, ListPlayer, ListStatus, MAX_ITEMS, Refused, Skipped,
+    number as number_items,
+};
+pub use picture::{
+    PICTURE, PictureAnswer, PictureAsk, PictureForm, PictureLimits, PictureStage, ReadPicture,
+    picture_answer, picture_main, read_picture,
+};
+pub use remote::{CLIP_PLAYER, Command, FilePlay, ListReport, Report, hide_paths, show_paths};
 
 use crate::Ffmpeg;
 use crate::ffi::{
     Demuxer, Description, FileDecoder, Frame, FrameRef, ReadPacket, Resampler, Scaler, StreamInfo,
     address_wait,
 };
+use crate::steps;
+pub use crate::steps::{Look, Playing, Watch};
 use ffmpeg_sys_next as ff;
 use idn_common::backoff::Backoff;
 use idn_open_protocol::api::{AudioBlock, Output, OutputConfig, PlanarFrame, Publisher};
@@ -112,6 +124,9 @@ pub struct PlayerConfig {
     /// takes 37 MB, its 8-bit rounding included, one of 8 bits 12 MB. Pictures kept on the
     /// GPU aren't counted.
     pub read_ahead_mb: u32,
+    /// Where in the file it starts (default: at its beginning): as sought there before its
+    /// first picture, which isn't shown.
+    pub start_at: Duration,
 }
 
 /// The default of [`PlayerConfig::read_ahead_mb`]: 300 ms of 2160p60 in 8 bits.
@@ -151,6 +166,7 @@ impl Default for PlayerConfig {
             picture_rate: None,
             ten_bit: true,
             read_ahead_mb: READ_AHEAD_MB,
+            start_at: Duration::ZERO,
         }
     }
 }
@@ -247,6 +263,9 @@ struct Control {
     /// there while only this process's inputs on that GPU take them (§E.27).
     #[cfg(feature = "gpu")]
     gpu: Mutex<Option<idn_open_protocol::gpu::GpuHandIn>>,
+    /// What decoding the next packet does first: hang, or end by a fault.
+    #[cfg(test)]
+    fault: Mutex<Option<fn()>>,
 }
 
 impl Control {
@@ -258,6 +277,8 @@ impl Control {
             stop,
             #[cfg(feature = "gpu")]
             gpu: Mutex::new(None),
+            #[cfg(test)]
+            fault: Mutex::default(),
         })
     }
 }
@@ -273,6 +294,15 @@ pub struct MediaFile {
 }
 
 impl MediaFile {
+    /// How long each of its pictures shows, on average; zero: not known, or it has none.
+    pub fn picture_length(&self) -> Duration {
+        let rate = self.video.map(|v| self.demux.streams[v].frame_rate);
+        match rate {
+            Some((n, d)) if n > 0 && d > 0 => Duration::from_secs_f64(f64::from(d) / f64::from(n)),
+            _ => Duration::ZERO,
+        }
+    }
+
     /// Opens `path` and reads what it holds; whether its own pictures can go out as they
     /// are is looked at when `cfg` has pass-through (the rest of `cfg` isn't used here).
     pub fn open(path: impl AsRef<Path>, cfg: &PlayerConfig) -> io::Result<Self> {
@@ -329,8 +359,8 @@ pub fn waits_for_caller(path: &str) -> bool {
 }
 
 /// How long a player's thread, or a list's or one of its items', has to end when it is
-/// stopped. One that reads a file on a share whose server is gone is left then: it sends
-/// nothing more, and ends when the read does.
+/// stopped. One that doesn't is left then (it reads a file on a share whose server is gone,
+/// say): it sends nothing more, and ends when what holds it does.
 const STOP_WAIT: Duration = Duration::from_secs(3);
 
 /// What plays from an address waits no longer for its next bytes than for its opening: a
@@ -343,9 +373,11 @@ fn limit_reads(demux: &mut Demuxer) {
 
 /// Waits for the thread `t` of what was just stopped, [`STOP_WAIT`] at most.
 fn wait_stopped(t: std::thread::JoinHandle<()>) {
+    let _rests = steps::rests();
     if !idn_common::worker::join_within(t, STOP_WAIT) {
         idn_open_protocol::log::log(
-            "player: stopped, but the file it reads doesn't answer: left to end by itself",
+            "player: stopped, but it doesn't end (its file, its decoder or the graphics driver \
+             doesn't answer): left to end by itself",
         );
     }
 }
@@ -424,12 +456,18 @@ impl FilePlayer {
             format!("{} {}x{}", codec_name(s.codec_id), s.width, s.height)
         });
         let codec = pass.as_ref().map(|p| p.codec).map_err(Clone::clone);
-        let status = PlayerStatus::first(cfg.paused, demux.duration_us, vinfo, codec);
+        let mut status = PlayerStatus::first(cfg.paused, demux.duration_us, vinfo, codec);
+        // (Said so before its first picture too: whoever starts it again asks for this place.)
+        status.position = cfg.start_at;
         let ctl = Control::new(status, demux.stop_flag());
+        if !cfg.start_at.is_zero() {
+            ctl.cmds.lock_ok().push_back(Cmd::Seek(cfg.start_at));
+        }
         let (o, c) = (out.clone(), ctl.clone());
         let thread = std::thread::Builder::new()
             .name("idn-file-player".into())
             .spawn(move || {
+                let _on = steps::enter(c.stop.clone());
                 let mut p = Play::new(demux, video, audio, pass.ok(), o, c.clone(), cfg, ff);
                 p.describe = own_colour;
                 p.comes_back = p.cfg.looped;
@@ -565,6 +603,8 @@ struct Play {
     /// network decoders use too), by media time; a picture isn't handed over while an
     /// earlier one is still on its way.
     downloads: Option<play_video::PlayerDownloads>,
+    /// The first picture at the helpers as last looked at ([`Play::gets_on`]).
+    at_helpers: Option<i64>,
     resampler: Option<Resampler>,
     /// What waits for its time, and the clock: handed over by a thread of its own.
     due: Arc<OnTime>,
@@ -790,6 +830,7 @@ impl Play {
             #[cfg(all(feature = "gpu", target_os = "linux"))]
             va_said: None,
             downloads,
+            at_helpers: None,
             resampler: None,
             coded: crate::coded::CodedByPts::new(32),
             thin,
@@ -836,6 +877,9 @@ impl Play {
         while !self.ctl.stop.load(Ordering::Relaxed) {
             if out.gone() && !self.ctl.stop.load(Ordering::Relaxed) {
                 return Err(io::Error::other("the thread that hands it over ended"));
+            }
+            if self.gets_on() {
+                steps::step();
             }
             self.open_again()?;
             self.commands()?;
@@ -908,6 +952,14 @@ impl Play {
         Ok(())
     }
 
+    /// Whether another turn is a step done: not while the same picture stays at the download
+    /// helpers, whose graphics driver may never give it back.
+    fn gets_on(&mut self) -> bool {
+        let first = self.downloads.as_ref().and_then(|d| d.first_key());
+        let was = std::mem::replace(&mut self.at_helpers, first);
+        first.is_none() || first != was
+    }
+
     /// Waits until something was handed over, `most` at most.
     fn wait_for_room(&self, most: Duration) {
         drop(
@@ -943,6 +995,13 @@ impl Play {
             self.drain_decoders();
             return Ok(());
         };
+        #[cfg(test)]
+        {
+            let fault = *self.ctl.fault.lock_ok();
+            if let Some(f) = fault {
+                f();
+            }
+        }
         let is_video = self.vstream.as_ref().is_some_and(|s| s.index == p.stream);
         let is_audio = self.astream.as_ref().is_some_and(|s| s.index == p.stream);
         if is_video {

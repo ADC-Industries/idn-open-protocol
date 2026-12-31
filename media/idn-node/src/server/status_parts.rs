@@ -250,11 +250,40 @@ pub(crate) struct ServiceNow {
     /// Times started again and for how long it has run (or since it stopped), while its
     /// runner reports it.
     pub(crate) restarts: Option<u32>,
+    /// What its runner says of those restarts.
+    pub(crate) lately: Option<RestartsNow>,
     pub(crate) for_s: Option<u64>,
     /// Why it can't run on this system, or the last line it printed.
     pub(crate) line: Option<String>,
     /// Who runs it (a session's service: the session's user).
     pub(crate) by: Option<String>,
+}
+
+/// A service's restarts as its runner counts them ([`BridgeState`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RestartsNow {
+    /// Of all its restarts, the crashes.
+    pub(crate) crashes: u32,
+    /// The restarts, and the crashes among them, of the last `window_s` seconds.
+    pub(crate) in_window: u32,
+    pub(crate) crashes_in_window: u32,
+    pub(crate) window_s: u64,
+    /// How it last ended, and how long it had run then; `None`: not started again yet.
+    pub(crate) last_exit: Option<String>,
+    pub(crate) last_ran_s: Option<u64>,
+}
+
+impl RestartsNow {
+    pub(super) fn of(st: &BridgeState) -> RestartsNow {
+        RestartsNow {
+            crashes: st.crashes,
+            in_window: st.restarts_in_window,
+            crashes_in_window: st.crashes_in_window,
+            window_s: st.window_s,
+            last_exit: st.last_exit.clone(),
+            last_ran_s: st.last_ran_s,
+        }
+    }
 }
 
 impl NodeCore {
@@ -509,7 +538,8 @@ impl ClientNow {
 }
 
 impl ServiceNow {
-    /// `<service id kind title runs on auto restarts? for_s? line? by? state/>`.
+    /// `<service id kind title runs on auto restarts? crashes? restarts_in_window?
+    /// crashes_in_window? window_s? last_exit? last_ran_s? for_s? line? by? state/>`.
     pub(crate) fn element(&self) -> Element {
         let mut e = Element::new("service")
             .with_attr("id", &self.id)
@@ -521,6 +551,19 @@ impl ServiceNow {
         // (A runner's numbers and an unsupported one's reason never come together.)
         if let Some(n) = self.restarts {
             e = e.with_attr("restarts", &n.to_string());
+        }
+        if let Some(l) = &self.lately {
+            e = e
+                .with_attr("crashes", &l.crashes.to_string())
+                .with_attr("restarts_in_window", &l.in_window.to_string())
+                .with_attr("crashes_in_window", &l.crashes_in_window.to_string())
+                .with_attr("window_s", &l.window_s.to_string());
+            if let Some(x) = &l.last_exit {
+                e = e.with_attr("last_exit", x);
+            }
+            if let Some(s) = l.last_ran_s {
+                e = e.with_attr("last_ran_s", &s.to_string());
+            }
         }
         if let Some(n) = self.for_s {
             e = e.with_attr("for_s", &n.to_string());
@@ -906,6 +949,7 @@ impl StatusParts {
                     regs,
                     out: None,
                     services: None,
+                    faults: BTreeMap::new(),
                 },
                 approval: "allowed",
                 since: 1_000,
@@ -945,6 +989,14 @@ impl StatusParts {
                     auto: true,
                     state: "running",
                     restarts: Some(3),
+                    lately: Some(RestartsNow {
+                        crashes: 2,
+                        in_window: 2,
+                        crashes_in_window: 1,
+                        window_s: 3600,
+                        last_exit: Some("signal 11".into()),
+                        last_ran_s: Some(754),
+                    }),
                     for_s: Some(60),
                     line: Some("started".into()),
                     by: Some("av".into()),
@@ -958,6 +1010,7 @@ impl StatusParts {
                     auto: false,
                     state: "unsupported",
                     restarts: None,
+                    lately: None,
                     for_s: None,
                     line: Some("Windows only".into()),
                     by: None,
@@ -1050,7 +1103,9 @@ mod tests {
                 r#"</audio_rx>"#,
                 r#"<sync_group name="stage" need_ms="42.5" floor_ms="50"/>"#,
                 r#"<service id="mic" kind="mic" title="Pulpit" runs="session" on="true" auto="true" "#,
-                r#"restarts="3" for_s="60" line="started" by="av" state="running"/>"#,
+                r#"restarts="3" crashes="2" restarts_in_window="2" crashes_in_window="1" "#,
+                r#"window_s="3600" last_exit="signal 11" last_ran_s="754" "#,
+                r#"for_s="60" line="started" by="av" state="running"/>"#,
                 r#"<service id="app:spotify.exe" kind="app" title="Spotify" runs="session" on="true" "#,
                 r#"auto="false" line="Windows only" state="unsupported"/>"#,
                 "</status>",

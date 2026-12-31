@@ -40,6 +40,7 @@ mod adapt;
 mod dest;
 mod easing;
 mod group;
+mod numbered;
 mod part;
 mod queue;
 mod start;
@@ -187,13 +188,18 @@ pub struct StreamSettings {
     /// among it (default 60 s; `gateway.file_finish_s`). Past it the recording is
     /// [`State::Failed`].
     pub file_finish: Duration,
+    /// Sound that says its numbers: numbers far from where the sound before them ended are
+    /// followed once blocks have agreed on them for this long (default 250 ms;
+    /// `gateway.sound_step_ms`). Until then such blocks are left out
+    /// ([`DestinationStatus::sound_left_out`]): one wrong number costs its own block only.
+    pub sound_step: Duration,
 }
 
 impl StreamSettings {
     /// Fills in what the site sets for this device (`options/1`, §E.20): `gateway.codec`,
     /// `gateway.video_mbps`, `gateway.audio_kbps`, `gateway.keyframe_s`,
-    /// `gateway.cut_stops`, `gateway.file_buffer_mb`, `gateway.file_finish_s`. Call it
-    /// first, then set the user's own values: local wins.
+    /// `gateway.cut_stops`, `gateway.file_buffer_mb`, `gateway.file_finish_s`,
+    /// `gateway.sound_step_ms`. Call it first, then set the user's own values: local wins.
     pub fn apply_site(&mut self, site: &idn_open_protocol::trust::Resolved) {
         if let Some(c) = site.get("gateway.codec").and_then(Codec::from_name) {
             self.codec = c;
@@ -224,6 +230,13 @@ impl StreamSettings {
         {
             self.file_finish = d;
         }
+        if let Some(d) = site
+            .f64("gateway.sound_step_ms")
+            .filter(|ms| *ms >= 0.0)
+            .and_then(|ms| Duration::try_from_secs_f64(ms / 1000.0).ok())
+        {
+            self.sound_step = d;
+        }
     }
 
     /// The same encode as `other`'s: what only says how a file is written aside.
@@ -249,6 +262,7 @@ impl Default for StreamSettings {
             cut_stops: true,
             file_buffer_mb: 256,
             file_finish: Duration::from_secs(60),
+            sound_step: Duration::from_millis(250),
         }
     }
 }
@@ -316,6 +330,11 @@ pub struct DestinationStatus {
     /// below earlier; every destination of that encode alike): after a step of them it is
     /// brought there by 1 ms a second. 0: it is in its place.
     pub sound_move_us: i32,
+    /// Blocks of its sound left out because their number was far from the sound before them
+    /// ([`StreamSettings::sound_step`]; every destination of that encode alike), and times
+    /// such numbers stayed and were followed: each leaves up to that long of silence.
+    pub sound_left_out: u64,
+    pub sound_moved: u32,
     /// A recording paused ([`Gateway::set_paused`]): nothing written until resumed.
     pub paused: bool,
     /// Its bit rate follows its connection ([`AddOptions::adaptive_floor_mbps`]).
@@ -370,7 +389,9 @@ impl Gateway {
     }
 
     /// As [`new`](Self::new), its recordings' timecodes counted from `starts`: given to several
-    /// gateways, their files line up.
+    /// gateways, their files line up. (By their stamps: a switcher's program that shows an
+    /// input through a scene or virtual shot, drawn ahead, can show it 1–2 pictures behind
+    /// the input's own file.)
     pub fn with_start_clock(ff: Arc<Ffmpeg>, starts: Arc<StartClock>) -> Self {
         let groups: Arc<Mutex<Vec<Arc<Group>>>> = Arc::default();
         let stopped: Arc<Mutex<Vec<Arc<Dest>>>> = Arc::default();
@@ -525,6 +546,8 @@ impl Gateway {
                         started: Instant::now(),
                         heard_sound: AtomicBool::new(false),
                         sound_move_us: AtomicI32::new(0),
+                        sound_left_out: AtomicU64::new(0),
+                        sound_moved: AtomicU32::new(0),
                         #[cfg(feature = "gpu")]
                         gpu: self.gpu.clone(),
                         hdr: self.hdr.clone(),
@@ -688,6 +711,8 @@ impl Gateway {
                         skipped_pictures: skipped,
                         skipping,
                         sound_move_us: g.sound_move_us.load(Ordering::Relaxed),
+                        sound_left_out: g.sound_left_out.load(Ordering::Relaxed),
+                        sound_moved: g.sound_moved.load(Ordering::Relaxed),
                         ..d.status()
                     })
                     .collect::<Vec<_>>()
@@ -704,6 +729,12 @@ impl Gateway {
 
     /// Takes one frame (from [`Output::tap`], or pictures from an input to record it).
     /// Returns at once.
+    ///
+    /// Sound that says where it lies on the sample timeline ([`TappedFrame::account`]) is
+    /// placed by that alone, exact to the sample: missing numbers are silence, numbers that
+    /// were there already are left out, and so is a block whose number can't be right
+    /// ([`StreamSettings::sound_step`]). That takes numbers of the clock this machine
+    /// stamps pictures by; other sound goes by its timestamp.
     pub fn send(&self, f: &TappedFrame) {
         if !f.audio.is_empty() && f.sample_rate >= 8000 {
             self.rate.store(f.sample_rate, Ordering::Relaxed);
@@ -714,7 +745,13 @@ impl Gateway {
         }
         // One copy, shared by every encode: its sound and captions copied once, not once
         // per group.
-        let f = Arc::new(f.clone());
+        let mut f = f.clone();
+        let rate = f.sample_rate;
+        f.account = f.account.filter(|a| {
+            let stamps = || idn_open_protocol::node::clock::sound_clock().map(|c| c.clock);
+            numbered::usable(a, rate, stamps())
+        });
+        let f = Arc::new(f);
         for g in groups.iter() {
             g.push(f.clone());
         }
@@ -879,6 +916,9 @@ struct Group {
     heard_sound: AtomicBool,
     /// How far the sound is still to be moved, µs ([`DestinationStatus::sound_move_us`]).
     sound_move_us: AtomicI32,
+    /// [`DestinationStatus::sound_left_out`] and [`DestinationStatus::sound_moved`].
+    sound_left_out: AtomicU64,
+    sound_moved: AtomicU32,
     /// The application's GPU, when the output tapped has its pictures there (§E.27).
     #[cfg(feature = "gpu")]
     gpu: Arc<Mutex<Option<GpuLookup>>>,

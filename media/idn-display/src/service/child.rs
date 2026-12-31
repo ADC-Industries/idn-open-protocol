@@ -215,7 +215,10 @@ impl Driver for Programs {
         let said = Arc::new(Mutex::new(String::new()));
         if let Some(err) = child.stderr.take() {
             let said = said.clone();
-            std::thread::spawn(move || read_said(BufReader::new(err), &said));
+            let screen = screen.name.clone();
+            // (The service's own error output: a Node that runs it has it in its log.)
+            let status = move |line: &str| eprintln!("idn-display: {screen}: {line}");
+            std::thread::spawn(move || read_said(BufReader::new(err), &said, status));
         }
         Ok(Box::new(Proc {
             child: Some(child),
@@ -245,12 +248,19 @@ fn read_lines(mut r: impl BufRead, mut line: impl FnMut(&str) -> bool) {
     }
 }
 
+/// What tells the line on a screen's delays (`IDN_SOUND_STATUS_FAST`, each second) from the
+/// others: a part of [`Together::line`](crate::together::Together::line).
+const STATUS: &str = " ms, pictures at ";
+
 /// A screen's process's error output read to its end, its last `idn-display: ` line kept
-/// in `said`.
-fn read_said(r: impl BufRead, said: &Mutex<String>) {
+/// in `said`. Its status lines, which come only where asked for, go to `status`: they say
+/// nothing of why it ended.
+fn read_said(r: impl BufRead, said: &Mutex<String>, status: impl Fn(&str)) {
     read_lines(r, |line| {
-        if let Some(l) = line.strip_prefix("idn-display: ") {
-            *said.lock_ok() = l.to_owned();
+        match line.strip_prefix("idn-display: ") {
+            Some(l) if l.contains(STATUS) => status(l),
+            Some(l) => *said.lock_ok() = l.to_owned(),
+            None => {}
         }
         true
     })
@@ -342,8 +352,23 @@ mod tests {
     fn the_error_output_is_read_past_a_bad_line() {
         let said = std::sync::Mutex::new(String::new());
         let out: &[u8] = b"idn-display: first\nGPU \xff\xfe says\r\nidn-display: last \xff\n";
-        super::read_said(out, &said);
+        super::read_said(out, &said, |l| panic!("no status line: {l}"));
         assert_eq!(*said.lock().unwrap(), "last \u{fffd}");
+    }
+
+    /// The line on a screen's delays is passed on, and isn't what its process said last.
+    #[test]
+    fn a_status_line_is_passed_on() {
+        let together = crate::together::Together::<()>::new(Default::default());
+        let line = format!("BOOTH (Clip): {}", together.line());
+        let out = format!("idn-display: no card\nidn-display: {line}\n");
+        let said = std::sync::Mutex::new(String::new());
+        let passed = std::cell::RefCell::new(Vec::new());
+        super::read_said(out.as_bytes(), &said, |l| {
+            passed.borrow_mut().push(l.to_owned())
+        });
+        assert_eq!(*passed.borrow(), [line]);
+        assert_eq!(*said.lock().unwrap(), "no card");
     }
 
     /// A screen's process that is this shell script: its arguments come after it.

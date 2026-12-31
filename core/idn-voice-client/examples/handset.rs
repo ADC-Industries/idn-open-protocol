@@ -270,7 +270,7 @@ fn stats_line(s: &Stats) -> String {
     format!(
         "stats: transport {}, talking {}, latency {} ({} ms frames), streams {}, packets {}, \
          jitter {}/{} ms, mic_held {}, mic_dropped {}, lost {}, stalls {}, late {}, \
-         duplicates {}, dropped {}, datagrams out {} in {}",
+         duplicates {}, dropped {}, at their most {}, datagrams out {} in {}",
         s.transport.map_or("none", |t| t.name()),
         s.talking,
         s.latency.name(),
@@ -286,6 +286,7 @@ fn stats_line(s: &Stats) -> String {
         s.late,
         s.duplicates,
         s.dropped,
+        s.at_most,
         s.datagrams_out,
         s.datagrams_in
     )

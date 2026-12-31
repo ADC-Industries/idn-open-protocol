@@ -514,6 +514,7 @@ fn audio(block: idn_open_protocol::api::AudioBlock) -> InputEvent {
             timecode: 0,
             timestamp: 0,
             metadata: None,
+            account: None,
         },
         // (Each taken without a copy: nothing else holds a decoded block.)
         idn_open_protocol::api::Samples::into_vecs(block.channels),

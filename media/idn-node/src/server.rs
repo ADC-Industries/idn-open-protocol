@@ -46,6 +46,7 @@ pub use settings_file::{
 };
 use settings_file::{table_edits, text_of};
 
+mod faults;
 mod log_files;
 mod netaudio_do;
 mod netaudio_pool;
@@ -100,9 +101,8 @@ pub(crate) static MACHINE_RATE: std::sync::atomic::AtomicU32 =
 /// The status's numbers that move at every read with nothing having happened: the site
 /// clock's `offset_ns`, `delay_ns`, `jitter_ns` and `rate_ppm` (the panel's, from its
 /// `<map>`), the Node's `uptime_s`, the machine's `cpu_percent`, `gpu_percent` and
-/// `mem_free`, each service's `for_s`, a route's lane
-/// lock (`lock`, `lock_ms`, `lock_ppm`, `lock_ended`: its drift moves all the time) and
-/// cost (`cost`). Left out when telling whether the site report or the panel's status
+/// `mem_free`, each service's `for_s`, and how a route is played (`playout`: its delay moves
+/// all the time). Left out when telling whether the site report or the panel's status
 /// changed (they still go in both).
 pub(crate) const RUNNING_NUMBERS: &[&str] = &[
     "offset_ns",
@@ -114,11 +114,7 @@ pub(crate) const RUNNING_NUMBERS: &[&str] = &[
     "gpu_percent",
     "mem_free",
     "for_s",
-    "lock",
-    "lock_ms",
-    "lock_ppm",
-    "lock_ended",
-    "cost",
+    "playout",
 ];
 
 /// A program's outgoing messages, waiting for its connection's writer, by size: past
@@ -193,6 +189,8 @@ pub struct Client {
     /// The services it runs for the session, as it last reported them (`idn session`,
     /// §N.14.4), by id.
     pub services: Option<BTreeMap<String, BridgeState>>,
+    /// What is wrong now in each of its programs, as it last said (§N.41.3).
+    pub faults: BTreeMap<String, Vec<crate::panel_state::Fault>>,
 }
 
 /// One registration of a program (§N.4.2, idn-routing.md §A.3).
@@ -207,7 +205,7 @@ pub struct Reg {
     pub labels: Vec<String>,
     /// A receiver's routed channels as the program reports them: channel → state.
     pub states: BTreeMap<u16, String>,
-    /// What a receiver's adapting lanes need, ms, as the program reports it (R.30,
+    /// What a receiver needs, ms, as the program reports it (R.30,
     /// idn-routing.md §A.14): for the site's sync groups.
     pub need_ms: Option<u32>,
     /// A receiver's routed channels with a signal arriving (idn-routing.md §A.15).
@@ -224,10 +222,9 @@ pub struct Reg {
     pub origin: Option<idn_open_protocol::node::routing::AudioOrigin>,
     /// A receiver's routed channels: the transport their sound comes by (§A.16).
     pub via: BTreeMap<u16, String>,
-    /// A receiver's playing channels: their lane's lock, as the program reports it.
-    pub lock: BTreeMap<u16, idn_open_protocol::audio::LaneLock>,
-    /// A receiver's playing channels: their lane's cost, as the program reports it.
-    pub cost: BTreeMap<u16, idn_open_protocol::audio::LaneCost>,
+    /// A receiver's playing channels: their delay and what was missing, as the program
+    /// reports them.
+    pub playout: BTreeMap<u16, idn_open_protocol::node::routing::RoutePlayout>,
 }
 
 /// Who is on the other end of a connection, from the operating system (§N.3).
@@ -374,6 +371,8 @@ pub struct NodeCore {
     pub(crate) problem_events: Arc<idn_web::problems::Events>,
     /// What the Node's own watch found wrong last (§N.41), by problem name.
     problems_now: Mutex<BTreeMap<String, serde_json::Value>>,
+    /// The Node's own part of the machine's faults, by what each is about.
+    own_faults: Mutex<BTreeMap<String, crate::panel_state::Fault>>,
     /// The media folder and the files to and from other machines (§N.25).
     media: Arc<crate::media::Media>,
     /// The offline desk started on a recording here (§N.49).

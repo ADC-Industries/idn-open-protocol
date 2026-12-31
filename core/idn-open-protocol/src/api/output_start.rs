@@ -200,6 +200,7 @@ impl Output {
                     .cloned(),
             )
             .chain(control)
+            .chain([crate::ext::run_token()])
             .collect::<Vec<_>>()
             .join(" ");
         let mut presence = Presence {

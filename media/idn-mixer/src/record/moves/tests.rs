@@ -375,7 +375,7 @@ fn only_the_sections_that_differ_are_in_a_move() {
     let mut b = a.clone();
     b.main.fader = -5.0;
     b.automix = !a.automix;
-    b.clock = "own".into();
+    b.behind_ms = 33.0;
     b.channels[1].fader = -3.0;
     assert_eq!(
         change(&a, &b),

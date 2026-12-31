@@ -9,27 +9,21 @@ impl Console {
     /// The state (§M.5) as JSON: the settings, snapshots, outputs, load.
     pub fn state(&self) -> Value {
         let sh = &self.shared;
-        let lanes = lanes_json(sh);
+        let lanes = sources_json(sh);
         let s = self.settings();
         let latency = latency_json(sh, &s);
         let switchers = sh.switchers.lock_ok().clone();
         let here = sh.switchers_here.lock_ok().clone();
         let (plugin_latency, block, io) = (sh.said.plugin_latency(), sh.said.block(), sh.said.io());
-        // What only the desk knows, taken once. (The lists made before: only filled with it
-        // held.)
-        let n = s.channels.len();
-        let (mut active, mut on_b) = (Vec::<bool>::with_capacity(n), Vec::<bool>::with_capacity(n));
-        let (resting_banks, asleep) = {
-            let d = sh.desk.lock_ok();
-            active.extend((0..n).map(|i| d.active(i)));
-            on_b.extend((0..n).map(|i| d.uses_b(i)));
-            (d.resting_banks(), d.sleeping())
-        };
+        // What only the desk knows: as it last showed it.
+        let seen = asks::seen(sh);
+        let (resting_banks, learning) = (seen.resting_banks, seen.learning);
+        let (active, on_b, asleep) = (seen.active, seen.on_b, seen.sleeping);
         // The snapshot last saved or recalled, and whether the desk has changed since.
         let snapshot = snapshot_json(sh, &s);
         let settings = settings_json(&s);
         // Recording and soundcheck (§M.13): with each channel kept live by its input.
-        // (Made with the recorder let go: the clock takes it every block.)
+        // (Made with the recorder let go: a start and a stop take it.)
         let record = sh
             .recorder
             .lock_ok()
@@ -60,7 +54,10 @@ impl Console {
         let iem = self.iem_state(&s);
         let problems = self.problems();
         // Feedback detection's rings and notches (§M.31), the desk let go.
-        let feedback = json!(sh.feedback.lock_ok().view(&s));
+        let feedback = {
+            let watch = sh.feedback.lock_ok();
+            json!(watch.as_ref().map(|w| w.view(&s)).unwrap_or_default())
+        };
         // The track player (§M.32).
         let player = self.player_state();
         // Mix moves (§M.35).
@@ -118,16 +115,12 @@ impl Console {
             clock_alive: !sh.clock_beat.started()
                 || sh.clock_beat.alive(std::time::Duration::from_secs(1)),
             clock_restarts: json!(sh.clock_beat.restarts()),
-            clock: json!({
-                "source": clock_source.0,
-                "chosen": s.clock,
-                "device": (!s.clock_device.is_empty()).then_some(&s.clock_device),
-                "ppm": clock_source.1,
-            }),
+            clock: clock_json(clock_source),
             start_late_ms_worst_10s: start_late,
             samples_run: sh.behind.samples_run(),
             behind: sh.behind.state(sh.rate),
             clock_held: sh.held.state(),
+            clock_timer: sh.card_engine.timer().map(|t| t.name().to_owned()),
             lanes: json!(lanes),
             starters: super::commands::starters_list(),
             channels_next,
@@ -140,6 +133,7 @@ impl Console {
             problems,
             feedback,
             slow_blocks: json!(sh.slow_blocks.load(Ordering::Relaxed)),
+            slow_blocks_by: sh.slow_by.counts().json(),
             snapshots_iem,
             derived: Derived::default(),
         };
@@ -151,15 +145,16 @@ impl Console {
         // The strips, sizes and values a client would otherwise work out (made apart:
         // the json! above is at the macro's recursion limit).
         super::describe::describe(&mut v, &s);
-        let learning = self.shared.desk.lock_ok().learning();
         super::learn::describe(&mut v, &s, &learning);
         v
     }
 
     /// The meters, compact (§M.5): per channel [in peak, in RMS, out peak, out RMS, gate
     /// reduction, compressor reduction, limiter reduction, de-esser reduction] and per
-    /// internal bus channel [peak, RMS], in dB, one decimal; per bus strip its late
-    /// blocks, gain reduction and loudness where metered. Typed: [`Console::meters_view`].
+    /// internal bus channel [peak, RMS], in dB, one decimal; per desk output its last
+    /// stage's [times it turned the sound down, the most in dB, samples cut] (none where
+    /// no last stage runs); per bus strip its late blocks, gain reduction and loudness
+    /// where metered. Typed: [`Console::meters_view`].
     pub fn meters(&self) -> Value {
         // (As the last block left them: the desk isn't taken, 20 times a second a panel.)
         let m = self.shared.said.meters();
@@ -192,7 +187,10 @@ impl Console {
             .iter()
             .map(|l| l.map_or(Value::Null, |(a, b, c)| json!([r(a), r(b), r(c)])))
             .collect();
-        json!({"ch": ch, "out": out, "late": m.channel_late, "bus_late": m.bus_late,
+        // Each desk output's last stage: times it turned the sound down, by how much at
+        // most (dB), samples it cut.
+        let last: Vec<Value> = m.last.iter().map(|l| json!([l.0, r(l.1), l.2])).collect();
+        json!({"ch": ch, "out": out, "last": last, "late": m.channel_late, "bus_late": m.bus_late,
                "bus_lufs": bus_lufs,
                "bus_gr": bus_gr, "lufs": [r(m.lufs_m), r(m.lufs_s), r(m.lufs_i)],
                "stream_lufs": [r(m.stream_lufs.0), r(m.stream_lufs.1), r(m.stream_lufs.2)],
@@ -208,21 +206,30 @@ impl Console {
         if n == 0 || n > self.shared.said.shape().0 {
             return Err("no such channel".into());
         }
-        // (Its room made before the desk is taken.)
-        let mut x = Vec::with_capacity(crate::desk::SCOPE);
-        let mut d = self.shared.desk.lock_ok();
-        let fresh = d.set_analyze(Some(n - 1));
+        let sh = &self.shared;
+        let analyze = Ask::Analyze {
+            ch: n - 1,
+            fresh: false,
+        };
         // A channel that just joined: its scope filled first (the first answer was all
         // silence, −144 dB).
-        if fresh {
-            drop(d);
+        if let Ask::Analyze { fresh: true, .. } = asks::ask(sh, analyze)? {
             std::thread::sleep(Duration::from_secs_f64(
-                crate::desk::SCOPE as f64 / f64::from(self.shared.rate) + 0.02,
+                crate::desk::SCOPE as f64 / f64::from(sh.rate) + 0.02,
             ));
-            d = self.shared.desk.lock_ok();
         }
-        let listened = d.scope_into(n - 1, &mut x);
-        drop(d);
+        // (Its room made here: the desk only fills it.)
+        let scope = Ask::Scope {
+            ch: n - 1,
+            out: Vec::with_capacity(crate::desk::SCOPE),
+            listened: false,
+        };
+        let Ask::Scope {
+            out: x, listened, ..
+        } = asks::ask(sh, scope)?
+        else {
+            return Err(asks::CLOCK_ENDED.into());
+        };
         // (Its place taken by others asked for while its scope filled.)
         if !listened {
             return Err(ANALYZERS_FULL.into());
@@ -246,8 +253,8 @@ impl Console {
     /// [`idn_web::events`]): the whole state at once and again whenever it
     /// changes (`{"type": "state", "version", "state"}`: at most every ~50 ms; looked at
     /// once a second too, for what changes without a new version: the recorder, the
-    /// soundcheck's place, the lanes, plugin errors); the meters every ~50 ms once asked
-    /// for (`{"subscribe": ["meters"]}`; `{"type": "meters", …}` as `GET /api/v1/meters`);
+    /// soundcheck's place, its sources' figures, plugin errors); the meters every ~50 ms once
+    /// asked for (`{"subscribe": ["meters"]}`; `{"type": "meters", …}` as `GET /api/v1/meters`);
     /// commands (`{"id", "cmd", "body"}`) answered in order (`plugins_scan` with the list,
     /// as over HTTP). Locked (§M.11), only `lock`. On this machine: see
     /// [`events_as`](Self::events_as).
@@ -267,67 +274,71 @@ impl Console {
     }
 }
 
-/// Each transmitter's lane into the desk and each in-process feed's, as the state gives
-/// them.
-fn lanes_json(sh: &Shared) -> Vec<Value> {
-    // Each transmitter's lane into the desk (made apart: the state's json! is at the
-    // macro's recursion limit), and each in-process feed's (`Console::feed`): with
-    // `lock`, whether it is locked to its source in words, for the page.
-    // With `cost`, what the lane spends taking its sound in and handing it on.
-    let lane_json = |st: idn_open_protocol::audio::LaneStats| {
-        let mut v = json!({"underruns": st.underruns, "dropped_ms": st.dropped_ms, "fill_ms": st.fill_ms,
-               "margin_ms": st.margin_ms, "by_time": st.by_time, "late_ms": st.late_ms,
-               "correction_ppm": st.correction_ppm, "through": st.through,
-               "through_fixed_ms": st.through_fixed_ms, "calm_drift_ppm": st.calm_drift_ppm,
-               "through_ended": st.through_ended, "jumps": st.jumps, "last_jump_ms": st.last_jump_ms,
-               "adaptive": st.adaptive, "target_ms": st.target_ms, "jitter_ms": st.jitter_ms,
-               "source_block_ms": st.source_block_ms, "lock": st.lock_state().json()});
-        // (Set apart: this json! is long already.)
-        v["card_late_ms"] = json!(st.card_late_ms);
-        v["held_silent"] = json!(st.held_silent);
-        v["cost"] = st.cost.json();
-        v
-    };
-    // (Taken out first, their figures read and the JSON made with both maps let go: each
-    // block that comes in takes its map, and waited for the whole of it.)
-    let routed = routed_lanes(sh);
-    let fed: Vec<(String, Arc<Lane>)> = sh
+/// Each transmitter's sound into the desk and each in-process feed's ([`Console::feed`]), as
+/// the state's `lanes` gives them.
+fn sources_json(sh: &Shared) -> Vec<Value> {
+    // (Taken out first, the JSON made with the map let go: each block fed takes it.)
+    let fed: Vec<(String, Arc<str>)> = sh
         .feeds
         .lock_ok()
         .iter()
         .map(|(name, f)| (name.clone(), f.0.clone()))
         .collect();
-    let mut lanes = Vec::with_capacity(routed.len() + fed.len());
-    for (key, of) in [("tx", routed), ("feed", fed)] {
-        for (name, l) in of {
-            let mut v = lane_json(l.stats());
-            v[key] = json!(name);
-            lanes.push(v);
+    let sources = sh.card_engine.net_state();
+    let wait = sh.said.settings().network_wait();
+    // (Two or more off by the same, and none believed: this machine's clock, then.)
+    let here_off = idn_audio::timed_desk::here_is_off(&sources);
+    let one = |s: idn_audio::timed_desk::NetState| {
+        let mut v = json!({"engine": true, "by_time": true,
+            "blocks": s.blocks, "target_ms": s.needs_ms, "delay_ms": s.delay_ms,
+            "missing_samples": s.missing_samples, "rises": s.rises,
+            "slow_rises": s.slow_rises, "away": s.away,
+            // (How its time is known; and, where it says it is on this machine's
+            // clock and is not, by how much.)
+            "clock": s.clock, "clock_off_ms": s.clock_off_ms,
+            "clock_here_off": here_off && s.clock_off_ms.is_some(),
+            // (Not believed yet, though right by now as far as can be told.)
+            "clock_looks_right": s.clock_looks_right,
+            "late_least_ms": s.late_least_ms, "clock_left_out": s.clock_left_out,
+            // (What the network is waited for, and what it would be by itself.)
+            "net_ms": s.net_ms, "net_learned_ms": s.net_learned_ms});
+        // (Set by hand to less than it needs: sound will be missing.)
+        if let Some((set, needs)) = s.wait_too_short(wait) {
+            v["wait_set_ms"] = json!(set);
+            v["wait_needs_ms"] = json!(needs);
         }
-    }
-    lanes
+        // (A host's own feed, or a transmitter.)
+        match fed.iter().find(|(_, key)| **key == *s.source) {
+            Some((name, _)) => v["feed"] = json!(name),
+            None => v["tx"] = json!(s.source),
+        }
+        // (It began with a lateness remembered from the desk's run before.)
+        if let Some(ms) = s.learned_from_kept_ms {
+            v["learned_from_kept_ms"] = json!(ms);
+        }
+        v
+    };
+    sources.into_iter().map(one).collect()
 }
 
-/// Each transmitter's lane into the desk, taken out of the map its blocks go through.
-fn routed_lanes(sh: &Shared) -> Vec<(String, Arc<Lane>)> {
-    let lanes = sh.lanes.lock_ok();
-    lanes
-        .iter()
-        .map(|(tx, l)| (tx.clone(), l.clone()))
-        .collect()
+/// The delay of the desk's inputs, in ms: the longest a source that is heard is played at, or
+/// the wait for the input card (`card_waits_ns`; 0: there is none). 0 while nothing comes in:
+/// nothing is waited for then.
+pub(super) fn longest_input_ms(
+    sources: &[idn_audio::timed_desk::NetState],
+    card_waits_ns: i64,
+) -> f64 {
+    let heard = sources.iter().filter(|s| !s.away).map(|s| s.delay_ms);
+    let longest = heard.fold(card_waits_ns.max(0) as f64 / 1e6, f64::max);
+    (longest * 100.0).round() / 100.0
 }
 
 /// The delays the desk knows, ms, as the state gives them.
 fn latency_json(sh: &Shared, s: &Settings) -> Value {
-    // The delays the desk knows (§M.28.2), ms: its network lanes' (the longest, else
-    // the configured latency), a block, its plugins, its noise suppression, its
-    // longest output delay.
+    // The delays the desk knows (§M.28.2), ms: its inputs' (the longest), a block, its
+    // plugins, its noise suppression, its longest output delay.
     let ms_of = |samples: f64| (samples * 100_000.0 / f64::from(sh.rate)).round() / 100.0;
-    let input_ms = routed_lanes(sh)
-        .iter()
-        .map(|(_, l)| f64::from(l.target_ms()))
-        .fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x))))
-        .unwrap_or(f64::from(sh.cfg.latency_ms));
+    let input_ms = longest_input_ms(&sh.card_engine.net_state(), sh.card_engine.waits_ns());
     let block_ms = ms_of(sh.said.block() as f64);
     let plugin_ms = ms_of(f64::from(sh.said.plugin_latency()));
     let denoise_ms = ms_of(sh.said.denoise_latency() as f64);
@@ -337,6 +348,8 @@ fn latency_json(sh: &Shared, s: &Settings) -> Value {
         .map(|k| ms_of(crate::desk::bus_denoise_latency(s, k, sh.rate) as f64))
         .collect();
     let out_delay_ms = f64::from(s.output_delay.iter().copied().fold(0.0f32, f32::max));
+    // The outputs' last stage: every output alike.
+    let last_ms = ms_of(sh.said.last_delay() as f64);
     json!({
         "input_ms": input_ms,
         "block_ms": block_ms,
@@ -346,7 +359,9 @@ fn latency_json(sh: &Shared, s: &Settings) -> Value {
         // (Each desk output's, by what it carries, as its receivers are told.)
         "outputs_late_ms": outputs_late_ms(sh),
         "output_delay_ms": out_delay_ms,
-        "total_ms": ((input_ms + block_ms + plugin_ms + denoise_ms + out_delay_ms) * 100.0).round() / 100.0,
+        "last_stage_ms": last_ms,
+        "total_ms": ((input_ms + block_ms + plugin_ms + denoise_ms + out_delay_ms + last_ms) * 100.0).round()
+            / 100.0,
         "measured": *sh.round_trip_last.lock_ok(),
     })
 }
@@ -390,7 +405,7 @@ fn settings_json(s: &Settings) -> Value {
 
 /// The virtual soundcheck's status, with each channel kept live by its input.
 fn soundcheck_json(sh: &Shared, s: &Settings) -> Option<Value> {
-    // (Made with the soundcheck let go: the clock takes it every block.)
+    // (Made with the soundcheck let go: its commands take it.)
     let made = sh
         .soundcheck
         .lock_ok()
@@ -424,9 +439,26 @@ fn snapshots_with_iem(sh: &Shared) -> Vec<String> {
         .collect()
 }
 
-/// The plugins' host: running, its latency, errors and restarts, and the chains `asleep`.
+/// The blocks chain `chain`'s plugins weren't done with in time, by the meters `m`.
+pub(super) fn chain_late(m: &crate::desk::Meters, chain: u32) -> u64 {
+    let n = match crate::desk::chain_strip(chain) {
+        Some(k) => m.bus_late.get(k),
+        None => m.channel_late.get((chain as usize).wrapping_sub(1)),
+    };
+    n.copied().unwrap_or(0)
+}
+
+/// The plugins' host: running, its latency, errors and restarts, the chains `asleep`, and
+/// what each plugin costs.
 fn plugins_json(sh: &Shared, plugin_latency: u32, asleep: Vec<u32>, plugin_restarts: u64) -> Value {
     let asleep: Vec<String> = asleep.into_iter().map(plugins::strip_name).collect();
+    // What each plugin costs, with its chain's late blocks (the meters' `late`, `bus_late`).
+    let times = sh.plugins.times();
+    let told: Vec<f64> = times.iter().filter_map(|t| t.block_us()).collect();
+    let block_us = (!told.is_empty()).then(|| told.iter().sum::<f64>().round());
+    let period_us = sh.said.block() as f64 * 1e6 / f64::from(sh.rate);
+    let m = sh.said.meters();
+    let late = |chain: u32| chain_late(&m, chain);
     json!({
         "running": sh.plugins.running(),
         // The strips whose plugins aren't run now, the strip being silent.
@@ -436,6 +468,9 @@ fn plugins_json(sh: &Shared, plugin_latency: u32, asleep: Vec<u32>, plugin_resta
         "restarts": plugin_restarts,
         // What the host was in when it last crashed.
         "last_crash": sh.plugins.last_crash(),
+        // All plugins' mean time a block, added up, and strip by strip.
+        "block_us": block_us,
+        "strips": plugins::listed_times(&times, period_us, late),
     })
 }
 
@@ -517,6 +552,16 @@ pub struct InputOrigin {
     pub channel: String,
 }
 
+/// The state's `clock`: what the desk's blocks are led by, and which clock is gone by.
+fn clock_json(source: &str) -> Value {
+    let clock = idn_open_protocol::node::clock::in_use();
+    let mut v = json!({"source": source, "in_use": clock.name()});
+    if let Some(s) = clock.held_s() {
+        v["held_s"] = json!(s);
+    }
+    v
+}
+
 /// The desk's state (`GET /api/v1/state`, §M.5), typed: its schema is
 /// `GET /api/v1/state_schema` (refactor 4). A bus's or an IEM mix's token sees a part of
 /// it ([`Console::state_for`]).
@@ -556,7 +601,7 @@ pub struct DeskState {
     /// The channel presets' names.
     pub presets: Vec<String>,
     /// The plugin host: running, latency, errors, restarts, the strips whose plugins sleep
-    /// (§M.6).
+    /// (§M.6), what each plugin costs (`strips`).
     pub plugins: Value,
     /// The snapshots' names, in the order set (§M.28), the rest after by name.
     pub snapshots: Vec<String>,
@@ -625,9 +670,10 @@ pub struct DeskState {
     pub clock_alive: bool,
     /// Its restarts after a panic.
     pub clock_restarts: Value,
-    /// What the desk's clock follows (R.26): `source` ("card", "device", "site" or
-    /// "own"), the engineer's `chosen`, the `device` set to follow (a transmitter's name,
-    /// or null), and `ppm`: the followed card's or device's rate against its label.
+    /// What the desk's clock follows (R.26): `source` ("site": the site clock leads; "card":
+    /// without one, the input card; "own": without either, this machine's clock); `in_use`,
+    /// which clock is known from the IDN Node ("site"; "held": the site's as last heard, with
+    /// `held_s`, for how many seconds; "own": this machine's, as the Node gives it; "none").
     pub clock: Value,
     /// The latest a block started after its time, the worst over 10 s.
     pub start_late_ms_worst_10s: f64,
@@ -639,9 +685,14 @@ pub struct DeskState {
     pub behind: BehindState,
     /// How often its clock's thread was woken late since it started (§M.39).
     pub clock_held: ClockHeldState,
-    /// Its input lanes' figures: each routed transmitter's (`tx`) and each in-process
-    /// feed's (`feed`), with `lock` (`{state, detail, why_stopped}`): whether the lane is
-    /// locked to its source, in words to show beside it.
+    /// How fine its clock's timed wait is (§M.39): "system" (not Windows: the system's own,
+    /// fine as it is); on Windows "high_resolution", or without that "1ms" or "coarse" (steps
+    /// of up to 15.6 ms: blocks start late by them); null before the clock runs.
+    pub clock_timer: Option<String>,
+    /// Its sources' figures: each routed transmitter's (`tx`) and each in-process feed's
+    /// (`feed`), played by the numbers of its samples: the delay it is played at
+    /// (`delay_ms`) and needs (`target_ms`), its `missing_samples`, how its time is known
+    /// (`clock`), whether it is `away`.
     pub lanes: Value,
     /// The starters built in (§M.20).
     pub starters: Value,
@@ -667,6 +718,12 @@ pub struct DeskState {
     pub feedback: Value,
     /// Blocks over their time.
     pub slow_blocks: Value,
+    /// Those blocks by why: `{work, not_run, waited, plugins}`: more processor time than the
+    /// block's own; the clock's thread not run; the wait for the desk's lock; the wait for
+    /// the plugin host's results. (Where the
+    /// system doesn't say a thread's processor time, a block is `not_run` until several in
+    /// a row were over their time, and `work` from then on.)
+    pub slow_blocks_by: Value,
     /// The snapshots that hold the IEM mixes.
     pub snapshots_iem: Vec<String>,
     /// Worked out from the rest (`describe`): what a client would otherwise compute.
@@ -705,8 +762,9 @@ pub struct BehindState {
 
 /// How often the thread of the desk's clock was not run when it was time (the state's
 /// `clock_held`, §M.39): it woke later than it had asked to by more than a block, and by a
-/// millisecond or more. Something else had its CPU: another program's real-time thread, or
-/// the machine itself (a virtual machine's host).
+/// millisecond or more. Something else had its CPU (another program's real-time thread, or
+/// the machine itself: a virtual machine's host), or the system's timer is coarse
+/// (`clock_timer`).
 #[derive(
     Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
 )]
@@ -743,6 +801,10 @@ pub struct Derived {
     /// The DSP's load: a block's processing time against the block's own time, %.
     #[serde(default)]
     pub dsp_load_pct: Value,
+    /// Beside it, all plugins' time a block added up, against the block's own time, %. It can
+    /// be over 100: each strip's plugins run on a thread of their own. Null without any.
+    #[serde(default)]
+    pub plugins_load_pct: Value,
     /// Through the desk: a block, its plugins and the noise suppression, ms.
     #[serde(default)]
     pub latency_ms: Value,

@@ -169,8 +169,7 @@ impl Run {
         self.retry_at = None;
         if !self.screen.wants_feed() {
             self.rx = None;
-            self.video.reset();
-            self.audio.stop();
+            self.let_go();
             return;
         }
         match self.open(self.screen.feed().to_owned()) {
@@ -237,11 +236,11 @@ impl Run {
             prefer: self.cfg.codecs.clone(),
             pass_through: true,
         });
-        // Sound handed over ahead of its moment: the output schedules it itself, and
-        // its own latency would make it late (idn-display.md §D.9.3).
+        // Sound handed over at once: it waits for its moment in the sound engine
+        // (idn-display.md §D.9.3).
         c.sync = self.screen.sync_group().map(|g| {
             SyncConfig::new(&g, SyncDelay::Auto)
-                .with_audio_lead(crate::sound::AUDIO_LEAD)
+                .with_audio_lead(crate::engine::SOUND_EARLY)
                 .with_decode_allowance(DECODE_AHEAD)
         });
         // Paths the sender encodes compressed video for: not multicast (one SpeedHQ
@@ -305,8 +304,7 @@ impl Run {
                     let Some(t) = self.trial.take() else {
                         return;
                     };
-                    self.video.reset();
-                    self.audio.stop();
+                    self.let_go();
                     self.rx = Some(t.rx);
                     self.handle(InputEvent::Compressed(v));
                     return;
@@ -346,8 +344,7 @@ impl Run {
         self.rx = None;
         // (The watchdog starts again with the site's copy's first picture.)
         self.last_picture = None;
-        self.video.reset();
-        self.audio.stop();
+        self.let_go();
         self.open_feed();
     }
 
@@ -374,7 +371,7 @@ impl Run {
             {
                 self.direct_gone();
             } else {
-                self.audio.stop();
+                self.quiet();
                 self.screen.lost("no pictures");
             }
         }
@@ -404,8 +401,7 @@ impl Run {
                     self.rx = None;
                     self.next = None;
                     self.trial = None;
-                    self.video.reset();
-                    self.audio.stop();
+                    self.let_go();
                 }
             }
         }

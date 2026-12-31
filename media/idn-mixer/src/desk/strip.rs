@@ -14,23 +14,29 @@ pub(super) fn fresh_strip(c: &Channel, hz: u32) -> Strip {
     strip_with(
         c,
         hz,
-        vec![0.0; STRIP_GAINS],
+        (vec![0.0; STRIP_GAINS], vec![Glide::default(); STRIP_GAINS]),
         Delay::with_room(hz, strip_delay(c, hz)),
         Suppress::with_line(hz),
     )
 }
 
 /// A strip's gains (see [`Strip::gains`]).
-const STRIP_GAINS: usize = 2 + 2 * AUX + 2 * GROUPS + 2 * FX + 2;
+pub(super) const STRIP_GAINS: usize = 2 + 2 * AUX + 2 * GROUPS + 2 * FX + 2;
 
 /// The input delay channel `c`'s strip runs at `hz`, in samples.
 pub(super) fn strip_delay(c: &Channel, hz: u32) -> usize {
     (c.delay.clamp(0.0, 250.0) * hz as f32 / 1000.0) as usize
 }
 
-/// [`fresh_strip`] with its gains (zero, [`STRIP_GAINS`] of them), delay line (new or
+/// [`fresh_strip`] with its gains and their ways (none, [`STRIP_GAINS`] of them), delay line (new or
 /// restarted) and noise suppression given.
-fn strip_with(c: &Channel, hz: u32, gains: Vec<f32>, delay: Delay, nr: Suppress) -> Strip {
+fn strip_with(
+    c: &Channel,
+    hz: u32,
+    (gains, ways): (Vec<f32>, Vec<Glide>),
+    delay: Delay,
+    nr: Suppress,
+) -> Strip {
     let rate = hz as f32;
     let filter = |shape, f: f32, slope: u8| {
         let mut x = SlopeFilter::default();
@@ -51,32 +57,36 @@ fn strip_with(c: &Channel, hz: u32, gains: Vec<f32>, delay: Delay, nr: Suppress)
         delay,
         nr,
         gains,
+        ways,
+        moving: false,
         fade_in: 0,
-        trim_now: None,
+        trim: Level::default(),
         dyn_mix: [
             if c.gate.on { 1.0 } else { 0.0 },
             if c.comp.on { 1.0 } else { 0.0 },
             if c.limiter.on { 1.0 } else { 0.0 },
         ],
-        post_gain: None,
-        taken: false,
+        post: Level::default(),
     }
 }
 
 impl Strip {
     /// Back to [`fresh_strip`] for `c` (silent, its filters set from its settings), on the
-    /// clock thread: its gains' list and delay lines kept and cleared, its suppressors kept,
+    /// clock thread: its gains' lists and delay lines kept and cleared, its suppressors kept,
     /// stopped; nothing made or freed (a strip waking from rest made a strip and freed
     /// one).
     pub(super) fn start_afresh(&mut self, c: &Channel, hz: u32) {
         let mut gains = std::mem::take(&mut self.gains);
         gains.clear();
         gains.resize(STRIP_GAINS, 0.0);
+        let mut ways = std::mem::take(&mut self.ways);
+        ways.clear();
+        ways.resize(STRIP_GAINS, Glide::default());
         let mut delay = std::mem::replace(&mut self.delay, Delay::new(hz));
         delay.restart();
         let mut nr = std::mem::replace(&mut self.nr, Suppress::new(hz));
         nr.park();
-        *self = strip_with(c, hz, gains, delay, nr);
+        *self = strip_with(c, hz, (gains, ways), delay, nr);
     }
 }
 
@@ -88,10 +98,11 @@ impl BusState {
             eq_now: now,
             comp: Dynamics::default(),
             lim: Dynamics::default(),
-            gain,
-            dim: if b.dim { db(b.dim_db) } else { 1.0 },
-            mono: if b.mono { 1.0 } else { 0.0 },
-            src_gain: [0.0; MATRIX_SOURCES],
+            gain: Level::at(gain),
+            dim: Level::at(if b.dim { db(b.dim_db) } else { 1.0 }),
+            mono: Level::at(if b.mono { 1.0 } else { 0.0 }),
+            into_main: Level::at(if b.to_main { 1.0 } else { 0.0 }),
+            src_gain: [Level::at(0.0); MATRIX_SOURCES],
             dyn_mix: [
                 if b.comp.on { 1.0 } else { 0.0 },
                 if b.limiter.on { 1.0 } else { 0.0 },
@@ -100,7 +111,6 @@ impl BusState {
             fx: crate::fx::FxState::default(),
             geq: crate::fx::GeqState::default(),
             notch: crate::feedback::NotchBank::new(rate),
-            taken: false,
             rate,
         }
     }

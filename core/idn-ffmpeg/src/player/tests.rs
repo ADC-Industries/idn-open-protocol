@@ -1179,6 +1179,89 @@ fn a_video_sought_to_its_last_picture_is_no_still() {
     assert!(still.still.is_some(), "and a still again");
 }
 
+/// A decoder that never returns, and a playing thread that ends by a panic, are seen while
+/// the rest of the program goes on; playing, pausing and being at the end are fine. (One test:
+/// the look is at every player of the process.)
+#[test]
+fn a_player_that_hangs_or_dies_is_seen() {
+    use idn_open_protocol::api::PublisherConfig;
+    static LET_GO: AtomicBool = AtomicBool::new(false);
+    fn hangs() {
+        while !LET_GO.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn dies() {
+        panic!("the decoder's fault");
+    }
+    let dir = idn_common::testing::TempDir::new("player-hangs");
+    let (w, h) = (32usize, 16usize);
+    let mut clip = format!("YUV4MPEG2 W{w} H{h} F25:1 Ip A1:1 C420mpeg2\n").into_bytes();
+    for _ in 0..10 {
+        clip.extend(b"FRAME\n");
+        clip.extend([128u8].repeat(w * h * 3 / 2));
+    }
+    let path = dir.join("clip.y4m");
+    std::fs::write(&path, clip).unwrap();
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        link: Some(idn_open_protocol::link::LinkConfig::ephemeral()),
+        ..Default::default()
+    })
+    .unwrap();
+    let ffmpeg = Arc::new(Ffmpeg::probe_decoders(true, || {}));
+    let plays = |name: &str, looped: bool| {
+        let cfg = PlayerConfig {
+            looped,
+            pass_through: false,
+            compressed: false,
+            ..Default::default()
+        };
+        let out = OutputConfig::new(name);
+        FilePlayer::open(&publisher, out, &path, ffmpeg.clone(), cfg).unwrap()
+    };
+    let mut watch = Watch::default();
+    // (Longer than any of a player's own waits, also on a loaded machine.)
+    let every = Duration::from_millis(500);
+    let mut look = || {
+        std::thread::sleep(every);
+        watch.look(every)
+    };
+    let within = |look: &mut dyn FnMut() -> Look, wanted: Look| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while look() != wanted {
+            assert!(Instant::now() < end, "{wanted:?}");
+        }
+    };
+    let other = plays("Another", true);
+    let ended = plays("Ends", false);
+    let p = plays("Hangs", true);
+    within(&mut look, Look::Moves);
+    p.pause();
+    let end = Instant::now() + Duration::from_secs(20);
+    while ended.status().state != PlayerState::Ended {
+        assert!(Instant::now() < end, "its end");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(look(), Look::Moves, "paused, and at its end");
+    *p.ctl.fault.lock_ok() = Some(hangs);
+    p.resume();
+    within(&mut look, Look::Stands);
+    assert_eq!(
+        p.status().state,
+        PlayerState::Playing,
+        "it says nothing of it"
+    );
+    assert_eq!(other.status().state, PlayerState::Playing);
+    *p.ctl.fault.lock_ok() = None;
+    LET_GO.store(true, Ordering::Relaxed);
+    within(&mut look, Look::Moves);
+    *p.ctl.fault.lock_ok() = Some(dies);
+    within(&mut look, Look::Died);
+    drop(p);
+    within(&mut look, Look::Moves);
+}
+
 /// A measured decoder is saved off the thread that measured: the save is synced to the
 /// disk, and the player's own thread takes no pause while it waits there.
 #[test]

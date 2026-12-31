@@ -121,8 +121,8 @@ pub struct Library {
     /// What was found of items and couldn't be written into [`META_FILE`], and why, for the
     /// next refresh to write.
     unkept: Mutex<(BTreeMap<String, Value>, Option<String>)>,
-    /// Items whose probe ran out of time: not probed again until their wait is over
-    /// (growing while it keeps running out), or their file changes.
+    /// Items whose probe ran out of time or found no file: not probed again until their wait
+    /// is over (growing while it goes on), or their file changes.
     probe_waits: Mutex<ProbeWaits>,
     /// Why nothing can be found of items now (no media worker), as the last look had it.
     no_worker: Mutex<Option<String>>,
@@ -316,7 +316,10 @@ impl Library {
                 Some(_) => None,
                 None => probe(&path),
             };
-            if p.is_none() && missing.is_none() && make::probe_timed_out() {
+            // (Nor is one whose file isn't there, renamed since the index was read, kept as an
+            // item without details: its size and time stay, so it would never get any.)
+            let later = || make::probe_timed_out() || !path.exists();
+            if p.is_none() && missing.is_none() && later() {
                 self.probe_waits.lock_ok().timed_out(&e.id, file);
                 continue;
             }

@@ -85,6 +85,9 @@ pub struct NodeStatus {
     pub os: String,
     /// What is wrong now (§N.41.3): `{problem, level, text, …}`.
     pub problems: Vec<Value>,
+    /// What is wrong on the machine now, the Node's own and every connected program's in one
+    /// list (§N.41.3).
+    pub faults: Faults,
     /// The machine's video settings (§N.13); "" where unset.
     pub video: VideoSettings,
     /// The site clock (PTP) now; null: not running.
@@ -244,6 +247,9 @@ pub struct Apps {
     pub display: bool,
     /// The display service from boot, no one logged on.
     pub display_boot: bool,
+    /// How far back services' restarts are counted, seconds (the default where unset).
+    #[serde(default)]
+    pub restart_window: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
@@ -274,6 +280,32 @@ pub struct Aes67 {
     pub found: Value,
 }
 
+/// What is wrong on the machine now: errors first, then warnings, then what is only to know,
+/// of a level the oldest first; with how many there are of each.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Faults {
+    pub errors: u32,
+    pub warnings: u32,
+    pub infos: u32,
+    pub list: Vec<Fault>,
+}
+
+/// One thing that is wrong now.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Fault {
+    /// `desk`, `offline_desk`, `switcher`, `display`, `node`.
+    pub program: String,
+    /// The connected program it runs in, by the name that gave the Node ("" the Node's own).
+    pub app: String,
+    /// The problem's name, as in that program's own `problems`.
+    pub problem: String,
+    /// `error`, `warning` or `info`.
+    pub level: String,
+    pub text: String,
+    /// Since when, Unix seconds.
+    pub since: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ServiceState {
     pub id: String,
@@ -285,6 +317,23 @@ pub struct ServiceState {
     pub auto: bool,
     pub state: String,
     pub restarts: Option<u32>,
+    /// Of those restarts, the times it had crashed (ended by itself with a failure).
+    #[serde(default)]
+    pub crashes: Option<u32>,
+    /// The restarts, and the crashes among them, of the last `window_s` seconds
+    /// (`apps.restart_window`); 64 at most.
+    #[serde(default)]
+    pub restarts_in_window: Option<u32>,
+    #[serde(default)]
+    pub crashes_in_window: Option<u32>,
+    #[serde(default)]
+    pub window_s: Option<u64>,
+    /// How it last ended (`status 1`, `signal 11`), and how long it had run then, seconds;
+    /// null: it hasn't been started again.
+    #[serde(default)]
+    pub last_exit: Option<String>,
+    #[serde(default)]
+    pub last_ran_s: Option<u64>,
     pub for_s: Option<u64>,
     /// Its last line, and who switched it.
     pub line: String,

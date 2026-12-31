@@ -64,6 +64,44 @@ fn lost_blocks_are_silence_in_the_recording() {
     assert!(out[0][10_096..].iter().all(|v| *v == 0.25));
 }
 
+/// The desk's clock stopped on an error and started again: what went by between the run
+/// before and its first block is silence, to the nearest sample, so what follows is in time.
+/// Nothing went by, or no block was recorded yet: nothing is written for it.
+#[test]
+fn a_clock_started_again_leaves_silence_for_the_gap() {
+    let root = dir("resumed");
+    let tracks = vec![Track {
+        input: 0,
+        channel: 1,
+        name: "Lead".into(),
+    }];
+    let rec = Recorder::start(&root, Some("Again"), tracks, 48_000, 96).unwrap();
+    let block = vec![vec![0.25f32; 96]];
+    // (Blocks of 2 ms; the moments are the machine's clock's, far from 0.)
+    let t0 = 7_000_000_000_000i64;
+    rec.resumed(t0, t0 + 1_000_000_000);
+    rec.push_except(&block, &[], Some(t0));
+    assert_eq!(rec.position(), 96, "nothing owed before the first block");
+    let next = t0 + 2_000_000;
+    rec.resumed(next, next);
+    rec.resumed(next, next - 1_000_000);
+    rec.resumed(next, next + 10_000);
+    assert_eq!(rec.position(), 96, "nothing went by");
+    // 100 ms and a third of a sample.
+    rec.resumed(next, next + 100_006_944);
+    rec.push_except(&block, &[], Some(next + 100_006_944));
+    assert_eq!(rec.position(), 96 + 4800 + 96);
+    let st = rec.stop();
+    assert_eq!(st["error"], Value::Null);
+    assert_eq!(st["silence_s"].as_f64().unwrap(), 0.1);
+    let mut w = WavIn::open(&root.join("Again").join("01 Lead.wav")).unwrap();
+    assert_eq!(w.frames, 4992);
+    let mut out = vec![Vec::new()];
+    w.read(4992, &mut out).unwrap();
+    assert!(out[0][96..4896].iter().all(|v| *v == 0.0));
+    assert!(out[0][4896..].iter().all(|v| *v == 0.25));
+}
+
 /// A sample that is no number is silence in a recording, a wild one held as the desk holds
 /// it; the rest is as it came, above full scale too.
 #[test]
@@ -200,6 +238,7 @@ fn a_gap_too_long_ends_the_recording() {
 #[test]
 fn a_write_that_fails_counts_what_the_files_hold() {
     use super::recorder::{Files, Queued, write_loop};
+    use idn_sound::pass::Pass;
     let root = dir("cut");
     let (a, b) = (root.join("01 A.wav"), root.join("02 B.wav"));
     // Track 2: 100 frames in its file, and a writer that may not write there.
@@ -225,19 +264,17 @@ fn a_write_that_fails_counts_what_the_files_hold() {
         format: Format::Float32,
         failing: None,
     };
-    let (tx, rx) = sync_channel(4);
-    let (back, _spare) = sync_channel(4);
+    let (queue, back) = (Pass::new(4), Pass::new(4));
     // The first is taken into the buffers, the second is more than they hold.
     for n in [96, 70_000] {
         let block = vec![vec![0.25f32; n]; 2];
-        tx.send(Queued { gap: 0, block }).unwrap();
+        assert!(queue.give(Queued { gap: 0, block }).is_ok());
     }
     let (frames, filled, tail, beat) = Default::default();
     let (ended, over, at) = Default::default();
     let error = Mutex::new(None);
     write_loop(
-        rx,
-        back,
+        (&queue, &back),
         files,
         (&frames, &filled, &tail, &beat),
         &error,
@@ -695,7 +732,7 @@ fn the_sound_of_odd_wavs() {
     }
 }
 
-/// A block the writer has no room for (its buffers all waiting, or its queue full) is
+/// A block the writer has no room for (its buffers all waiting) is
 /// dropped and counted, and silence as long as it is written in its place: what follows
 /// stays where it was played.
 #[test]
@@ -706,23 +743,29 @@ fn a_block_dropped_is_silence_in_the_recording() {
         channel: 1,
         name: "Lead".into(),
     }];
-    let mut rec = Recorder::start(&root, Some("Drop"), tracks, 48_000, 96).unwrap();
+    let rec = Recorder::start(&root, Some("Drop"), tracks, 48_000, 96).unwrap();
     let block = vec![vec![0.25f32; 96]];
     rec.push(&block);
-    // No buffer given back: the next one is dropped.
-    let (_none_back, none) = sync_channel(1);
-    let spare = std::mem::replace(&mut rec.spare, none);
+    // Every buffer kept back (4 s of them, the one just pushed among them once it is
+    // written): the next two blocks are dropped.
+    let mut held = Vec::new();
+    idn_common::testing::wait_for("every buffer", Duration::from_secs(20), || {
+        held.extend(std::iter::from_fn(|| rec.intake.spare.take()));
+        held.len() == 4 * 48_000 / 96
+    });
     rec.push(&block);
-    rec.spare = spare;
-    // A buffer, and no room in the queue: so is this one.
-    let (full, _unread) = sync_channel::<recorder::Queued>(0);
-    let tx = rec.tx.replace(full);
     rec.push(&block);
-    rec.tx = tx;
+    let st = rec.status();
+    assert_eq!(st["dropped_blocks"], 2, "while it records");
+    assert_eq!(st["lag_s"].as_f64().unwrap(), 192.0 / 48_000.0);
+    for b in held {
+        assert!(rec.intake.spare.give(b).is_ok());
+    }
     rec.push(&block);
     assert_eq!(rec.position(), 4 * 96);
     let st = rec.stop();
     assert_eq!(st["dropped_blocks"], 2);
+    assert_eq!(st["lag_s"], 0.0, "all of it written");
     assert_eq!(st["silence_s"].as_f64().unwrap(), 192.0 / 48_000.0);
     let mut w = WavIn::open(&root.join("Drop").join("01 Lead.wav")).unwrap();
     assert_eq!(w.frames, 4 * 96);
@@ -731,6 +774,29 @@ fn a_block_dropped_is_silence_in_the_recording() {
     assert!(out[0][..96].iter().all(|v| *v == 0.25));
     assert!(out[0][96..288].iter().all(|v| *v == 0.0));
     assert!(out[0][288..].iter().all(|v| *v == 0.25));
+}
+
+/// As much sound as asked for can wait for the disk, 4 s when nothing is.
+#[test]
+fn what_can_wait_for_the_disk_is_set_up() {
+    for (asked, holds) in [(None, 4), (Some(2), 2)] {
+        let root = dir(&format!("buffer-{holds}"));
+        let tracks = vec![Track {
+            input: 0,
+            channel: 1,
+            name: "Lead".into(),
+        }];
+        let setup = Setup {
+            buffer_s: asked,
+            ..Default::default()
+        };
+        let rec = Recorder::start_with(&root, Some("Held"), tracks, 48_000, 96, &setup).unwrap();
+        assert_eq!(rec.buffer_s(), holds);
+        // (Nothing was pushed: every buffer is there.)
+        let buffers = std::iter::from_fn(|| rec.intake.spare.take()).count();
+        assert_eq!(buffers as u64, holds * 48_000 / 96);
+        rec.stop();
+    }
 }
 
 /// A channel kept out of the recording (for the musicians' ears only) is silent in its own
@@ -848,4 +914,98 @@ fn files_made_behind_the_start_hold_what_came_meanwhile() {
         (Some(true), Some(0.0))
     );
     assert!(!folder.exists() && !made_here(&folder));
+}
+
+/// A soundcheck whose reader, transport or status holds its lock as the desk's clock comes
+/// plays on, no sample missing and none twice; held twice in a row the second block is
+/// silence, counted as an underrun, and it goes on where it was. (All of it is read ahead,
+/// the reader at its end: a block is late all the same.) Held past its last block, nothing
+/// is late.
+#[test]
+fn a_soundcheck_held_by_another_plays_on() {
+    let root = dir("held");
+    let track = vec![Track {
+        input: 0,
+        channel: 1,
+        name: "Lead".into(),
+    }];
+    let rec = Recorder::start(&root, Some("Held"), track, 48_000, 96).unwrap();
+    let value = |k: usize| k as f32 / 8192.0;
+    for b in 0..30 {
+        let block: Vec<f32> = (0..96).map(|k| value(b * 96 + k)).collect();
+        rec.push(&[block]);
+    }
+    rec.stop();
+    let mut sc = Soundcheck::open(&root.join("Held"), 96, 1, 48_000).unwrap();
+    sc.transport(Transport::Play);
+    idn_common::testing::wait_for("all of it read ahead", Duration::from_secs(20), || {
+        sc.st.0.lock_ok().ended
+    });
+    assert_eq!(sc.st.0.lock_ok().queue.len(), 30);
+    // (Its reader ended: nobody but this test holds the lock from here on.)
+    {
+        let _g = sc.st.0.lock_ok();
+        sc.stop.store(true, Ordering::Relaxed);
+    }
+    sc.st.1.notify_all();
+    sc.thread.take().unwrap().join().unwrap();
+    let mut feed = sc.feed();
+    let mut played = Vec::new();
+    let mut tick = |held: bool| {
+        let _held = held.then(|| sc.st.0.lock_ok());
+        feed.tick(|block| {
+            if let Some(b) = block {
+                assert_eq!(b[0].0, 0, "the desk input");
+                played.extend_from_slice(&b[0].1);
+            }
+            block.is_some()
+        })
+    };
+    for held in [false, false, true, false, true, false, false, true] {
+        assert!(tick(held));
+    }
+    assert!(!tick(true), "held twice in a row");
+    for _ in 0..3 {
+        assert!(tick(false));
+    }
+    assert_eq!(sc.underruns(), 1);
+    // To its last block, that one from the copy, and held on: there is none after it.
+    for _ in 11..29 {
+        assert!(tick(false));
+    }
+    assert!(tick(true), "the last");
+    assert!(!tick(true) && !tick(false), "played out");
+    assert_eq!(sc.underruns(), 1);
+    let want: Vec<f32> = (0..30 * 96).map(value).collect();
+    assert_eq!(played, want);
+}
+
+/// What the desk's clock does with a recording takes none of the locks its writer and the
+/// status take: a gap too long ends it with its error held by another, said once that one
+/// lets go.
+#[test]
+fn a_recording_is_ended_without_waiting() {
+    let root = dir("cut-short");
+    let track = vec![Track {
+        input: 0,
+        channel: 1,
+        name: "Lead".into(),
+    }];
+    let setup = Setup {
+        gap_max_s: Some(1),
+        ..Setup::default()
+    };
+    let rec = Recorder::start_with(&root, Some("Gap"), track, 48_000, 96, &setup).unwrap();
+    let on_the_clock = rec.intake();
+    on_the_clock.push(&[vec![0.25; 96]]);
+    {
+        let _held = rec.error.lock_ok();
+        on_the_clock.lost(48_001);
+        on_the_clock.push(&[vec![0.25; 96]]);
+    }
+    assert!(!rec.writing());
+    let st = rec.stop();
+    let said = st["error"].as_str().unwrap();
+    assert!(said.contains("lost in one go"), "{said}");
+    assert_eq!(st["seconds"].as_f64().unwrap(), 96.0 / 48_000.0);
 }

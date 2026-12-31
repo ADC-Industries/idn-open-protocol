@@ -114,6 +114,9 @@ pub(super) fn main_worker(
             if freed {
                 drop(chain);
             } else {
+                if let Some(c) = chain.as_mut() {
+                    c.listed = None;
+                }
                 std::mem::forget(chain);
             }
             mark_busy(cell, 0);

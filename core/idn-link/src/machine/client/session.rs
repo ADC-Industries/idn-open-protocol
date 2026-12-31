@@ -223,7 +223,11 @@ impl LinkClient {
                 // (Its certificate told the answer comes from the site itself.)
                 if no.code == Code::CodeRevoked {
                     let (me, site) = (self.clone(), site.clone());
-                    let _ = tokio::task::spawn_blocking(move || me.site_revoked(&site)).await;
+                    // (Not acted on: the next connection is refused the same way.)
+                    let _ = crate::blocking::run("leaving the site that revoked us", move || {
+                        me.site_revoked(&site)
+                    })
+                    .await;
                 }
                 return (format!("refused: {no}"), None);
             }
@@ -336,9 +340,13 @@ impl LinkClient {
                 .load(std::sync::atomic::Ordering::Relaxed)
             {
                 let me = self.clone();
-                let ours = tokio::task::spawn_blocking(move || me.outbox_is_ours())
-                    .await
-                    .unwrap_or(false);
+                let ours =
+                    crate::blocking::run("checking the outbox's site", move || me.outbox_is_ours())
+                        .await;
+                let ours = match ours {
+                    Ok(ours) => ours,
+                    Err(e) => return e,
+                };
                 if !ours {
                     return err(
                         "the outbox holds another site's items that can't be deleted, or can't say whose they are",
@@ -350,10 +358,11 @@ impl LinkClient {
             // serving, and 64 whole items of up to 16 MiB each were read to keep 4 MiB of
             // them.
             let me = self.clone();
-            let peeked =
-                tokio::task::spawn_blocking(move || me.0.outbox.peek_within(0, BATCH, BATCH_BYTES))
-                    .await
-                    .unwrap_or_else(|e| Err(err(e)));
+            let peeked = crate::blocking::run("reading the outbox", move || {
+                me.0.outbox.peek_within(0, BATCH, BATCH_BYTES)
+            })
+            .await
+            .and_then(|r| r);
             let batch = match peeked {
                 Ok(b) => b,
                 Err(e) => return e,
@@ -408,9 +417,11 @@ impl LinkClient {
                 done.push(*seq);
             }
             let me = self.clone();
-            let removed = tokio::task::spawn_blocking(move || me.0.outbox.remove_all(&done))
-                .await
-                .unwrap_or_else(|e| Err(idn_common::err::other(e)));
+            let removed = crate::blocking::run("removing sent items from the outbox", move || {
+                me.0.outbox.remove_all(&done)
+            })
+            .await
+            .and_then(|r| r);
             if let Err(e) = removed {
                 return e;
             }

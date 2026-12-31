@@ -1,5 +1,6 @@
 //! What the Node reports: its status, identity, sound and services.
 
+use super::status_parts::RestartsNow;
 use super::*;
 use idn_open_protocol::node::report;
 
@@ -75,6 +76,10 @@ impl NodeCore {
             .with_child(self.clock_element())
             // What the Node says is wrong (§N.41.3), for the site's roll-up.
             .with_child(self.problems_element());
+        // How much its programs say is wrong (`GET /api/v1/faults` has each).
+        if let Some(f) = self.faults_element() {
+            e = e.with_child(f);
+        }
         for c in self.clients() {
             let mut ce = Element::new("program")
                 .with_attr("app", &c.app)
@@ -165,7 +170,7 @@ impl NodeCore {
             if let Some(ms) = table.latency(&name) {
                 rx = rx.with_attr("latency_ms", &ms.to_string());
             }
-            // What its adapting lanes need, and the floor the site set (§A.14).
+            // What it needs, and the floor the site set (§A.14).
             if let Some(n) = reg.and_then(|(_, r)| r.need_ms) {
                 rx = rx.with_attr("need_ms", &n.to_string());
             }
@@ -195,20 +200,13 @@ impl NodeCore {
                 if let Some(v) = reg.and_then(|(_, r)| r.via.get(&route.ch)) {
                     re = re.with_attr("via", v);
                 }
-                // Whether its lane is locked to the source (playing routes, as the
-                // program said).
-                if let Some(l) = reg
-                    .and_then(|(_, r)| r.lock.get(&route.ch))
+                // How it is played (playing routes, as the program said): its delay and what
+                // went wrong.
+                if let Some(p) = reg
+                    .and_then(|(_, r)| r.playout.get(&route.ch))
                     .filter(|_| state == "ok")
                 {
-                    re = idn_open_protocol::node::routing::with_lock(re, l);
-                }
-                // And what its lane costs (the same for each route of a transmitter).
-                if let Some(c) = reg
-                    .and_then(|(_, r)| r.cost.get(&route.ch))
-                    .filter(|_| state == "ok")
-                {
-                    re = idn_open_protocol::node::routing::with_cost(re, c);
+                    re = idn_open_protocol::node::routing::with_playout(re, p);
                 }
                 rx = rx.with_child(re);
             }
@@ -218,7 +216,8 @@ impl NodeCore {
     }
 
     /// Every service with how it is doing (§N.14.4): `<service id kind title runs on
-    /// state restarts? for_s? line? by?/>`, state `off`, `unsupported` (not on this system), `failed`
+    /// state restarts? crashes? restarts_in_window? crashes_in_window? window_s? last_exit?
+    /// last_ran_s? for_s? line? by?/>`, state `off`, `unsupported` (not on this system), `failed`
     /// (it said it can't run here and isn't started again; `line` says why), `unset`
     /// (can't run as set),
     /// `running`, `restarting`, `starting` or `no_session` (no session agent,
@@ -250,7 +249,7 @@ impl NodeCore {
                 };
                 // Why it can't run here, else (below) the last line its runner said.
                 let mut line = sv.unsupported.map(str::to_owned);
-                let (mut restarts, mut for_s) = (None, None);
+                let (mut restarts, mut for_s, mut lately) = (None, None, None);
                 let state = match (sv.on, &sv.args, sv.runs, &session, st) {
                     (false, ..) => "off",
                     _ if sv.unsupported.is_some() => "unsupported",
@@ -258,6 +257,7 @@ impl NodeCore {
                     (_, _, _, _, Some(st)) => {
                         restarts = Some(st.restarts);
                         for_s = Some(st.for_s);
+                        lately = Some(RestartsNow::of(st));
                         line = Some(st.line.clone());
                         if st.up {
                             "running"
@@ -283,6 +283,7 @@ impl NodeCore {
                     auto: sv.auto,
                     state,
                     restarts,
+                    lately,
                     for_s,
                     line,
                     by,

@@ -681,7 +681,9 @@ FFmpeg 8.1's zip itself is checked against SHA-256
 
 **Programs.** Each row is one program's own crate and features; add
 `--target x86_64-pc-windows-gnu`. In one cargo run every program gets the features turned on for the others, so the
-programs that need FFmpeg or the GPU are built in runs of their own, as below.
+programs that need FFmpeg or the GPU are built in runs of their own, as below. So are
+`idn_asio.dll` and the audio plugin: other programs load them, they carry no sound card code,
+and in a run with a program that opens sound cards they would get it.
 
 | Program | Command | FFmpeg |
 |---|---|---|
@@ -705,12 +707,15 @@ The runs `scripts/package.sh` makes:
 # 1. the main build (FFmpeg 7.1 import libraries, from the kit)
 FFMPEG_DIR=$K/ffmpeg cargo build --release --target x86_64-pc-windows-gnu \
   -p idn-node -p idn-site-manager -p idn-open-protocol -p idn-ffmpeg -p idn-audio \
-  -p idn-mixer -p idn-plugin-host -p idn-audio-plugins -p idn-cli -p idn-asio \
-  -p idn-camera-source -p idn-aoip -p idn-release --bins --lib \
+  -p idn-mixer -p idn-plugin-host -p idn-cli -p idn-camera-source -p idn-aoip \
+  -p idn-release --bins --lib \
   --features idn-site-manager/postgres
 # 2. the display, on the GPU
 cargo build --release --target x86_64-pc-windows-gnu -p idn-display --bins
-# 3. what loads FFmpeg 8.1, in a target folder of its own
+# 3. the ASIO driver and the audio plugin, one run each (no sound card code in them)
+cargo build --release --target x86_64-pc-windows-gnu -p idn-asio --lib
+cargo build --release --target x86_64-pc-windows-gnu -p idn-audio-plugins --lib
+# 4. what loads FFmpeg 8.1, in a target folder of its own
 F8=$K/ffmpeg8-dl/ffmpeg-n8.1.3-9-g29e619e767-win64-lgpl-shared-8.1
 CARGO_TARGET_DIR=target/win-ffmpeg8 FFMPEG_DIR=$F8 cargo build --release \
   --target x86_64-pc-windows-gnu -p idn-ffmpeg --features gpu,sound --bins
@@ -739,7 +744,7 @@ and 6.
 carries (docs/HOSTING.md, section 6, lists their calls) and links what they link.
 Carrying the switcher (`idn-switcher`), or the session agent with remote support's
 screen capture (`idn-node` with its `capture` feature), means building your program
-against FFmpeg 8.1 as in run 3 above (`FFMPEG_DIR` set to it) and shipping FFmpeg's DLLs
+against FFmpeg 8.1 as in run 4 above (`FFMPEG_DIR` set to it) and shipping FFmpeg's DLLs
 beside it (section 10). When your program is also the service (section 3), the service
 then loads them too: it is the same file. `idn-codec.exe` is built as above either way.
 

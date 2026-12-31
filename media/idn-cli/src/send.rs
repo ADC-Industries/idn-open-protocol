@@ -572,7 +572,11 @@ pub fn main() -> std::io::Result<()> {
         .as_ref()
         .map(|c| (c.passphrase_key().is_some(), c.site.clone()));
     let sender = Sender::start(o.port, o.sender_config(&full, color, secure_cfg))?;
-    let ext = extensions(&secure_view, &sender);
+    let ext = format!(
+        "{} {}",
+        extensions(&secure_view, &sender),
+        idn_open_protocol::ext::run_token()
+    );
     // Listed in the IDN Node's panel while it runs.
     let _node_reg = secure_view
         .as_ref()

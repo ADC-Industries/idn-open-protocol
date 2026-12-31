@@ -15,13 +15,14 @@
 //! - Windows: only the session in front runs the services; Setup's "when you log on" Node
 //!   started as this user when none answers.
 
-use crate::bridges::ReportServices;
+use crate::bridges::{AppsSetting, ReportServices, restart_event};
 use idn_common::backoff::Backoff;
 use idn_common::cmd::RunWithin as _;
-use idn_common::supervisor::Supervisor;
+use idn_common::supervisor::{Supervisor, Told};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::node::Node;
 use idn_open_protocol::xml::Element;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -100,7 +101,9 @@ impl Agent {
         })
     }
 
-    /// Stops it and the services it ran.
+    /// Stops it and the services it ran. (Nobody asked for the stop of a service itself: the
+    /// switcher goes back to what it did once an agent runs it again soon,
+    /// [`idn_common::supervisor::stop_was_asked`].)
     pub fn stop(mut self) {
         self.end();
     }
@@ -133,7 +136,8 @@ fn run(cfg: Config, stop: &AtomicBool) {
     };
     // The Node the services' lines go to, while there is one.
     let log_node: Arc<Mutex<Option<Arc<Node>>>> = Arc::default();
-    let mut sup = Supervisor::idn();
+    // The desk: back with no wait after a crash.
+    let mut sup = Supervisor::idn().at_once("mixer");
     if let Some(e) = &cfg.endpoint {
         sup = sup.env("IDN_NODE", e);
     }
@@ -148,6 +152,9 @@ fn run(cfg: Config, stop: &AtomicBool) {
         }
     });
     let mut node: Option<Arc<Node>> = None;
+    // The services by their arguments, and the restarts the Node hasn't been told yet.
+    let mut ids: BTreeMap<Vec<String>, String> = BTreeMap::new();
+    let mut untold: VecDeque<Told> = VecDeque::new();
     // The link code last told of: each told once.
     let mut told = String::new();
     // The Node's state last seen (`state`: "confirm", "pending", …): a notice when it
@@ -171,7 +178,12 @@ fn run(cfg: Config, stop: &AtomicBool) {
                 if here {
                     let services = crate::bridges::session_services(s);
                     let want: Vec<Vec<String>> = services.iter().map(|(_, a)| a.clone()).collect();
+                    ids.extend(services.iter().map(|(id, a)| (a.clone(), id.clone())));
+                    let apps = s.child("apps").map(AppsSetting::from_element);
+                    sup.set_window(apps.unwrap_or_default().window());
                     sup.supervise(&want);
+                    untold.extend(sup.take_told());
+                    tell_restarts(n, &ids, &mut untold);
                     let _ = sup.report(n, &services);
                     if s.child("audio_apps").and_then(|a| a.attr("wanted")) == Some("true") {
                         list_audio_apps(n.clone(), cfg.endpoint.clone());
@@ -222,14 +234,61 @@ fn run(cfg: Config, stop: &AtomicBool) {
                 } else {
                     sup.stop_all();
                 }
+                // (While no Node answers, the newest are kept.)
+                untold.extend(sup.take_told());
+                let over = untold.len().saturating_sub(UNTOLD_MOST);
+                untold.drain(..over);
             }
         }
         let until = Instant::now() + POLL;
         while Instant::now() < until && !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(100));
+            // (A program that ended is seen, and started when due, between the looks.)
+            sup.tend();
         }
     }
     sup.stop_all();
+}
+
+/// Restarts kept for a Node that doesn't answer.
+const UNTOLD_MOST: usize = 64;
+
+/// Tells the Node of each restart, oldest first: a typed event, which it logs, puts on its
+/// push channel and passes on. One it doesn't answer for stays for the next look.
+fn tell_restarts(node: &Node, ids: &BTreeMap<Vec<String>, String>, untold: &mut VecDeque<Told>) {
+    while let Some(t) = untold.front() {
+        let id = ids
+            .get(&t.args)
+            .cloned()
+            .unwrap_or_else(|| t.args.join(" "));
+        let e = restart_event(&id, &id, t);
+        if let Err(err) = node.event(e.level, e.name, &e.text, &e.fields) {
+            // (Refused: told in this program's own log, and not again.)
+            if !away(&err) {
+                idn_common::log::log_or_stderr(&format!("{} (the Node: {err})", e.text));
+                untold.pop_front();
+                continue;
+            }
+            return;
+        }
+        untold.pop_front();
+    }
+}
+
+/// Whether the Node gave no answer, rather than refusing.
+fn away(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind as K;
+    matches!(
+        e.kind(),
+        K::NotConnected
+            | K::TimedOut
+            | K::WouldBlock
+            | K::BrokenPipe
+            | K::ConnectionReset
+            | K::ConnectionAborted
+            | K::ConnectionRefused
+            | K::UnexpectedEof
+    )
 }
 
 /// The services' lines for the Node's log: at most ten a second, the rest counted and

@@ -35,7 +35,8 @@ pub struct SwitcherState {
     pub mixes: Vec<Mix>,
     pub multiview: Multiview,
     pub monitor: Monitor,
-    /// The sound: its source, buses, inputs heard, delay, the desk link.
+    /// The sound: its source, buses, inputs heard, delay, the desk link, how the making of it
+    /// does (`lane`) and `last_stage {on, ceiling, look_ahead_ms, release}`.
     pub audio: Value,
     pub captions: Captions,
     /// The stinger slots (1–8; null: empty).
@@ -65,10 +66,6 @@ pub struct SwitcherState {
     pub gpu_ms: Value,
     pub scene_gpu_ms: Value,
     pub late_frames: u64,
-    /// The program's sound not sent since the start, ms: that of a stall of the frame clock
-    /// beyond its last second (the rest goes out with the next frame, in its place).
-    #[serde(default)]
-    pub late_sound_lost_ms: u64,
     /// The preview output's frames not sent since the start: the one before was still being
     /// made.
     #[serde(default)]
@@ -80,6 +77,14 @@ pub struct SwitcherState {
     /// The frame clock's setting in force: `auto` (the site's time while usable) or `own`
     /// (set, or held there by `IDN_SWITCHER_CLOCK=own`).
     pub clock: String,
+    /// Which clock is known from the IDN Node: `site`, `held` (the site's as last heard, while
+    /// the Node looks for it or is gone; the frame clock follows it for 30 s, the sound on),
+    /// `own` (this machine's, as the Node gives it) or `none`.
+    #[serde(default)]
+    pub clock_in_use: String,
+    /// For how long it has been held, in seconds; null while it isn't.
+    #[serde(default)]
+    pub clock_held_s: Option<u64>,
     /// The frame synchroniser's setting (the `clock` command's `frame_sync`).
     #[serde(default = "yes")]
     pub frame_sync: bool,
@@ -101,6 +106,10 @@ pub struct SwitcherState {
     /// How recordings are made (the `recordings` command).
     #[serde(default)]
     pub recordings: RecordingSettings,
+    /// What was on air and what ran before a crash and isn't brought back by itself, each until
+    /// it is started, `put_back` or `put_back_cancel`; null: nothing.
+    #[serde(default)]
+    pub was_running: Option<WasRunning>,
     /// The program's CPU use since the last look, % of one core.
     pub cpu_percent: f64,
     /// Its GPU use since the last look, % of the busiest engine; null where the system
@@ -168,13 +177,12 @@ pub struct Input {
     /// in was due, ms; 0 while off.
     #[serde(default)]
     pub frame_sync_ms: f64,
-    /// What its own sound is held back by for the pictures its frame synchroniser holds, ms,
-    /// on top of what it waits anyway (its lane's buffer and the frame's share, some 40 to
-    /// 50 ms at 30 a second; the input's delays), and less what a desk as its source has it
-    /// late beyond those delays. Not the sound's whole wait: 0 to a few ms beside a
-    /// `frame_sync_ms` of tens is usual, the sound being with its picture. It moves only
-    /// when more than 5 ms from what is wanted; its own recording has a hold of its own, not
-    /// told here. 0 while off.
+    /// How much of its own sound's wait is for the pictures its frame synchroniser holds, ms:
+    /// on top of what it waits anyway (a frame and some 10 ms, 40 to 50 ms at 30 a second; the
+    /// input's delays), and less what a desk as its source has it late beyond those delays.
+    /// Not the sound's whole wait: 0 to a few ms beside a `frame_sync_ms` of tens is usual,
+    /// the sound being with its picture. An estimate, which moves only when more than 5 ms
+    /// off. 0 while off.
     #[serde(default)]
     pub frame_sync_sound_ms: f64,
     /// Of its pictures, those its receiver left out so far as above the program's rate
@@ -502,7 +510,7 @@ pub struct Feed {
     pub linked: bool,
 }
 
-/// How recordings are made.
+/// How recordings are made, and what comes back by itself after a crash.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct RecordingSettings {
@@ -515,6 +523,11 @@ pub struct RecordingSettings {
     pub iso_gives_way_after_s: f64,
     /// How long all has to be well for a step back, seconds.
     pub iso_back_after_s: f64,
+    /// The streams and recordings that ran start again by themselves after a crash, a
+    /// recording in a new file.
+    pub start_again: bool,
+    /// What was on air is put back by itself after a crash.
+    pub back_on_air: bool,
 }
 
 /// A recording's timecode in local time, and in UTC.
@@ -528,8 +541,90 @@ impl Default for RecordingSettings {
             iso_gives_way: true,
             iso_gives_way_after_s: 2.0,
             iso_back_after_s: 20.0,
+            start_again: true,
+            back_on_air: true,
         }
     }
+}
+
+/// What was on air and what ran before a crash, where it isn't brought back by itself. No
+/// address of a stream is in it.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WasRunning {
+    /// What was on air; null: nothing, or it is back.
+    pub on_air: Option<WasOnAir>,
+    /// The streams and recordings that ran.
+    pub runs: Vec<WasRun>,
+}
+
+/// What was on air.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WasOnAir {
+    /// The input on program; null: none, or it isn't here any more (`missing` says so).
+    pub program: Option<u32>,
+    /// Its label.
+    pub label: Option<String>,
+    pub preview: Option<u32>,
+    /// It was faded to black.
+    pub ftb: bool,
+    /// The mixes' own buses.
+    pub mixes: Vec<WasMix>,
+    /// What can't be put back.
+    pub missing: Vec<NotBack>,
+    /// Why it isn't put back by itself: `off`, `too_long_ago` or `too_often` (several starts in
+    /// a row ended soon).
+    pub why: String,
+    /// When the switcher last said that it ran, in UTC, to about 30 s; null: not known (this
+    /// computer's clock isn't set).
+    pub last_running: Option<String>,
+}
+
+/// A mix's buses as they were.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WasMix {
+    pub name: String,
+    pub program: Option<u32>,
+    pub preview: Option<u32>,
+}
+
+/// A bus that can't be, or couldn't be, put back.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct NotBack {
+    /// `program` or `preview`.
+    pub bus: String,
+    /// Of this mix; null: the program's own.
+    pub mix: Option<String>,
+    pub error: String,
+}
+
+/// A stream or recording that ran.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WasRun {
+    /// Its number, for `put_back`.
+    pub run: u64,
+    /// `stream` or `recording`.
+    pub kind: String,
+    pub name: String,
+    /// The saved destination it was started from.
+    pub saved: Option<String>,
+    /// It was paused.
+    pub paused: bool,
+    /// The command that starts it; null for a stream not of a saved destination, whose address
+    /// isn't shown (`put_back` starts it), and with `error`.
+    pub start: Option<StartCommand>,
+    /// Why it can't be started now.
+    pub error: Option<String>,
+    /// Why it isn't started by itself, as [`WasOnAir::why`].
+    pub why: String,
+    /// As [`WasOnAir::last_running`].
+    pub last_running: Option<String>,
+}
+
+/// A command to give.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct StartCommand {
+    pub command: String,
+    pub body: Value,
 }
 
 /// A stream or a recording.
@@ -563,6 +658,12 @@ pub struct Stream {
     /// below earlier), by 1 ms a second; 0: in its place.
     #[serde(default)]
     pub sound_move_ms: f64,
+    /// Blocks of its sound left out because their number was far from the sound before them,
+    /// and times such numbers stayed and were followed.
+    #[serde(default)]
+    pub sound_left_out: u64,
+    #[serde(default)]
+    pub sound_moved: u64,
     /// An input's own recording while it gives way to the program: `half` (every second
     /// picture) or `paused` (its sound alone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
