@@ -121,11 +121,9 @@ impl SiteManager {
         status: &str,
         payload: Option<String>,
     ) -> Result<(), Refusal> {
-        let s = self
-            .voice_found()
-            .and_then(|f| f.settings())
-            .ok_or_else(crate::voice::not_running)?;
-        self.data_answer(request, status, payload, s.data_max_bytes as usize)
+        let found = self.voice_found().ok_or_else(crate::voice::not_running)?;
+        let (_, most) = found.data_limits()?;
+        self.data_answer(request, status, payload, most)
     }
 
     /// `payload` pushed under `topic` to every session of the people `keys` connected now;
@@ -147,11 +145,8 @@ impl SiteManager {
 
     /// A session's request to the application, for as long as the engine waits.
     fn data_request(&self, r: DataRequest, reply: Reply) {
-        match self.voice_found().and_then(|f| f.settings()) {
-            Some(s) => {
-                let within = Duration::from_secs(u64::from(s.data_timeout_s));
-                self.data_ask(r, reply, within);
-            }
+        match self.voice_found().and_then(|f| f.data_limits().ok()) {
+            Some((within, _)) => self.data_ask(r, reply, within),
             None => reply(Err(nobody_reads())),
         }
     }

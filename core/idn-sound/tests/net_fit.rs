@@ -29,6 +29,8 @@ struct Source {
     sent: i64,
     /// What its numbers have been moved by, in samples.
     moved: i64,
+    /// How long it made no sound for, ns: every block since comes that much later.
+    paused: i128,
     ppm: f64,
     /// When the last block came: none comes before the one ahead of it.
     came: i128,
@@ -49,6 +51,7 @@ impl Source {
             reader,
             sent: 0,
             moved: 0,
+            paused: 0,
             ppm,
             came: START,
         }
@@ -56,7 +59,7 @@ impl Source {
 
     /// When the last block sent was there at the earliest.
     fn now(&self) -> i128 {
-        START + (self.sent as f64 * 5e6 * (1.0 + self.ppm * 1e-6)).round() as i128
+        START + self.paused + (self.sent as f64 * 5e6 * (1.0 + self.ppm * 1e-6)).round() as i128
     }
 
     /// The next block arrives, `late_ms` later than it could.
@@ -110,6 +113,27 @@ fn a_clock_that_is_set_is_followed() {
         for i in 0..600 {
             s.next(0);
             assert!(s.in_place(), "{moved}: block {i} after it");
+        }
+    }
+}
+
+/// The source's own time is set back while it sends: it waits until that is where it was, and
+/// its numbers go on. Its sound is in its place again within a quarter of a second, and the
+/// time it was silent for is not waited for.
+#[test]
+fn a_source_that_waited_for_its_own_time_is_heard_soon() {
+    for silent_ms in [100, 300, 1_000, 3_000] {
+        let mut s = Source::new(0.0);
+        for _ in 0..2_050 {
+            s.next(0);
+        }
+        assert!(s.in_place());
+        s.paused = silent_ms * MS;
+        for i in 0..1_000 {
+            s.next(0);
+            assert!(i < 50 || s.in_place(), "{silent_ms} ms: block {i} after it");
+            let needs = s.net.needs(s.came).part(Part::Network);
+            assert!(needs < 5_000_000, "{silent_ms} ms: block {i}: {needs} ns");
         }
     }
 }

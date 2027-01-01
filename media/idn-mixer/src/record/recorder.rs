@@ -19,6 +19,11 @@ pub struct Setup {
     /// [`RECORD_BUFFER_S`](crate::desk::RECORD_BUFFER_S)): what comes while that is full is
     /// dropped, counted, with silence in its place.
     pub buffer_s: Option<u64>,
+    /// The most memory that sound may take, MB of 2^20 bytes (the desk's `record_buffer_mb`;
+    /// `None`: [`RECORD_BUFFER_MB`](crate::desk::RECORD_BUFFER_MB)): with many tracks, or at
+    /// a high rate, less than [`Setup::buffer_s`] can wait ([`Recorder::waits`] says how
+    /// much).
+    pub buffer_mb: Option<u64>,
     /// Other folders of recordings the new one's name must be free in too: a recording is
     /// asked for by its folder's name, whichever place it is in.
     pub others: Vec<PathBuf>,
@@ -115,12 +120,55 @@ pub struct Recorder {
     pub(super) beat: Arc<AtomicU64>,
     /// The longest a stop waits for a writer that does nothing ([`DISK_WAIT`]).
     pub(super) disk_wait: Duration,
-    /// How much sound can wait for the disk, seconds.
-    buffer_s: u64,
+    /// How much sound can wait for the disk.
+    waits: Waits,
     /// Its files couldn't be made ([`Setup::later`]): nothing of it is kept.
     pub(super) unmade: Arc<AtomicBool>,
     /// The writer, giving back the tracks' peaks to be finished.
     pub(super) thread: Option<std::thread::JoinHandle<PeaksOut>>,
+}
+
+/// How much sound of a recording can wait for its disk, all its tracks together.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Waits {
+    /// In blocks of the desk's.
+    blocks: usize,
+    pub seconds: f64,
+    /// The memory that takes, MB of 2^20 bytes.
+    pub mb: f64,
+}
+
+/// The least that can wait, blocks, whatever the settings say: the writer takes some at once.
+const WAITS_LEAST: usize = 64;
+
+impl Waits {
+    /// The `setup`'s seconds of `tracks` at `rate`, in blocks of `block`, cut to its memory.
+    pub(super) fn of(setup: &Setup, tracks: usize, rate: u32, block: usize) -> Waits {
+        let seconds = setup.buffer_s.unwrap_or(crate::desk::RECORD_BUFFER_S);
+        let mb = setup.buffer_mb.unwrap_or(crate::desk::RECORD_BUFFER_MB);
+        let (rate, block) = (u64::from(rate.max(1)), block.max(1) as u64);
+        let bytes = (block * 4 * tracks.max(1) as u64).max(1);
+        let asked = seconds.saturating_mul(rate) / block;
+        let fits = mb.saturating_mul(1 << 20) / bytes;
+        let least = WAITS_LEAST as u64;
+        let blocks = asked.min(fits).max(least);
+        Waits {
+            blocks: usize::try_from(blocks).unwrap_or(usize::MAX),
+            // (As asked where it fits: whole blocks are a little less.)
+            seconds: if blocks == asked {
+                seconds as f64
+            } else {
+                blocks as f64 * block as f64 / rate as f64
+            },
+            mb: blocks as f64 * bytes as f64 / f64::from(1 << 20),
+        }
+    }
+
+    /// Its seconds and its MB as they are shown.
+    pub fn shown(&self) -> (f64, f64) {
+        let tenths = |x: f64| (x * 10.0).round() / 10.0;
+        (tenths(self.seconds), tenths(self.mb))
+    }
 }
 
 /// A recording's end on the desk's clock ([`Recorder::intake`]), which puts each block here:
@@ -137,7 +185,8 @@ pub struct Intake {
     /// at once it has written them, where a marker placed now goes.
     queued: AtomicU64,
     site_start: Arc<AtomicI64>,
-    dropped: AtomicU64,
+    /// (Shared: the count alone outlives a recording, without its buffers.)
+    dropped: Arc<AtomicU64>,
     /// Samples lost since the last block queued (blocks dropped here, blocks the clock
     /// skipped): written as silence ahead of the next block, so what follows stays where
     /// it was played.
@@ -317,10 +366,8 @@ impl Recorder {
         };
         // So many blocks waiting at most, whatever their size (the disk stalling that long
         // drops blocks, counted, rather than holding up the desk).
-        let buffer_s = setup.buffer_s.unwrap_or(crate::desk::RECORD_BUFFER_S);
-        let depth = usize::try_from(buffer_s.saturating_mul(u64::from(rate))).unwrap_or(usize::MAX)
-            / block.max(1);
-        let depth = depth.max(64);
+        let waits = Waits::of(setup, tracks.len(), rate, block);
+        let depth = waits.blocks;
         let spare = Pass::new(depth);
         // Blocks made here, ahead, as many as can wait: the clock thread only ever takes a
         // spare (made on it while none had come back yet, 64 against a queue of 1500; a bug
@@ -345,7 +392,7 @@ impl Recorder {
             rate,
             queued: AtomicU64::new(0),
             site_start: site_start.clone(),
-            dropped: AtomicU64::new(0),
+            dropped: Arc::default(),
             owed: AtomicU64::new(0),
             at: AtomicU64::new(0),
             gap_max: setup
@@ -418,7 +465,7 @@ impl Recorder {
             tail,
             beat,
             disk_wait: DISK_WAIT,
-            buffer_s,
+            waits,
             unmade,
             thread: Some(thread),
         })
@@ -464,9 +511,16 @@ impl Recorder {
         self.intake.dropped.load(Ordering::Relaxed)
     }
 
-    /// How much sound can wait for its disk, seconds ([`Setup::buffer_s`]).
-    pub fn buffer_s(&self) -> u64 {
-        self.buffer_s
+    /// The count itself, which is final once the recording took its last block, and stays
+    /// when the recorder is gone.
+    pub fn dropped_count(&self) -> Arc<AtomicU64> {
+        self.intake.dropped.clone()
+    }
+
+    /// How much sound can wait for its disk: [`Setup::buffer_s`], or what
+    /// [`Setup::buffer_mb`] holds of it.
+    pub fn waits(&self) -> Waits {
+        self.waits
     }
 
     /// How far its writer is behind the desk's clock, seconds: the sound that waits for the
@@ -532,6 +586,7 @@ impl Recorder {
         let bytes = frames * self.format.bytes() * self.tracks.len() as u64;
         let (format, tracks) = (self.format.name(), self.tracks.len());
         let (dropped, lag_s) = (self.dropped_blocks(), self.lag_s());
+        let (buffer_s, buffer_mb) = self.waits.shown();
         let filled = self.filled.load(Ordering::Relaxed);
         let start_site_ns = self.start_site_ns();
         let markers = self.markers.clone();
@@ -548,6 +603,8 @@ impl Recorder {
                 "tracks": tracks,
                 "dropped_blocks": dropped,
                 "lag_s": lag_s,
+                "buffer_s": buffer_s,
+                "buffer_mb": buffer_mb,
                 "silence_s": filled as f64 / rate,
                 "code": failure.as_ref().map(|f| f.code.as_str()),
                 "error": failure.map(|f| f.text),

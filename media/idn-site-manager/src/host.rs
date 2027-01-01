@@ -5,6 +5,7 @@
 //! API's), started with [`start`] and stopped with its [`Handle`]. The `idn discovery-server` command and the `idn-site-manager` program
 //! (as the Node runs it) are its command line around this.
 
+pub use crate::backups::Staged;
 pub use crate::host_api::{
     ApiKeyInfo, Caller, DeviceHealth, DeviceMachine, DeviceProblem, DeviceService, SiteEvent,
     SiteEventEntry, SiteEvents,
@@ -110,6 +111,12 @@ pub struct Config {
     /// [`voice_https`](Self::voice_https) and at `/voice` on the link component's HTTP port
     /// when that runs.
     pub voice: bool,
+    /// Voice (with [`voice`](Self::voice) or [`messaging`](Self::messaging) on) runs in a
+    /// program of its own, `idn-voice-server`, on this Site Manager's folder: talks, calls and
+    /// phones stay while this one restarts. Its ports, link and recordings are that program's
+    /// settings; this one answers what it asks of the site, and tells phones where it is
+    /// ([`Handle::voice_info`]).
+    pub voice_elsewhere: bool,
     /// Voice's HTTPS address: `Some(None)` none, `Some(Some(a))` that one (its port 0: a free
     /// one, [`Handle::voice_port`] says which). `None`: `IDN_VOICE_HTTPS`, else the API's port
     /// + 1 on every address (29203 beside the default 29202, and without the API).
@@ -151,6 +158,7 @@ impl std::fmt::Debug for Config {
             host,
             node,
             voice,
+            voice_elsewhere,
             voice_https,
             messaging,
             programs_dir,
@@ -170,6 +178,7 @@ impl std::fmt::Debug for Config {
             .field("host", host)
             .field("node", node)
             .field("voice", voice)
+            .field("voice_elsewhere", voice_elsewhere)
             .field("voice_https", voice_https)
             .field("messaging", messaging)
             .field("programs_dir", programs_dir)
@@ -199,6 +208,7 @@ impl Config {
             host: None,
             node: None,
             voice: false,
+            voice_elsewhere: false,
             voice_https: None,
             messaging: None,
             programs_dir: None,

@@ -1,0 +1,53 @@
+[package]
+name = "idn-voice-server"
+description = "IDN Voice's server: started and kept in a Site Manager, or as a program of its own that goes on while the Site Manager restarts (idn-voice.md, idn-site-manager.md)"
+license = "MIT OR Apache-2.0"
+authors = ["ADC Industries"]
+version.workspace = true
+edition = "2024"
+# Never published to crates.io.
+publish = false
+
+[[bin]]
+name = "idn-voice-server"
+path = "src/main.rs"
+test = false
+
+[features]
+# Voice's store in an application's Postgres instead of voice.redb (IDN_STORE=postgres://…),
+# beside the Site Manager's.
+postgres = ["idn-store/postgres"]
+# Transcripts of Voice's recordings on request (whisper.cpp on this machine, built from
+# source: a C++ compiler and CMake).
+transcripts = ["dep:idn-captions"]
+
+[dependencies]
+idn-common = { path = "../idn-common", features = ["tokio"] }
+idn-open-protocol = { path = "../idn-open-protocol" }
+# The Site Manager's certificate for its host calls, pinned.
+idn-pin = { path = "../idn-pin" }
+idn-web = { path = "../idn-web", features = ["http-client", "axum"] }
+idn-voice = { path = "../idn-voice" }
+idn-store = { path = "../idn-store" }
+# Voice's link on the site's door, or on one of its own.
+idn-nat = { path = "../idn-nat", features = ["door"] }
+axum = { version = "0.8", default-features = false, features = ["ws", "tokio", "http1", "json", "query"] }
+# Voice's transcripts on request (the `transcripts` feature).
+idn-captions = { path = "../../media/idn-captions", default-features = false, optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# The requests a Site Manager passes on, on connections of their own (pass.rs): WebSockets
+# taken over from its server, the answers' heads read and their bodies as they come.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+httparse = "1.10"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+# (Voice's part of the Site Manager's health is held to its binding's types.)
+schemars = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal"] }
+# (Requests handed to Voice's routes, which come once it runs: tower's `oneshot`.)
+tower = { version = "0.5", default-features = false, features = ["util"] }
+# Voice's HTTPS on both IPv6 and IPv4 at one wildcard (Windows binds IPv6 only otherwise).
+socket2 = "0.6.5"

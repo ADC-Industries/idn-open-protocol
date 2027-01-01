@@ -80,6 +80,8 @@ pub struct Ready {
     pub came: i64,
     /// When it would have been ready had it gone to the decoder as it came.
     pub ready: i64,
+    /// How long after it came it was kept from the decoder.
+    pub held: i64,
 }
 
 /// An access unit waiting to go to the decoder until shortly before its moment (a long
@@ -416,6 +418,7 @@ impl Queue {
             stamp: s.stamp,
             came: s.came,
             ready: (now - s.held).max(s.came),
+            held: s.held,
         });
         let moment = s.stamp.saturating_add(self.delay);
         if moment <= now || moment - now > MOST_AHEAD_NS {
@@ -766,7 +769,14 @@ mod tests {
         assert_eq!(r, Release::At(stamp + 320 * MS));
         // The time it was kept waiting is not the decoder's: ready 12 ms after it came.
         let ready = came + 12 * MS;
-        assert_eq!(q.ready(), [Ready { stamp, came, ready }]);
+        let held = fed - came;
+        let said = Ready {
+            stamp,
+            came,
+            ready,
+            held,
+        };
+        assert_eq!(q.ready(), [said]);
         assert!(q.ready().is_empty(), "said once");
     }
 
@@ -795,7 +805,13 @@ mod tests {
         }
         assert_eq!((q.shown, q.dropped, q.load().late), (2, 0, 0));
         let ready = came + 20 * MS;
-        assert_eq!(q.ready()[0], Ready { stamp, came, ready });
+        let said = Ready {
+            stamp,
+            came,
+            ready,
+            held: 0,
+        };
+        assert_eq!(q.ready()[0], said);
     }
 
     #[test]

@@ -122,6 +122,9 @@ Use these; don't write another. Below the library, in `idn_common`:
   too new, unknown; `v0.3.8-Beta18` read), `compat::parse`.
 - **Retries**: `backoff::Backoff::new(initial, max)` (`.factor`, `.jitter`; `next()`
   each failure, `reset()` on success) for every wait that grows.
+- **Work that may wait on a disk, asked for by a thread that must go on**:
+  `line::Line::new(name, most)`, `give(job)`: done in the order given on a thread that
+  lives only while there is work; `busy()`, `end()`.
 - **The machine**: `machine::memory()`, `machine::CpuUse` (`percent()` since the last
   call); never `/proc/stat` or `/proc/meminfo` read again.
 - **Helper programs**: `supervisor::spawn_owned(&mut cmd)` for every child (IDN's secrets
@@ -155,7 +158,14 @@ Use these; don't write another. Below the library, in `idn_common`:
   vanish in a program that installs none. Library code never prints. A program that
   writes plain lines on stderr or JSON lines on stdout (pino's shape, for a log
   collector) picks `idn_open_protocol::log::set_format(Format::Plain | Json { name } |
-  Off)`, never its own JSON logger or level guess (`log::level_of`).
+  Off)`, never its own JSON logger or level guess (`log::level_of`); one with plain lines and
+  no format to choose installs `log::eprint_logger`. The logger runs on the log's own thread:
+  `log::log` waits for nothing. A program ends by returning from `main` or with
+  `log::exit(status)`, not `std::process::exit` (on Windows the last lines went with it); a
+  test calls `log::flush` before it looks at what was logged. What a program prints about
+  itself is `idn_common::err_line!` / `out_line!` (`err_part!` without the line end;
+  `tool_line!` in a tool that ends once nobody reads it), never `println!`, which stands
+  still before a full pipe; `println!` is for a command's answer.
 - **Windows**: `win::wide` / `wide_os` (NUL-ended UTF-16), `win::reg_sz` / `reg_dword`,
   `win::windows_build()`.
 - **Tests**: `testing::TempDir::new(name)` (a folder of the test's own, removed on drop),

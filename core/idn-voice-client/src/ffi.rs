@@ -311,6 +311,24 @@ pub unsafe extern "C" fn idn_voice_pull_speaker_i16_at(
     })
 }
 
+/// The app's output ran empty (an underrun: `AAudioStream_getXRunCount` went up): from the
+/// next pull on each talker is back at its delay at once. From any thread, the audio output
+/// thread too.
+///
+/// # Safety
+/// `h` from `idn_voice_connect`, not closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn idn_voice_speaker_fault(h: *const IdnVoiceClient) -> i32 {
+    guard(|| {
+        // SAFETY: as the caller promises.
+        let Some(c) = (unsafe { handle(h) }) else {
+            return IDN_VOICE_BAD_ARGUMENT;
+        };
+        c.speaker_fault();
+        IDN_VOICE_OK
+    })
+}
+
 /// The device's network changed (Android's `ConnectivityManager.NetworkCallback`).
 ///
 /// # Safety
@@ -323,6 +341,23 @@ pub unsafe extern "C" fn idn_voice_network_changed(h: *const IdnVoiceClient) -> 
             return IDN_VOICE_BAD_ARGUMENT;
         };
         c.network_changed();
+        IDN_VOICE_OK
+    })
+}
+
+/// The app runs again after it was stopped for a while (`Client::awake`): the link is
+/// checked now, and made again at once if the server doesn't answer.
+///
+/// # Safety
+/// `h` from `idn_voice_connect`, not closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn idn_voice_awake(h: *const IdnVoiceClient) -> i32 {
+    guard(|| {
+        // SAFETY: as the caller promises.
+        let Some(c) = (unsafe { handle(h) }) else {
+            return IDN_VOICE_BAD_ARGUMENT;
+        };
+        c.awake();
         IDN_VOICE_OK
     })
 }
@@ -643,7 +678,10 @@ mod tests {
                 assert_eq!(got, answer, "{ms} ms");
             }
             assert_eq!(idn_voice_talk(h, 3, 0), IDN_VOICE_OK);
+            assert_eq!(idn_voice_speaker_fault(h), IDN_VOICE_OK);
             assert_eq!(idn_voice_network_changed(h), IDN_VOICE_OK);
+            assert_eq!(idn_voice_awake(h), IDN_VOICE_OK);
+            assert_eq!(idn_voice_awake(std::ptr::null()), IDN_VOICE_BAD_ARGUMENT);
             let name = CString::new("Desk").unwrap();
             assert_eq!(idn_voice_channel_id(h, name.as_ptr()), -1, "no hello yet");
             let stats = idn_voice_stats_json(h);

@@ -16,13 +16,22 @@ mod tests;
 /// are asked for their states (one not asked in time has the state it was last saved with).
 fn desk_file(sh: &Shared, within: Option<Duration>) -> Result<Vec<u8>, String> {
     let (now, old) = snapshots::snapshot_form(sh, within);
+    // (Not waited for: a recording's start or end has its turn here.)
     for o in &old {
-        idn_open_protocol::log::log(&format!(
+        crate::said::say(crate::said::Said::Text(format!(
             "mixer: a recording's desk settings have a plugin's state from before: {}",
             o.json()
-        ));
+        )));
     }
     serde_json::to_vec_pretty(&now).map_err(|e| e.to_string())
+}
+
+/// The recorder taken out, its numbers left for the failure watch.
+fn take_recorder(sh: &Shared) -> Option<crate::record::Recorder> {
+    let mut slot = sh.recorder.lock_ok();
+    let r = slot.take()?;
+    problems::note_ended(sh, &r);
+    Some(r)
 }
 
 /// The recording under way ended, its files finished, with the desk's settings as it
@@ -43,7 +52,7 @@ pub(super) fn end_recording(
     // while its writer still wrote the last seconds and the headers).
     let _busy = Busy::new(&sh.recording_busy);
     beside::recorder(sh, None);
-    let r = sh.recorder.lock_ok().take()?;
+    let r = take_recorder(sh)?;
     taken();
     Some(r.stop_with(end.as_deref()))
 }
@@ -135,6 +144,7 @@ impl Console {
             settings: Some(desk_file(sh, None)?),
             gap_max_s: Some(s.record_gap_max_s),
             buffer_s: Some(s.record_buffer_s),
+            buffer_mb: Some(s.record_buffer_mb),
             others: self.other_places(&root),
             later: !wait,
         };
@@ -148,6 +158,14 @@ impl Console {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let (waits_s, waits_mb) = r.waits().shown();
+        let cut = match waits_s < s.record_buffer_s as f64 {
+            true => format!(
+                ", not the {} s of record_buffer_s: record_buffer_mb is {}",
+                s.record_buffer_s, s.record_buffer_mb
+            ),
+            false => String::new(),
+        };
         let intake = r.intake();
         *sh.recorder.lock_ok() = Some(r);
         // The clock's blocks go to it from here on.
@@ -155,7 +173,36 @@ impl Console {
         // Its mix moves written beside it (§M.35).
         self.moves_recording(true);
         self.bump();
+        // (A log that takes no lines held up this answer, and the recording's end after it.)
+        crate::said::say(crate::said::Said::Text(format!(
+            "mixer: recording {folder}: up to {waits_s} s of its sound can wait for the disk, in \
+             {waits_mb} MB of memory{cut}"
+        )));
         Ok(folder)
+    }
+
+    /// For the tests: while this is held a recording's start and its end wait, as they do
+    /// behind one whose disk hangs.
+    #[cfg(test)]
+    pub(crate) fn hold_recording_starts(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.shared.starting.lock_ok()
+    }
+
+    /// What `record_start` answers: the recording `folder`, and, while it goes on, how much
+    /// of its sound can wait for its disk.
+    pub(super) fn record_started(&self, folder: &str) -> Value {
+        let mut answer = json!({ "recording": folder });
+        let waits = {
+            let r = self.shared.recorder.lock_ok();
+            let r = r.as_ref();
+            r.filter(|r| r.dir.file_name().is_some_and(|n| n == folder))
+                .map(|r| r.waits().shown())
+        };
+        if let Some((s, mb)) = waits {
+            answer["buffer_s"] = json!(s);
+            answer["buffer_mb"] = json!(mb);
+        }
+        answer
     }
 
     /// [`record_stop`](Self::record_stop) that doesn't wait for the disk: the recording takes
@@ -172,7 +219,7 @@ impl Console {
         let end = desk_file(sh, None).ok();
         let busy = BusyFor::new(sh.clone());
         beside::recorder(sh, None);
-        let Some(r) = sh.recorder.lock_ok().take() else {
+        let Some(r) = take_recorder(sh) else {
             return Err("not recording".into());
         };
         let moves = super::moves::MovesEnd::take(sh);

@@ -132,7 +132,13 @@ fn start_in(
     // The folders the store's copy leaves out. (Which of Voice's recordings it has, Voice
     // says once it runs: until then every one stays, and is written back.)
     let recordings = voice_recordings(&cfg)?;
-    store.files_skip(recordings.folders_left_out(&cfg.dir));
+    let mut left_out = recordings.folders_left_out(&cfg.dir);
+    if cfg.voice_elsewhere {
+        // (Its own program's, which writes them while this one is away: an older copy was put
+        // over them at each start.)
+        left_out.push("voice".into());
+    }
+    store.files_skip(left_out);
     store.files_start(&cfg.dir)?;
     // (With the state in Postgres, its keys are in the folder by now.)
     let new_site = !ca_key.exists();

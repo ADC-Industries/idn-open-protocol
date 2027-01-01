@@ -406,7 +406,7 @@ pub fn polkit_check(args: &[String]) -> ! {
         [w, unit] => crate::link::actions::allowed_with(&actions, w, Some(unit), canonical),
         _ => false,
     });
-    std::process::exit(if ok { 0 } else { 1 })
+    idn_common::log::exit(if ok { 0 } else { 1 })
 }
 
 /// A call to the running service's local API, waiting up to [`WAIT`] for it to answer

@@ -69,7 +69,7 @@ struct TakingNow {
 impl Taking {
     /// `{"running": null | {"from", "started"}, "last": null | {"from", "started", "ended",
     /// "stopped", "error", "code" (the error's, or null), and when it was staged "restart":
-    /// true, "created", "file", "folder_known"}}`.
+    /// true, "created", "file", "folder_known", "stop_first"}}`.
     fn state(&self) -> Value {
         let n = self.now.lock_ok();
         let running = n.running.as_ref();
@@ -339,7 +339,8 @@ impl State {
     }
 
     /// The work of [`State::restore_take_place`]: `{"restart": true, "created", "file",
-    /// "folder_known"}`. When it can't be done the storage locations are as they were.
+    /// "folder_known", "stop_first": what else to stop before the restart, or null}`. When it
+    /// can't be done the storage locations are as they were.
     fn take_place(&self, t: TakePlace) -> Result<Value, SiteError> {
         let recovery = t.at.recovery.clone();
         // (Into a folder of its own: one that isn't staged in the end, another site's still,
@@ -406,11 +407,13 @@ impl State {
         let _ = std::fs::remove_dir_all(&into);
         self.log(&format!(
             "cloud restore: a backup of {} from {} staged; restart the Site Manager to take its \
-             place",
-            m.created, t.from
+             place{}",
+            m.created,
+            t.from,
+            m.but_first()
         ));
         Ok(json!({"restart": true, "created": m.created, "file": name,
-            "folder_known": folder_known}))
+            "folder_known": folder_known, "stop_first": m.stop_first}))
     }
 
     /// `restore/adopt_machine {old_folder, machine?}` (admins): the lost machine's folder in

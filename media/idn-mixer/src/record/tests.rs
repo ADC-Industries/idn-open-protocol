@@ -776,6 +776,32 @@ fn a_block_dropped_is_silence_in_the_recording() {
     assert!(out[0][288..].iter().all(|v| *v == 0.25));
 }
 
+/// The seconds that can wait are those asked for while they fit the memory, else what fits;
+/// a few blocks always can.
+#[test]
+fn what_waits_for_the_disk_fits_the_memory() {
+    let waits = |s: u64, mb: Option<u64>, tracks: usize, rate: u32, block: usize| {
+        let setup = Setup {
+            buffer_s: Some(s),
+            buffer_mb: mb,
+            ..Default::default()
+        };
+        super::recorder::Waits::of(&setup, tracks, rate, block).shown()
+    };
+    // 32 tracks at 48 kHz: 6.1 MB (5.9 of 2^20 bytes) a second.
+    assert_eq!(waits(4, None, 32, 48_000, 96), (4.0, 23.4));
+    assert_eq!(waits(30, None, 32, 48_000, 96), (30.0, 175.8));
+    // 128 at 96 kHz: 47 MB a second, more than the default 512 MB in 30 s.
+    let (s, mb) = waits(30, None, 128, 96_000, 192);
+    assert!(
+        (10.8..11.0).contains(&s) && (511.0..=512.0).contains(&mb),
+        "{s} s, {mb} MB"
+    );
+    assert_eq!(waits(30, Some(2_048), 128, 96_000, 192).0, 30.0);
+    // Less than the least: 64 blocks.
+    assert_eq!(waits(1, Some(1), 128, 48_000, 1_024), (1.4, 32.0));
+}
+
 /// As much sound as asked for can wait for the disk, 4 s when nothing is.
 #[test]
 fn what_can_wait_for_the_disk_is_set_up() {
@@ -791,7 +817,7 @@ fn what_can_wait_for_the_disk_is_set_up() {
             ..Default::default()
         };
         let rec = Recorder::start_with(&root, Some("Held"), tracks, 48_000, 96, &setup).unwrap();
-        assert_eq!(rec.buffer_s(), holds);
+        assert_eq!(rec.waits().seconds, holds as f64);
         // (Nothing was pushed: every buffer is there.)
         let buffers = std::iter::from_fn(|| rec.intake.spare.take()).count();
         assert_eq!(buffers as u64, holds * 48_000 / 96);

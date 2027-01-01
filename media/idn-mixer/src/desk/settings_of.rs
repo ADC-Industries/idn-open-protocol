@@ -72,6 +72,13 @@ pub const RECORD_BUFFER_S: u64 = 4;
 /// The largest [`Settings::record_buffer_s`], seconds (the smallest is 1): 185 MB for 32
 /// channels at 48 kHz.
 pub const RECORD_BUFFER_MAX_S: u64 = 30;
+/// The most memory that sound takes by default ([`Settings::record_buffer_mb`]), MB: 21 s of
+/// 128 channels at 48 kHz, more than [`RECORD_BUFFER_MAX_S`] of 64.
+pub const RECORD_BUFFER_MB: u64 = 512;
+/// The least [`Settings::record_buffer_mb`], MB.
+pub const RECORD_BUFFER_MIN_MB: u64 = 16;
+/// The largest, MB.
+pub const RECORD_BUFFER_MAX_MB: u64 = 16_384;
 /// How far a recording may be behind before that is a problem, by default
 /// ([`Settings::record_late_s`]), seconds: half of what can wait for its disk, so it is told
 /// before sound is lost.
@@ -389,6 +396,7 @@ impl Settings {
             sound_missing_clear_s: SOUND_MISSING_CLEAR_S,
             record_gap_max_s: RECORD_GAP_MAX_S,
             record_buffer_s: RECORD_BUFFER_S,
+            record_buffer_mb: RECORD_BUFFER_MB,
             record_late_s: RECORD_LATE_S,
             record_late_clear_s: RECORD_LATE_CLEAR_S,
             plugins_run_without_failed: false,
@@ -600,6 +608,9 @@ impl Settings {
             .clamp(SOUND_MISSING_CLEAR_MIN_S, SOUND_MISSING_CLEAR_MAX_S);
         self.record_gap_max_s = self.record_gap_max_s.clamp(1, RECORD_GAP_LIMIT_S);
         self.record_buffer_s = self.record_buffer_s.clamp(1, RECORD_BUFFER_MAX_S);
+        self.record_buffer_mb = self
+            .record_buffer_mb
+            .clamp(RECORD_BUFFER_MIN_MB, RECORD_BUFFER_MAX_MB);
         self.record_late_s = if self.record_late_s.is_finite() {
             self.record_late_s
                 .clamp(RECORD_LATE_MIN_S, RECORD_LATE_MAX_S)

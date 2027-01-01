@@ -30,7 +30,8 @@ and leaves are never dropped, and they and what is sent already don't count. The
 enrolment answer and the credential, pushes
 microphone PCM and pulls speaker PCM (48 kHz mono), and gets events as JSON. App data
 (small texts between the app and the site's program) goes by its `request_data`, at most
-once, and comes as `data` events. It is the
+once, and comes as `data` events. An app that ran again after a sleep says so (`awake`), and
+the link is checked and made again at once if it died meanwhile. It is the
 recommended way for every native client (an Android app links it through JNI);
 its README covers the threads, the C API and building for Android. What follows is for
 clients that speak the protocol themselves; the library does all of it.
@@ -44,6 +45,16 @@ One IDN Site Manager serves Voice (spec/extensions/idn-site-manager.md §SM.12):
 | On the site's network | `https://HOST:29203/voice` (`IDN_VOICE_HTTPS`; its own self-signed certificate) | `wss://HOST:29203/voice/ws` |
 | Through the site's tunnel | `https://NAME/voice` (the tunnel's certificate, from a public authority) | `wss://NAME/voice/ws` |
 | Plain HTTP on the link's port | `http://HOST:8080/voice`: site users' sign-in (cookie, login) and guests only; a handset's or person's credential and a site token get 403 unless the site turned `plain_handsets` on | `ws://HOST:8080/voice/ws` (same rule) |
+
+Voice may run in a program of its own beside the Site Manager (`idn-voice-server`,
+[its README](../core/idn-voice-server/README.md)). Then it has ports of its own (HTTPS and the
+link, 29203 by default), as the Site Manager's `GET /api/v1/voice` says. `/voice` on the link's
+port and through the tunnel is passed on to it: `not_reached` (503) while the Voice server doesn't
+answer. While the Site Manager is away for a moment, sessions on Voice's own ports, handsets and
+site tokens go on (a connection through the Site Manager's address ends with it: connect again, at
+Voice's own first); signing in with a name and password is refused with `site_away` (503): keep the
+credential and try again. `busy` (503) to a sign-in is the same: whose it is couldn't be asked in
+time. Only `not_signed_in` says that a credential is no good.
 
 IDN's link (QUIC, §12) is on the site's door, UDP **29206** (the Site Manager's one
 internet port, `IDN_QUIC`; idn-nat.md §NAT.6), beside the machines' link. Through a
@@ -597,6 +608,12 @@ connection if it is there in time. At most 32 pushes wait for a slow connection,
 oldest are dropped. `data_dropped` in the status counts those, and the answers that couldn't
 be queued (`timeout` above).
 
+A device that goes to sleep still counts as connected until the server notices the silence
+(up to 30 s): a push in that time is handed to its session and lost, and nothing tells the app
+later. So an app treats pushes as hints: after every `hello` with `resumed: false`, and after
+waking, it asks the program anew for what it shows. The first request right after waking may
+still end with `machine_offline` or `timeout`; ask again once `connected`.
+
 `data_max_bytes` and `data_piece_bytes` are in `hello`'s `link`, and in the `settings` message
 when they change.
 
@@ -643,6 +660,13 @@ A frame of yours on this stream may be up to 200,705 bytes (its kind byte, and a
 stream the limit is 64 KiB as for any frame, its JSON's escapes counted, and a longer one ends
 the connection: check the length before you send there. The Rust client keeps to 64 KiB on
 both, as a request may have to go on the first: a longer one it refuses itself, `too_large`.
+
+**In the native library** a request that waits when the link goes ends with `machine_offline`
+before the app hears of the loss (`reconnecting`), and isn't sent again: once `connected` has
+come the app tries again with the same `id`. A phone that slept may hold a link that is long
+gone; `awake` (`idn_voice_awake`) asks the server at once and connects again when no answer
+comes within `awake_ms` (1500). A client of your own should send a `ping` then too, and wait for
+its `pong` no longer than that.
 
 **For the program**: `Voice::set_data_host` takes a `DataHost`: `request`, answered through the
 `DataReply` it is given (`send` or `refuse`, from any thread), and `session`, told as each

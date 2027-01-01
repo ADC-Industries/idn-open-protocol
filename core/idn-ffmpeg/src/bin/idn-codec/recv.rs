@@ -152,8 +152,8 @@ pub(super) fn recv(mut args: idn_open_protocol::cli::Args) {
                 let seen: usize = by_fourcc.values().sum();
                 if let Some((_, path)) = save.as_ref().filter(|(n, _)| *n == seen) {
                     match save_y4m(path, &v.picture) {
-                        Ok(()) => println!("picture {seen} saved to {path}"),
-                        Err(e) => eprintln!("idn-codec: {path}: {e}"),
+                        Ok(()) => idn_common::tool_line!("picture {seen} saved to {path}"),
+                        Err(e) => idn_common::err_line!("idn-codec: {path}: {e}"),
                     }
                 }
                 let now = Instant::now();
@@ -182,7 +182,7 @@ pub(super) fn recv(mut args: idn_open_protocol::cli::Args) {
                 // Its memory back to the decoder for the next picture.
                 v.picture.recycle();
             }
-            Some(InputEvent::Error(e)) => eprintln!("error: {e}"),
+            Some(InputEvent::Error(e)) => idn_common::err_line!("error: {e}"),
             _ => {}
         }
     }
@@ -192,6 +192,7 @@ pub(super) fn recv(mut args: idn_open_protocol::cli::Args) {
         _ => secs as f64,
     };
     let total: usize = by_fourcc.values().sum();
+    idn_common::log::flush(idn_common::log::LAST_LINES);
     println!("\nsummary after {secs} s:");
     println!(
         "  pictures: {total} ({:.2}/s) by format: {by_fourcc:?}",

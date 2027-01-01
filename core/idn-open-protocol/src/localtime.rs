@@ -99,6 +99,20 @@ pub fn utc_offset_s() -> i64 {
     offset_from(&now(), idn_common::epoch::secs() as i64)
 }
 
+/// The local day and time at `utc_s` (seconds since 1970), a moment ago, as
+/// [`LocalTime::text`] writes it: with the offset from UTC of now.
+pub(crate) fn text_at(utc_s: i64) -> String {
+    text_with(utc_s, utc_offset_s())
+}
+
+fn text_with(utc_s: i64, offset_s: i64) -> String {
+    let t = utc_s + offset_s;
+    let (days, s) = (t.div_euclid(86_400), t.rem_euclid(86_400));
+    let (y, m, d) = idn_common::epoch::civil_from_days(days);
+    let (h, min, s) = (s / 3600, s / 60 % 60, s % 60);
+    format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02}:{s:02}")
+}
+
 /// How far `local` is ahead of the same moment in UTC (`utc_s`, seconds since 1970), to the
 /// minute: the two clocks are read one after the other.
 fn offset_from(local: &LocalTime, utc_s: i64) -> i64 {
@@ -151,6 +165,16 @@ mod tests {
         assert!(t.year >= 2024 && (1..=12).contains(&t.month) && (1..=31).contains(&t.day));
         assert!(t.hour < 24 && t.minute < 60 && t.weekday < 7);
         assert_eq!(t.stamp().len(), 16);
+    }
+
+    /// A moment ago in local time, over midnight and the year's end either way.
+    #[test]
+    fn a_moment_ago_in_local_time() {
+        // 2026-12-31 23:30:05 UTC.
+        let at = 1_798_759_805;
+        assert_eq!(super::text_with(at, 0), "2026-12-31 23:30:05");
+        assert_eq!(super::text_with(at, 3_600), "2027-01-01 00:30:05");
+        assert_eq!(super::text_with(at, -18_000), "2026-12-31 18:30:05");
     }
 
     /// The distance from UTC, across midnight and with the two clocks read a second apart.

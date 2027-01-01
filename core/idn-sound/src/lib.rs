@@ -37,6 +37,10 @@
 //!   missing when it is due is told by whoever plays it.
 //! - **One way to read the time** ([`moment`]): another clock read for a single moment is
 //!   nothing to a card or a screen, and one that stays is followed at once.
+//! - **One way to tell lateness of one's own** ([`still`]): what lay here while the program
+//!   stood still was not late on its way, and is not learned as that.
+//! - **One way to ride out a sender that is short of processor** ([`brief`]): sound that comes
+//!   in bursts for a while is waited for at once and for that while only.
 //! - **One way to hand things on** ([`pass`]): block by block from one thread to another,
 //!   neither waiting for the other.
 //!
@@ -45,9 +49,11 @@
 
 mod aside;
 mod behind;
+pub mod brief;
 pub mod conceal;
 pub mod convert;
 pub mod counted;
+pub mod dead;
 pub mod delay;
 pub mod ends;
 pub mod fit;
@@ -59,9 +65,11 @@ mod missed;
 pub mod moment;
 pub mod needs;
 pub mod pass;
+pub mod pause;
 pub mod play;
 pub mod ring;
 mod slide;
+pub mod still;
 pub mod take;
 pub mod time;
 pub mod together;

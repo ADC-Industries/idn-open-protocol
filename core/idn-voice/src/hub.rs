@@ -44,6 +44,7 @@ pub use handsets::CREDENTIAL_PREFIX;
 pub(crate) use messages::Sound;
 pub use people::PERSON_PREFIX;
 use publish::QueuedHost;
+pub use publish::is_sos;
 pub use restart::SetAside;
 pub use switches::VOICE_OFF;
 
@@ -997,6 +998,16 @@ impl Hub {
     /// Sound packets on sessions' streams dropped past their rate since the start.
     pub fn stream_sounds_dropped(&self) -> u64 {
         self.stream_sound_dropped.load(Ordering::Relaxed)
+    }
+
+    /// As [`Voice::set_origins`](crate::Voice::set_origins).
+    pub fn list_origins(&self, origins: &[String]) -> Result<(), String> {
+        let list = origins
+            .iter()
+            .map(|o| crate::origin_form(o).ok_or_else(|| format!("not an origin: {o}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.set_origins(list);
+        Ok(())
     }
 
     /// Pages of these origins may use this Voice too, from now on ([`crate::origin_form`]).

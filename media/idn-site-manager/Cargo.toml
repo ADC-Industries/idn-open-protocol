@@ -22,7 +22,7 @@ postgres = ["idn-store/postgres"]
 # Transcripts of Voice's recordings on request (whisper.cpp on this machine, built from
 # source: a C++ compiler and CMake). Off by default; the programs that carry the Site
 # Manager turn it on.
-transcripts = ["dep:idn-captions"]
+transcripts = ["idn-voice-server/transcripts"]
 
 [dependencies]
 idn-authority = { path = "../../core/idn-authority" }
@@ -35,8 +35,6 @@ idn-library = { path = "../../core/idn-library" }
 idn-cloud = { path = "../../core/idn-cloud" }
 idn-rclone = { path = "../../core/idn-rclone" }
 idn-storage = { path = "../../core/idn-storage" }
-# Voice's transcripts on request (the `transcripts` feature).
-idn-captions = { path = "../idn-captions", default-features = false, optional = true }
 idn-web = { path = "../../core/idn-web", features = ["http-client", "axum"] }
 idn-common = { path = "../../core/idn-common", features = ["tokio"] }
 # The site's MQTT broker (§N.33).
@@ -44,6 +42,8 @@ idn-mqtt = { path = "../../core/idn-mqtt" }
 # IDN Voice beside the API (idn-voice.md), and at `/voice` on the link component's HTTP
 # port.
 idn-voice = { path = "../../core/idn-voice" }
+# Voice started and kept, here or in a program of its own that asks this one.
+idn-voice-server = { path = "../../core/idn-voice-server" }
 # (Voice's recordings in an S3-compatible bucket.)
 idn-s3 = { path = "../../core/idn-s3" }
 # The link component (src/link): the machine link, its store, NAT traversal.
@@ -54,20 +54,18 @@ axum = { version = "0.8", default-features = false, features = ["ws", "tokio", "
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util", "fs", "signal", "process"] }
 futures = "0.3"
-# (Requests handed to Voice's routes, which come once it runs: tower's `oneshot`.)
-tower = { version = "0.5", default-features = false, features = ["util"] }
 serde_json = "1"
 toml = "1.2"
 # Topic checks for what the link hands the broker (rumqttc's own rules).
 rumqttc = { version = "0.25", default-features = false }
-# Voice's HTTPS on both IPv6 and IPv4 at one wildcard (Windows binds IPv6 only otherwise).
-socket2 = "0.6.5"
 
 # The file store's folder watched (inotify; link/server/files_watch.rs).
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2.191"
 
 [dev-dependencies]
+# A request handed to Voice's routes in its tests: tower's `oneshot`.
+tower = { version = "0.5", default-features = false, features = ["util"] }
 # The push channel's test: a WebSocket over TLS, logged in.
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 # The setup checker, given this crate's own answer to read (link/http/mod.rs).

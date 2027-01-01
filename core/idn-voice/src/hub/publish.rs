@@ -49,8 +49,8 @@ impl Waiting {
     }
 }
 
-/// Whether it is an SOS's: raised, sent again or acknowledged.
-fn is_sos(topic: &str, body: &Value) -> bool {
+/// Whether a publication ([`Host::publish`]) is an SOS's: raised, sent again or acknowledged.
+pub fn is_sos(topic: &str, body: &Value) -> bool {
     topic == "events"
         && body["event"]
             .as_str()
@@ -200,6 +200,18 @@ impl Host for QueuedHost {
     }
     fn site_token(&self, token: &str) -> Option<crate::User> {
         self.inner.site_token(token)
+    }
+    fn vouches(&self) -> bool {
+        self.inner.vouches()
+    }
+    fn sign_in_closed(&self) -> Option<Refusal> {
+        self.inner.sign_in_closed()
+    }
+    fn unanswered(&self, headers: &axum::http::HeaderMap) -> Option<Refusal> {
+        self.inner.unanswered(headers)
+    }
+    fn site_state(&self) -> Option<Value> {
+        self.inner.site_state()
     }
     fn public_urls(&self) -> Vec<String> {
         self.inner.public_urls()

@@ -11,7 +11,7 @@
 //!                [--local-feeds] [--local-cue-web] [--recordings DIR]
 //!                [--clips-in-process] [--bad-clip N] [--bad-clip-within S]
 //!                [--bad-clip-together S] [--clip-silent S]
-//!                [--picture-megapixels N] [--picture-mb N] [--picture-wait S]
+//!                [--picture-megapixels N] [--picture-mb N] [--picture-wait S] [--open-wait S]
 //!   idn-switcher prepare
 
 use crate::SwitcherConfig;
@@ -39,7 +39,7 @@ fn connect_node(wait: Duration) -> Option<idn_open_protocol::node::Node> {
     let until = std::time::Instant::now() + wait;
     cli::node_to_send_with(
         "idn-switcher",
-        |why| eprintln!("{}", cli::waiting_for_node("idn-switcher", why)),
+        |why| idn_common::err_line!("{}", cli::waiting_for_node("idn-switcher", why)),
         || std::time::Instant::now() >= until,
     )
 }
@@ -99,7 +99,7 @@ fn look_for_node_later(svc: Arc<Service>) {
                     Err(e) => {
                         wait = node_retry_after(&e);
                         if let Some(t) = node_refusal_to_say(&e, &mut said) {
-                            eprintln!(
+                            idn_common::err_line!(
                                 "idn-switcher: the IDN Node refuses this program ({t}); asking again every {} s",
                                 wait.as_secs()
                             );
@@ -109,7 +109,7 @@ fn look_for_node_later(svc: Arc<Service>) {
             }
         });
     if let Err(e) = spawned {
-        eprintln!("idn-switcher: the IDN Node isn't looked for again ({e})");
+        idn_common::err_line!("idn-switcher: the IDN Node isn't looked for again ({e})");
     }
 }
 
@@ -120,7 +120,7 @@ usage: idn-switcher [--rate 44100|48000|96000] [--name NAME] [--format 1080p30|1
                     [--local-feeds] [--local-cue-web] [--recordings DIR]
                     [--clips-in-process] [--bad-clip N] [--bad-clip-within S]
                     [--bad-clip-together S] [--clip-silent S]
-                    [--picture-megapixels N] [--picture-mb N] [--picture-wait S]
+                    [--picture-megapixels N] [--picture-mb N] [--picture-wait S] [--open-wait S]
        idn-switcher prepare
 
   A video switcher for livestreaming: IDN and NDI-Compatible inputs (no fixed limit; each
@@ -174,6 +174,8 @@ usage: idn-switcher [--rate 44100|48000|96000] [--name NAME] [--format 1080p30|1
   by the same rules. One of more than --picture-megapixels (120) or --picture-mb (512)
   isn't read; one that takes longer than --picture-wait seconds (20) counts as one that
   crashed, unless its disk or server is what is slow.
+  A new input whose file, list or slideshow hasn't opened within --open-wait seconds (5: a
+  network share whose server is gone, say) is added all the same, and comes in once it has.
   On this machine a request carrying a site token runs as its holder, with its scope;
   the saved-destination and Planning Center settings, and address_whole (an address with
   its stream key or password), need this machine (no token) or the network password, not
@@ -205,7 +207,7 @@ impl App {
         web::lan::front(
             self.lan.as_ref(),
             r,
-            &|m| eprintln!("idn-switcher: {m}"),
+            &|m| idn_common::err_line!("idn-switcher: {m}"),
             |r, who| self.svc.handle_as(r, who),
         )
     }
@@ -226,7 +228,7 @@ impl Args {
                 idn_open_protocol::VERSION,
                 idn_open_protocol::build_line()
             );
-            std::process::exit(0);
+            idn_common::log::exit(0);
         }
         Args {
             it: args.into_iter(),
@@ -235,8 +237,8 @@ impl Args {
 
     /// Prints `msg` and the usage, then ends with status 2.
     fn fail(&self, msg: &str) -> ! {
-        eprintln!("{msg}\n{USAGE}");
-        std::process::exit(2)
+        idn_common::err_line!("{msg}\n{USAGE}");
+        idn_common::log::exit(2)
     }
 
     /// The value following `flag`, parsed.
@@ -265,7 +267,7 @@ pub fn main() -> ExitCode {
         match a.into_string() {
             Ok(a) => args.push(a),
             Err(a) => {
-                eprintln!(
+                idn_common::err_line!(
                     "argument {:?} is not valid UTF-8 (use a UTF-8 name)\n{USAGE}",
                     a.to_string_lossy()
                 );
@@ -290,7 +292,7 @@ pub fn main_with(args: impl IntoIterator<Item = String>) -> ExitCode {
         if status == 0 {
             println!("{text}");
         } else {
-            eprintln!("{text}");
+            idn_common::err_line!("{text}");
         }
         return ExitCode::from(status);
     }
@@ -323,10 +325,10 @@ fn prepare() -> Result<String, String> {
     // Freed memory given back to the system, and the library's diagnostics to standard
     // error, as for a switcher.
     let _ = idn_common::memory::tune();
-    idn_open_protocol::log::set_logger(|m| eprintln!("{m}"));
+    idn_open_protocol::log::set_logger(idn_open_protocol::log::eprint_logger);
     let report = crate::prepare_gpu()?;
     for what in &report.left_out {
-        eprintln!("idn-switcher: not on this GPU: {what}");
+        idn_common::err_line!("idn-switcher: not on this GPU: {what}");
     }
     Ok(report.to_string())
 }
@@ -341,7 +343,7 @@ fn run(args: Vec<String>) {
     // Freed memory given back to the system, not held by glibc (idn_common::memory).
     let _ = idn_common::memory::tune();
     // The library's diagnostics to standard error (the service manager's journal).
-    idn_open_protocol::log::set_logger(|m| eprintln!("{m}"));
+    idn_open_protocol::log::set_logger(idn_open_protocol::log::eprint_logger);
     // Its log file and crash reports (§N.16).
     idn_open_protocol::diag::init("idn-switcher");
     #[cfg(feature = "ffmpeg")]
@@ -354,6 +356,7 @@ fn run(args: Vec<String>) {
     let mut recordings = None::<std::path::PathBuf>;
     let (mut clips_in_process, mut bad_clip) = (false, BadClip::default());
     let mut pictures = PictureBounds::default();
+    let mut open_wait = None;
     // Its sound's rate (§N.40): its own (`--rate`), else the machine's (`--machine-rate`
     // from its Node service, else asked of the Node), else 48 kHz.
     let (mut own_rate, mut machine_rate) = (None::<u32>, None::<u32>);
@@ -365,10 +368,10 @@ fn run(args: Vec<String>) {
             "--format" => {
                 let v = it.value::<String>(&a);
                 let (w, h, fps) = parse_format(&v).unwrap_or_else(|| {
-                    eprintln!(
+                    idn_common::err_line!(
                         "idn-switcher: format {v:?}: 1080p30, 1080p60, 2160p30, 2160p60 or WxH@FPS"
                     );
-                    std::process::exit(2)
+                    idn_common::log::exit(2)
                 });
                 (cfg.width, cfg.height, cfg.fps) = (w, h, fps);
                 format_given = true;
@@ -379,8 +382,8 @@ fn run(args: Vec<String>) {
                     "hlg" => idn_open_protocol::color::Transfer::Hlg,
                     "sdr" | "off" => idn_open_protocol::color::Transfer::Sdr,
                     v => {
-                        eprintln!("idn-switcher: --hdr {v:?}: pq or hlg");
-                        std::process::exit(2)
+                        idn_common::err_line!("idn-switcher: --hdr {v:?}: pq or hlg");
+                        idn_common::log::exit(2)
                     }
                 }
             }
@@ -392,8 +395,8 @@ fn run(args: Vec<String>) {
             "--rate" => match idn_open_protocol::node::rate::parse(&it.value::<String>(&a)) {
                 Some(r) => own_rate = Some(r),
                 None => {
-                    eprintln!("idn-switcher: --rate: 44100, 48000 or 96000");
-                    std::process::exit(2);
+                    idn_common::err_line!("idn-switcher: --rate: 44100, 48000 or 96000");
+                    idn_common::log::exit(2);
                 }
             },
             "--machine-rate" => {
@@ -417,14 +420,17 @@ fn run(args: Vec<String>) {
             "--picture-wait" => {
                 pictures.within = Duration::from_secs(it.value::<u64>(&a).max(1));
             }
+            "--open-wait" => {
+                open_wait = Some(Duration::from_secs(it.value::<u64>(&a).clamp(1, 3600)));
+            }
             "--lan-port" => lan_port = it.value(&a),
             "--no-lan" => no_lan = true,
             // Never on the command line itself: process listings show it.
             "--lan-password" => {
                 lan_password = Some(
                     web::lan::password_arg(&it.value::<String>(&a)).unwrap_or_else(|e| {
-                        eprintln!("idn-switcher: {e}");
-                        std::process::exit(2)
+                        idn_common::err_line!("idn-switcher: {e}");
+                        idn_common::log::exit(2)
                     }),
                 )
             }
@@ -433,7 +439,9 @@ fn run(args: Vec<String>) {
                 lan_password = std::env::var(&var).ok().filter(|p| !p.is_empty());
                 // Said, as a short one is: else nothing tells why logins fail.
                 if lan_password.is_none() {
-                    eprintln!("idn-switcher: {var} is not set (or empty): no LAN password");
+                    idn_common::err_line!(
+                        "idn-switcher: {var} is not set (or empty): no LAN password"
+                    );
                 }
             }
             "-h" | "--help" => {
@@ -449,8 +457,8 @@ fn run(args: Vec<String>) {
                 return;
             }
             other => {
-                eprintln!("idn-switcher: unknown argument {other:?}\n{USAGE}");
-                std::process::exit(2)
+                idn_common::err_line!("idn-switcher: unknown argument {other:?}\n{USAGE}");
+                idn_common::log::exit(2)
             }
         }
     }
@@ -458,8 +466,8 @@ fn run(args: Vec<String>) {
     // before any thread starts (exiting with the engine and the GPU's driver running
     // aborted the process).
     let listener = TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|e| {
-        eprintln!("idn-switcher: port {port}: {e}");
-        std::process::exit(1)
+        idn_common::err_line!("idn-switcher: port {port}: {e}");
+        idn_common::log::exit(1)
     });
     // The machine's site encryption, the site clock and the desks' feeds, through its
     // Node: waited for a moment, then looked for again until it is there (below; not with
@@ -470,7 +478,7 @@ fn run(args: Vec<String>) {
         .flatten()
         .map(Arc::new);
     if use_node && node_off {
-        eprintln!(
+        idn_common::err_line!(
             "idn-switcher: the IDN Node is turned off: no site encryption, no site clock, no desks' sound feeds"
         );
     }
@@ -479,7 +487,7 @@ fn run(args: Vec<String>) {
     let waiting = waiting_config(use_node && !node_off, with_node);
     let look_for_node = waiting.is_some();
     if look_for_node {
-        eprintln!(
+        idn_common::err_line!(
             "idn-switcher: its outputs take no receiver until the IDN Node answers (--no-node: without one, and unencrypted); looking for it every {} s",
             NODE_RETRY.as_secs()
         );
@@ -504,10 +512,11 @@ fn run(args: Vec<String>) {
         clips_in_process,
         bad_clip,
         pictures,
+        open_wait,
     })
     .unwrap_or_else(|e| {
-        eprintln!("idn-switcher: {e}");
-        std::process::exit(1)
+        idn_common::err_line!("idn-switcher: {e}");
+        idn_common::log::exit(1)
     });
     svc.ends_for_a_format();
     // Its settings copied once a day, 14 days kept (idn-node.md §N.42).
@@ -521,7 +530,7 @@ fn run(args: Vec<String>) {
         .filter(|p| !p.is_empty() && !no_lan)
         .filter(|p| {
             web::check_password_rules(p)
-                .map_err(|e| eprintln!("idn-switcher: LAN password not taken: {e}"))
+                .map_err(|e| idn_common::err_line!("idn-switcher: LAN password not taken: {e}"))
                 .is_ok()
         });
     let has_password = password.is_some();
@@ -529,8 +538,8 @@ fn run(args: Vec<String>) {
         (Some(p), t) => {
             let g = web::PasswordGate::new(&p, web::login_life(), SW.session(), SW.header)
                 .unwrap_or_else(|e| {
-                    eprintln!("idn-switcher: {e}");
-                    std::process::exit(1)
+                    idn_common::err_line!("idn-switcher: {e}");
+                    idn_common::log::exit(1)
                 });
             Some(match t {
                 Some(t) => g.with_tokens(t),
@@ -552,8 +561,8 @@ fn run(args: Vec<String>) {
     };
     let stop = Arc::new(AtomicBool::new(false));
     serve(listener, None, handler, stop.clone()).unwrap_or_else(|e| {
-        eprintln!("idn-switcher: {e}");
-        std::process::exit(1)
+        idn_common::err_line!("idn-switcher: {e}");
+        idn_common::log::exit(1)
     });
     // On the network: at once with a password; else once the machine is in a site (its
     // tokens can be checked).
@@ -569,12 +578,16 @@ fn run(args: Vec<String>) {
             stop.clone(),
             handler,
             move || has_password || tokens.as_ref().is_some_and(|t| t.available()),
-            |m| println!("idn-switcher: {m}"),
+            |m| idn_common::out_line!("idn-switcher: {m}"),
         );
     }
-    println!(
+    idn_common::out_line!(
         "idn-switcher: program {:?} at {}x{} {}/{} fps; API http://127.0.0.1:{port}/api/v1/",
-        cfg.name, cfg.width, cfg.height, cfg.fps.0, cfg.fps.1
+        cfg.name,
+        cfg.width,
+        cfg.height,
+        cfg.fps.0,
+        cfg.fps.1
     );
     // Ctrl+C or a service stop: recordings finish their last fragment, streams close.
     let _closing = {

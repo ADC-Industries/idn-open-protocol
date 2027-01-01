@@ -175,7 +175,7 @@ pub fn main() {
             (p, w) => println!("{p} problem(s), {w} warning(s)."),
         }
     }
-    std::process::exit(if report.problems() > 0 { 1 } else { 0 });
+    idn_common::log::exit(if report.problems() > 0 { 1 } else { 0 });
 }
 
 #[cfg(test)]

@@ -51,7 +51,7 @@ impl TheNode {
             return;
         };
         let mut said = self.why_not(&e);
-        eprintln!("idn-display: {said}; tried again until it answers");
+        idn_common::err_line!("idn-display: {said}; tried again until it answers");
         let (me, svc) = (self.clone(), Arc::downgrade(svc));
         let mut waits = Backoff::new(NODE_AGAIN, NODE_AGAIN_MOST);
         let mut wait = again(&e, &mut waits);
@@ -63,7 +63,7 @@ impl TheNode {
                     let Some(svc) = svc.upgrade() else { return };
                     match me.reach(&svc) {
                         Ok(()) => {
-                            eprintln!(
+                            idn_common::err_line!(
                                 "idn-display: this computer's IDN Node answers: the site's tokens and the media folder from now on"
                             );
                             return;
@@ -72,7 +72,7 @@ impl TheNode {
                             wait = again(&e, &mut waits);
                             let now = me.why_not(&e);
                             if now != said {
-                                eprintln!("idn-display: {now}");
+                                idn_common::err_line!("idn-display: {now}");
                                 said = now;
                             }
                         }
@@ -80,7 +80,7 @@ impl TheNode {
                 }
             });
         if let Err(e) = started {
-            eprintln!("idn-display: the IDN Node isn't looked for ({e})");
+            idn_common::err_line!("idn-display: the IDN Node isn't looked for ({e})");
         }
     }
 

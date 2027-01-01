@@ -413,6 +413,7 @@ fn samples() -> Vec<Command> {
             sound_missing_clear_s: Some(30),
             record_gap_max_s: Some(120),
             record_buffer_s: Some(10),
+            record_buffer_mb: Some(1024),
             record_late_s: Some(5.0),
             record_late_clear_s: Some(60),
             plugins_run_without_failed: Some(true),

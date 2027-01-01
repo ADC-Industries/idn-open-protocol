@@ -4,6 +4,10 @@ use super::*;
 use crate::model::Feature;
 use idn_voice_audio::reason;
 
+/// Why sessions of the site's users end once the site couldn't be asked for longer than its
+/// last word may be believed ([`Host::vouches`]).
+const SITE_AWAY: &str = "the site's Site Manager hasn't answered for too long";
+
 impl Hub {
     // ---- administration
 
@@ -375,14 +379,19 @@ impl Hub {
             (names, logins, tokens)
         };
         // (Asked of the host with the hub let go: it may read its files.)
+        let vouches = self.host.vouches();
         let tokens: Vec<(Sid, Held, Option<crate::User>)> = tokens
             .into_iter()
-            .map(|(id, t)| {
+            .filter_map(|(id, t)| {
                 let u = match &t {
                     Held::Token(t) => self.host.site_token(&t.0),
-                    Held::Program(k) => self.program_user(&k.0),
+                    // (Not told now, while the site's last word holds: left as it is.)
+                    Held::Program(k) => match self.program_user(&k.0) {
+                        Err(_) if vouches => return None,
+                        u => u.unwrap_or_default(),
+                    },
                 };
-                (id, t, u)
+                Some((id, t, u))
             })
             .collect();
         if !tokens.is_empty() {
@@ -393,6 +402,7 @@ impl Hub {
                     continue;
                 }
                 let why = match t {
+                    _ if !vouches && u.is_none() => SITE_AWAY,
                     Held::Token(_) => "your sign-in token expired or was withdrawn",
                     Held::Program(_) => "the site's key for programs changed or was withdrawn",
                 };
@@ -403,6 +413,19 @@ impl Hub {
             }
         }
         if names.is_empty() {
+            return;
+        }
+        if !vouches {
+            let mut st = self.st.lock_ok();
+            let ids: Vec<Sid> = st
+                .sessions
+                .iter()
+                .filter(|(_, s)| followed(s))
+                .map(|(id, _)| *id)
+                .collect();
+            for id in ids {
+                self.end_session_locked(&mut st, id, SITE_AWAY);
+            }
             return;
         }
         // (Before the password stamps: a changed password, which ends the logins too, is
@@ -453,15 +476,18 @@ impl Hub {
     /// Session `id`'s user as the site has them now (`u`): roles or administrator
     /// changed, it has the new ones and leaves the channels it may no longer be in.
     /// Who the site program's key `key` signs in now: `None` once it is no program's
-    /// (changed or withdrawn).
-    fn program_user(&self, key: &str) -> Option<crate::User> {
-        let v = axum::http::HeaderValue::from_str(&format!("Bearer {key}")).ok()?;
+    /// (changed or withdrawn); `Err`: that can't be told now.
+    fn program_user(&self, key: &str) -> Result<Option<crate::User>, Refusal> {
+        let Ok(v) = axum::http::HeaderValue::from_str(&format!("Bearer {key}")) else {
+            return Ok(None);
+        };
         let mut h = axum::http::HeaderMap::new();
         h.insert(axum::http::header::AUTHORIZATION, v);
-        if !self.host.is_program(&h) {
-            return None;
+        let program = self.host.is_program(&h);
+        match program.then(|| self.host.session_user(&h)).flatten() {
+            None => self.host.unanswered(&h).map_or(Ok(None), Err),
+            u => Ok(u),
         }
-        self.host.session_user(&h)
     }
 
     fn user_now_locked(&self, st: &mut State, id: Sid, u: &crate::User) {
@@ -827,6 +853,8 @@ mod tests {
     struct Site {
         users: std::sync::Mutex<Vec<User>>,
         session: std::sync::atomic::AtomicBool,
+        /// It wasn't heard of for too long.
+        silent: std::sync::atomic::AtomicBool,
     }
 
     impl Host for Site {
@@ -842,6 +870,56 @@ mod tests {
             self.users.lock_ok().clone()
         }
         fn audit(&self, _: &str, _: &str, _: serde_json::Value) {}
+        fn site_token(&self, token: &str) -> Option<User> {
+            (token == "a phone's").then(|| User::with_role("phone:7", "operator", false))
+        }
+        fn vouches(&self) -> bool {
+            !self.silent.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    /// With the site not heard of for too long its users' sessions end; a handset's, and one
+    /// of a token for a name that is no site user's, go on.
+    #[test]
+    fn only_site_users_end_with_a_site_not_heard_of() {
+        let d = idn_common::testing::TempDir::new("voice-follow-silent");
+        let site = Arc::new(Site::default());
+        let bob = User::with_role("bob", "operator", false);
+        *site.users.lock_ok() = vec![bob.clone()];
+        let store = Store::open(d.path(), None).unwrap();
+        let hub = Hub::new(store, d.path().to_path_buf(), site.clone(), None).unwrap();
+        let connect = |who: Who| {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            (hub.connect(who, tx).unwrap().0, rx)
+        };
+        let (user, mut rx) = connect(crate::http::who_of(&bob));
+        let (phone, _phone_rx) = connect(Who {
+            site_token: Some(crate::hub::SiteToken("a phone's".into())),
+            ..crate::http::who_of(&User::with_role("phone:7", "operator", false))
+        });
+        let record = serde_json::json!({"id": "h1", "name": "Truck 1", "created_ms": 1,
+            "secret_sha256": "aa"});
+        let record: crate::model::Handset = serde_json::from_value(record).unwrap();
+        hub.hs.lock_ok().insert("h1".into(), record);
+        let (handset, _handset_rx) = connect(Who {
+            ident: Some("handset:h1".into()),
+            user: true,
+            handset: Some(crate::hub::HandsetTag {
+                id: "h1".into(),
+                name: "Truck 1".into(),
+                driver: None,
+                secret: "aa".into(),
+            }),
+            ..Default::default()
+        });
+        follow_now(&hub);
+        assert!(hub.who(user).is_some() && hub.who(phone).is_some());
+        site.silent
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        follow_now(&hub);
+        assert_eq!(told(&mut rx).1.as_deref(), Some(super::SITE_AWAY));
+        assert!(hub.who(user).is_none());
+        assert!(hub.who(phone).is_some() && hub.who(handset).is_some());
     }
 
     /// The signed-in sessions checked against the site now, not in a few seconds.

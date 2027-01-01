@@ -33,6 +33,21 @@ fn let_go<T: Send + 'static>(gone: T, alive: crate::engine::Alive, most: Duratio
     }
 }
 
+/// A file input's label: the one given, else its file's name.
+#[cfg(feature = "ffmpeg")]
+fn file_label(v: &Value) -> String {
+    let path = v["file"].as_str().unwrap_or_default();
+    v["label"].as_str().map(str::to_owned).unwrap_or_else(|| {
+        // (An address as a stream's: its host and last part, never its login or key.)
+        if path.contains("://") {
+            return stream_label(path);
+        }
+        std::path::Path::new(path)
+            .file_name()
+            .map_or(path.into(), |n| n.to_string_lossy().into_owned())
+    })
+}
+
 impl Service {
     /// An input added: the kind of source by the keys given (`stream`, `list`, `file`,
     /// `template`, else the others), in that order.
@@ -82,10 +97,21 @@ impl Service {
     #[cfg(feature = "ffmpeg")]
     fn add_list_input(&self, c: &Call<'_>) -> Result<Value, String> {
         let (sw, v) = (c.sw, c.v);
-        let made = list_made(&v["list"], &self.media.files)?;
-        let items = list_items(&made, &self.media.files)?;
-        let (addr, made, player) = self.media.play_list(&v["list"], made, items)?;
         let label = v["label"].as_str().unwrap_or("List");
+        let list = v["list"].clone();
+        let opened = self
+            .media
+            .files
+            .within(self.media.open_wait, move |files, _| {
+                let made = list_made(&list, files)?;
+                let items = list_items(&made, files)?;
+                Ok((made, items))
+            });
+        let Some(opened) = opened else {
+            return self.add_waiting_input(c, label, "list");
+        };
+        let (made, items) = opened?;
+        let (addr, made, player) = self.media.play_list(&v["list"], made, items)?;
         let i = sw
             .add_input_as(label, Source::Network(addr), &c.uid())
             .map_err(|e| e.to_string())?;
@@ -154,9 +180,39 @@ impl Service {
         if MediaFiles::listens(c.v) {
             return self.add_listening_input(c);
         }
-        let name = c.v["file"].as_str().unwrap_or_default();
-        let file = self.media.files.open_file(name, true, &|| false)?;
-        self.add_open_file(c, file)
+        let name = c.v["file"].as_str().unwrap_or_default().to_owned();
+        let opened = self
+            .media
+            .files
+            .within(self.media.open_wait, move |files, gone| {
+                files.open_file(&name, true, gone)
+            });
+        match opened {
+            Some(file) => self.add_open_file(c, file?),
+            None => self.add_waiting_input(c, &file_label(c.v), "file"),
+        }
+    }
+
+    /// An input whose files haven't opened in time (a share whose server is gone): it has
+    /// its place at once, as a saved input still to be made has, says what it waits for, and
+    /// is made there, on another thread, once they open. `kind`: the key it is made from.
+    /// (The command waited for as long as the disk did, and its client's next ones with it.)
+    fn add_waiting_input(&self, c: &Call<'_>, label: &str, kind: &str) -> Result<Value, String> {
+        let mut x = json!({"uid": c.uid(), "label": label});
+        x[kind] = c.v[kind].clone();
+        if kind == "file" {
+            x["loop"] = json!(c.v["loop"].as_bool().unwrap_or(false));
+        }
+        let files = &self.media.files;
+        let why = match MediaFiles::opens_address(&x) || files.asks_library(&x) {
+            true => NOT_ANSWERED,
+            false => DISK_NOT_ANSWERED,
+        };
+        let id = self
+            .hold_place(x, why.to_owned())
+            .ok_or("the input couldn't be added (the log says why)")?;
+        self.ask_retry();
+        Ok(json!({"id": id, "waiting": why}))
     }
 
     /// A file input at an address this side listens at: it has its place at once, as a saved
@@ -216,15 +272,7 @@ impl Service {
         // The name as given is what the setup keeps (a relative or library name
         // goes with the show to another machine); the file it points to is played.
         let path = v["file"].as_str().unwrap_or_default();
-        let label = v["label"].as_str().map(str::to_owned).unwrap_or_else(|| {
-            // (An address as a stream's: its host and last part, never its login or key.)
-            if path.contains("://") {
-                return stream_label(path);
-            }
-            std::path::Path::new(path)
-                .file_name()
-                .map_or(path.into(), |n| n.to_string_lossy().into_owned())
-        });
+        let label = file_label(v);
         let looped = v["loop"].as_bool().unwrap_or(false);
         let (addr, player) = match file {
             // A picture: decoded once and held (not played as a one-frame video).
@@ -309,7 +357,20 @@ impl Service {
         } else if v["title"].is_object() {
             Source::Title
         } else if v["slideshow"].is_object() {
-            Source::Slideshow(slideshow_from_json(&v["slideshow"], &self.media.files)?)
+            let show = v["slideshow"].clone();
+            let opened = self
+                .media
+                .files
+                .within(self.media.open_wait, move |files, _| {
+                    slideshow_from_json(&show, files)
+                });
+            match opened {
+                Some(show) => Source::Slideshow(show?),
+                None => {
+                    let label = v["label"].as_str().unwrap_or("Slideshow");
+                    return self.add_waiting_input(c, label, "slideshow");
+                }
+            }
         } else if v["ptz"].is_object() {
             Source::Ptz {
                 // (Out of range is an error, not another input.)

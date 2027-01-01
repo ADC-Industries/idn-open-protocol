@@ -117,6 +117,10 @@ pub struct Config {
     /// wait (at most three at once), so a try begun while the network was gone doesn't
     /// hold the session for its whole timeout once it's back. 0: one try at a time.
     pub retry_overlap_ms: u64,
+    /// How long the server may take to answer after [`Client::awake`](crate::Client::awake)
+    /// before the link counts as dead, ms (200–30,000; 1,500), beside the time what was sent
+    /// ahead takes on a slow uplink.
+    pub awake_ms: u64,
     /// How much of a talk is kept while the link is down, seconds (0–300): sent when it
     /// comes back. Past it the oldest goes.
     pub hold_mic_s: u64,
@@ -172,6 +176,7 @@ impl std::fmt::Debug for Config {
             link_keepalive_ms,
             ws_connect_ms,
             retry_overlap_ms,
+            awake_ms,
             hold_mic_s,
             hold_cmd_s,
             hold_message_s,
@@ -198,6 +203,7 @@ impl std::fmt::Debug for Config {
             .field("link_keepalive_ms", link_keepalive_ms)
             .field("ws_connect_ms", ws_connect_ms)
             .field("retry_overlap_ms", retry_overlap_ms)
+            .field("awake_ms", awake_ms)
             .field("hold_mic_s", hold_mic_s)
             .field("hold_cmd_s", hold_cmd_s)
             .field("hold_message_s", hold_message_s)
@@ -230,6 +236,7 @@ impl Config {
             link_keepalive_ms: H::LINK_KEEPALIVE_MS.default as u64,
             ws_connect_ms: 10_000,
             retry_overlap_ms: 3_000,
+            awake_ms: 1_500,
             hold_mic_s: 30,
             hold_cmd_s: 30,
             hold_message_s: 600,
@@ -269,7 +276,7 @@ impl Config {
     ///  "app": "Fleet Driver", "version": "2.4.0",
     ///  "transport": "auto", "link_connect_ms": 3000, "link_retry_s": 60,
     ///  "link_keepalive_ms": 5000, "ws_connect_ms": 10000, "retry_overlap_ms": 3000,
-    ///  "hold_mic_s": 30, "hold_cmd_s": 30, "hold_message_s": 600, "hold_sos_s": 3600,
+    ///  "awake_ms": 1500, "hold_mic_s": 30, "hold_cmd_s": 30, "hold_message_s": 600, "hold_sos_s": 3600,
     ///  "hold_cmds": 100, "fec_loss_pct": 10, "listen": true, "allow_plain": false,
     ///  "link_busy_first_ms": [1000, 5000], "link_busy_then_ms": [2000, 10000],
     ///  "link_busy_tries": 5}
@@ -365,6 +372,7 @@ impl Config {
         c.link_keepalive_ms = num("link_keepalive_ms", c.link_keepalive_ms)?;
         c.ws_connect_ms = num("ws_connect_ms", c.ws_connect_ms)?;
         c.retry_overlap_ms = num("retry_overlap_ms", c.retry_overlap_ms)?;
+        c.awake_ms = num("awake_ms", c.awake_ms)?;
         c.hold_mic_s = num("hold_mic_s", c.hold_mic_s)?;
         c.hold_cmd_s = num("hold_cmd_s", c.hold_cmd_s)?;
         c.hold_message_s = num("hold_message_s", c.hold_message_s)?;
@@ -463,6 +471,7 @@ impl Config {
         if self.retry_overlap_ms != 0 {
             range("retry_overlap_ms", self.retry_overlap_ms, 500, 60_000)?;
         }
+        range("awake_ms", self.awake_ms, 200, 30_000)?;
         range("hold_mic_s", self.hold_mic_s, 0, 300)?;
         range("hold_cmd_s", self.hold_cmd_s, 1, 3_600)?;
         range("hold_message_s", self.hold_message_s, 1, 86_400)?;

@@ -4,7 +4,7 @@
      (and asks the user) when it offers talkback. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="org.idn.iem">
-    <uses-sdk android:minSdkVersion="34" />
+    <uses-sdk android:minSdkVersion="29" />
     <!-- The desk's API and push channel, the IEM flow, IDN Voice. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />

@@ -48,7 +48,7 @@ pub fn main() -> io::Result<()> {
     let said = |r: io::Result<()>| {
         if let Err(e) = r {
             eprintln!("idn asio: {e}");
-            std::process::exit(1);
+            idn_common::log::exit(1);
         }
         Ok(())
     };

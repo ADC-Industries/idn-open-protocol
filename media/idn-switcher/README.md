@@ -197,6 +197,7 @@ idn-switcher [--name NAME] [--format 1080p30|1080p60|2160p30|2160p60|WxH@FPS] [-
              [--recordings DIR] [--clips-in-process] [--bad-clip N] [--bad-clip-within S]
              [--bad-clip-together S] [--clip-silent S]
              [--picture-megapixels N] [--picture-mb N] [--picture-wait S]
+             [--open-wait S]
 idn-switcher prepare
 ```
 
@@ -223,6 +224,9 @@ followed by one that decodes in software.
 pictures decoded on the GPU stay there). Picture files (stills, slides, titles' pictures, masks) are
 read by `idn-codec` too, by the same rules, up to `--picture-megapixels` (120), `--picture-mb` (512)
 and `--picture-wait` seconds (20): [`docs/MEDIA-API.md`](../../docs/MEDIA-API.md) §3.
+
+A new input whose file doesn't open within `--open-wait` seconds (5), a share that doesn't answer
+say, is added in its place and comes in once its file opens; the commands after it go on.
 
 Each file says when its first picture was (`creation_time`, and a timecode of the time of day), all
 from the program's frames, so an editor lines the recordings of a service up by timecode

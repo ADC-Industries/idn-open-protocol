@@ -19,6 +19,9 @@
 //! what several packets change that came while the desk was busy with the one before. Of a
 //! setting that came again meanwhile the newest value is done ([`Waiting`]).
 //!
+//! A command that may wait on a disk (`record_start`, `record_stop`) is done behind the
+//! messages after it, and refused, it is answered then.
+//!
 //! Who is on the port (§M.38): each sender listened to, from its first message until
 //! the desk's `osc_client_keep_s` after its last (or while it subscribes), and the
 //! senders refused, the 16 heard last; `osc_clients` lists them, the state's `osc` counts
@@ -27,9 +30,11 @@
 //! [`decode`] and [`encode`] are the wire format (tested on their own); [`Osc`] serves a
 //! [`Console`] on a UDP port.
 
-use crate::engine::Console;
+use crate::engine::{Console, turn_of};
 use crate::surface::{db_to_travel, travel_to_db};
+use idn_common::line::{Full, Line};
 use idn_common::sync::LockOk as _;
+use idn_web::engine::Turn;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -301,7 +306,7 @@ impl Osc {
         // (As much room as the system gives, for the moments the reading thread isn't run.)
         let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(1 << 20);
         let port = socket.local_addr().map_err(|e| e.to_string())?.port();
-        let shared = Arc::new(Shared::new(console, socket, port, allow));
+        let shared = Shared::new(console, socket, port, allow);
         let rx = {
             let sh = shared.clone();
             std::thread::Builder::new()
@@ -372,6 +377,7 @@ impl Drop for Osc {
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
+        self.shared.behind.end();
         self.shared.console.osc_port().detach(&self.shared);
         self.shared.console.touch();
     }

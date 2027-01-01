@@ -14,6 +14,11 @@ use std::time::Duration;
 pub enum RouterEvent<'a> {
     /// A block of sound from a transmitter.
     Block(RoutedBlock<'a>),
+    /// A transmitter was connected to, for the first time or again: its blocks from here on
+    /// may be those of another program under the same name. Whoever counts the samples of a
+    /// transmitter that numbers none has to know (`idn_sound::counted`). Called on the
+    /// transmitter's own thread, before the first block that comes over the connection.
+    Connected(&'a str),
     /// A transmitter is no longer in any route: forget what was kept for it.
     Gone(&'a str),
     /// A transmitter asks this receiver to identify itself (`identify/1`, §E.29): show
@@ -636,6 +641,7 @@ fn open_lane(
                                 let path = idn_common::net::path_to(addr.ip());
                                 crate::log::log_later(format!("routing: {tx}: path {}", path.name()));
                             }
+                            cb(RouterEvent::Connected(&tx));
                         }
                         _ => {}
                     }

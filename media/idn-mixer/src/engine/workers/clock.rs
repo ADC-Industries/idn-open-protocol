@@ -2,6 +2,7 @@
 //! and how often its thread is woken late.
 
 use super::*;
+use crate::engine::keep_up::KeepUp;
 use crate::said::say;
 use std::sync::mpsc::TrySendError;
 
@@ -44,7 +45,7 @@ impl WorstLate {
 /// the moment it was due: the moment the clock the desk follows (site time, its card, or
 /// this machine's own) reached the block's first frame, which is that clock's
 /// start plus the frames of the blocks before it at the desk's rate. Blocks skipped after
-/// a stall (50 ms or more late) are behind, by how late the first of them was. Not
+/// a stall ([`KeepUpConfig::catch_up`]) are behind, by how late the first of them was. Not
 /// counted: the block, or the blocks skipped, just as site time stepped (set forward or
 /// back), and the blocks an export runs while it has the desk. Blocks behind one after
 /// another are one time the desk fell behind; a block on time ends it.
@@ -484,18 +485,18 @@ impl Outputs {
     /// The output thread started, for blocks of `bs` samples on `outputs` channels.
     fn start(sh: &Arc<Shared>, bs: usize, outputs: usize) -> Outputs {
         let hz = sh.rate;
-        // Blocks in hand: 10 ms or more of them at the desk's rate (4 of 128 and 15 of 32 at 48 kHz;
-        // 480 was 5 ms at 96 kHz), whatever the block.
-        let depth = ((hz as usize / 100) / bs).max(4);
+        // Blocks in hand: as many as the clock makes at once when it catches up, whatever the
+        // block and the rate.
+        let depth = sh.cfg.keep_up.blocks_held(hz, bs);
         // (Each block with its stamp: the site time it was due, 100 ns.)
-        let (to_out, from_clock) = std::sync::mpsc::sync_channel::<(Vec<Vec<f32>>, i64)>(2 * depth);
-        let (to_clock, spare) = std::sync::mpsc::sync_channel::<Vec<Vec<f32>>>(2 * depth);
+        let (to_out, from_clock) = std::sync::mpsc::sync_channel::<(Vec<Vec<f32>>, i64)>(depth);
+        let (to_clock, spare) = std::sync::mpsc::sync_channel::<Vec<Vec<f32>>>(depth);
         // (As many as its queue holds: none is made once it runs.)
-        for _ in 0..2 * depth {
+        for _ in 0..depth {
             let _ = to_clock.try_send(vec![vec![0f32; bs]; outputs]);
         }
         // (Room for the blocks in hand and those receivers still hold.)
-        let pool = idn_open_protocol::api::SamplePool::new(4 * depth * outputs.max(1));
+        let pool = idn_open_protocol::api::SamplePool::new(2 * depth * outputs.max(1));
         // Joined when the clock stops, so the desk's output (in `Shared`) goes before the
         // publisher when the console drops.
         let out_thread = {
@@ -595,8 +596,9 @@ impl Outputs {
 /// thread while no clock runs them. A lock said to be tried is gone on without when held.
 ///
 /// 1. The block's due time and the wait for it ([`idn_audio::timed_desk::DeskSide::wait`]:
-///    until the input card's sound for it is there); blocks skipped after a stall (told to
-///    the recording's intake, which counts them).
+///    until the input card's sound for it is there). Late blocks are made one after another
+///    without a wait, up to [`KeepUpConfig::catch_up`]; later than that, blocks are skipped
+///    (told to the recording's intake, which counts them).
 /// 2. The inputs (the card's and the network sources' rings: none), the
 ///    network-audio device's rings (none), the track player's stems (what is rendered ahead,
 ///    tried: held, a copy of the block made at the last one is played; where they go was
@@ -678,6 +680,8 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>) {
     let mut stays_realtime = false;
     // Blocks started past the desk's `behind_ms` one after another (`Behind`).
     let mut behind_run = false;
+    // Which late blocks are made, and when it pauses for a moment.
+    let mut keep_up = KeepUp::new(&sh.cfg.keep_up, period);
     // Its sources and its cards on the timeline: each block runs as the input card's sound
     // for it arrives, without one as its time comes.
     let mut cards = sh.card_engine.desk_side();
@@ -687,9 +691,11 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>) {
     while !sh.stop.load(Ordering::Relaxed) {
         // In 64 bits: `period * k as u32` wrapped after 2³² blocks (99 days), and the
         // clock then skipped ahead for ever, the desk silent.
+        let from = base.elapsed();
         let Some(timed) = cards.wait(k, &sh.stop) else {
             break;
         };
+        keep_up.waited(from, base.elapsed());
         let due_mono = timed.due_mono;
         // On site time: the outputs' marks know (§C.3).
         sh.paced_by_site
@@ -713,28 +719,31 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>) {
             *g = Some(n.snapshot());
             net_due = false;
         }
-        // Still blocking for a moment each block, late or not. Real-time through RealtimeKit,
+        // Blocking for a moment now and then, where no wait did. Real-time through RealtimeKit,
         // the process may run 200 ms without blocking (RLIMIT_RTTIME), then the kernel stops
         // it. (Whatever the flag says: it follows the thread's priority a moment late, and a
-        // clock that skipped this while still real-time was stopped so. After a wait too: one
-        // whose sound came in just before it didn't block.) Not on Windows: there is no such
-        // limit, and the shortest sleep takes a good part of a block.
+        // clock that skipped this while still real-time was stopped so.) Not at every block:
+        // on a busy machine without real-time priority each pause gives the processor away,
+        // and the wait for the next turn can be as long as a block, so that a late desk never
+        // caught up. Not on Windows: there is no such limit, and the shortest sleep takes a
+        // good part of a block.
         let asked = Instant::now();
-        #[cfg(not(windows))]
-        std::thread::sleep(Duration::from_micros(1));
-        // (Looked at after the sleep: one that ran far too long had its block run as if on
+        if cfg!(not(windows))
+            && let Some(pause) = keep_up.breath(asked.saturating_duration_since(base))
+        {
+            std::thread::sleep(pause);
+            keep_up.breathed(base.elapsed());
+        }
+        // (Looked at after the pause: one that ran far too long had its block run as if on
         // time, with a due time long gone.)
         let now = Instant::now();
         // Its CPU held by something else, however late the desk already was: woken late from
-        // the wait or from this sleep, the later of the two.
+        // the wait or from this pause, the later of the two.
         let late = now.saturating_duration_since(asked).max(timed.woken_late);
         sh.held.woke(late, period, idn_common::rt::cpu_now);
-        if now
-            .checked_duration_since(due)
-            .is_some_and(|l| l > Duration::from_millis(50))
-        {
-            // Far behind (a stall): skip ahead rather than rush.
-            let skip = ((now - due).as_nanos() / period.as_nanos()) as u64;
+        let skip = keep_up.skip(now.saturating_duration_since(due));
+        if skip > 0 {
+            // Far behind (a stall): on from now, without the blocks whose time has gone by.
             if !stepped {
                 sh.late.fetch_add(skip, Ordering::Relaxed);
                 let late = (now - due).as_micros() as u64;

@@ -41,6 +41,7 @@ pub use transcripts::{
     OpenPcm, Pcm, TranscribeJob, Transcriber, TranscriberModel, Transcript, TranscriptSegment,
 };
 
+use idn_common::code::Refusal;
 use idn_common::switches;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -147,6 +148,31 @@ pub trait Host: Send + Sync + 'static {
     fn site_token(&self, _token: &str) -> Option<User> {
         None
     }
+    /// Whether what the host says of the site's users still holds. `false`: it couldn't ask the
+    /// site for longer than it may be believed (Voice as a program of its own, the Site
+    /// Manager away): the sessions of site users and of the site's program end, their logins
+    /// are kept for when it is there again. Handsets and a program's people are Voice's own:
+    /// they stay. `true` by default.
+    fn vouches(&self) -> bool {
+        true
+    }
+    /// Why nobody new can sign in with what only the site can check (a name and password, a
+    /// program's key), while it can't be asked; `None`: it can. None by default.
+    fn sign_in_closed(&self) -> Option<Refusal> {
+        None
+    }
+    /// Why it can't be told now whose a request's credentials are, after
+    /// [`session_user`](Self::session_user) or [`is_program`](Self::is_program) said nobody's:
+    /// the site can't be asked, or didn't answer in time. Whoever comes with them keeps them and
+    /// tries again. `None`: they are nobody's. None by default.
+    fn unanswered(&self, _headers: &axum::http::HeaderMap) -> Option<Refusal> {
+        None
+    }
+    /// How the host stands with the site, for the state (`GET /api/status`'s `site`); `None`:
+    /// it is the site's own Site Manager. None by default.
+    fn site_state(&self) -> Option<serde_json::Value> {
+        None
+    }
     /// This server's addresses for handsets the host knows now, after
     /// [`VoiceConfig::urls`] (the Site Manager's public addresses and its tunnel's, as
     /// `https://HOST/voice`): asked each time handsets are told. None by default.
@@ -171,7 +197,8 @@ pub(crate) fn is_site_token(t: &str) -> bool {
 
 /// A stamp of a stored password (its hash, or the file holding it) for
 /// [`Host::password_stamp`]: equal while it stays, different once it is set again (a new
-/// salt each time). Kept in memory only, never shown.
+/// salt each time). Never shown; kept in memory, and by a Voice server of its own in a file
+/// of its account's alone.
 pub fn password_stamp(stored: &[u8]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -456,12 +483,7 @@ impl Voice {
     /// [`VoiceConfig::origins`]. `Err`: one of them isn't an origin
     /// (`https://app.example.com`), nothing changed.
     pub fn set_origins(&self, origins: &[String]) -> Result<(), String> {
-        let list = origins
-            .iter()
-            .map(|o| origin_form(o).ok_or_else(|| format!("not an origin: {o}")))
-            .collect::<Result<Vec<_>, _>>()?;
-        self.hub.set_origins(list);
-        Ok(())
+        self.hub.list_origins(origins)
     }
 
     /// The addresses handsets are told: [`VoiceConfig::urls`], then the host's
@@ -627,68 +649,88 @@ impl Voice {
         tls: Arc<rustls::ServerConfig>,
         rt: &tokio::runtime::Handle,
     ) -> std::io::Result<()> {
-        use tower::ServiceExt;
-        let mut cfg = (*tls).clone();
-        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
-        listener.set_nonblocking(true)?;
-        let base = self.cfg.base.clone();
-        let app = axum::Router::new().nest_service(&base, self.router());
-        let slots = idn_web::limits::ConnSlots::new(HTTPS_CONNECTIONS, HTTPS_PER_ADDRESS);
-        rt.spawn(async move {
-            let Ok(l) = tokio::net::TcpListener::from_std(listener) else {
-                return;
-            };
-            loop {
-                let (tcp, peer) = match l.accept().await {
-                    Ok(x) => x,
-                    Err(_) => {
-                        // (Out of descriptors: no busy spin.)
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        continue;
-                    }
-                };
-                let Some(slot) = slots.take(peer.ip()) else {
-                    continue;
-                };
-                // Each packet at once (Nagle held them up to 40 ms, profile round 8).
-                let _ = tcp.set_nodelay(true);
-                let (acceptor, app) = (acceptor.clone(), app.clone());
-                tokio::spawn(async move {
-                    let _slot = slot;
-                    let Ok(Ok(tls)) =
-                        tokio::time::timeout(HTTPS_HANDSHAKE, acceptor.accept(tcp)).await
-                    else {
-                        return;
-                    };
-                    let svc = hyper::service::service_fn(
-                        move |mut req: hyper::Request<hyper::body::Incoming>| {
-                            req.extensions_mut()
-                                .insert(axum::extract::ConnectInfo(peer));
-                            req.extensions_mut().insert(http::OverTls);
-                            app.clone().oneshot(req.map(axum::body::Body::new))
-                        },
-                    );
-                    let seen = Seen::new();
-                    let io = Watched {
-                        io: tls,
-                        seen: seen.clone(),
-                    };
-                    let conn = hyper::server::conn::http1::Builder::new()
-                        .timer(hyper_util::rt::TokioTimer::new())
-                        .header_read_timeout(HTTPS_HEADERS)
-                        .serve_connection(hyper_util::rt::TokioIo::new(io), svc)
-                        .with_upgrades();
-                    // (Upgraded to a WebSocket, `conn` ends and its socket goes on there.)
-                    tokio::select! {
-                        _ = conn => {}
-                        _ = seen.quiet(HTTPS_IDLE) => {}
-                    }
-                });
-            }
-        });
-        Ok(())
+        let base = &self.cfg.base;
+        let app = axum::Router::new()
+            .nest_service(base, self.router())
+            .layer(axum::Extension(http::OverTls));
+        serve_https(
+            listener,
+            tls,
+            app,
+            (HTTPS_CONNECTIONS, HTTPS_PER_ADDRESS),
+            rt,
+        )
     }
+}
+
+/// Serves `app` over HTTPS on `listener`, on `rt`, with Voice's limits of time
+/// ([`Voice::serve_tls`]): at most `most` connections at once and `per_address` from one
+/// address (`(most, per_address)`). Each request carries its connection's
+/// [`ConnectInfo`](axum::extract::ConnectInfo).
+pub fn serve_https(
+    listener: std::net::TcpListener,
+    tls: Arc<rustls::ServerConfig>,
+    app: axum::Router,
+    (most, per_address): (usize, usize),
+    rt: &tokio::runtime::Handle,
+) -> std::io::Result<()> {
+    use tower::ServiceExt;
+    let mut cfg = (*tls).clone();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+    listener.set_nonblocking(true)?;
+    let slots = idn_web::limits::ConnSlots::new(most, per_address);
+    rt.spawn(async move {
+        let Ok(l) = tokio::net::TcpListener::from_std(listener) else {
+            return;
+        };
+        loop {
+            let (tcp, peer) = match l.accept().await {
+                Ok(x) => x,
+                Err(_) => {
+                    // (Out of descriptors: no busy spin.)
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
+            let Some(slot) = slots.take(peer.ip()) else {
+                continue;
+            };
+            // Each packet at once (Nagle held them up to 40 ms).
+            let _ = tcp.set_nodelay(true);
+            let (acceptor, app) = (acceptor.clone(), app.clone());
+            tokio::spawn(async move {
+                let _slot = slot;
+                let Ok(Ok(tls)) = tokio::time::timeout(HTTPS_HANDSHAKE, acceptor.accept(tcp)).await
+                else {
+                    return;
+                };
+                let svc = hyper::service::service_fn(
+                    move |mut req: hyper::Request<hyper::body::Incoming>| {
+                        req.extensions_mut()
+                            .insert(axum::extract::ConnectInfo(peer));
+                        app.clone().oneshot(req.map(axum::body::Body::new))
+                    },
+                );
+                let seen = Seen::new();
+                let io = Watched {
+                    io: tls,
+                    seen: seen.clone(),
+                };
+                let conn = hyper::server::conn::http1::Builder::new()
+                    .timer(hyper_util::rt::TokioTimer::new())
+                    .header_read_timeout(HTTPS_HEADERS)
+                    .serve_connection(hyper_util::rt::TokioIo::new(io), svc)
+                    .with_upgrades();
+                // (Upgraded to a WebSocket, `conn` ends and its socket goes on there.)
+                tokio::select! {
+                    _ = conn => {}
+                    _ = seen.quiet(HTTPS_IDLE) => {}
+                }
+            });
+        }
+    });
+    Ok(())
 }
 
 #[cfg(test)]

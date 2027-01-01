@@ -87,8 +87,10 @@ pub struct EndpointOptions {
     /// IDN Voice for this endpoint's site (its users, audit, folder): served at `/voice`
     /// on the link's loopback port, its API in process too (`/voice/api/…`), and with
     /// `quic` its QUIC on that port too (`idn-voice/1`; on the shared door, for handsets
-    /// that send the site's name); off unless set.
-    pub voice: Option<bool>,
+    /// that send the site's name); off unless set. `'elsewhere'`: Voice runs in a program of
+    /// its own (`idn-voice-server`) on the same folder, and `/voice` is passed on to it. Taken
+    /// as any value so that a wrong one is refused with a message of its own.
+    pub voice: Option<serde_json::Value>,
     /// Text messages in it: as `voice` unless set; on with `voice` off, Voice runs with
     /// messages alone.
     pub messaging: Option<bool>,
@@ -384,6 +386,16 @@ impl Drop for Inner {
     }
 }
 
+/// The option `voice`: whether Voice runs, and in a program of its own.
+fn voice_option(v: Option<serde_json::Value>) -> napi::Result<(bool, bool)> {
+    match v {
+        None | Some(serde_json::Value::Null) => Ok((false, false)),
+        Some(serde_json::Value::Bool(on)) => Ok((on, false)),
+        Some(serde_json::Value::String(s)) if s == "elsewhere" => Ok((true, true)),
+        Some(_) => Err(js_err("voice: true, false or 'elsewhere'")),
+    }
+}
+
 fn not_running(phase: u8) -> napi::Error {
     js_err(Code::NotRunning.why(match phase {
         NEW => "the endpoint isn't started (start() first)",
@@ -463,9 +475,11 @@ impl NativeEndpoint {
             .map(serde_json::from_value::<VoiceRecordingsSet>)
             .transpose()
             .map_err(|e| js_err(format!("voiceRecordings: {e}")))?;
+        let (voice, voice_elsewhere) = voice_option(o.voice)?;
         let sidecar = SidecarOptions {
             revocations_first: o.revocations_first.unwrap_or(true),
-            voice: o.voice.unwrap_or(false),
+            voice,
+            voice_elsewhere,
             messaging: o.messaging,
             // Never a port of its own: Voice is served on the endpoint's (and its QUIC
             // on the door, with `quic`).

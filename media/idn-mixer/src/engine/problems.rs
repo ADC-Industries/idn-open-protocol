@@ -132,7 +132,44 @@ pub struct RecordLook {
     pub dropped: u64,
     /// How far its writer is behind the desk's clock, seconds, and how much can wait.
     pub lag_s: f64,
-    pub buffer_s: u64,
+    pub buffer_s: f64,
+}
+
+/// A recording that ended, kept for the watch by whoever took it out ([`note_ended`]).
+#[derive(Debug, Clone)]
+pub(super) struct EndedRecording {
+    folder: String,
+    path: String,
+    /// Its own count.
+    dropped: Arc<AtomicU64>,
+    buffer_s: f64,
+}
+
+/// So many of them are kept: more than end from one look to the next.
+const ENDED_KEPT: usize = 4;
+
+/// The recording `r`, just taken out, kept for the watch: it says at the next look with what
+/// numbers it ended. (Those of its own last look were up to a second old, or as old as the
+/// disk it waited for had hung.) To be called with the desk's recorder still held, so a look
+/// finds it in one of the two.
+pub(super) fn note_ended(sh: &Shared, r: &crate::record::Recorder) {
+    let mut ended = sh.ended.lock_ok();
+    if ended.len() >= ENDED_KEPT {
+        ended.pop_front();
+    }
+    ended.push_back(EndedRecording {
+        folder: folder_of(&r.dir),
+        path: r.dir.to_string_lossy().into_owned(),
+        dropped: r.dropped_count(),
+        buffer_s: r.waits().shown().0,
+    });
+}
+
+/// A recording's folder's name.
+fn folder_of(dir: &std::path::Path) -> String {
+    dir.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// The recording playing in place of the inputs.
@@ -207,6 +244,8 @@ pub struct Look {
     /// `None`: not one plugin, or not known): the state's `plugins.errors` entries.
     pub plugin_errors: BTreeMap<(String, Option<u64>), Value>,
     pub record: Option<RecordLook>,
+    /// The recordings that ended last, the newest last, with their final numbers.
+    pub ended: Vec<RecordLook>,
     /// How far behind a recording may be before that is a problem, seconds, and how long its
     /// disk must keep up before that is over (the desk's `record_late_s`,
     /// `record_late_clear_s`).
@@ -1057,8 +1096,11 @@ impl Watcher {
         let going_on = l.record.as_ref().filter(|r| !r.ended);
         if (!same || going_on.is_none())
             && let Some(late) = self.recorder_late.take()
-            && let Some(w) = l.record.as_ref().filter(|_| same).or(was.as_ref())
+            && let Some(was) = was.as_ref()
         {
+            // (Its numbers at its end, not those of the last look at it.)
+            let last = l.ended.iter().rfind(|e| e.path == was.path);
+            let w = l.record.as_ref().filter(|_| same).or(last).unwrap_or(was);
             let text = format!(
                 "the recording {} ended: {} in all",
                 w.folder,
@@ -1746,11 +1788,7 @@ pub(super) fn look(sh: &Shared) -> Look {
         let ended = !r.writing();
         let failure = r.failure();
         RecordLook {
-            folder: r
-                .dir
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+            folder: folder_of(&r.dir),
             path: r.dir.to_string_lossy().into_owned(),
             ended,
             code: failure.as_ref().map(|f| f.code.as_str()),
@@ -1758,9 +1796,20 @@ pub(super) fn look(sh: &Shared) -> Look {
             free: None,
             dropped: r.dropped_blocks(),
             lag_s: r.lag_s(),
-            buffer_s: r.buffer_s(),
+            buffer_s: r.waits().shown().0,
         }
     });
+    // (After it: one that ended since is among these.)
+    l.ended = (sh.ended.lock_ok().iter())
+        .map(|e| RecordLook {
+            folder: e.folder.clone(),
+            path: e.path.clone(),
+            ended: true,
+            dropped: e.dropped.load(Ordering::Relaxed),
+            buffer_s: e.buffer_s,
+            ..Default::default()
+        })
+        .collect();
     // (The disk asked with the recorder let go.)
     if let Some(r) = &mut l.record {
         r.free = idn_open_protocol::diag::free_space_seen(
@@ -1853,9 +1902,23 @@ pub(super) fn look(sh: &Shared) -> Look {
     l
 }
 
+/// The failure watch (§M.27), each second until the desk stops, on a thread of its own that
+/// waits for no disk: what a disk that hangs does is what it has to tell. (It ran on the
+/// thread that saves the desk's files, and stood still for as long as that disk did.)
+pub(super) fn keep_watching(sh: &Shared) {
+    let mut tick = 0u64;
+    while !sh.stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(250));
+        tick += 1;
+        if tick.is_multiple_of(4) {
+            watch(sh);
+        }
+    }
+}
+
 /// One round of the watch: the desk looked at, each change an event (to the push
-/// channels and the site's log); the outputs' origin brought up to date.
-pub(super) fn watch(sh: &Shared) {
+/// channels and the site's log).
+fn watch(sh: &Shared) {
     // (Said here, each second: nothing to do while it is as it was.)
     sh.plugins
         .set_over_share(sh.said.settings().plugins_over_share);
@@ -1867,7 +1930,7 @@ pub(super) fn watch(sh: &Shared) {
     };
     // (From here, not from the clock: it only counts.)
     if let Some(line) = held {
-        idn_open_protocol::log::log(&format!("mixer: {line}"));
+        crate::said::say(crate::said::Said::Text(format!("mixer: {line}")));
     }
     // (No `desk` field: it would be every event's subject in the log's deduplication;
     // the Node says which program.)
@@ -1875,7 +1938,7 @@ pub(super) fn watch(sh: &Shared) {
         // (In the desk's own log too: holes in a playback or a recording are looked into
         // there. The clock, which counts them, says nothing.)
         if matches!(name, "soundcheck_late" | "recorder_late") {
-            idn_open_protocol::log::log(&format!("mixer: {text}"));
+            crate::said::say(crate::said::Said::Text(format!("mixer: {text}")));
         }
         sh.events.emit(name, level, &text, f);
     }
@@ -1886,15 +1949,32 @@ pub(super) fn watch(sh: &Shared) {
         "desk"
     };
     sh.events.log.problems_now(program, &problems_now(sh));
+}
+
+/// The outputs' origin and ends brought up to date.
+pub(super) fn tell_outputs(sh: &Shared) {
     tell_origin(sh);
     super::endpoints::reconcile(sh);
+}
+
+/// The files that couldn't be read; as last seen while one is being read again (its disk may
+/// hang).
+fn unread_now(sh: &Shared) -> UnreadFiles {
+    use std::sync::TryLockError;
+    let now = match sh.unread.try_lock() {
+        Ok(now) => now.clone(),
+        Err(TryLockError::Poisoned(e)) => e.into_inner().clone(),
+        Err(TryLockError::WouldBlock) => return sh.unread_seen.lock_ok().clone(),
+    };
+    sh.unread_seen.lock_ok().clone_from(&now);
+    now
 }
 
 /// What is wrong with the desk now (§M.27).
 fn problems_now(sh: &Shared) -> Vec<Value> {
     let mut out = sh.watcher.lock_ok().problems();
     // (One that couldn't be read isn't saved over: the same problem, told as that.)
-    let unread = sh.unread.lock_ok().clone();
+    let unread = unread_now(sh);
     let mut files = unread.clone();
     files.extend(sh.unsaved.lock_ok().clone());
     out.extend(files.iter().map(|(file, e)| {
@@ -1958,6 +2038,7 @@ impl Console {
     /// One round of the failure watch now (it runs each second by itself).
     pub fn watch_problems(&self) {
         watch(&self.shared);
+        tell_outputs(&self.shared);
     }
 }
 

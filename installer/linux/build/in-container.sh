@@ -35,7 +35,7 @@ cards_absent --locked
 # they are compiled; one that doesn't build is left out, not the build.
 cargo build --locked --release "${REST[@]}" --example avsync --example lab_avsync --example stream_log \
   --example beep_offset --example mqtt --example mqtt_watch \
-  --example modbus_sim --example hosted_link --example hosted_site --example site_viewer --example handset \
+  --example modbus_sim --example hosted_link --example hosted_site --example site_viewer --example handset --example app_data \
   --example sm_library --example desk_bench || echo "lab tools: some left out" >&2
 cargo build --locked --release "${GPU[@]}" --example va_gpu_check --example decode_bench \
   --example compose_bench --example gateway_feed || echo "lab tools (GPU): some left out" >&2

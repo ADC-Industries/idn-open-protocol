@@ -1138,6 +1138,12 @@ pub struct Settings {
     /// longer loses blocks. In memory it takes 4 bytes a sample: 192 kB a second and channel
     /// at 48 kHz. Kept with the desk, not taken from snapshots.
     pub record_buffer_s: u64,
+    /// The most memory that sound may take, MB of 2^20 bytes ([`RECORD_BUFFER_MIN_MB`] to
+    /// [`RECORD_BUFFER_MAX_MB`], 512 by default), from the next recording: where the seconds
+    /// take more, with many channels or at a high rate, they are cut to what fits. The
+    /// answer of `record_start` and the state's `record` say how many are in force. Kept
+    /// with the desk, not taken from snapshots.
+    pub record_buffer_mb: u64,
     /// How far a recording's writing may be behind before the problem `recorder_late` says
     /// so, seconds ([`RECORD_LATE_MIN_S`] to [`RECORD_LATE_MAX_S`], 2 by default); a block
     /// lost is one at once. Kept with the desk, not taken from snapshots.

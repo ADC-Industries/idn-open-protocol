@@ -867,6 +867,44 @@ fn worker() -> Worker {
     worker_with(Vec::new())
 }
 
+/// Whoever waits for an event returns when it is woken, once; one that waits is still given
+/// out first.
+#[test]
+fn whoever_waits_for_an_event_can_be_woken() {
+    let input = Input {
+        queue: queue(),
+        cmd: mpsc::channel().0,
+        stop: Arc::default(),
+        worker: None,
+        _node: None,
+    };
+    let long = Duration::from_secs(20);
+    let began = Instant::now();
+    input.wake();
+    assert!(input.recv(long).is_none());
+    assert!(began.elapsed() < long / 2);
+    assert!(input.recv(Duration::from_millis(1)).is_none());
+    (input.queue.q.lock_ok()).push_back(InputEvent::Error("one".into()));
+    input.wake();
+    assert!(matches!(input.recv(long), Some(InputEvent::Error(_))));
+    assert!(input.recv(long).is_none());
+    assert!(began.elapsed() < long / 2);
+}
+
+/// A block says when it was read from the network, not when its turn came; and no later than
+/// that. What is not known of a message is not said of the next.
+#[test]
+fn a_block_says_when_it_was_read() {
+    let mut w = worker();
+    let read = Instant::now();
+    let handled = read + Duration::from_millis(80);
+    w.read = Some(read);
+    assert_eq!(w.read_at(handled), read);
+    assert_eq!(w.read_at(handled), handled);
+    w.read = Some(handled);
+    assert_eq!(w.read_at(read), read);
+}
+
 /// Both ends of a TCP connection on this machine.
 fn tcp_pair() -> (TcpStream, TcpStream) {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1819,6 +1857,21 @@ fn the_worker_wakes_up_for_a_held_message() {
     // 2 lost: 3 waits for it.
     w.mc_seq[0].push(3, msg(), Duration::from_millis(10));
     assert!(w.longest_wait() <= Duration::from_millis(10));
+}
+
+/// In a wall, the worker looks often enough while a source is connected for a short stop of
+/// the program to be seen; with none it has nothing to look for.
+#[test]
+fn a_walls_worker_looks_often_while_a_source_is_connected() {
+    use crate::sync::{LOOK_SOON, Receiver, SyncConfig, SyncDelay};
+    let mut w = worker();
+    w.sync = Some(Receiver::new(SyncConfig::new("g", SyncDelay::Auto)));
+    assert_eq!(w.longest_wait(), Duration::from_millis(50));
+    let (ours, _theirs) = tcp_pair();
+    w.conns.insert(1, ours);
+    assert_eq!(w.longest_wait(), LOOK_SOON);
+    w.sync = None;
+    assert_eq!(w.longest_wait(), Duration::from_millis(50));
 }
 
 /// Where the source's sound leaves the connection for the rings (§E.26), the rings' blocks

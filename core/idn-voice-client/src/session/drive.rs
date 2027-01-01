@@ -117,6 +117,9 @@ fn send_waiting(sh: &Shared, ob: &mut Outbox, conn: &Conn, paced: bool) {
     }
 }
 
+/// Between two tries at the ping of an app that is awake again, while the writer is full.
+const ASK_AGAIN: Duration = Duration::from_millis(100);
+
 /// Sends a `ping`, marked in the outbox: its `pong` confirms what was sent before it. Not
 /// sent while the writer's queue is full (a slow uplink still sending what came before:
 /// the loop isn't held up, and the idle timeout still counts).
@@ -130,15 +133,25 @@ fn ping(sh: &Shared, conn: &Conn, live: &mut Liveness) {
     live.pinged(ping, sent);
 }
 
+/// The app said it is awake again, and hasn't had its answer yet.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Woken {
+    /// When, and what was handed over until then: a ping that went at that moment.
+    since: Ping,
+    /// The first ping that did go since; `None`: the writer has been full.
+    asked: Option<Ping>,
+}
+
 /// What tells a live connection from a dead one, beside the outbox's marks (the pings not
-/// yet answered): when anything last came from the server, and since when no ping could
-/// be sent (the writer full).
+/// yet answered): when anything last came from the server, since when no ping could
+/// be sent (the writer full), and the check of an app that is awake again.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Liveness {
     last_rx: Instant,
     /// Counted as a ping that went, so a link that dies under a full writer is still
     /// noticed in seconds, not at the idle timeout.
     blocked: Option<Ping>,
+    woken: Option<Woken>,
 }
 
 impl Liveness {
@@ -147,7 +160,42 @@ impl Liveness {
         Liveness {
             last_rx: now,
             blocked: None,
+            woken: None,
         }
+    }
+
+    /// The app is awake again at `since`: whether a check begins with it. (One at a time:
+    /// asked again and again, a dead link would never be given up.)
+    fn wakes(&mut self, since: Ping) -> bool {
+        if self.woken.is_some() {
+            return false;
+        }
+        self.woken = Some(Woken { since, asked: None });
+        true
+    }
+
+    /// That check still waits for a ping to go.
+    fn unasked(&self) -> bool {
+        self.woken.is_some_and(|w| w.asked.is_none())
+    }
+
+    /// When that check gives the link up, unless it is answered: `awake` after the waking and
+    /// the time for what was ahead of it then, whether or not a ping could go. Pings are
+    /// answered in order, `oldest_ping` is the first still open; only the answer to one that
+    /// went since counts: other messages may have been waiting on this side since before the
+    /// link died.
+    fn woken_by(
+        &mut self,
+        oldest_ping: Option<Ping>,
+        uplink: &Uplink,
+        awake: Duration,
+    ) -> Option<Instant> {
+        self.woken = self.woken.filter(|w| {
+            w.asked
+                .is_none_or(|a| oldest_ping.is_some_and(|p| p.at <= a.at))
+        });
+        let since = self.woken?.since;
+        Some(uplink.out_by(since).max(since.at) + awake)
     }
 
     /// `ping` sent (the writer no longer counted as blocked), or not (the writer full:
@@ -155,6 +203,9 @@ impl Liveness {
     fn pinged(&mut self, ping: Ping, sent: bool) {
         if sent {
             self.blocked = None;
+            if let Some(w) = &mut self.woken {
+                w.asked.get_or_insert(ping);
+            }
         } else {
             self.blocked.get_or_insert(ping);
         }
@@ -240,6 +291,8 @@ pub(super) async fn drive(
     let mut pace_period = sh.outbox.lock_ok().pace();
     let mut pace = every(start, pace_period);
     let mut candidate: Option<Task<Connected>> = None;
+    let awake = Duration::from_millis(sh.cfg.awake_ms);
+    let mut ask_again = every(start, ASK_AGAIN);
     loop {
         if h.hello {
             let now = sh.link();
@@ -300,6 +353,7 @@ pub(super) async fn drive(
         // The oldest ping unanswered, and nothing heard since it went: dead at this time.
         let uplink = *sh.uplink.lock_ok();
         let dead_at = live.dead_at(oldest_ping, &uplink, &link);
+        let woken_by = live.woken_by(oldest_ping, &uplink, awake);
         tokio::select! {
             biased;
             _ = async { let _ = close.wait_for(|c| *c).await; } => {
@@ -330,6 +384,14 @@ pub(super) async fn drive(
             _ = async { tokio::time::sleep_until(dead_at.unwrap_or(live.last_rx)).await }, if dead_at.is_some() => {
                 return End::Dropped(format!(
                     "no answer to a ping in {} ms", unanswered(&link).as_millis()
+                ));
+            }
+            _ = async { tokio::time::sleep_until(woken_by.unwrap_or(start)).await }, if woken_by.is_some() => {
+                // (The next connection from a fresh socket: this one's may belong to a
+                // network that is gone.)
+                sh.endpoints.lock_ok().rebind();
+                return End::Dropped(format!(
+                    "no answer in {} ms after waking", awake.as_millis()
                 ));
             }
             m = conn.rx.recv() => match m {
@@ -370,11 +432,24 @@ pub(super) async fn drive(
                 // QUIC moves to the new network by itself; a TCP connection made on the
                 // old one is dead: resume on a new one now, not at the idle timeout. (A
                 // change from before this connection was made is no reason.)
-                if conn.transport == Transport::WebSocket
-                    && sh.net_gen.load(Ordering::SeqCst) > net_at
-                {
-                    return End::Dropped("the network changed".into());
+                if sh.net_gen.load(Ordering::SeqCst) > net_at {
+                    if conn.transport == Transport::WebSocket {
+                        return End::Dropped("the network changed".into());
+                    }
+                    // Whether QUIC did move is asked now, not at the next `ping_s`.
+                    drain(sh, &conn, false);
+                    ping(sh, &conn, &mut live);
                 }
+            }
+            _ = sh.wake_drive.notified() => {
+                drain(sh, &conn, false);
+                let since = sh.uplink.lock_ok().ping(Instant::now());
+                if live.wakes(since) {
+                    ping(sh, &conn, &mut live);
+                }
+            }
+            _ = ask_again.tick(), if live.unasked() => {
+                ping(sh, &conn, &mut live);
             }
             _ = ping_every.tick() => {
                 ping(sh, &conn, &mut live);
@@ -501,6 +576,38 @@ mod tests {
         assert_eq!(live.dead_at(None, &up, &link), Some(t + s(5)));
         live.pinged(p, true);
         assert_eq!(live.dead_at(None, &up, &link), None);
+    }
+
+    /// Awake again with the writer full: the time counts from the waking though no ping went,
+    /// and a ping that goes later is given no more. Only the answer to one that went since ends
+    /// the check, and waking again meanwhile begins no other.
+    #[test]
+    fn waking_is_answered_in_time_or_the_link_is_given_up() {
+        let t = Instant::now();
+        let ms = |n: u64| t + Duration::from_millis(n);
+        let awake = Duration::from_millis(1500);
+        let (up, mut live) = (Uplink::new(t), Liveness::new(t));
+        let before = up.ping(ms(10));
+        live.pinged(before, true);
+        assert_eq!(live.woken_by(Some(before), &up, awake), None);
+        assert!(!live.unasked());
+
+        assert!(live.wakes(up.ping(ms(100))));
+        live.pinged(up.ping(ms(100)), false);
+        assert!(live.unasked());
+        assert_eq!(live.woken_by(Some(before), &up, awake), Some(ms(1600)));
+        // (The one from before answered: that says nothing.)
+        assert_eq!(live.woken_by(None, &up, awake), Some(ms(1600)));
+        assert!(!live.wakes(up.ping(ms(400))));
+        let went = up.ping(ms(900));
+        live.pinged(went, true);
+        live.pinged(up.ping(ms(1000)), true);
+        assert!(!live.unasked());
+        assert_eq!(live.woken_by(Some(went), &up, awake), Some(ms(1600)));
+        // Answered, a later one still open.
+        assert_eq!(live.woken_by(Some(up.ping(ms(1000))), &up, awake), None);
+        assert!(live.wakes(up.ping(ms(5000))));
+        assert_eq!(live.woken_by(None, &up, awake), Some(ms(6500)));
     }
 
     /// A `bye` while QUIC is tried: a resume there, or a fresh session there that took

@@ -140,7 +140,7 @@ fn main() -> ExitCode {
     // layout) go to the error output: into this program's log file and, run by the IDN
     // Node, its log (standard output is only kept as the bridge's last status line, so
     // they were lost there).
-    idn_open_protocol::log::set_logger(|m| eprintln!("{m}"));
+    idn_open_protocol::log::set_logger(idn_open_protocol::log::eprint_logger);
     // Its log file and crash reports (§N.16).
     idn_open_protocol::diag::init("idn-codec");
     idn_open_protocol::shutdown::install_for_command();

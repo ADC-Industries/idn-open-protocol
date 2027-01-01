@@ -592,7 +592,10 @@ impl SiteManager {
     /// When the Voice that couldn't start is tried again (Unix ms); `None`: it runs, a try is
     /// under way, or it isn't tried again.
     pub(crate) fn voice_retry_at_ms(&self) -> Option<u64> {
-        self.0.voice_off.lock_ok().as_ref()?.next_ms()
+        if let Some(off) = self.0.voice_off.lock_ok().as_ref() {
+            return off.next_ms();
+        }
+        self.voice_found()?.retry_at_ms()
     }
 
     /// [`set_voice_found`](Self::set_voice_found)'s.

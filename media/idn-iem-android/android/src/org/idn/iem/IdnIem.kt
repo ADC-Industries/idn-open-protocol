@@ -199,7 +199,11 @@ class IdnIem private constructor(
      *  the phone's sound output is lost, `error` says why (`playing` stays true: it is
      *  opened again as soon as it can be). `clock` is `"not_believed"` while the desk's
      *  clock can't be right (`clock_off_ms`: how old its times are, less than 0: ahead;
-     *  `way_or_clock_ms`, if there: it may be a network slower than that instead). */
+     *  `way_or_clock_ms`, if there: it may be a network slower than that instead).
+     *  `output` is what the phone gave [play] for its sound, null while there is none:
+     *  `{"sharing": "exclusive" | "shared", "performance": "low_latency" | "none" |
+     *  "power_saving", "slow", "burst_frames", "burst_ms", "buffer_ms"}`. `slow` true: this
+     *  phone has no low-latency sound output, worth telling the musician. */
     fun status(): JSONObject = JSONObject(call { nativeStatus(it) } ?: "{}")
 
     /** The desk's and the phone's own meters (on after [setMeters]`(true)`). */

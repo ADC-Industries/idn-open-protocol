@@ -199,3 +199,24 @@ fn a_second_card_follows_the_leading_one() {
     );
     assert!(off.abs() < 8_000.0, "off by {off} ns");
 }
+
+/// The leading card loses 60 ms, twice: from its next block on the timeline is its count again,
+/// and not where it would be had nothing been lost.
+#[test]
+fn the_timeline_is_the_cards_count_again_after_a_fault() {
+    let (mut lead, led) = Lead::new(RATE, 0xCA4D, FitSettings::default());
+    let (mut lost_ns, mut frames) = (0i128, 0i64);
+    for k in 1..=20 * i64::from(RATE) / BLOCK as i64 {
+        if k % 6_000 == 0 {
+            lost_ns += 60_000_000;
+            lead.card_fault();
+        }
+        frames += BLOCK as i64;
+        let count = i128::from(length_ns(frames, RATE));
+        // (Each call a little late, as calls are.)
+        let now = i128::from(5 * SECOND) + lost_ns + count + i128::from(k % 7) * 10_000;
+        lead.block(BLOCK, now);
+        let off = led.at(now).expect("it leads") - count;
+        assert!(off.abs() < 150_000, "block {k}: off by {off} ns");
+    }
+}

@@ -173,6 +173,10 @@ fn voice_health_is_the_engine_s() {
         schema_fields::<engine::VoiceHealth>()
     );
     assert_eq!(
+        interface("VoiceElsewhere"),
+        schema_fields::<engine::VoiceElsewhere>()
+    );
+    assert_eq!(
         interface("VoiceFeatures"),
         schema_fields::<crate::VoiceFeatures>()
     );

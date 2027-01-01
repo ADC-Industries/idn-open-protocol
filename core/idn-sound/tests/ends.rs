@@ -9,6 +9,7 @@ use idn_sound::ends::{CardIn, CardOut, Grade, Judge, Judged, NetIn, SoundJudge, 
 use idn_sound::fit::FitSettings;
 use idn_sound::play::{Edge, PlaySettings};
 use idn_sound::ring::ring;
+use idn_sound::still::Still;
 use idn_sound::take::TakeSettings;
 use idn_sound::time::{Account, Clock, Trip, sample_at};
 use idn_sound_bench::card::{Card, CardConfig, Wake};
@@ -19,6 +20,7 @@ use idn_sound_bench::sim::{SECOND, Sim};
 use std::cell::RefCell;
 use std::f64::consts::TAU;
 use std::rc::Rc;
+use std::sync::Arc;
 
 const RATE: u32 = 48_000;
 const BLOCK: usize = 64;
@@ -639,6 +641,51 @@ fn in_a_row(net: &mut NetIn, first: i64, count: i64, at: impl Fn(i64) -> i128) {
     }
 }
 
+/// Nothing comes for a while, twice, and then all of it at once: from a source on the site's
+/// clock and from one on its own. A dead moment is counted and not learned, a short hold-up
+/// is learned, and so is a way that is 30 ms longer after the first dead moment.
+#[test]
+fn a_dead_network_is_not_waited_for() {
+    const LEN: usize = 240;
+    let ms = i128::from(SECOND) / 1_000;
+    let start = 100 * i128::from(SECOND);
+    let begin = sample_at(start, RATE);
+    let own = Clock::Own(9);
+    // (How long nothing comes, how much longer the way is then, what is waited for, in ms, and
+    // how many dead moments there were.)
+    for (clock, dead, longer, waited, moments) in [
+        (SITE, 700, 0, 0.0..5.0, 2),
+        (own, 700, 0, 0.0..10.0, 2),
+        (SITE, 150, 0, 140.0..160.0, 0),
+        (own, 150, 0, 140.0..160.0, 0),
+        (SITE, 700, 30, 30.0..35.0, 2),
+    ] {
+        let mut net = a_source();
+        let what = format!("{clock:?}, {dead} ms, {longer} ms longer");
+        let mut now = start;
+        for i in 0..4_000 {
+            // (When its last sample is taken.)
+            let full = 5 * (i + 1);
+            let held = [5_000, 10_000].map(|from| (from, from + dead));
+            let held = held.iter().find(|(from, to)| (*from..*to).contains(&full));
+            let way = if full >= 5_000 + dead { 2 + longer } else { 2 };
+            let comes = held.map_or(full + way, |(_, to)| (full + way).max(*to));
+            now = (start + i128::from(comes) * ms).max(now);
+            let account = Account::taken(begin + i * LEN as i64, RATE, clock).after(5_000_000);
+            net.arrived(&account, &[vec![0.25f32; LEN]], now, SITE);
+        }
+        assert_eq!(net.taken_anew(), 0, "{what}");
+        let needs = network_ms(&mut net, now);
+        assert!(waited.contains(&needs), "{what}: {needs} ms");
+        let told = net.dead_moments();
+        assert_eq!(told.count, moments, "{what}");
+        if moments > 0 {
+            let longest = told.longest_ms();
+            assert!((695.0..=710.0).contains(&longest), "{what}: {longest} ms");
+        }
+    }
+}
+
 /// A source inside the limits all along whose clock is set, by some 40 ms either way:
 /// what was learned with the old time is forgotten within a second, and the path needs
 /// what it needs with the new.
@@ -1197,7 +1244,7 @@ fn judged(judge: &mut SoundJudge, now: &mut i128, seconds: f64, old: i64, late: 
         *now += i128::from(SECOND) / 200;
         let stamp = *now - i128::from(late + old);
         let account = Account::taken(sample_at(stamp, RATE) - 240, RATE, SITE);
-        last = judge.note(&account, 240, late + old, *now);
+        last = judge.note(&account, 240, late + old, 0, *now);
     }
     last
 }
@@ -1305,7 +1352,7 @@ impl Both {
             let account = Account::taken(first, RATE, SITE).after(5_000_000);
             let block = [vec![0.25f32; 240]];
             self.net.arrived(&account, &block, self.now, SITE);
-            let judged = self.ears.note(&account, 240, off, self.now);
+            let judged = self.ears.note(&account, 240, off, 0, self.now);
             let gone_by = [self.net.grade() == Some(Grade::Measured), judged.by_numbers];
             // (The receiving end allows for a quarter of a millisecond more.)
             for (i, more) in [250_000, 0].into_iter().enumerate() {
@@ -1557,7 +1604,6 @@ fn one_odd_moment_of_the_clock_loses_no_sound() {
 /// and whoever plays it is told to let go of the wait at once.
 #[test]
 fn a_clock_that_is_set_ahead_leaves_no_wait() {
-    let mut raised = 0;
     for step in [70, 100, 400, 1_000, 2_000] {
         for turn in (4_000..4_200).step_by(20) {
             let mut net = a_source();
@@ -1571,17 +1617,77 @@ fn a_clock_that_is_set_ahead_leaves_no_wait() {
                 most = most.max(ns);
             });
             let what = format!("{step} ms at block {turn}");
-            if most > 50_000_000 {
-                raised += 1;
-                assert_eq!(net.taken_anew(), 1, "{what}: the wait is let go of");
-            }
+            // (Found before a second late moment is: the wait is not even raised for it.)
+            assert!(most <= 5_000_000, "{what}: {most} ns");
             let learned = |i: i64, ns: i64| assert!(ns <= 5_000_000, "{what}: block {i}: {ns} ns");
             numbered_blocks(&mut net, Clock::Own(9), turn + 320..turn + 700, at, learned);
             let (off, missing) = in_place(&net, at(5 * (turn + 700)).0);
             assert!(off < 1_000 && missing == 0, "{what}: {off} off, {missing}");
         }
     }
-    assert!(raised > 0, "some of them had raised it");
+}
+
+/// This machine's clock is set by less than breaks a source's line, and set back later, and
+/// keeps its name. A source placed by its arrivals follows within seconds each time: the step
+/// is not waited for, and whoever plays it is told where it had raised the wait.
+#[test]
+fn a_clock_that_is_set_by_a_little_is_followed() {
+    let mut times = 0;
+    for step in [12, 25, 55, -12, -25, -55] {
+        // (Wherever in a second it is.)
+        for from in [4_000, 4_066, 4_140] {
+            let mut net = a_source();
+            let at = |ms: i64| match (5 * from..5 * from + 20_000).contains(&ms) {
+                true => (by_own(ms + step) + uneven(ms), OWN),
+                false => (by_own(ms) + uneven(ms), OWN),
+            };
+            numbered_blocks(&mut net, Clock::Own(9), 0..from, at, |_, _| {});
+            for begin in [from, from + 4_000] {
+                let what = format!("{step} ms at block {from}, from {begin} on");
+                let mut raised = false;
+                let before = net.taken_anew();
+                let blocks = begin..begin + 4_000;
+                numbered_blocks(&mut net, Clock::Own(9), blocks, at, |i, ns| {
+                    let found = i >= begin + 900;
+                    assert!(!found || ns <= 5_000_000, "{what}: block {i}: {ns} ns");
+                    raised |= ns > 10_000_000;
+                });
+                let told = net.taken_anew() - before;
+                assert_eq!(told, u64::from(raised), "{what}");
+                times += told;
+                let (off, missing) = in_place(&net, at(5 * (begin + 3_999)).0);
+                assert!(off < 1_000 && missing == 0, "{what}: {off} off, {missing}");
+            }
+        }
+    }
+    assert!(times > 0, "some of them had raised it");
+}
+
+/// The clock of a source that is placed by its numbers is set back by a few milliseconds, and
+/// put right after 20 s. Meanwhile its sound is waited for by as much more. From the first
+/// block after it that is over, and whoever plays it is told.
+#[test]
+fn a_small_step_back_that_is_put_right_leaves_no_wait() {
+    const LEN: i64 = 240;
+    let begin = sample_at(by_own(0), RATE);
+    let due = |i: i64| by_own(5 * (i + 1)) + 2_000_000;
+    for back_ms in [4, 8, 12, 19] {
+        let mut net = a_source();
+        in_a_row(&mut net, begin, 4_000, due);
+        let usual = net.own_need(due(4_000));
+        let set = begin + 4_000 * LEN - back_ms * i64::from(RATE) / 1_000;
+        in_a_row(&mut net, set, 4_000, |i| due(4_000 + i));
+        let more = net.own_need(due(8_000)) - usual;
+        assert!((more - back_ms * 1_000_000).abs() < 100_000, "{more} ns");
+        assert_eq!(net.taken_anew(), 1, "{back_ms} ms back");
+        in_a_row(&mut net, begin + 8_000 * LEN, 1, |_| due(8_000));
+        assert!(net.own_need(due(8_000)) - usual < 100_000, "{back_ms} ms");
+        assert_eq!(net.taken_anew(), 2, "{back_ms} ms back and right again");
+        in_a_row(&mut net, begin + 8_001 * LEN, 2_000, |i| due(8_001 + i));
+        assert!(net.own_need(due(10_001)) - usual < 100_000, "{back_ms} ms");
+        assert_eq!(net.taken_anew(), 2, "{back_ms} ms: and that is all");
+        assert_eq!(net.grade(), Some(Grade::Measured));
+    }
 }
 
 /// The clock's name while the site has another leader.
@@ -1715,6 +1821,60 @@ fn a_source_whose_clock_keeps_another_name_is_taken_by_its_arrivals_in_the_end()
     assert_eq!(names.net.grade(), Some(Grade::Estimated));
 }
 
+/// The same while its way has been 6 ms slower for some seconds: its line lies where the numbers
+/// were, not where that way is, so once it is quick again nothing looks late.
+#[test]
+fn a_source_taken_by_its_arrivals_while_its_way_is_slow_is_not_late_afterwards() {
+    let mut net = a_source();
+    let mut came = 0;
+    for i in 0..14_000i64 {
+        let ms = 5 * i;
+        let slow = if (42_000..52_000).contains(&ms) { 6 } else { 0 };
+        // (What was held up comes together with what follows it.)
+        came = (by_own(ms + slow) + uneven(ms)).max(came);
+        let source = if ms < 20_000 { SITE } else { Clock::Own(7) };
+        let account = Account::taken(sample_at(by_own(ms), RATE) - 240, RATE, source);
+        let account = account.after(5_000_000);
+        let late = net.arrived(&account, &[vec![0.25f32; 240]], came, SITE);
+        if (50_100..52_000).contains(&ms) {
+            assert_eq!(net.grade(), Some(Grade::Estimated));
+            assert!((5_500_000..8_500_000).contains(&late), "{ms} ms: {late} ns");
+        } else if ms >= 52_100 {
+            assert!(late < 2_500_000, "{ms} ms: {late} ns");
+        }
+    }
+    assert_eq!(net.taken_anew(), 0);
+    assert!(net.own_need(came) < 9_000_000, "{}", net.own_need(came));
+}
+
+/// The names differ for longer than its numbers are carried, and agree again: the source is
+/// back at its numbers from that block on, across no more than a seam as on the way out.
+/// Nothing begins anew, and what was learned of its way is known all the time.
+#[test]
+fn a_source_returns_to_its_numbers_when_the_names_agree_again() {
+    for from in [20_000, 20_330] {
+        let mut names = Names::new();
+        let away = |ms: i64| match ms < from {
+            true => (SITE, SITE, 0),
+            false => (Clock::Own(7), SITE, 0),
+        };
+        for back in [60_000, 110_000] {
+            names.until(back, away);
+            assert_eq!(names.net.grade(), Some(Grade::Estimated), "{back} ms");
+            // From the first block on, each is in the ring by its numbers.
+            for end in (back + 100..back + 3_000).step_by(100) {
+                assert_eq!(names.until(end, |_| (SITE, SITE, 0)), None, "{end} ms");
+                let (off, missing) = in_place(&names.net, names.came);
+                assert!(off < 1_000 && missing <= 960, "{end} ms: {off}, {missing}");
+                let learned = names.net.own_need(names.came);
+                assert!((12_000_000..20_000_000).contains(&learned), "{learned} ns");
+            }
+            assert_eq!(names.net.grade(), Some(Grade::Measured), "{back} ms");
+            assert_eq!(names.net.taken_anew(), 0, "{back} ms");
+        }
+    }
+}
+
 /// Another name and another time: the source begins anew as with any other clock. Numbers that
 /// are 5 s older, this machine's clock 100 ms on from the numbers' (and as far on when both
 /// have one name again).
@@ -1802,5 +1962,355 @@ fn a_delay_no_ring_holds_is_not_gone_to() {
             assert_eq!(out.delay_ns(), 60_000_000, "block {i}");
             assert_eq!(block, [0.25; 480], "block {i}");
         }
+    }
+}
+
+/// What a card did whose machine stood still now and then ([`stood_still`]).
+struct Stood {
+    /// Each block: when it was asked for, in milliseconds, how long after it was taken its
+    /// sound was really heard, in nanoseconds, and the block.
+    blocks: Vec<(i64, i64, [f32; 240])>,
+    /// The most delay that was wanted.
+    wanted_ns: i64,
+    missing: u64,
+    far_jumps: u64,
+    moves: u64,
+}
+
+/// A source of a constant sound in blocks of 10 ms and a card with a buffer of two blocks of
+/// 5 ms, for `ms` milliseconds. From each of `stands` on, for `long` milliseconds, nothing
+/// runs: the card's buffer runs empty, and it tells of that when all goes on. It then asks for
+/// two blocks at one moment and says that the first is heard now, though it begins to play 5 ms
+/// later. What the source should have sent comes a moment after that.
+fn stood_still(edge: Edge, group_ns: i64, stands: &[i64], long: i64, ms: i64) -> Stood {
+    const MS: i64 = 1_000_000;
+    let start = 100 * i128::from(SECOND);
+    let zero = sample_at(start, RATE);
+    let (mut writer, reader) = ring(1 << 16);
+    let mut card = CardOut::new(
+        edge,
+        RATE,
+        RATE,
+        vec![reader],
+        FitSettings::default(),
+        PlaySettings::default(),
+        HoldSettings::default(),
+    )
+    .expect("a playing end");
+    card.follow_group(group_ns);
+    let needs = Delay::none()
+        .with(Part::Source, 10 * MS)
+        .with(Part::Network, 5 * MS)
+        .with(Part::Safety, 300_000);
+    let mut stood = Stood {
+        blocks: Vec::new(),
+        wanted_ns: 0,
+        missing: 0,
+        far_jumps: 0,
+        moves: 0,
+    };
+    // Up to when the sound was sent, and when the card's next block is really heard, in ms.
+    let (mut sent, mut heard) = (0i64, 10i64);
+    for t in 0..ms {
+        if stands.iter().any(|s| (*s..*s + long).contains(&t)) {
+            continue;
+        }
+        let says: &[i64] = if stands.iter().any(|s| *s + long == t) {
+            card.card_fault();
+            heard = t + 5;
+            &[0, 5]
+        } else if heard - 10 == t {
+            &[10]
+        } else {
+            &[]
+        };
+        for held in says {
+            let mut out = [0.0f32; 240];
+            let now = start + i128::from(t * MS);
+            let stated = card.block(&mut [&mut out[..]], now, held * MS, SITE, needs);
+            // (The delay said to be played goes by how long the card is thought to hold it.)
+            let more = (heard - t) * MS - stated.part(Part::Output);
+            stood.blocks.push((t, card.delay_ns() + more, out));
+            stood.wanted_ns = stood.wanted_ns.max(stated.total_ns());
+            heard += 5;
+        }
+        while sent + 10 <= t {
+            writer.write(zero + sent * i64::from(RATE / 1_000), &[0.25; 480]);
+            sent += 10;
+        }
+    }
+    let missing = card.player().missing(0).expect("a channel");
+    stood.missing = missing.missing_samples;
+    stood.far_jumps = card.player().stats().far_jumps;
+    stood.moves = card.moves();
+    stood
+}
+
+/// A program that stands still three times, a little longer than its card's buffer lasts or
+/// much longer: the sound is at the delay wanted again a fifth of a second after each, was
+/// never far from it, and what was not there is counted. By itself and in a group, on the
+/// site's clock and on the card's own.
+#[test]
+fn a_card_that_ran_empty_is_at_its_delay_again_and_nothing_adds_up() {
+    let stands = [6_000, 10_000, 14_000];
+    for (edge, long) in [
+        (Edge::Site, 20),
+        (Edge::Site, 60),
+        (Edge::Foreign, 20),
+        (Edge::Foreign, 60),
+    ] {
+        for group_ns in [0, 50_000_000] {
+            let stood = stood_still(edge, group_ns, &stands, long, 34_000);
+            let what = format!("{edge:?}, {long} ms, group {group_ns} ns");
+            assert!(stood.wanted_ns >= group_ns.max(30_000_000), "{what}");
+            for (t, played, block) in stood.blocks.iter().filter(|b| b.0 > 3_000) {
+                let off = played - stood.wanted_ns;
+                let since = stands.iter().map(|s| t - s - long);
+                let since = since.filter(|s| *s >= 0).min().unwrap_or(i64::MAX);
+                let most = if since < 200 { 7_000_000 } else { 2_000_000 };
+                assert!(off.abs() < most, "{what}, {t} ms: off by {off} ns");
+                let whole = block.iter().all(|x| (x - 0.25).abs() < 0.01);
+                assert!(whole || since < 40, "{what}, {t} ms: a hole or a step");
+            }
+            if long == 60 {
+                // The two blocks that were asked for before the source went on.
+                let missing = stood.missing;
+                assert!((1..=3 * 720).contains(&missing), "{what}: {missing}");
+            }
+            let jumps = stood.far_jumps;
+            assert!((3..=6).contains(&jumps), "{what}: {jumps}");
+            let moves = if edge == Edge::Site { 3 } else { 0 };
+            assert_eq!(stood.moves, moves, "{what}");
+        }
+    }
+}
+
+/// A card whose buffer runs empty all the time, also before its calls have settled after the
+/// time before: the sound is never further from its delay than the card is wrong about how
+/// long it holds it.
+#[test]
+fn a_card_that_runs_empty_all_the_time_does_not_fall_behind() {
+    for every in [80, 250] {
+        let stands: Vec<i64> = (0..30_000 / every).map(|k| 3_000 + k * every).collect();
+        for edge in [Edge::Site, Edge::Foreign] {
+            let stood = stood_still(edge, 50_000_000, &stands, 30, 33_000);
+            for (t, played, _) in stood.blocks.iter().filter(|b| b.0 > 3_000) {
+                let off = played - stood.wanted_ns;
+                let what = format!("{edge:?}, every {every} ms, at {t} ms");
+                assert!(off.abs() < 7_000_000, "{what}: off by {off} ns");
+            }
+        }
+    }
+}
+
+/// Blocks of 5 ms on a way of 45 ms where 55 are waited, and every 400 ms nothing comes for 100
+/// and then all of it. If the program stood still, card and all, that is not held against the
+/// numbers. If it was the network, so much is lost by them that the source is played by its
+/// arrivals. At the receiving end and at a receiver that only asks whose time to go by.
+#[test]
+fn what_a_stop_of_the_program_lost_is_no_fault_of_the_numbers() {
+    const MS: i64 = 1_000_000;
+    for program in [true, false] {
+        let still = Arc::new(Still::default());
+        let mut net = a_source();
+        net.excused_by(still.clone());
+        net.set_wait(NetWait::Fixed(55 * MS), 0);
+        let mut ears = SoundJudge::new(TrustSettings::default(), Some(55 * MS));
+        let start = 100 * i128::from(SECOND);
+        let at = |ms: i64| start + i128::from(ms * MS);
+        let mut block = 0i64;
+        for ms in 0..20_000i64 {
+            let stands = ms > 5_000 && ms % 400 < 100;
+            if ms % 5 == 0 && !(stands && program) {
+                still.called(at(ms), 10 * MS);
+            }
+            // (Whole at the end of its 5 ms, and 45 ms on its way.)
+            while !stands && (block + 1) * 5 + 45 <= ms {
+                let first = 100 * i64::from(RATE) + block * 240;
+                let account = Account::taken(first, RATE, SITE).after(5_000_000);
+                let (off, now) = ((ms - (block + 1) * 5) * MS, at(ms));
+                net.arrived(&account, &[vec![0.25f32; 240]], now, SITE);
+                let here = still.within(now - i128::from(off), now);
+                ears.note(&account, 240, off, here, now);
+                block += 1;
+            }
+        }
+        let name = if program { "measured" } else { "not_believed" };
+        assert_eq!(net.grade().map(Grade::name), Some(name));
+        assert_eq!(ears.grade().map(Grade::name), Some(name));
+        assert_eq!(net.taken_anew() == 0, program);
+    }
+}
+
+/// Sound that comes 30 ms late while no card has called yet (the output isn't open, or nobody
+/// plays it): as much is learned as where nobody is asked whether the program stood still.
+#[test]
+fn a_card_that_has_not_called_yet_excuses_no_lateness() {
+    const MS: i64 = 1_000_000;
+    for clock in [SITE, Clock::Own(9)] {
+        let need = |asks: bool| {
+            let mut net = a_source();
+            if asks {
+                net.excused_by(Arc::new(Still::default()));
+            }
+            let start = 100 * i128::from(SECOND);
+            let mut now = start;
+            for block in 0..30i64 {
+                let first = 100 * i64::from(RATE) + block * 240;
+                let account = Account::taken(first, RATE, clock).after(5_000_000);
+                // (But the first: it tells where a clock of its own lies.)
+                let late = if block == 0 { 0 } else { 30 * MS };
+                now = start + i128::from((block + 1) * 5 * MS + late);
+                net.arrived(&account, &[vec![0.25f32; 240]], now, SITE);
+            }
+            net.own_need(now)
+        };
+        let learned = need(true);
+        assert!(learned > 30 * MS - 1_000, "{clock:?}: {learned} ns");
+        assert_eq!(learned, need(false), "{clock:?}");
+    }
+}
+
+/// A card that says in its first second that it holds 6 ms less than it does, in a group whose
+/// delay is longer than its own: soon after that second is let go of, the sound is at the delay
+/// wanted, and not 6 ms later for as many seconds.
+#[test]
+fn a_cards_first_second_leaves_no_delay_behind() {
+    const MS: i64 = 1_000_000;
+    for edge in [Edge::Site, Edge::Foreign] {
+        let start = 100 * i128::from(SECOND);
+        let (mut writer, reader) = ring(1 << 16);
+        let mut card = CardOut::new(
+            edge,
+            RATE,
+            RATE,
+            vec![reader],
+            FitSettings::default(),
+            PlaySettings::default(),
+            HoldSettings::default(),
+        )
+        .expect("a playing end");
+        card.follow_group(50 * MS);
+        let needs = Delay::none()
+            .with(Part::Source, 10 * MS)
+            .with(Part::Safety, 300_000);
+        for t in (0..4_000i64).step_by(5) {
+            if t % 10 == 0 {
+                writer.write(sample_at(start, RATE) + (t - 10) * 48, &[0.25; 480]);
+            }
+            let mut out = [0.0f32; 240];
+            let says = if t < 1_000 { 4 } else { 10 };
+            let now = start + i128::from(t * MS);
+            let stated = card.block(&mut [&mut out[..]], now, says * MS, SITE, needs);
+            let off = card.delay_ns() - stated.total_ns();
+            assert!(
+                t < 1_600 || off.abs() < 2 * MS,
+                "{edge:?}, {t} ms: off by {off} ns"
+            );
+        }
+        assert_eq!(card.player().stats().far_jumps, 1, "{edge:?}");
+    }
+}
+
+/// The clock a card is called by is set back by 12 ms: until its line is found again it seems
+/// to hold its sound that much longer. Then the sound is at its usual delay at once: what was
+/// never needed is not held.
+#[test]
+fn a_clock_set_back_leaves_no_delay_at_the_card() {
+    const MS: i64 = 1_000_000;
+    for edge in [Edge::Site, Edge::Foreign] {
+        let start = 100 * i128::from(SECOND);
+        let (mut writer, reader) = ring(1 << 16);
+        let mut card = CardOut::new(
+            edge,
+            RATE,
+            RATE,
+            vec![reader],
+            FitSettings::default(),
+            PlaySettings::default(),
+            HoldSettings::default(),
+        )
+        .expect("a playing end");
+        let needs = Delay::none()
+            .with(Part::Source, 10 * MS)
+            .with(Part::Safety, 300_000);
+        let (mut usual, mut most) = (0, 0);
+        for t in (0..8_000i64).step_by(5) {
+            if t % 10 == 0 {
+                writer.write(sample_at(start, RATE) + (t - 10) * 48, &[0.25; 480]);
+            }
+            let mut out = [0.0f32; 240];
+            let back = if t < 4_000 { 0 } else { 12 };
+            let now = start + i128::from((t - back) * MS);
+            let stated = card.block(&mut [&mut out[..]], now, 10 * MS, SITE, needs);
+            if t == 3_995 {
+                usual = stated.total_ns();
+            }
+            most = most.max(stated.total_ns());
+            let off = card.delay_ns() - usual;
+            assert!(t < 5_600 || off.abs() < MS, "{edge:?}, {t} ms: {off} ns");
+        }
+        assert!(most - usual > 10 * MS, "{edge:?}: {most}, usually {usual}");
+        assert_eq!(card.overstated(), 1, "{edge:?}");
+    }
+}
+
+/// A source that is placed by its arrivals makes no sound for 0.3 s, which is no pause to the
+/// playing end, or for 2 s, which is one, and its numbers go on where they were. The line is
+/// set where its sound comes now in both, and the sound is whole and at the delay wanted soon
+/// after. Missing is what was not there for 0.3 s, and no more than the time that took; of the
+/// 2 s, only the time it took.
+#[test]
+fn a_source_that_paused_is_placed_and_played_anew() {
+    const MS: i64 = 1_000_000;
+    const BEGIN: i64 = 8_000;
+    for (gap, least, most) in [(300, 280, 580), (2_000, 0, 280)] {
+        let mut net = a_source();
+        let reader = net.reader(0).expect("a channel");
+        let mut card = CardOut::new(
+            Edge::Site,
+            RATE,
+            RATE,
+            vec![reader],
+            FitSettings::default(),
+            PlaySettings::default(),
+            HoldSettings::default(),
+        )
+        .expect("a playing end");
+        let start = 100 * i128::from(SECOND);
+        let (mut block, mut before) = (0i64, 0);
+        for t in (0..BEGIN + gap + 4_000).step_by(5) {
+            let now = start + i128::from(t * MS);
+            if !(BEGIN..BEGIN + gap).contains(&t) {
+                let account = Account::taken(1_000_000 + block * 240, RATE, Clock::Own(9));
+                net.arrived(&account, &[vec![0.25f32; 240]], now, SITE);
+                block += 1;
+            }
+            if t < 1_000 {
+                continue;
+            }
+            let needs = net.needs(now).with(Part::Safety, 300_000);
+            let mut out = [0.0f32; 240];
+            let at = now + i128::from(MS);
+            let stated = card.block(&mut [&mut out[..]], at, 5 * MS, SITE, needs);
+            let missing = card.player().missing(0).expect("a channel").missing_samples as i64;
+            if t == BEGIN - 5 {
+                before = missing;
+            }
+            if t == BEGIN + gap + 3_995 {
+                let missing = missing - before;
+                let range = least * 48..=most * 48;
+                assert!(range.contains(&missing), "{gap} ms: {missing} missing");
+            }
+            if t >= BEGIN + gap + 500 {
+                // (A path's first allowance may still be held.)
+                let off = card.delay_ns() - stated.total_ns();
+                assert!((-MS..3 * MS).contains(&off), "{gap} ms, at {t}: {off} ns");
+                let whole = out.iter().all(|x| (x - 0.25).abs() < 0.01);
+                assert!(whole, "{gap} ms, at {t}: a hole");
+            }
+        }
+        assert_eq!(net.taken_anew(), 0, "{gap} ms");
+        assert_eq!(net.dead_moments().count, 0, "{gap} ms: it had paused");
     }
 }

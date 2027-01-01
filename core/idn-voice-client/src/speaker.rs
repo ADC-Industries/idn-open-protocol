@@ -15,7 +15,7 @@ use idn_voice_audio::jitter::Counters;
 use idn_voice_audio::timed::out::{self, SpeakerSettings};
 use idn_voice_audio::timed::{TalkIn, TalkOut, TalkSettings, talk};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -157,12 +157,17 @@ struct Talks {
 /// The audio thread's side.
 pub(crate) struct Playing {
     started: Instant,
+    /// The app's output ran empty ([`Speaker::card_fault`]).
+    fault: Arc<AtomicBool>,
     speaker: out::Speaker<Key>,
 }
 
 impl Play for Playing {
     fn pull(&mut self, out: &mut [f32], held_ns: i64) {
         let now = self.started.elapsed().as_nanos() as i128;
+        if self.fault.swap(false, Ordering::Relaxed) {
+            self.speaker.card_fault();
+        }
         self.speaker.pull(&mut [out], now, held_ns);
     }
 
@@ -179,6 +184,8 @@ pub(crate) struct Speaker {
     talks: Mutex<Talks>,
     /// Wakes the task that looks after them.
     wake: Arc<Notify>,
+    /// Told to the audio thread's side without its lock.
+    fault: Arc<AtomicBool>,
     pub playing: Mutex<Playing>,
 }
 
@@ -189,9 +196,11 @@ impl Speaker {
             talkers: MAX_TALKERS,
             ..SpeakerSettings::default()
         };
+        let fault = Arc::<AtomicBool>::default();
         Speaker {
             started,
             wake: Arc::default(),
+            fault: fault.clone(),
             talks: Mutex::new(Talks {
                 talks: HashMap::new(),
                 site: FIRST_LIMITS,
@@ -203,9 +212,16 @@ impl Speaker {
             }),
             playing: Mutex::new(Playing {
                 started,
+                fault,
                 speaker: out::Speaker::new(1, SPEAKER_RATE, settings),
             }),
         }
+    }
+
+    /// The app's output ran empty: the talkers go back to their delays at the next pull.
+    /// Never waits.
+    pub fn card_fault(&self) {
+        self.fault.store(true, Ordering::Relaxed);
     }
 
     /// The time since the start, ns.
@@ -282,11 +298,15 @@ impl Speaker {
             return false;
         };
         let settings = TalkSettings::handset(talks.limits(key.2));
-        let Some((into, out)) = talk(decoder, 1, SPEAKER_RATE, settings) else {
+        let Some((mut into, out)) = talk(decoder, 1, SPEAKER_RATE, settings) else {
             return false;
         };
         let gain = talks.volumes.get(&key.2).copied().unwrap_or(1.0);
-        let over = self.playing.lock_ok().speaker.add(key, out, gain);
+        let over = {
+            let mut playing = self.playing.lock_ok();
+            into.excused_by(playing.speaker.still());
+            playing.speaker.add(key, out, gain)
+        };
         if over.is_some() {
             return false;
         }

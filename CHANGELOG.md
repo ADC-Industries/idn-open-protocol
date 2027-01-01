@@ -34,6 +34,402 @@ people who integrate against the crate. Newest first.
   out.frame_rate = (30000, 1001);
   ```
 
+## [Unreleased]
+
+## [v0.4.59-Beta94] — 2026-12-31 (pre-release)
+
+### Added
+
+- **IDN Voice in a program of its own: `idn-voice-server`.** Started beside a Site Manager with
+  `voice: 'elsewhere'` (`voice_elsewhere` in `host::Config` and `SidecarOptions`,
+  `IDN_VOICE=elsewhere`), it keeps talks, calls and phones going while that Site Manager restarts.
+  Voice's folder stays as it is. The Site Manager's `/voice` goes on working (passed on, WebSockets
+  too), and so do `setFeatures()`, `setVoiceOrigins()`, `voiceSessions()` and app data; while the
+  Voice server doesn't answer they are refused with the new code `not_reached` (503).
+  `GET /api/v1/voice` has `elsewhere` and `local`, the address on this machine (port 29205) where
+  Voice's administrators' API takes the site's API key. The health has `voice_elsewhere` and the
+  problem `voice_away`, after `IDN_VOICE_SERVER_AWAY_S`; backups and snapshots ask the Voice server
+  for a copy of its store, and a snapshot says `voice_left_out` when there was none. While the Site
+  Manager is away tokens and program keys used before go on signing in, a name and password are
+  refused with the new code `site_away`, and audit records wait for it, each taken once (`record` in
+  its detail). A token withdrawn meanwhile holds until it is back. `messaging: false`
+  (`IDN_MESSAGING`) stays the Site Manager's option: the Voice server takes it from there. One Voice
+  server runs on a folder, and while it does no restore is put in place there (`in_use`): stop it
+  first. After one that was killed, read the sessions again (docs/HOSTING.md). Off by
+  default: `voice: true` is as before. The crate `idn-voice-server` is a library too. See
+  core/idn-voice-server/README.md, with what isn't there yet.
+- `idn_voice::Host::{vouches, sign_in_closed, unanswered, site_state}`, for a host that may be out of
+  its site's reach; each has a default. `idn_common::soon::bind_soon`.
+- `idn_voice::serve_https`, `idn_voice::data::DataReply::to` and `Hub::list_origins`, for a program
+  that serves Voice's routes, or hands on its app data, itself.
+- **In-ear library for Android: what the phone gave for its sound output** is in `status()`: `output`
+  `{sharing, performance, slow, burst_frames, burst_ms, buffer_ms}` (null while there is none). `slow`
+  true: this phone has no low-latency output, and the app can tell the musician. See
+  docs/ANDROID-IEM.md.
+- **Desk: how its clock keeps up** on a machine short of processor: `ConsoleConfig::keep_up`
+  (`idn_mixer::KeepUpConfig`): `catch_up`, how late a block may start and still be made (50 ms, as
+  before), and `breathe`, how often a clock that never waits pauses for a moment (50 ms).
+- **In-ears: which side was late.** The desk marks the frames it sent late itself
+  (`idn_iem::wire::SENT_LATE`, bit 1 of an AUDIO packet's flags) and counts them (the state's
+  `iem.late_frames`). The receiver's status has `counters.desk_late` and `brief_ms`, what is waited
+  for a while only; `idn iem listen` prints both. Rust: `idn_sound::brief`,
+  `idn_sound::delay::Learned::sent_late`.
+- `idn_sound::fit::Fit::{lost_frames, steps, settling}` and `FitSettings::settle_ns`, for a playing end
+  with a fit of its own: tell the fit that the card lost frames, and call `Player::at_once` when
+  `steps` has moved.
+- `idn_sound::still::{Still, StillSettings}` and `NetIn::excused_by`: the side that plays notes its
+  card's calls (`Still::called`), and the side that receives takes off what a block was late by for
+  this program's own standing still.
+- **Desk: how the output card really plays** is in the state: `latency.card_out` `{delay_ms, wanted_ms,
+  faults, stalls, falls_at_once, rises, missing_samples}` (null without one), and `latency.to_card_ms`,
+  the whole way to that card's sound. `total_ms` is what it was: the desk without its card. In Rust:
+  `DeskCards::output` and `TimedIn::plays` give an `idn_audio::timed::CardPlays`.
+- **Display: gaps that are the screen's own** are in `stats.sound`: `card_faults`, `card_stalls` and
+  `falls_at_once`, left out while there were none (`SoundStats::at_the_card`).
+- **`card_silent_ms`** in a display's `stats.sound` (`SoundStats::silent_for`), and
+  `idn_audio::timed::CardPlays::silent_ms`: for how long the card played nothing because it stood still
+  so long that it was begun anew, with its first calls after that. That is not in `missing_samples`:
+  nobody asked for those samples. The status line of `Playback::timed` says `silent for N ms (it stood
+  still M times)`.
+- **`TimedIn::keeps_its_clock`**, with `TimedIn::{read_at, numbered_by, go_over}` and
+  `TimedOut::read_at`: sound that the clock doesn't number plays on without a break when the Node names
+  another clock (see "Fixed"). `idn_open_protocol::node::clock::{sound_clock_turned, turned_ns}` tell by
+  how much the time has jumped with that.
+- **`AudioIn::read`**: when a block was read from the network, before it waited for its turn in the
+  input. `TimedIn::lay_here` and `NetIn::lay_here` take how long it lay here, and
+  `idn_sound::delay::Learned::came_from` learns the two apart (`LearnSettings::own_window_s`, 60 s).
+- `Input::wake`: whoever waits in `Input::recv` returns at once.
+- `idn_sound::delay::LearnSettings::{prove_s, calm_s}`: what was late in the first minute is on trial
+  (on with `just_started`). `Learned::only_since`, `NetIn::only_since` and
+  `idn_sound::together::{SoundEnd::only_since, Settings::{wall_apart_ns, wall_apart_for_ns,
+  wall_apart_rest_ns}}`, for a wall's sound that is far behind its pictures.
+- `idn_sound::pause::Pause`, `ring::{Reader::came, Came}` and `play::{Player::paused,
+  PlaySettings::pause_ns}` (500 ms; 0: never a pause). `ring::Writer::{write_numbered, came_too_late}`,
+  for sound whose numbers are the source's own and tell the time: with them a dead network is told from
+  a pause (`Came::run`). `NetIn` does it for you.
+- **`idn_sound::delay::LearnSettings::dead_ns`** (200 ms; 0: off): when nothing came from a network for
+  longer than that and then all of it at once (the next block more than half of that time later,
+  against its own time, than the last one), how late it came is not learned (see "Fixed"). Set it with
+  `DeskCards::set_dead_after`, `TimedIn::dead_after`, `ReceiveSettings::dead_ns`, or in the `learn` of
+  `together::Settings`. For a path of your own: `Learned::came` for each block of a network
+  (`Learned::note` learns all it is told), `Learned::dead_moments`, `NetIn::dead_moments`, and
+  `idn_sound::dead::{DeadMoments, DeadTold}`.
+- **Dead moments of a network are counted**, `dead_moments` and `longest_dead_ms`: in the desk's `lanes`
+  (`NetState`), the switcher's sound sources, a display's `stats.sound` and `stats.waits` (left out while
+  there were none; `SoundStats::dead_for`) and the in-ears' status. The status lines of
+  `Playback::timed`, `Playback::receiver` and an AES67 sender say `dead moments N (the longest M ms)`.
+- `idn_sound::ends::SoundJudge::way_ns`: what a source's way here takes at least, by the last half a
+  minute.
+- `idn_sound::delay::LearnSettings::{trial_s, trial_ends_s, just_started}` and `TimedIn::just_started`, for
+  a program that begins to receive as it starts; off by default.
+- `idn_sound::still::StillSettings::{of_a_thread, over_ns, beyond_ns}` and `idn_sound::together::Together::{excused_by,
+  seen_held}`, for a thread that takes pictures and looks again by itself. `NetIn::excused_by` may be given several.
+- **Voice client: `Client::awake`** (`idn_voice_awake` in the C ABI), for an app that runs again after
+  the phone slept: the server is asked at once, and with no answer within `awake_ms` (1500, new in the
+  configuration) the session is resumed on a new connection at once, with the usual events. A link that
+  lives is left as it is; while not connected it is tried again at once.
+- Voice client: the example `app_data` sends requests of app data by hand, checks the answers and
+  pushes, and prints every event of the link with its time.
+- Voice client: `Client::speaker_fault` and `idn_voice_speaker_fault` in the C ABI, for an app whose output
+  tells of underruns. `idn_voice_audio::timed`: `Speaker::{card_fault, still}`, `TalkIn::excused_by`,
+  `TalkOut::at_once`.
+- `idn_sound::fit::{FitSettings, NetworkFit}`: `step_least_ns` and `step_windows` for a small step of a
+  source's clock, and `resume_ns` for how long its blocks must come evenly after a gap until its line is
+  set there (200 ms over a network; not to be confused with `PlaySettings::pause_ns`, from when on a
+  playing end takes silence for a pause).
+- `idn_sound::delay::{LearnSettings::start_off_ns, Learned::start_over}`: whether a path's beginning had
+  made it be waited for too long.
+- `idn_sound::fit::Fit::sooner` and `ends::CardOut::overstated`: how often a card had seemed to hold its
+  sound for longer than it does. `idn_voice_audio::timed::TalkOut::hold_anew`.
+- `idn_sound::delay::Held::{not_needed, leaves, is_to_leave, may_leave, left}` and
+  `HoldSettings::{leave_from_ns, leave_rest_ns}`, for a playing end of your own: when to leave a delay
+  that turned out not to be needed at once (`Player::at_once`). `ends::CardOut::let_go` does it.
+- Rust: `RouterEvent::Connected(tx)`: a transmitter was connected to, for the first time or again.
+  Whoever counts the samples of one that numbers none passes it on: `Places::connected`,
+  `PulledIn::connected`, `DeskCards::net_connected`, `Playback::another_connection`,
+  `Aes67Sender::another_connection`.
+- **Desk: `record_buffer_mb`** (`desk`, 16 to 16384, 512 by default): the most memory a
+  recording's sound may take while it waits for its disk. `record_buffer_s` of many channels at a
+  high rate took gigabytes; the seconds are now cut to what fits. `record_start`'s answer and the
+  state's `record` say the seconds and the memory in force (`buffer_s`, `buffer_mb`), and so does
+  a line in the log.
+- **Switcher: `ServiceConfig::open_wait`** (`--open-wait S`, 5 s by default): how long
+  `add_input` waits for a file, a list or a slideshow to open (see "Fixed").
+- **`StreamSettings::sound_carry`** (`gateway.sound_carry_s`, 30 s by default, 0 for off): how
+  long the sample numbers of a source are still used while its clock and the machine's have
+  different names (see "Fixed").
+- **`idn_web::engine::Engine::turn_of`** and **`settle`** (with defaults): an engine says which of
+  its commands are done behind the push channel, which then goes on with those after them.
+- **Windows: a virtual camera of your product's own.** Two build settings, read from the
+  environment of the build, `IDN_CAMERA_CLSID` (the class id of `idn_camera.dll`) and
+  `IDN_CAMERA_NAME` (the name programs list the camera by, and the class's description in the
+  registry), so that two products built on IDN can each have their camera on one PC, and uninstalling one
+  leaves the other working. The shared memory's name follows the class id. Build `idn_camera.dll` and
+  `idn-display` with the same settings, and with an id you made yourself; a value that can't be used stops
+  the build. Without them nothing changes ("IDN Camera", the same id, the same memory).
+  `idn-display --camera-name NAME` changes the name for one run (Windows; on Linux the name is
+  v4l2loopback's `card_label`, and the option is refused). Rust: `idn_vcam::CAMERA_NAME`,
+  `idn_vcam::settings`. See docs/WINDOWS-COMPONENTS.md, sections 8 and 16.
+- **`IDN_LOG_QUEUE`** (every program): how many log lines may wait to be written (default 2000, 1 to
+  100000), and as many for standard output. In Rust: `log::flush(within)` waits for what was logged so far, `log::exit(status)` and
+  `log::before_exit()` write the last lines before a process ends, and `log::line_ms()` tells a logger
+  when its line was said. `idn_common::{err_line!, out_line!}` (`log::stderr_later`, `log::stdout_later`) are `eprintln!` and
+  `println!` that wait for no reader (`err_part!`: `eprint!`), for lines of your own beside the logger's.
+
+### Changed
+
+- Voice client: `network_changed` on QUIC asks the server at once whether the connection moved; one that
+  didn't is given up after `link_connect_ms` (at least 2 s), not that long after the next ping.
+- **The in-ear library for Android runs from Android 10** (API 29); it needed Android 14. The display
+  library still needs Android 14.
+- **A logger given to `set_logger` is called on the log's own thread**, a moment after the line was said,
+  one line at a time; it used to run on whichever thread logged. A program or a test that looks at
+  what was logged calls `log::flush` first, and one that ends itself (`abort`, `_exit`, on Windows
+  `std::process::exit` too) `log::before_exit`.
+- **Breaking for struct literals:** new fields `PlaySettings::pause_ns`, `LearnSettings::{trial_s,
+  trial_ends_s, prove_s, calm_s, own_window_s, start_off_ns, dead_ns}`, `HoldSettings::{leave_from_ns, leave_rest_ns}`,
+  `FitSettings::{settle_ns, step_least_ns, step_windows, resume_ns}`,
+  `NetworkFit::{step_least_ns, step_windows, resume_ns}`, `SoundStats::{card_faults, card_stalls,
+  card_silent_ms, falls_at_once, dead_moments, longest_dead_ms}`, `CardPlays::silent_ms`,
+  `idn_sound::together::Settings::{wall_apart_ns, wall_apart_for_ns, wall_apart_rest_ns}`, `WaitStats::{dead_moments, longest_dead_ms}`,
+  `ReceiveSettings::dead_ns`, `idn_sound::together::Waits::dead` and
+  `idn_audio::timed_desk::NetState::{dead_moments, longest_dead_ms}` (these two have no default): end a
+  literal with `..Default::default()`. Also new: `idn_sound::together::Settings::let_go_rest_ns`,
+  `StreamSettings::sound_carry`, the switcher's `ServiceConfig::open_wait`, the desk's
+  `Settings::record_buffer_mb` and `DeskPatch::record_buffer_mb`, `record::Setup::buffer_mb`, the Site
+  Manager's `voice_elsewhere` in `SidecarOptions`, `host::Config` and `SmConfig`, the Voice client's
+  `Config::awake_ms`, `AudioIn::read` (when the block was handed to the input's queue; no default),
+  the in-ear receiver's `Counters::desk_late`, the desk's `ConsoleConfig::keep_up` and
+  `LearnSettings::{sender_s, sender_most_ns, sender_keep_s, sender_least_ns}`.
+- **Missing samples at the end of all that came are counted once more sound comes**, if that is within
+  half a second; until then it isn't known whether they were ever sent. A hole with later sound behind
+  it is counted at once.
+- **Breaking:** `idn_sound::ends::SoundJudge::note` takes one more figure, `here_ns`: for how much of its
+  age a block lay here while the program stood still (`Still::within`; 0: not known).
+- **Breaking** (Rust, only for a sound end of your own): `idn_sound::together::SoundEnd` has a new
+  method, `waits_anew`; pass on `NetIn::waits_anew`.
+
+### Fixed
+
+- **In-ears: going back to a shorter wait for the network keeps what the sound card needs.** The
+  delay was begun anew from what the one call of the card wanted at which that happened, and was
+  short by a millisecond or two until a later call made it rise: frames that came as ever counted
+  as late for that time, and were covered. What the card's calls asked for at most is held by itself now.
+- **In-ears: a read of the desk's channel that a signal interrupts is made again.** The channel was
+  closed and opened anew, as after a program that was stopped for a moment and went on.
+- **In-ears of a desk that is short of processor are heard again.** The desk then sends in bursts,
+  tens of milliseconds late. Until two late seconds had been seen nearly all of that was dropped, up to
+  half a second of silence in each; and then all sound stayed that much later for a quarter of an hour.
+  Now it is waited for from the first frame that is too late (up to `net_wait`'s ceiling, 95 ms), what
+  came after its cover is heard after all, and three seconds after the last late frame the delay goes
+  back at once, with one cross-fade. The same for a network that holds sound up for less than 200 ms,
+  but what that asks for in two seconds is still learned and stays. While the desk says that it is
+  late, and five seconds before and after, 10 ms of what its other frames are late by are not taken
+  for the network's either (`LearnSettings::sender_s`, `sender_most_ns`), but no less is waited for
+  than was needed before, until a minute after it (`sender_keep_s`, `sender_least_ns`): it marks only what is
+  later than that, and the rest had left up to 10 ms of delay behind for a quarter of an hour. The desk's queue for the in-ears
+  holds 60 ms of blocks in place of 20: what was past that was lost.
+- **A desk short of processor makes the blocks it has time for.** Its clock paused for a moment before
+  every block, also when it was late. On a busy machine, without real-time priority, each pause gave
+  the processor away and the next turn was a block or so away: the desk ran later and later, and left
+  out 50 ms of sound at a time that it had the processor time to make. Now late blocks are made one
+  after another, with a pause every 50 ms at most. The queue to the network holds what is made at
+  once then (60 ms; it held about 20).
+- **A short stop no longer adds to the delay for good.** When a card's buffer ran empty (the program
+  or the machine stood still for some tens of milliseconds, or was busy), the sound was played later
+  by the time lost, came back by only 1 ms a second, and each further stop came on top, up to 500 ms.
+  Now the card's frames are set against the timeline at its next call, and the sound goes back to the
+  delay wanted with one cross-fade; what was due while the card stood still is left out. If the card
+  said wrong at first how long it holds its sound, that is put right once more a tenth of a second
+  later (`idn_sound::fit::FitSettings::settle_ns`, 100 ms). The same where a card loses frames and
+  does not say so, once that is found. This is for `Playback::timed`, `Playback::receiver`,
+  `timed_pull`, displays, the switcher's cards, Android and in-ears.
+- **A stop of the receiving program is no longer learned as the network's lateness.** When a program
+  stood still, all that had come in meanwhile was looked at late, and after the second time the
+  `network` part of the delay stayed that much longer for a quarter of an hour (a source without
+  numbers: from the first time). Now the time in which the card's thread stood still as well is taken
+  off a block's lateness. A network that stands still while the program runs is learned as before.
+  For `Playback::timed`, `Playback::receiver`, `timed_pull`, in-ears, the desk's network inputs, the
+  switcher's sources, AES67 senders and Voice (handsets and a channel as a source).
+- **Such a stop no longer makes a right source look wrong where the wait for the network is set**
+  (a ceiling or a fixed figure): what was too late for it only because the program stood still does
+  not count towards `TrustSettings::lost_most_percent`.
+- **A leading card's timeline is right at the next block after a capture fault.** It went on by the old
+  line for up to a second and then went back by the time lost (`idn_sound::lead::Lead::card_fault`).
+- **Voice talkers go back to their delay at once after the app's or the program's output ran empty**, with
+  a cross-fade, not by 10 ms a second.
+- **A card that says wrong in its first second how long it holds its sound** no longer leaves some
+  milliseconds of delay that went by 1 ms a second: they are gone within half a second after it.
+- **A desk that stood still is back at its delay at once.** Its clock thread leaves out the blocks of a
+  stop longer than 50 ms, but its network sources went on where they were, so each stop added its
+  length to their delay (`lanes`), which came back by 1 ms a second. Now a player on the site clock
+  whose output left samples out goes on at the delay wanted, with one cross-fade. Nor does the desk's
+  output card, or its wait for the input card, learn the desk's own stop as lateness (of the way to
+  the output card, stops over 20 ms).
+- **A source that begins again after a pause is heard at the delay wanted from its first sample on.** A
+  delay that was longer than wanted went on falling by 1 ms a second through and after the pause. Now
+  a source of which nothing came for half a second (`PlaySettings::pause_ns`) has nothing to be eased:
+  for `Playback::timed`, `Playback::receiver`, `timed_pull`, the desk, displays and Voice.
+- **What a source did not send as it paused is not counted as missing** (`missing_samples` everywhere, the
+  switcher's too).
+- **A start is not counted as missing sound.** Where the delay rose a moment after a sound began (a wall
+  of screens begins with the delay of a few pictures, and is then told the one it needs), the sound went
+  back to before its beginning, and the silence there was counted in `missing_samples` and
+  `concealed`: a fifth of a second on a wall display. The same after a pause, after a source was taken
+  anew by another clock, and in in-ears' `underruns`. Rust: `idn_sound::ring::Came::begun`.
+- **A network that brings nothing for more than half a second is not taken for a pause** where the source
+  numbers its sound by the site's clock: its numbers then go on without a jump, and what was due
+  meanwhile is counted as missing once they do. A
+  source without such numbers can't be told apart, nor can a network that lost all it held: that counts
+  as a pause, as one gap in `faded_out`, and the source is `away` meanwhile.
+- **A network that is dead for a moment no longer makes all sound late.** After two moments in which
+  nothing came for up to 0.8 s (a cable moved, a radio link that looks for another channel) and then all of
+  it at once, the delay was that much longer for a quarter of an hour. Now what more than 200 ms of
+  nothing held up is missing and counted, and not waited for from then on, however often it happens.
+  Shorter hold-ups are learned as before, and so is a way that stays longer afterwards. For
+  `Playback::timed`, `Playback::receiver`, `timed_pull`, the desk's network inputs, the switcher's
+  sources, displays (their pictures too), Android, AES67 senders and in-ears. Voice has had a rule of its
+  own for this, with 1 s, and keeps it. A source that numbers its sound by a clock of its own may be
+  counted a dead moment for a pause until its line is found again, a fifth of a second later.
+- **Displays: a stop of the program is not learned from late pictures either**, on a single screen
+  (`waits.asked_ms`), in what a wall's screen says it needs, and in the Android library. While
+  pictures come, a stop counts once it is 10 to 16 ms longer than the thread meant to sleep
+  (`StillSettings::{over_ns, beyond_ns}`); what is less may be the network's and is learned.
+- **The site's clock goes away while the network is slow:** in-ears, and sources whose clock had another
+  name for 30 s, took the way of that moment for the quickest there is. Once the network was quick
+  again their sound looked late by the difference, and the delay grew. Now the quickest of the last
+  half a minute is taken.
+- **Streams and recordings: a clock that takes over and shows another time.** Sound was still placed by
+  its numbers for up to 30 s though they lay 20 to 100 ms elsewhere beside the pictures than before.
+  Once they have for a second, all to one side, the sound goes by its time stamps until both clocks
+  have one name again.
+- **Displays: a start on a busy machine no longer asks for 400 ms.** Where the display couldn't make
+  pictures ready to draw as fast as they came, up to ten were in line for it, and each came out a
+  third of a second late: pictures and sound then waited for that. No more were shown for it. Now, once
+  one is ready more than 50 ms after it came, only the newest waits its turn, and those left out are
+  counted in `late` as before (`IDN_DISPLAY_MADE_WITHIN_MS`).
+- **Displays, Android too: lateness of the first three seconds is let go of after ten.** On a machine busy with starting
+  the program, the display's own late threads were learned as the network's for a quarter of an hour.
+  What is late again after those seconds is learned as ever. The delay held for it is let go of then,
+  too, by the sound and the pictures.
+- **Displays: a start on a busy machine no longer leaves the sound late.** Where the display's machine was
+  short of processor for longer than those first seconds, 150 ms and more were taken for the network's
+  and waited for a quarter of an hour; on a wall the sound was then 110 ms behind the pictures. What a
+  block waited for in the display itself is now told from its way here and forgotten after a minute, and
+  whatever was late in the first minute is let go of at once, by sound and pictures, as soon as nothing
+  has been late for 7 s. If it comes back it is kept for longer.
+- **A wall's sound that is more than 40 ms behind the pictures for 10 s is asked whether it still needs
+  that**: if nothing in those 10 s did, it goes back at once. If it does need it, it stays behind, and
+  `off_pictures_ms` and `sound_apart` say so as before; `audio.hold_pictures` makes the wall wait for it.
+- **Displays: no hole in the first sound after the program's start.** Some seconds after a start the Node
+  names the site's clock where the program had gone by the machine's own. The playing end took that for a
+  card that had stood still and began anew: 50 ms of silence, and another 30 to 50 ms soon after. Sound
+  without sample numbers, and sound numbered by another clock than the site's, now plays on through it.
+  Sound that is numbered by the site's clock goes over to it, once, with a short gap. And such a change of
+  the clock is no longer counted in `card_stalls`.
+- **Displays: setting up the drawing and preparing pictures no longer holds up the sound.** It was done by
+  the thread that also takes the sound. Pictures have a thread of their own for it.
+- **`Playback::timed_line` tells of it:** at its end it says `card faults N` (the faults the card told
+  of) and `falls at once N` (how often a delay that was too long was left at once).
+- **Delay left over from the start.** Sound that came late once in a source's first seconds, as when
+  its machine or this one was still being told the site's clock, kept 10 to 60 ms of delay for up
+  to a minute, and on a wall of screens the sound was that much late. It is let go of as soon as it
+  is known not to be needed, by the sound and the pictures alike, by routable receivers and by
+  in-ears and Voice. The sound goes there at once, with one cross-fade, not by 1 ms a second, with
+  pictures (displays, Android) and without (`Playback::timed`, `Playback::receiver`, the desk's
+  network inputs, in-ears, Voice at a desk); the same when the wait for the network is set shorter
+  (the desk's `net_wait`, `TimedIn::set_wait`, a voice channel's limits) or a clock was set back.
+  No more than once in 3 s, and twice as long after each further time
+  (`idn_sound::together::Settings::let_go_rest_ns`, `idn_sound::delay::HoldSettings::leave_rest_ns`);
+  what is 2.5 ms or less too long is still moved to slowly. A voice handset leaves out nothing that
+  was said: it catches up by a hundredth. A delay that falls because the network got better falls
+  slowly, as ever. In the switcher the wait of a mix goes back at once as well, and needs no
+  cross-fade; now also where a source's sound only waited in the switcher to be taken up as it began.
+- **A clock set by less than 60 ms.** A source placed by its arrivals, whose clock or this machine's
+  is set by 8 to 60 ms and stays there, is followed within some seconds. The step used to be taken
+  for a slow network and waited for, for minutes. A step back of a source that is placed by its
+  numbers is no longer waited for once it is put right.
+- **A sender without sample numbers that is started again** no longer has its sound taken for late
+  against the program before it by the desk's network inputs, an AES67 stream sent, routable
+  receivers, the switcher's routed inputs, plug-ins, the ASIO driver and Android.
+- **An AES67 stream, or any source, whose clock had another name for more than 30 s** goes back to its
+  numbers without beginning anew when the names agree again: what was learned of the network is kept.
+- **In-ears keep what they learned of the network when the site clock goes away** and when it is back:
+  the delay stays as it is and nothing is heard of it.
+- **Silence after a sender's own clock was set back.** A sender that waits until its clock is where it
+  was, or that paused, is heard again about 0.2 s after its sound goes on, not 0.8 s, where it is
+  placed by its arrivals.
+- **This machine's clock set back by a few milliseconds leaves no delay behind.** Until a card's clock was
+  fitted again, up to a second and a half, the card seemed to hold its sound for that much longer, and
+  the delay was kept for 20 to 40 s and then fell slowly. Now it is let go of as soon as that is found:
+  for `Playback::timed`, `Playback::receiver`, `timed_pull`, displays, the desk's output card, in-ears and
+  Voice. Nor does a receiver take the card's calls for late by it.
+- **Desk: a late recording's last event has its last numbers.** `recorder_late` stopped being
+  brought up to date while a disk hung, and the event that closed it gave a count from before
+  (3455 blocks for some 7900). It now takes the numbers the recording ended with, and the watch
+  that tells the desk's problems waits for no disk, share or log.
+- **A log that takes no lines holds up nothing, in every program.** The logger ran on the thread that
+  logged: with a pipe nobody reads or a log disk that hangs, whatever logged stood still, a desk's
+  recording at its start and its end among them. Lines now wait in a queue and are written by a thread
+  of the log's own, in their order. What doesn't fit is left out, and said where it is missing once
+  the log takes lines again: "N log lines were left out: the log took none". A line written more than
+  a second late begins with the time it was said (JSON lines always have that time). The last lines
+  are written before a program ends, for a second at most; a thread that panics waits 250 ms for them
+  and two seconds for its crash report, no longer.
+- **Programs start and stop with an output nobody reads.** A Site Manager whose standard output was a
+  full pipe never opened a port: its first line was printed by the thread that starts it. What the
+  programs print about themselves (start lines, "waiting for the IDN Node", statuses and counts, the
+  error that ends them) now waits in a queue as the log's lines do, with the same words; standard
+  output has a queue of its own, so that it holds up neither standard error nor the log file. A
+  command's answer is printed as before, and so are the lines a helper program tells the one that
+  started it.
+- **Desk: a state folder that hangs holds up no look at a recordings place.** A place whose disk was
+  back stayed "not there" while the file `recording-disks` couldn't be written, and a recording's start
+  waited for it.
+- **Desk, OSC: `/record/start` holds up no message after it**, and neither does a `/cmd`
+  `record_start` or `record_stop` without `"wait": false`: with a disk that hung, faders stood
+  still until it answered. After a slow recall in the same packet they are done too, not left out.
+- **Desk, push channel: a waiting `record_start` or `record_stop` holds up no command its client
+  sends after it.** It is answered once it is done, with its `id`: a client that tells replies
+  apart by their order must use the `id`.
+- **Recordings and streams: a source's sample numbers are used while clocks only change their
+  names.** For as long as a source and the machine named different clocks (the site's clock
+  moving to another machine) the numbers were ignored and the sound was placed by its arrival.
+  Numbers that go on are now used for `gateway.sound_carry_s`, as the desk does.
+- **Switcher: `add_input` with a file on a share that doesn't answer holds up the other commands
+  for 5 s at most.** The input is added in its place as waiting and comes in once its file opens.
+- **Switcher, Windows and macOS: a picture file on a share is read once.** It was read a second
+  time to be decoded, which failed or gave another picture where the share went away in between.
+- **Switcher: what a crash would have resumed isn't lost by a second crash.** The file that says
+  what was running was removed at the start, before the new one was written.
+- **`idn-voice-server`: only a record the Site Manager was itself asked to take is ever left out.**
+  When a record that can't be taken was replaced by a newer one while the Site Manager was asked, or
+  several came at once behind it, one that was never tried by itself, an SOS too, could be left out in
+  its place.
+- **`idn-voice-server`: a Site Manager that takes no records for some minutes costs none of them.** When
+  it answered but took none, and took them again just as one was being tried, those before that one
+  were left out though nothing was wrong with them. Now a try counts only while the Site Manager takes
+  records, and the first record is tried once more before the one after it.
+- **`idn-voice-server`: records the Site Manager takes long over hold up no sign-in.** They were handed
+  over on the thread that asks whose a key or cookie is: while such a call waited, up to 10 s, one not
+  seen before was refused with `busy` after 3 s. They now have a thread of their own.
+- **`idn-voice-server`: a token that can only be wrong is refused with `not_signed_in` (401) while the
+  Site Manager is away too**, not with `site_away` (503), which has an app try again: one that isn't
+  whole, that the site didn't sign, for another site or program, past its date, or known to be
+  withdrawn. The other way round, a site user's token for Voice is answered `site_away`, no longer 401,
+  once the Site Manager is away for longer than `IDN_VOICE_SITE_AWAY_S`.
+- **`idn-voice-server`: a start that only takes some seconds is no `voice_failed` event.** It is told once
+  Voice couldn't start for `IDN_VOICE_START_TOLD_S` (30 s; `Config::start_told`), and at once where
+  somebody must put something right (a wrong setting, a damaged database). In Rust `keep::By` has the
+  field `quiet`.
+- **`idn-voice-server`: a very first start no longer waits up to 30 s after its Site Manager is there**:
+  Voice starts when that first answers.
+- **A restore staged while `idn-voice-server` runs says to stop it before the restart**, which is
+  refused with `in_use` while it runs: `stop_first` in the answer of `stage_restore`,
+  `POST /api/v1/restore` and `restore/take_place`, and the line in the log. `Handle::stage_restore`
+  returns `host::Staged`, which reads as the `Manifest` it was. **Breaking** only where your code names
+  the type: the `Manifest` is its field `backup`.
+
 ## [v0.4.58-Beta93] — 2026-12-31 (pre-release)
 
 ### Removed and changed — breaking for hosts and integrators

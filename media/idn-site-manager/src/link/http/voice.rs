@@ -87,12 +87,13 @@ pub(super) fn start(app: &App) -> Option<axum::Router> {
     let w = sm.downgrade();
     let told: crate::voice::Told = Box::new(move |now| {
         let Some(sm) = w.upgrade() else { return };
-        if let Some(p) = now.ok().and_then(|v| v.store.clone()) {
+        if let Some(p) = now.ok().and_then(crate::voice::Running::store) {
             sm.watch_database("Voice", p);
         }
         sm.voice_is(now);
     });
-    let kept = crate::voice::Kept::start(parts, told)?;
+    let elsewhere = sm.sidecar().is_some_and(|s| s.voice_elsewhere);
+    let kept = crate::voice::Kept::start(parts, elsewhere, told)?;
     let routes = kept.router();
     sm.hold_voice(kept);
     Some(routes)

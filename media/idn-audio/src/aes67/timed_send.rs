@@ -16,12 +16,14 @@ use idn_common::sync::LockOk as _;
 use idn_open_protocol::node::routing::{DelayMode, RoutePlayout};
 use idn_sound::convert::Position;
 use idn_sound::counted::Counted;
+use idn_sound::dead::DeadTold;
 use idn_sound::delay::{Delay, LearnSettings, Part};
 use idn_sound::ends::NetIn;
 use idn_sound::fit::FitSettings;
 use idn_sound::needs::Needs;
 use idn_sound::play::{Edge, PlaySettings, Player};
 use idn_sound::ring::{Reader, ring};
+use idn_sound::still::Still;
 use idn_sound::take::TakeSettings;
 use idn_sound::time::{Account, Clock, Ns, Trip, length_ns, samples_up, start_of};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -79,6 +81,10 @@ pub(super) struct TimedSend {
     waiting: AtomicBool,
     back: Mutex<Option<Playing>>,
     needs: Needs,
+    /// The network's dead moments.
+    dead: DeadTold,
+    /// When the sending thread stood still: what arrived meanwhile was not late on its way.
+    still: Arc<Still>,
     /// When the last block arrived.
     heard_ns: AtomicI64,
     /// From here on the sending thread writes, for the state. The delay played; less than
@@ -146,6 +152,8 @@ pub(super) fn ends(
         waiting: AtomicBool::new(false),
         back: Mutex::default(),
         needs: Needs::default(),
+        dead: DeadTold::default(),
+        still: Arc::default(),
         heard_ns: AtomicI64::new(0),
         played_ns: AtomicI64::new(-1),
         missing: AtomicU64::new(0),
@@ -165,6 +173,12 @@ pub(super) fn ends(
 impl TimedSend {
     fn delay_ns(&self) -> i64 {
         i64::from(self.delay_ms) * 1_000_000
+    }
+
+    /// The source was connected to again: it may be another program by now, whose sound lies
+    /// otherwise against its stamps ([`Counted::another_connection`]).
+    pub fn another_connection(&self) {
+        self.rx.lock_ok().counted.another_connection();
     }
 
     /// A block has arrived at `now`, read from the media clock, which is `here`. Not on a
@@ -205,13 +219,15 @@ impl TimedSend {
         } else {
             // (Another time here: the packets are numbered anew, and so are the rings.)
             let len = RING.max(2 * samples_up(self.delay_ns(), self.rate)) as usize;
-            rx.net = Some(NetIn::new(
+            let mut net = NetIn::new(
                 self.rate,
                 (0..used).map(|_| ring(len).0).collect(),
                 LearnSettings::default(),
                 FitSettings::default(),
                 TakeSettings::default(),
-            ));
+            );
+            net.excused_by(self.still.clone());
+            rx.net = Some(net);
             rx.handed = false;
         }
         rx.made_for = Some((used, here));
@@ -226,6 +242,7 @@ impl TimedSend {
             .with(Part::Safety, SAFETY_NS)
             .with(Part::Block, length_ns(self.per as i64, self.rate));
         self.needs.tell(&needs, net.taken_anew());
+        self.dead.tell(net.dead_moments());
         self.heard_ns.store(on_the_line(now), Ordering::Relaxed);
         if rx.handed || !net.wrote() {
             return;
@@ -281,8 +298,9 @@ impl TimedSend {
             return "sound engine: nothing sent yet".into();
         };
         let needs: Delay = self.needs.now();
+        let dead = self.dead.now();
         format!(
-            "sound engine: delay {:.2} ms{}, the path needs {:.2} ms (network {:.2}), missing {} samples, {} gaps covered ({:.1} ms, {} to silence)",
+            "sound engine: delay {:.2} ms{}, the path needs {:.2} ms (network {:.2}), missing {} samples, {} gaps covered ({:.1} ms, {} to silence), dead moments {} (the longest {:.0} ms)",
             p.delay_ms,
             if p.too_short() { " (TOO SHORT)" } else { "" },
             p.needs_ms,
@@ -291,11 +309,20 @@ impl TimedSend {
             p.concealed,
             p.concealed_ms,
             p.faded_out,
+            dead.count,
+            dead.longest_ms(),
         )
     }
 }
 
 impl PacketOut {
+    /// The sending thread is about to fill a packet, at `now` on the media clock.
+    pub fn called(&self, now: Ns) {
+        let shared = &*self.shared;
+        let packet_ns = length_ns(shared.per as i64, shared.rate);
+        shared.still.called(now, packet_ns);
+    }
+
     /// The sound of the packet whose first sample is media-clock sample `next`, its
     /// channels side by side.
     pub fn fill(&mut self, next: i64, packet: &mut [f32]) {
@@ -517,6 +544,38 @@ mod tests {
         assert!((p.concealed_ms - 6.0).abs() < 1e-9 && p.delay_ms == 20.0);
     }
 
+    /// A sender without numbers is started again within a second, and its sound comes 25 ms
+    /// later against its stamps than that of the program before. Told that it was connected
+    /// to again, no more is needed than for one that has just begun; not told, all of it is
+    /// taken for late.
+    #[test]
+    fn a_sender_started_again_is_not_late_against_the_one_before() {
+        let network_ms = |told: bool| {
+            let (shared, _out) = ends(RATE, 2, PER as usize, 40);
+            for (began_ms, way_ms) in [(0, 12), (2_700, 37)] {
+                if told && began_ms > 0 {
+                    shared.another_connection();
+                }
+                for b in 0..200i64 {
+                    let taken_ms = began_ms + b * 10;
+                    let block = Block {
+                        account: None,
+                        trip: None,
+                        stamp: Some(Ns::from(1_700_000_000_000 + taken_ms) * 1_000_000),
+                        rate: RATE,
+                        channels: &[vec![0.5f32; LEN as usize]],
+                    };
+                    let at = Ns::from(1_000_000 + taken_ms + way_ms) * 1_000_000;
+                    shared.arrived_at(&block, at, SITE);
+                }
+            }
+            shared.needs.now().part(Part::Network) as f64 / 1e6
+        };
+        let (told, not_told) = (network_ms(true), network_ms(false));
+        assert!(told <= 10.0, "{told} ms");
+        assert!(not_told > 20.0, "{not_told} ms");
+    }
+
     /// A source without numbers goes out at the stream's delay, at even blocks, after a
     /// hole of 50 ms in its stamps and after they jumped by 2 s.
     #[test]
@@ -716,6 +775,33 @@ mod tests {
         let p = shared.playout().expect("it plays");
         assert_eq!((p.missing_samples, p.concealed, p.rises), (0, 0, 0));
         assert_eq!(p.delay_ms, 20.0);
+    }
+
+    /// Nothing comes in for 60 ms, three times, and then all of it. If the whole program stood
+    /// still, its sending thread too, the path needs no more than before; if it was the network,
+    /// that is learned.
+    #[test]
+    fn a_program_that_stands_still_is_no_slow_network() {
+        for (program, learned_ms) in [(true, 11), (false, 70)] {
+            let (shared, out) = ends(RATE, 2, PER as usize, 100);
+            let mut b = 0i64;
+            for ms in 0..20_000i64 {
+                let stands = [6_000, 10_000, 14_000]
+                    .iter()
+                    .any(|s| (*s..*s + 60).contains(&ms));
+                let now = start_of(BASE + ms * PER, RATE);
+                if !(stands && program) {
+                    out.called(now);
+                }
+                // (Each block of 10 ms comes 1 ms after its end.)
+                while !stands && (b + 1) * 10 < ms {
+                    numbered(&shared, b, now);
+                    b += 1;
+                }
+            }
+            let network = shared.needs.now().part(Part::Network);
+            assert_eq!(network, learned_ms * 1_000_000, "the program: {program}");
+        }
     }
 
     /// A source that stops is one gap, and what is missing long after is not counted.

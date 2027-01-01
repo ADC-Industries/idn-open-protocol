@@ -88,7 +88,7 @@ impl ApplicationHandler<Wake> for App {
             .and_then(|s| render::Renderer::new(&instance, s, size.width, size.height));
         match made {
             Ok(r) => {
-                eprintln!("idn-display: drawing on {}", r.adapter);
+                idn_common::err_line!("idn-display: drawing on {}", r.adapter);
                 self.renderer = Some(r);
             }
             Err(e) => {

@@ -46,7 +46,7 @@ const USAGE: &str = "\
 usage: idn-display SOURCE [--screen N|NAME] [--window | --at X,Y,W,H] [--audio DEVICE] [--name NAME] [--control] [--game]
        idn-display --list-screens
        idn-display SOURCE --kms CONNECTOR        (Linux, no desktop)
-       idn-display SOURCE --virtual-camera [--camera-size WxH] [--camera-fps N] [--camera-device /dev/videoN]
+       idn-display SOURCE --virtual-camera [--camera-size WxH] [--camera-fps N] [--camera-device /dev/videoN] [--camera-name NAME]
        idn-display --service [--port N] [--lan-port N] [--no-lan] [--state-dir DIR] [--no-node]
        idn-display --commands [--screen N|NAME] [--window] [--name NAME]
 
@@ -69,7 +69,8 @@ usage: idn-display SOURCE [--screen N|NAME] [--window | --at X,Y,W,H] [--audio D
   --kms: straight on a display connector (HDMI-A-1, …),
   with no desktop running. --list-screens: the screens, as JSON.
   --virtual-camera: SOURCE as a webcam for Zoom, Teams, browsers (Linux: v4l2loopback),
-  WxH (default 1920x1080) at N pictures a second (default 30).
+  WxH (default 1920x1080) at N pictures a second (default 30). --camera-name: the name
+  apps list it by, this time (Windows 11; default \"IDN Camera\", or the build's).
   --service: the display service (the IDN Node runs it, apps.display): this computer's
   screens, each showing a feed set through its API on http://127.0.0.1:29222/api/v1/
   (and on the network over HTTPS, port 29223, for site tokens only); it runs an
@@ -305,7 +306,7 @@ impl Args {
                 idn_open_protocol::VERSION,
                 idn_open_protocol::build_line()
             );
-            std::process::exit(0);
+            idn_common::log::exit(0);
         }
         Args {
             it: args.into_iter(),
@@ -315,8 +316,8 @@ impl Args {
 
     /// Prints `msg` and the usage, then ends with status 2.
     fn fail(&self, msg: &str) -> ! {
-        eprintln!("{msg}\n{}", self.usage);
-        std::process::exit(2)
+        idn_common::err_line!("{msg}\n{}", self.usage);
+        idn_common::log::exit(2)
     }
 
     /// The value following `flag`, parsed.
@@ -345,7 +346,7 @@ pub fn main() -> ExitCode {
         match a.into_string() {
             Ok(a) => args.push(a),
             Err(a) => {
-                eprintln!(
+                idn_common::err_line!(
                     "argument {:?} is not valid UTF-8 (use a UTF-8 name)\n{USAGE}",
                     a.to_string_lossy()
                 );
@@ -370,7 +371,7 @@ pub fn main_with(args: impl IntoIterator<Item = String>) -> ExitCode {
 fn run(args: Vec<String>) {
     // Freed memory given back to the system, not held by glibc (idn_common::memory).
     let _ = idn_common::memory::tune();
-    idn_open_protocol::log::set_logger(|m| eprintln!("{m}"));
+    idn_open_protocol::log::set_logger(idn_open_protocol::log::eprint_logger);
     // The display service (§D.8): its own program, no window.
     if args.first().map(String::as_str) == Some("--service") {
         idn_open_protocol::diag::init("idn-display-service");
@@ -387,6 +388,7 @@ fn run(args: Vec<String>) {
     let mut drm_fd = None::<i32>;
     let (mut vcam, mut cam_device, mut cam_size, mut cam_fps) =
         (false, None::<String>, (1920u32, 1080u32), 30u32);
+    let mut cam_name = None::<String>;
     // (Bad or missing values print the usage and stop; `--version` answers.)
     let mut it = Args::new(args, USAGE);
     while let Some(a) = it.next() {
@@ -404,8 +406,8 @@ fn run(args: Vec<String>) {
                         at = Some((x as i32, y as i32, w as u32, h as u32))
                     }
                     _ => {
-                        eprintln!("idn-display: --at X,Y,W,H (pixels), not {v}");
-                        std::process::exit(2)
+                        idn_common::err_line!("idn-display: --at X,Y,W,H (pixels), not {v}");
+                        idn_common::log::exit(2)
                     }
                 }
             }
@@ -421,11 +423,18 @@ fn run(args: Vec<String>) {
                 cam_size = idn_common::text::parse_size(&v)
                     .map(|(w, h)| (w as _, h as _))
                     .unwrap_or_else(|| {
-                        eprintln!("idn-display: --camera-size WxH, not {v}");
-                        std::process::exit(2)
+                        idn_common::err_line!("idn-display: --camera-size WxH, not {v}");
+                        idn_common::log::exit(2)
                     })
             }
             "--camera-fps" => cam_fps = it.value(&a),
+            "--camera-name" => match vcam::camera_name(it.value::<String>(&a)) {
+                Ok(n) => cam_name = Some(n),
+                Err(e) => {
+                    idn_common::err_line!("idn-display: --camera-name: {e}");
+                    idn_common::log::exit(2)
+                }
+            },
             "--list-screens" => list = true,
             // A screen of the display service (§D.8): commands on standard input, which
             // closing ends it.
@@ -444,7 +453,7 @@ fn run(args: Vec<String>) {
                     {
                         std::thread::sleep(std::time::Duration::from_secs(10));
                     }
-                    std::process::exit(0);
+                    idn_common::log::exit(0);
                 });
             }
             "-h" | "--help" => {
@@ -453,15 +462,15 @@ fn run(args: Vec<String>) {
             }
             s if !s.starts_with("--") && source.is_none() => source = Some(s.to_owned()),
             other => {
-                eprintln!("idn-display: unknown option {other}\n{USAGE}");
-                std::process::exit(2)
+                idn_common::err_line!("idn-display: unknown option {other}\n{USAGE}");
+                idn_common::log::exit(2)
             }
         }
     }
     // A source to show (the picker that chose one is gone: the UI is the host's).
     if source.is_none() && !list && !commands {
-        eprintln!("idn-display: a SOURCE to show\n{USAGE}");
-        std::process::exit(2);
+        idn_common::err_line!("idn-display: a SOURCE to show\n{USAGE}");
+        idn_common::log::exit(2);
     }
     // The site's encryption, through the machine's IDN Node when there is one. Not to list
     // the screens: the display service does that every 10 s, and each listing's connect
@@ -487,37 +496,38 @@ fn run(args: Vec<String>) {
     // As a webcam (§D.5).
     if vcam {
         let Some(cfg) = cfg else {
-            eprintln!("{USAGE}");
-            std::process::exit(2)
+            idn_common::err_line!("{USAGE}");
+            idn_common::log::exit(2)
         };
         let cam = vcam::Camera {
             device: cam_device,
             width: cam_size.0,
             height: cam_size.1,
             fps: cam_fps,
+            name: cam_name,
         };
         if let Err(e) = vcam::run(cfg, cam) {
-            eprintln!("idn-display: {e}");
-            std::process::exit(1);
+            idn_common::err_line!("idn-display: {e}");
+            idn_common::log::exit(1);
         }
         return;
     }
     #[cfg(target_os = "linux")]
     if let Some(connector) = kms {
         let Some(cfg) = cfg else {
-            eprintln!("{USAGE}");
-            std::process::exit(2)
+            idn_common::err_line!("{USAGE}");
+            idn_common::log::exit(2)
         };
         if let Err(e) = kms::run(cfg, &connector) {
-            eprintln!("idn-display: {e}");
-            std::process::exit(1);
+            idn_common::err_line!("idn-display: {e}");
+            idn_common::log::exit(1);
         }
         return;
     }
     #[cfg(not(target_os = "linux"))]
     if kms.is_some() {
-        eprintln!("idn-display: --kms is for Linux");
-        std::process::exit(2);
+        idn_common::err_line!("idn-display: --kms is for Linux");
+        idn_common::log::exit(2);
     }
     // A screen of the display service with no desktop (Linux, §D.8.9): drawn through the
     // DRM lease the service handed it; no window system, its loop reads a channel.
@@ -526,8 +536,8 @@ fn run(args: Vec<String>) {
     #[cfg(not(target_os = "linux"))]
     let kms_screen = match drm_fd {
         Some(_) => {
-            eprintln!("idn-display: --drm-fd is for Linux");
-            std::process::exit(2)
+            idn_common::err_line!("idn-display: --drm-fd is for Linux");
+            idn_common::log::exit(2)
         }
         None => None::<i32>,
     };
@@ -550,8 +560,10 @@ fn run(args: Vec<String>) {
                     );
                     return;
                 }
-                eprintln!("idn-display: no desktop to draw on ({e}); on Linux, --kms CONNECTOR");
-                std::process::exit(1);
+                idn_common::err_line!(
+                    "idn-display: no desktop to draw on ({e}); on Linux, --kms CONNECTOR"
+                );
+                idn_common::log::exit(1);
             }
         }
     };
@@ -614,12 +626,12 @@ fn run(args: Vec<String>) {
         let code = match kms::run_screen(&mut app, rx, fd) {
             Ok(()) => 0,
             Err(e) => {
-                eprintln!("idn-display: {e}");
+                idn_common::err_line!("idn-display: {e}");
                 1
             }
         };
         drop(node);
-        std::process::exit(code);
+        idn_common::log::exit(code);
     }
     #[cfg(not(target_os = "linux"))]
     let _ = kms_rx;
@@ -628,12 +640,12 @@ fn run(args: Vec<String>) {
     // Gamepads (R.25 stage 2): their state to the source as it changes.
     app.start_pads();
     if let Err(e) = el.run_app(&mut app) {
-        eprintln!("idn-display: {e}");
-        std::process::exit(1);
+        idn_common::err_line!("idn-display: {e}");
+        idn_common::log::exit(1);
     }
     if let Some(e) = app.failed {
-        eprintln!("idn-display: {e}");
-        std::process::exit(1);
+        idn_common::err_line!("idn-display: {e}");
+        idn_common::log::exit(1);
     }
     // Keeps the Node connection (the site's keys) for the whole run.
     drop(node);

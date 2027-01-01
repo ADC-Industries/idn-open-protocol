@@ -50,8 +50,8 @@ usage: idn captions SOURCE [--name NAME] [--model auto|NAME] [--words TEXT] [--l
   leaves the machine but the text.";
 
 fn fail(m: &str) -> ! {
-    eprintln!("idn-captions: {m}");
-    std::process::exit(1)
+    idn_common::err_line!("idn-captions: {m}");
+    idn_common::log::exit(1)
 }
 
 /// `r`'s value; else, once a stop was asked (the error [`crate::STOPPED`], or any error
@@ -61,8 +61,8 @@ fn or_end<T>(r: Result<T, String>, stop: &AtomicBool) -> T {
     match r {
         Ok(v) => v,
         Err(_) if stop.load(Ordering::SeqCst) => {
-            eprintln!("idn-captions: stopped");
-            std::process::exit(0)
+            idn_common::err_line!("idn-captions: stopped");
+            idn_common::log::exit(0)
         }
         Err(e) => fail(&e),
     }
@@ -132,7 +132,7 @@ fn print_gpus(cfg: &EngineConfig) {
 }
 
 pub fn main() {
-    idn_open_protocol::log::set_logger(|m| eprintln!("{m}"));
+    idn_open_protocol::log::set_logger(idn_open_protocol::log::eprint_logger);
     idn_open_protocol::diag::init("idn-captions");
     // Ctrl+C and SIGTERM (Windows: Ctrl+C, Ctrl+Break, the console closed) set `stop`: a
     // download or measuring under way ends within about a second, and the loop below ends,
@@ -242,7 +242,7 @@ pub fn main() {
             auto_choose_stop(
                 &dir,
                 &cfg,
-                &mut |m| eprintln!("idn-captions: {m}"),
+                &mut |m| idn_common::err_line!("idn-captions: {m}"),
                 &mut |_, _, _| {},
                 &stop,
             ),
@@ -270,7 +270,7 @@ pub fn main() {
                     && n * 10 / t != tenth
                 {
                     tenth = n * 10 / t;
-                    eprintln!(
+                    idn_common::err_line!(
                         "idn-captions: downloading the {model} model: {}%",
                         tenth * 10
                     );
@@ -283,14 +283,14 @@ pub fn main() {
     let mut engine = or_end(Engine::new(&path, cfg), &stop);
     if stop.load(Ordering::SeqCst) {
         drop(engine);
-        eprintln!("idn-captions: stopped");
+        idn_common::err_line!("idn-captions: stopped");
         return;
     }
     // (What is said goes out as text: only with the Node's encryption.)
     let node = use_node
         .then(|| {
             let said = |why: &str| {
-                eprintln!(
+                idn_common::err_line!(
                     "{}",
                     idn_open_protocol::cli::waiting_for_node("idn-captions", why)
                 )
@@ -301,7 +301,7 @@ pub fn main() {
         .flatten();
     if stop.load(Ordering::SeqCst) {
         drop(engine);
-        eprintln!("idn-captions: stopped");
+        idn_common::err_line!("idn-captions: stopped");
         return;
     }
     let publisher = Publisher::new(PublisherConfig {
@@ -323,7 +323,7 @@ pub fn main() {
     })
     .unwrap_or_else(|e| fail(&e.to_string()));
     let heard_on: Vec<String> = channels.iter().map(|c| (c + 1).to_string()).collect();
-    eprintln!(
+    idn_common::err_line!(
         "idn-captions: {source} (channels {}) → {:?} with {model} ({lang}) on {}, {}",
         heard_on.join(", "),
         out.output().name(),
@@ -354,7 +354,7 @@ pub fn main() {
             while !stop.load(Ordering::SeqCst) {
                 if !heard_any && !told_none && started.elapsed() > Duration::from_secs(10) {
                     told_none = true;
-                    eprintln!(
+                    idn_common::err_line!(
                         "idn-captions: no sound from the source on channel(s) {which} in 10 s (does it have them?)"
                     );
                 }
@@ -363,7 +363,7 @@ pub fn main() {
                         heard_any = true;
                         // Channels the source doesn't have come as none (said once).
                         if a.channels.len() < asked && !std::mem::replace(&mut told, true) {
-                            eprintln!(
+                            idn_common::err_line!(
                                 "idn-captions: the source sends {} of the {asked} channels asked for",
                                 a.channels.len()
                             );
@@ -381,7 +381,7 @@ pub fn main() {
                             .collect();
                         gather(&mut heard.lock_ok(), mono, a.header.sample_rate);
                     }
-                    Some(InputEvent::Error(e)) => eprintln!("idn-captions: {e}"),
+                    Some(InputEvent::Error(e)) => idn_common::err_line!("idn-captions: {e}"),
                     _ => {}
                 }
             }
@@ -410,21 +410,21 @@ pub fn main() {
                 last_error = None;
                 for l in lines {
                     if l.is_final {
-                        eprintln!("idn-captions: {}", l.text);
+                        idn_common::err_line!("idn-captions: {}", l.text);
                     }
                     out.send_caption(&l);
                 }
             }
             Err(e) => {
                 if last_error.as_deref() != Some(e.as_str()) {
-                    eprintln!("idn-captions: {e}");
+                    idn_common::err_line!("idn-captions: {e}");
                     last_error = Some(e);
                 }
             }
         }
         if said_at.elapsed() >= Duration::from_secs(60) {
             said_at = Instant::now();
-            eprintln!(
+            idn_common::err_line!(
                 "idn-captions: load {:.2} (above 1: this machine can't keep up; a smaller model)",
                 engine.load
             );
@@ -432,12 +432,12 @@ pub fn main() {
     }
     // Stopped: the engine dropped first (its worker's input closed: it ends, and is
     // reaped, within a second), then the source (its goodbyes) and the input.
-    eprintln!("idn-captions: stopping");
+    idn_common::err_line!("idn-captions: stopping");
     drop(engine);
     drop(out);
     drop(publisher);
     let _ = listening.join();
-    eprintln!("idn-captions: stopped");
+    idn_common::err_line!("idn-captions: stopped");
     finished.store(true, Ordering::SeqCst);
 }
 

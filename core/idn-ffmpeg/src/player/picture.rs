@@ -331,28 +331,72 @@ fn answer(out: &mut impl Write, ask: &PictureAsk, read: io::Result<ReadPicture>)
     out.flush()
 }
 
-/// A file read through: in memory of this process, where the system has files there (Linux);
-/// elsewhere the system still has what was read lately.
-struct Held(#[cfg(target_os = "linux")] std::fs::File);
+/// A file read through.
+enum Held {
+    /// In memory of this process, where the system has files there.
+    #[cfg(target_os = "linux")]
+    Memory(std::fs::File),
+    /// From a share, where the system has none: on this machine's own disk.
+    #[cfg(any(not(target_os = "linux"), test))]
+    Copied(Copied),
+    /// On this machine's own disk already, and the system still has what was read lately.
+    #[cfg(not(target_os = "linux"))]
+    Here,
+}
 
 impl Held {
-    /// Where it is opened from.
+    /// Where it is opened from (`None`: from the file itself).
     fn path(&self) -> Option<String> {
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::fd::AsRawFd as _;
-            Some(format!("/proc/self/fd/{}", self.0.as_raw_fd()))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            None
+        match self {
+            #[cfg(target_os = "linux")]
+            Held::Memory(file) => {
+                use std::os::fd::AsRawFd as _;
+                Some(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            }
+            #[cfg(any(not(target_os = "linux"), test))]
+            Held::Copied(copy) => Some(copy.0.to_string_lossy().into_owned()),
+            #[cfg(not(target_os = "linux"))]
+            Held::Here => None,
         }
     }
 }
 
+/// A copy in a folder for temporary files, gone with this. One whose program was ended first
+/// is removed by a later one ([`idn_common::fsutil::remove_stale_temps`]).
+#[cfg(any(not(target_os = "linux"), test))]
+struct Copied(std::path::PathBuf);
+
+#[cfg(any(not(target_os = "linux"), test))]
+impl Copied {
+    /// What `from` gives, copied into the folder `dir`.
+    fn of(from: &mut impl Read, dir: &Path) -> io::Result<Copied> {
+        use idn_common::fsutil::{STALE_TEMP_AGE, remove_stale_temps};
+        use std::hash::{BuildHasher as _, Hasher as _};
+        std::fs::create_dir_all(dir)?;
+        remove_stale_temps(dir, STALE_TEMP_AGE);
+        // (A name nobody guesses in advance, as those that are removed when left behind.)
+        let any = std::hash::RandomState::new().build_hasher().finish();
+        let name = format!("picture.{}.0.{any:016x}.tmp", std::process::id());
+        let path = dir.join(name);
+        let mut to = std::fs::File::create_new(&path)?;
+        let copy = Copied(path);
+        // (Closed before it is opened again, here and where it can't be written.)
+        let copied = io::copy(from, &mut to);
+        drop(to);
+        copied.map(|_| copy)
+    }
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+impl Drop for Copied {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Reads the file of `ask` through once, if it is one of this machine and within the limits:
-/// decoding it then waits for no disk or share. `None`: it wasn't; why not is found as the
-/// picture is read.
+/// decoding it then waits for no disk or share, and a share gives it once. `None`: it
+/// wasn't; why not is found as the picture is read.
 fn read_through(ask: &PictureAsk) -> Option<Held> {
     if ask.path.contains("://") || ask.limits.file(&ask.path).is_err() {
         return None;
@@ -370,11 +414,20 @@ fn read_through(ask: &PictureAsk) -> Option<Held> {
             std::fs::File::from_raw_fd(fd)
         };
         io::copy(&mut from, &mut to).ok()?;
-        Some(Held(to))
+        Some(Held::Memory(to))
     }
     #[cfg(not(target_os = "linux"))]
     {
-        io::copy(&mut from, &mut io::sink()).ok().map(|_| Held())
+        // (A drive's letter may stand for a share: as it really is.)
+        let real = std::fs::canonicalize(&ask.path).ok()?;
+        if idn_common::fsutil::on_network(&real) {
+            let dir = std::env::temp_dir().join("idn-pictures");
+            // (No room for it there: the share is read again, as the picture is.)
+            return Copied::of(&mut from, &dir).ok().map(Held::Copied);
+        }
+        io::copy(&mut from, &mut io::sink())
+            .ok()
+            .map(|_| Held::Here)
     }
 }
 
@@ -402,7 +455,7 @@ pub fn picture_main() -> ExitCode {
     unsafe { ff::av_max_alloc(usize::try_from(block).unwrap_or(usize::MAX)) };
     let closed = std::thread::Builder::new().spawn(move || {
         let _ = io::copy(&mut input, &mut io::sink());
-        std::process::exit(INPUT_CLOSED);
+        idn_common::log::exit(INPUT_CLOSED);
     });
     if closed.is_err() {
         return ExitCode::FAILURE;
@@ -543,12 +596,20 @@ mod tests {
         assert!(read_through(&of("http://host/a.png".into())).is_none());
     }
 
-    /// Once read, the picture is decoded from what was read: its file may be gone.
-    #[cfg(target_os = "linux")]
+    /// Once read, the picture is decoded from what was read, in memory or a copy (a file on
+    /// a share, where the system has no files in memory): its file may be gone. The copy goes
+    /// with what holds it, and one left behind long ago with the next.
     #[test]
     fn a_picture_is_decoded_from_what_was_read() {
         let dir = idn_common::testing::TempDir::new("picture-held");
         let path = dir.join("grey.bmp");
+        let copies = dir.join("copies");
+        std::fs::create_dir(&copies).unwrap();
+        let left = copies.join("picture.1.0.0123456789abcdef.tmp");
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(7200);
+        let file = std::fs::File::create(&left).unwrap();
+        file.set_modified(long_ago).unwrap();
+        drop(file);
         // 2x2, 24 bits a pixel: rows of 6 bytes filled up to 8.
         let mut bmp = b"BM".to_vec();
         for n in [70u32, 0, 54, 40, 2, 2, 1 | (24 << 16), 0, 16, 0, 0, 0, 0] {
@@ -561,12 +622,22 @@ mod tests {
             form: PictureForm::Rgba,
             limits: LIMITS,
         };
-        let held = read_through(&ask).expect("read");
+        let mut from = std::fs::File::open(&path).unwrap();
+        let copy = Held::Copied(Copied::of(&mut from, &copies).unwrap());
+        drop(from);
+        let in_memory = cfg!(target_os = "linux").then(|| read_through(&ask).expect("read"));
+        let all: Vec<Held> = std::iter::once(copy).chain(in_memory).collect();
         std::fs::remove_file(&path).unwrap();
         assert!(read_picture(&ask).is_err(), "gone");
-        let p = read_held(&ask, held.path().as_deref()).unwrap();
-        assert_eq!((p.width, p.height), (2, 2));
-        assert_eq!(p.planes[0][..4], [128, 128, 128, 255]);
+        for held in &all {
+            let p = read_held(&ask, held.path().as_deref()).unwrap();
+            assert_eq!((p.width, p.height), (2, 2));
+            assert_eq!(p.planes[0][..4], [128, 128, 128, 255]);
+        }
+        let there = || std::fs::read_dir(&copies).unwrap().count();
+        assert_eq!(there(), 1, "the old one is gone");
+        drop(all);
+        assert_eq!(there(), 0);
     }
 
     /// Where what is in memory can't be decoded, taken for another format say, the file itself

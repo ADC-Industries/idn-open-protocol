@@ -1,13 +1,13 @@
-//! Voice's own ways in beside the Site Manager's HTTP port: its HTTPS port and IDN's link on
-//! the site's door (§V.14), with the one certificate both present. What can't be had at the
-//! start (the port another program's, the certificate's folder on a full disk) is tried again
-//! until it is, told as an event ([`super::FAILED`]) once and once when it is over. (It was
-//! tried once: handsets on the site's network stayed out until the Site Manager was started
-//! again.)
+//! Voice's own ways in: its HTTPS port and IDN's link (§V.14), on the site's door or on one of
+//! its own, with the one certificate both present. What can't be had at the start (the port
+//! another program's, the certificate's folder on a full disk) is tried again until it is, told
+//! as an event ([`FAILED`](crate::FAILED)) once and once when it is over. (It was tried once:
+//! handsets on the site's network stayed out until the program was started again.)
 
-use super::{FAILED, bind_tcp, trouble};
+use crate::{Events, Say};
 use idn_common::backoff::Backoff;
 use idn_common::sync::LockOk as _;
+use idn_nat::door::Door;
 use idn_voice::{LinkName, Voice, VoiceLink};
 use std::io;
 use std::net::SocketAddr;
@@ -18,11 +18,17 @@ use std::time::Duration;
 /// The wait before the next try, and the most it grows to.
 const RETRY: (Duration, Duration) = (Duration::from_secs(2), Duration::from_secs(60));
 
-/// The certificate and its SHA-256 (`AA:BB:…`).
-pub(super) type Certificate = (Arc<rustls::ServerConfig>, String);
+/// It runs, without the HTTPS port asked for ([`Ports::trouble`]).
+pub const NO_HTTPS: &str = "https_off";
+/// It runs, and isn't on IDN's link though it was given a door ([`Ports::trouble`]).
+pub const NO_LINK: &str = "link_off";
 
-/// Voice's certificate, made once in its folder `dir`.
-pub(super) fn certificate(dir: &Path) -> io::Result<Certificate> {
+/// The certificate and its SHA-256 (`AA:BB:…`).
+pub type Certificate = (Arc<rustls::ServerConfig>, String);
+
+/// Voice's certificate, made once in its folder `dir` (its pin outlives restarts, and a move
+/// between the Site Manager and a program of its own).
+pub fn certificate(dir: &Path) -> io::Result<Certificate> {
     let (tls, fp) = idn_web::self_signed(dir, "IDN Site Manager (Voice)")?;
     let pin = idn_voice::model::cert_fingerprint_text(&fp)
         .ok_or_else(|| io::Error::other("the certificate's SHA-256 isn't one"))?;
@@ -31,7 +37,7 @@ pub(super) fn certificate(dir: &Path) -> io::Result<Certificate> {
 
 /// What of them there is now.
 #[derive(Default)]
-pub(crate) struct Ports(Mutex<Now>);
+pub struct Ports(Mutex<Now>);
 
 #[derive(Default)]
 struct Now {
@@ -47,9 +53,9 @@ struct Now {
 }
 
 impl Ports {
-    /// With this HTTPS port served.
-    #[cfg(test)]
-    pub(super) fn serving(https: Option<(u16, Option<String>)>) -> Arc<Ports> {
+    /// With this HTTPS port served (for tests).
+    #[doc(hidden)]
+    pub fn serving(https: Option<(u16, Option<String>)>) -> Arc<Ports> {
         Arc::new(Ports(Mutex::new(Now {
             https,
             ..Default::default()
@@ -57,28 +63,28 @@ impl Ports {
     }
 
     /// The HTTPS port served now, and its certificate's SHA-256.
-    pub(super) fn https(&self) -> Option<(u16, Option<String>)> {
+    pub fn https(&self) -> Option<(u16, Option<String>)> {
         self.0.lock_ok().https.clone()
     }
 
     /// Why one of them isn't there now.
-    pub(super) fn error(&self) -> Option<String> {
+    pub fn error(&self) -> Option<String> {
         let now = self.0.lock_ok();
         now.https_error.clone().or_else(|| now.link_error.clone())
     }
 
     /// The same as the health says it.
-    pub(super) fn trouble(&self) -> Option<&'static str> {
+    pub fn trouble(&self) -> Option<&'static str> {
         let now = self.0.lock_ok();
         match (&now.https_error, &now.link_error) {
-            (Some(_), _) => Some(trouble::NO_HTTPS),
-            (None, Some(_)) => Some(trouble::NO_LINK),
+            (Some(_), _) => Some(NO_HTTPS),
+            (None, Some(_)) => Some(NO_LINK),
             (None, None) => None,
         }
     }
 
     /// Voice stops: off the door, and nothing opened from now on.
-    pub(super) fn stop(&self) {
+    pub fn stop(&self) {
         let link = {
             let mut now = self.0.lock_ok();
             now.stopped = true;
@@ -88,26 +94,35 @@ impl Ports {
     }
 }
 
+/// Where Voice's link is served.
+#[derive(Clone)]
+pub enum DoorAt {
+    /// On the site's door, with its other services.
+    Given(Arc<Door>),
+    /// On a door of Voice's own, opened at this UDP address.
+    Own(SocketAddr),
+}
+
 /// What opens them.
-pub(super) struct Doors {
-    pub(super) voice: Voice,
+pub struct Doors {
+    pub voice: Voice,
     /// Where the HTTPS port is to be; `None`: none.
-    pub(super) https: Option<SocketAddr>,
-    /// The site's door; `None`: no link.
-    pub(super) door: Option<Arc<idn_nat::door::Door>>,
+    pub https: Option<SocketAddr>,
+    /// The link's door; `None`: no link.
+    pub door: Option<DoorAt>,
     /// The server name handsets send there.
-    pub(super) name: LinkName,
+    pub name: LinkName,
     /// The certificate, once it could be made.
-    pub(super) tls: Option<Certificate>,
-    pub(super) rt: tokio::runtime::Handle,
-    pub(super) log_name: Option<String>,
-    pub(super) journal: Option<crate::journal::Journal>,
-    pub(super) ports: Arc<Ports>,
+    pub tls: Option<Certificate>,
+    pub rt: tokio::runtime::Handle,
+    pub say: Say,
+    pub events: Events,
+    pub ports: Arc<Ports>,
 }
 
 impl Doors {
     /// Opens what is asked for; the rest tried again on Voice's runtime, with which it ends.
-    pub(super) fn open(mut self) {
+    pub fn open(mut self) {
         // (A port just let go of by the program before is waited for a moment.)
         if self.look(true) {
             return;
@@ -162,7 +177,7 @@ impl Doors {
     fn serve_https(&self, addr: SocketAddr, first: bool) -> Result<(), String> {
         let (tls, pin) = self.tls.clone().ok_or("no certificate")?;
         let bound = match first {
-            true => crate::ports::bind_soon(|| bind_tcp(addr)),
+            true => idn_common::soon::bind_soon(|| bind_tcp(addr)),
             false => bind_tcp(addr),
         };
         // (Told before anybody can come in by it.)
@@ -180,15 +195,25 @@ impl Doors {
                 Ok(port)
             })
             .map_err(|e| format!("{addr}: {e}"))?;
-        self.say(&format!(
+        (self.say)(&format!(
             "Voice over HTTPS on {} (certificate SHA-256 {pin})",
             SocketAddr::new(addr.ip(), port)
         ));
         Ok(())
     }
 
-    fn serve_link(&self, door: &Arc<idn_nat::door::Door>) -> Result<(), String> {
+    fn serve_link(&self, door: &DoorAt) -> Result<(), String> {
         let (tls, pin) = self.tls.clone().ok_or("no certificate")?;
+        // (One of its own opened here and held by the link it carries: gone with it.)
+        let door = &match door {
+            DoorAt::Given(d) => d.clone(),
+            DoorAt::Own(addr) => {
+                let _g = self.rt.enter();
+                let own = Door::bind_soon(*addr, Default::default())
+                    .map_err(|e| format!("UDP {addr}: {e}"))?;
+                Arc::new(own)
+            }
+        };
         let certs = tls.cert_resolver.clone();
         let link = self
             .voice
@@ -213,7 +238,7 @@ impl Doors {
             }
             now.link = Some(link);
         }
-        self.say(&line);
+        (self.say)(&line);
         Ok(())
     }
 
@@ -236,27 +261,22 @@ impl Doors {
             let told = error.as_ref().map(|e| format!("{what} off: {e}"));
             std::mem::replace(kept, told)
         };
-        let event = |level: &str, text: &str, fields: serde_json::Value| {
-            if let Some(j) = &self.journal {
-                j.emit(FAILED, level, text, fields);
-            }
-        };
         match &error {
             Some(e) => {
                 if was.as_deref() != Some(&*format!("{what} off: {e}")) {
-                    self.say(&format!(
+                    (self.say)(&format!(
                         "Voice's {what} off ({e}), tried again; {instead} until then"
                     ));
                 }
                 if was.is_none() {
-                    event(
+                    (self.events)(
                         "error",
                         &format!("IDN Voice's {what} is off: {e}"),
                         serde_json::json!({"part": part, "error": e}),
                     );
                 }
             }
-            None if was.is_some() => event(
+            None if was.is_some() => (self.events)(
                 "ok",
                 &format!("IDN Voice's {what} is there again"),
                 serde_json::json!({"part": part, "over": true}),
@@ -264,9 +284,29 @@ impl Doors {
             None => {}
         }
     }
+}
 
-    fn say(&self, line: &str) {
-        let line = format!("site manager: {line}");
-        crate::link::server::log_as(self.log_name.as_deref(), &line);
+/// A TCP listener on `addr`: an IPv6 wildcard takes IPv4 too (dual stack, asked for:
+/// Windows and the BSDs default to IPv6 only); on a system without IPv6, the IPv4
+/// wildcard on the same port.
+pub fn bind_tcp(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    /// Connections waiting to be accepted.
+    const BACKLOG: i32 = 128;
+    let dual = |a: SocketAddr| -> io::Result<std::net::TcpListener> {
+        let s = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+        s.set_only_v6(false)?;
+        #[cfg(unix)]
+        s.set_reuse_address(true)?;
+        s.bind(&a.into())?;
+        s.listen(BACKLOG)?;
+        Ok(s.into())
+    };
+    match addr {
+        SocketAddr::V6(v6) if v6.ip().is_unspecified() => dual(addr).or_else(|e| {
+            std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, addr.port()))
+                .map_err(|_| e)
+        }),
+        _ => std::net::TcpListener::bind(addr),
     }
 }

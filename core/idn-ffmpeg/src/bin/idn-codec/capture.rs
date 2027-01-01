@@ -55,11 +55,11 @@ pub(super) fn capture(mut args: idn_open_protocol::cli::Args) {
         ff,
     )
     .unwrap_or_else(|e| {
-        eprintln!("idn capture: {e}");
-        std::process::exit(4)
+        idn_common::err_line!("idn capture: {e}");
+        idn_common::log::exit(4)
     });
     let _ = to.set(cap.output().clone());
-    eprintln!(
+    idn_common::err_line!(
         "capturing {} as \"{}\" on port {}",
         cap.what,
         cap.output().name(),
@@ -94,14 +94,14 @@ pub(super) fn capture(mut args: idn_open_protocol::cli::Args) {
             remote.relay(&cap, ctl, &mut consent);
         }
         if let Some(why) = cap.ended() {
-            eprintln!("\nidn capture: {why}");
+            idn_common::err_line!("\nidn capture: {why}");
             if let Some((inj, _, _)) = control.as_mut() {
                 for e in remote.held.release() {
                     let _ = inj.inject(&e);
                 }
             }
             consent.close_questions();
-            std::process::exit(4);
+            idn_common::log::exit(4);
         }
         if said.elapsed() >= Duration::from_secs(1) {
             said = Instant::now();
@@ -115,7 +115,7 @@ pub(super) fn capture(mut args: idn_open_protocol::cli::Args) {
             );
         }
     }
-    eprintln!();
+    idn_common::err_line!();
 }
 
 /// `capture`'s arguments for a source.
@@ -232,7 +232,9 @@ fn list_encoders(opt: Option<String>) {
         #[cfg(feature = "gpu")]
         bench_gpu_encoders();
         #[cfg(not(feature = "gpu"))]
-        eprintln!("idn capture encoders --bench: this idn-codec was built without the GPU");
+        idn_common::err_line!(
+            "idn capture encoders --bench: this idn-codec was built without the GPU"
+        );
         return;
     }
     let tsv = opt.as_deref() == Some("--tsv");
@@ -374,7 +376,7 @@ fn take_control(
             (idn_input::injector(), area)
         }
     };
-    eprintln!(
+    idn_common::err_line!(
         "keyboard and mouse: the site's receivers may use this screen{}",
         if consent.unattended_now(Instant::now()) {
             " (unattended: without asking)"
@@ -475,7 +477,7 @@ impl Remote {
             !due
         });
         if r > 0 && *refused == 0 {
-            eprintln!("\nidn capture: control from outside the site, left out");
+            idn_common::err_line!("\nidn capture: control from outside the site, left out");
         }
         *refused += r;
         for e in events.iter().filter_map(|c| map.map(c)) {
@@ -490,7 +492,7 @@ impl Remote {
                         continue;
                     }
                     Err(err) => {
-                        eprintln!("\nidn capture: Ctrl+Alt+Del through the Node: {err}")
+                        idn_common::err_line!("\nidn capture: Ctrl+Alt+Del through the Node: {err}")
                     }
                 }
             }
@@ -500,7 +502,7 @@ impl Remote {
                 let pad = matches!(e, idn_input::Event::Pad { .. })
                     || err.kind() == std::io::ErrorKind::Unsupported;
                 if !pad || !std::mem::replace(&mut self.pads_said, true) {
-                    eprintln!("\nidn capture: input: {err}");
+                    idn_common::err_line!("\nidn capture: input: {err}");
                 }
             } else {
                 self.held.note(&e);
@@ -541,9 +543,10 @@ fn once_a_second(
     if let Some(s) = sound {
         let now = sound_losses(s);
         if now != *sound_said {
-            eprintln!(
+            idn_common::err_line!(
                 "\nsound: {} device errors, {} resyncs (sound lost or held back)",
-                now.0, now.1
+                now.0,
+                now.1
             );
             *sound_said = now;
         }
@@ -558,7 +561,7 @@ fn once_a_second(
             }
         )
     });
-    eprint!(
+    idn_common::err_part!(
         "\r{:.0} s: {} pictures sent, {} receiver(s){ctl}   ",
         start.elapsed().as_secs_f64(),
         cap.sent(),
@@ -646,10 +649,10 @@ impl Consent {
         }
         while let Ok((r, allow, why)) = self.rx.try_recv() {
             if allow {
-                eprintln!("\nidn capture: {r} may use the keyboard and mouse");
+                idn_common::err_line!("\nidn capture: {r} may use the keyboard and mouse");
                 self.answers.insert(r, Asked::Allowed);
             } else {
-                eprintln!(
+                idn_common::err_line!(
                     "\nidn capture: keyboard and mouse from {r} refused{}",
                     if why.is_empty() {
                         String::new()
@@ -766,11 +769,11 @@ fn desktop_sound(
         }
     }) {
         Ok(c) => {
-            eprintln!("sound: this computer's ({})", c.stats().device);
+            idn_common::err_line!("sound: this computer's ({})", c.stats().device);
             Some(c)
         }
         Err(e) => {
-            eprintln!("idn capture: no sound with the screen: {e}");
+            idn_common::err_line!("idn capture: no sound with the screen: {e}");
             None
         }
     }
@@ -790,7 +793,9 @@ fn sound_losses(_: &()) -> (u64, u64) {
 
 #[cfg(not(feature = "sound"))]
 fn desktop_sound(_: Arc<std::sync::OnceLock<Arc<idn_open_protocol::api::Output>>>) -> Option<()> {
-    eprintln!("idn capture: no sound with the screen: this idn-codec was built without it");
+    idn_common::err_line!(
+        "idn capture: no sound with the screen: this idn-codec was built without it"
+    );
     None
 }
 

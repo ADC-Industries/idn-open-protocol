@@ -73,7 +73,7 @@ pub(super) fn record(mut args: idn_open_protocol::cli::Args) {
         let gw = gw.clone();
         idn_open_protocol::shutdown::register(move || gw.close(Duration::from_secs(10)))
     };
-    println!("recording {source:?} to {file}");
+    idn_common::tool_line!("recording {source:?} to {file}");
     let start = Instant::now();
     let (mut pictures, mut rate) = (0u64, (30u32, 1u32));
     let mut next_status = Instant::now();
@@ -102,8 +102,8 @@ pub(super) fn record(mut args: idn_open_protocol::cli::Args) {
                         _ => None,
                     })
                     .unwrap_or_default();
-                eprintln!("idn codec record: the recording failed: {why}");
-                std::process::exit(3);
+                idn_common::err_line!("idn codec record: the recording failed: {why}");
+                idn_common::log::exit(3);
             }
         }
         match input.recv(Duration::from_millis(200)) {
@@ -140,7 +140,7 @@ pub(super) fn record(mut args: idn_open_protocol::cli::Args) {
             next_status += Duration::from_secs(1);
             let st = gw.status();
             let d = st.first();
-            eprintln!(
+            idn_common::err_line!(
                 "status {}",
                 serde_json::json!({
                     "file": file,
@@ -166,11 +166,11 @@ pub(super) fn record(mut args: idn_open_protocol::cli::Args) {
         .or_else(failed)
         .or_else(|| (gw.finishing() > 0).then(|| "the disk still hasn't taken all of it".into()));
     if let Some(why) = failed {
-        eprintln!("idn codec record: the recording failed: {why}");
-        std::process::exit(3);
+        idn_common::err_line!("idn codec record: the recording failed: {why}");
+        idn_common::log::exit(3);
     }
     let bytes = std::fs::metadata(&file).map_or(0, |m| m.len());
-    println!(
+    idn_common::tool_line!(
         "{file}: {pictures} pictures, {:.1} MB in {:.0} s",
         bytes as f64 / 1e6,
         start.elapsed().as_secs_f64()

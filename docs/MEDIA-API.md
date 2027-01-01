@@ -178,6 +178,8 @@ errors the code the text stands for, read with `code::code_of`.
 | `too_large` | Over a size limit |
 | `no_room` | The store is full |
 | `not_running` | The program or part asked isn't started, is starting or is stopping |
+| `site_away` | Voice as a program of its own: the site's Site Manager doesn't answer it now, so what only that one can do waits: a sign-in with a name and password, an API key or a Site Manager's login (its cookie) that Voice has never seen, and an app's request to the site's program (app data). Those signed in stay, and keys and logins seen before go on, for as long as the Site Manager's last word is believed (`IDN_VOICE_SITE_AWAY_S`, 10 minutes). Tried again later; the key or login isn't wrong (a token that can only be wrong, by its form, its signature or its date, is refused with `not_signed_in` all the same) |
+| `not_reached` | Voice runs in a program of its own (HOSTING.md) and that program doesn't answer the Site Manager now: what was asked of Voice through it wasn't done, or can't be told; tried again later |
 | `turned_off` | The site has switched this off (IDN Voice: voice, messaging or app data), for all of it, for that channel, or for the caller |
 | `unsupported` | This build, system or older machine can't do it |
 | `outside_failed` | Something outside failed: a storage place, a DNS or tunnel service, a router, a database, a driver |
@@ -272,7 +274,13 @@ kept beside the new one as `NAME.bad-…`.
   "Events and problems" below).
 - From the client: `{"id": 1, "cmd": "cut", "body": {…}}` → `{"type": "reply", "id": 1,
   "ok": true, "result": {…}}` or `{…, "ok": false, "error", "code"}`, in the order sent (the
-  reply has no `id` when the message had none). The desk does the commands that are there
+  reply has no `id` when the message had none). On the desk `record_start` and `record_stop`
+  may wait for a disk, so they hold up no command sent after them: those are done and answered
+  meanwhile, and these two are answered once they are done. Tell replies apart by their `id`,
+  not by their order. The two keep their order between them, and while one is under way, what is
+  done with recordings (markers, `recording_…`, `soundcheck…`, mix moves, edit lists,
+  the track player's `player_…`, `snapshot_from_recording`, `peaks_make`, `render`) waits its turn after it. At most 64 wait on
+  one channel; one more is refused as `busy`. The desk does the commands that are there
   when it looks (256 at most) as one change, from one sample, and answers them once it is in
   force, so faders may be sent as fast as they move, without waiting for each reply. A command refused (403, or 423 on a locked
   desk) is also followed by a `denied` event on that channel only.
@@ -461,7 +469,7 @@ site's journal, which the Site Manager publishes on the broker's `idn/site/event
 | Site Manager | `cloud_backup_verify_failed`, `cloud_backup_verified` | copies, failed, files, checked, bytes, missing, mismatched, unnoted, unreadable, took_ms, error, only {job, machine}, folders (the copies not whole) |
 | Site Manager | `cloud_backup_restored`, `cloud_backup_restore_failed` | job, machine (its folder; "" for the Site Manager), fingerprint, mode, as_of, fetched, bytes, aside, beside_count, failed_count, error: a cloud restore ended (`info`; `error` when it couldn't be done or some files couldn't be restored; nothing for a look or one stopped) |
 | Site Manager | `storage_location_failed` | ref (the location's), name, kind, state, code, error, since, last_ok, used_by: a storage location stopped working on the Site Manager's own machine (a machine's own comes from its Node) (`error`), once until a use or a test of it works again (`ok`, `over`, `since` when the outage began); one tried out that never worked and that nothing uses is not told of |
-| Site Manager | `voice_failed` | part (`start`: Voice doesn't run; `https`: it runs without its HTTPS port; `link`: without IDN's link on the site's door), error (not for `start`: the log says why), retry_at (`start` alone: the next try then, Unix seconds): once as it begins (`error`). Each is tried again until it is there, told once then (`ok`, `over`). `start`: 5 s to 5 minutes apart; `retry_at` null: not tried again, a setting is wrong or Voice's database is damaged (`text` says what to do, then start the Site Manager again) |
+| Site Manager | `voice_failed` | part (`start`: Voice doesn't run; `https`: it runs without its HTTPS port; `link`: without IDN's link on the site's door), error (not for `start`: the log says why), retry_at (`start` alone: the next try then, Unix seconds): once as it begins (`error`). Each is tried again until it is there, told once then (`ok`, `over`). `start`: 5 s to 5 minutes apart; `retry_at` null: not tried again, a setting is wrong or Voice's database is damaged (`text` says what to do, then start the Site Manager again). With Voice in a program of its own these are that program's, told once it reaches the Site Manager, and there is part `away`: it was there once and isn't heard for `IDN_VOICE_SERVER_AWAY_S` (30 s) |
 | Site Manager | any machine's event | its fields, fingerprint, app, name (the machine's, unless the event has its own); not a machine's `join_denied`, `join_code_*` or `join_passphrase_wrong`, which the Site Manager tells itself |
 | Site Manager | `note` | fingerprint, app, name: a program's alert without a name |
 
@@ -726,14 +734,15 @@ certificate their IDN Node holds. A machine not in a site keeps its LAN password
 ## 3. The switcher
 
 Library: `idn_switcher::service::Service::start(ServiceConfig { switcher, dir, inputs,
-node, no_node, rate, machine_rate, recordings, clips_in_process, bad_clip, pictures })` (several may run in one process, each with a `dir`
+node, no_node, rate, machine_rate, recordings, clips_in_process, bad_clip, pictures,
+open_wait })` (several may run in one process, each with a `dir`
 of its own; `recordings`, the program's `--recordings DIR`: the switcher's own folder for
 recordings, default `Videos/IDN Recordings`; see "Where recordings go" below; `no_node`, the
 program's `--no-node`: its stream inputs are sent plain and don't wait for the machine's Node; for
 the service's own outputs see "The Node at the start" below; `clips_in_process` and `bad_clip`, the
 program's `--clips-in-process`, `--bad-clip N` and `--bad-clip-within S`, and `pictures`, its
 `--picture-megapixels N`, `--picture-mb N` and `--picture-wait S`: see "Clips in a program of
-their own" below), then `command(name, &json)`,
+their own" below; `open_wait`, its `--open-wait S`: see "A new input's file" below), then `command(name, &json)`,
 `run(Command::…)` and its typed helpers, `state()`, `handle(request)` (the whole HTTP API
 in-process), `events(websocket)`, `close(within)`, `stop(within)`. `handle` and `events` give
 full control to whoever calls: for this machine's own clients only. For anyone on the network
@@ -800,7 +809,7 @@ outside starts again at once, but after the third time within that minute only a
 minute), which is said. A list's item whose player the system kills three times one after the other is
 left out for 10 minutes, or until the list is changed or the item is started by hand; one that is the
 only item left that can be played (the others marked bad, or their files missing) isn't, and is tried again after the wait. While a file is being opened the same tries are made, so `add_input` answers with
-the refusal. The problem and the event are `clip_player_failed`, and the
+the refusal (one that comes within `open_wait`). The problem and the event are `clip_player_failed`, and the
 input's entry in `media` has `player_failed` `[{path, error, deaths, all, bad}]` (`all`: the
 players ended in all on this input). Without `idn-codec` such an input can't be added, and the
 error says so.
@@ -812,13 +821,22 @@ default false) decodes them in the switcher itself instead, for a machine where 
 matters more: then a file whose decoding crashes ends the switcher, and nothing looks for one that
 hangs in a decoder or the graphics driver: its input stands still, and nothing is said.
 
+**A new input's file.** `add_input` waits for a `file`, a `list` or a slideshow's pictures to open
+for `ServiceConfig::open_wait` at most (`--open-wait S`, 1 to 3600, 5 by default), so a share that
+doesn't answer holds up no other command for longer. One not open by then is added all the same, in
+its place, and the answer says why it waits: `{"id", "waiting": "…"}`. Its `source` is then
+`{"waiting": "…"}`, the problem `input_not_restored` says it too, and it comes in by itself once its
+file opens (tried again every 30 s at most). `remove_input` gives it up. A file that is refused in
+that time (missing, not a media file) is still an error, and nothing is added.
+
 **Pictures.** A picture file (a `file` input that is a still, a slideshow's pictures, a title's, a
 filter's mask) is read by a program of its own too, `idn-codec picture`, once each time it is read,
 and by the same rule: one that ends it, answers nonsense or isn't decoded within
 `ServiceConfig::pictures.within` (`--picture-wait S`, 20) from the moment its file is read counts
 against the file. Reading has as long of its own: one whose disk, share
 or server is slower isn't read, which is said (`picture_failed` with 0 deaths), but
-nothing is held against it. On Linux it is decoded from what was read, and its disk isn't asked again.
+nothing is held against it. It is decoded from what was read, and its disk isn't asked again (but on Windows and macOS for
+one on the machine's own disk, which the system gives from its memory).
 (One at an address is read and decoded within the one time, and never held against it for being slow.)
 One marked bad
 isn't read until it changes or is asked for by hand (`add_input`, `title`, `filters`, or `slideshow`
@@ -1015,14 +1033,17 @@ What a UI no longer works out for itself:
   either may be wrong),
   `late_least_ms` and `clock_left_out` (blocks left out for their numbers, or for coming at a time
   that cannot be). `not_heard`: its sound arrives and nothing of it is heard (the problem
-  `sound_not_heard`).
+  `sound_not_heard`). `dead_moments` and `longest_dead_ms`: how often its network brought nothing for
+  more than 200 ms and then all of it at once, and the longest time it did; what that held up is missing,
+  and nothing waits longer for it from then on.
   `net_ms` is what is waited for the source's network now, and `net_learned_ms` what would be by
   itself. `audio {"net_wait": MODE, "net_wait_ms": N}` (either alone too, and without `source`; in the
   state's `audio`) sets that wait for every source from the network: `"auto"` (the default) as long as
   the arrivals have shown to be needed; `"ceiling"` the same, but never longer than N ms; `"fixed"`
-  always exactly N ms, which neither grows nor falls. N is 0 to 1000 (20 until set). Sound that comes
-  later is missing and counted; a source more than a tenth of whose sound does within a second (and
-  wouldn't by its arrivals) is played by when it arrives, and is `not_believed`. The switcher's own
+  always exactly N ms, which neither grows nor falls. N is 0 to 1000 (20 until set). A change counts at
+  once, longer or shorter: the next sound is only made later or sooner, none of it left out or repeated,
+  and it stays with its pictures. Sound that comes later than is waited for is missing and counted;
+  a source more than a tenth of whose sound does within a second (and wouldn't by its arrivals) is played by when it arrives, and is `not_believed`. The switcher's own
   card input is not under it. While N is less than
   a source needs, that source has `wait_set_ms` (what is waited) and `wait_needs_ms` (what it needs)
   too: that is why its sound is missing. The switcher has no problem for missing sound. Null for
@@ -1180,7 +1201,9 @@ What a UI no longer works out for itself:
   a stream or a recording because their sample number was far from the sound before them: one wrong
   number costs that block only. Numbers that stay there for 250 ms (the site option
   `gateway.sound_step_ms`) are followed, with silence for that time, and counted in
-  `streams[].sound_moved`; the sound stays in step with the pictures through it.
+  `streams[].sound_moved`; the sound stays in step with the pictures through it. When the site's
+  clock gets another leader the numbers are used on, for up to 30 s (the site option
+  `gateway.sound_carry_s`), until the sound's sender and this machine both know of it.
 - State: `streams[].disk_cuts` (a recording: times it was cut because the disk couldn't keep
   up; a warning while above 0). It goes up as the cut begins: the file ends there, and a new
   one begins once the disk caught up, or none if it never does. A stopped recording whose
@@ -1365,7 +1388,10 @@ State, for drawing the desk without knowing its layout:
   its sound is missing), `blocks` (taken in), `missing_samples` (not there when they were to play, but for
   its first two seconds), `rises` (times the delay had to grow), `slow_rises` (those of them
   moved to slowly, with no break in the sound), `away` (nothing has arrived for a while: what
-  is missing meanwhile is a source that is silent or gone, not sound lost on the way) and
+  is missing meanwhile is a source that is silent or gone, not sound lost on the way),
+  `dead_moments` and `longest_dead_ms` (how often its network brought nothing for more than 200 ms
+  and then all of it at once, and the longest time it did: what that held up is missing, and the
+  delay doesn't grow for it) and
   `learned_from_kept_ms` (below, "What a source's path needs"). `engine` and `by_time` are
   always true.
 - How each source's time is known, there too: `clock` `measured` (on this machine's clock,
@@ -1456,7 +1482,9 @@ The desk's clock and its falling behind (spec §M.39), for an application that p
 things in desk time:
 - **State** `samples_run`: the sample frames the desk's clock has run since the desk
   started, at its `rate` (blocks processed, and those passed on silent while an export has
-  the desk; not the blocks skipped after a stall, which `late_blocks` counts).
+  the desk; not the blocks skipped after a stall, which `late_blocks` counts: those whose time
+  had gone by when a block would have started more than `ConsoleConfig::keep_up.catch_up` late,
+  50 ms by default).
 - **State** `behind {now, count, worst_ms, last_ms, total_ms, threshold_ms}`
   (`idn_mixer::engine::BehindState`), since the desk started. A block is behind when its
   processing starts more than `threshold_ms` after it was due: the moment the clock the
@@ -1596,7 +1624,10 @@ In-ear monitoring (spec §M.26; the wire format for phones: idn-iem.md):
   `GET /api/v1/iem`'s `codec` says the length in force. Kept with the desk, not taken from
   snapshots; in the state's `settings`.
 - **State** `iem {channels, layout, mixes (with who), phones, unicast, max_phones, port,
-  multicast, source, frames, packets, …}`; `snapshots_iem`.
+  multicast, source, frames, packets, late_frames, dropped_blocks, …}`; `snapshots_iem`.
+  `late_frames`: frames sent more than 10 ms later than usual, since this machine was short of
+  processor (the phones wait for them for a while, and count them in `counters.desk_late`);
+  `dropped_blocks`: blocks the flow was too far behind to take (over 60 ms), lost to the ears.
 - **An `iem:<mix>` token's state:** `{version, name, locked, scope, channels, layout, mix,
   mixes, error}` (`mixes`: each of its mixes on the desk, in the token's order; `mix` the
   first; `error` when none is on the desk); its meters `{ch}` (the IEM channels' rows in flow order). Its push channel
@@ -1674,9 +1705,10 @@ null, "name": "Sunday"}` (null: the channels on the desk) records each chosen ch
 input as it arrives, before any processing (a channel the desk doesn't have is refused), to
 its own 32-bit float WAV, one folder a
 recording (the program's `--recordings DIR`, default `recordings` in its state folder);
-crash-safe to the last two seconds. It answers `{"recording": NAME}`, the folder's name: the
-name asked for made safe for the disk, with a number where it is taken (the state's
-`record.folder` has it too). `record_stop` ends it and answers how it went, as the state's
+crash-safe to the last two seconds. It answers `{"recording": NAME, "buffer_s", "buffer_mb"}`: the
+folder's name, which is the name asked for made safe for the disk, with a number where it is taken (the
+state's `record.folder` has it too), and how many seconds of its sound can wait for the disk, in how
+much memory (below; in the state's `record` too). `record_stop` ends it and answers how it went, as the state's
 `record`. A disk that takes nothing more is waited for until 20 s went by with nothing written (one
 that is only slow, for as long as it goes on): `error` says so then, and the
 files are finished once it answers, the recording being marked as made until that.
@@ -1729,14 +1761,19 @@ the state's `record.silence_s` says how much (beside `dropped_blocks`), and
 recording; kept with the desk): a longer one (the machine slept) ends the recording there,
 its files finished, with `record.error` and the event `recorder_failed` saying why.
 
-For a slow disk the desk has three settings, kept with it and not in snapshots:
+For a slow disk the desk has four settings, kept with it and not in snapshots:
 - `desk {"record_buffer_s": 4}` (1–30 whole seconds, 4 by default, from the next recording): how much
   sound can wait for the disk. A disk that stalls longer loses blocks. It is held in memory for as long
   as the recording runs: 4 bytes a sample, so 192 kB for each second and channel at 48 kHz (384 kB at
   96 kHz). 32 channels at 48 kHz take 25 MB with 4 s and 185 MB with 30 s. A longer one bridges stalls,
   not a disk that is too slow all the time, and a stop waits for what is still to be written.
+- `desk {"record_buffer_mb": 512}` (16–16384 whole MB of 2^20 bytes, 512 by default, from the next
+  recording): the most memory that sound takes, all channels together. Seconds that need more are cut
+  to what fits: 30 s of 128 channels at 96 kHz would take 1.4 GB, and 10.9 s of them fit 512 MB. What is
+  in force is in the answer of `record_start` and in the state's `record` (`buffer_s`, `buffer_mb`),
+  and a line in the log says it, with why where it is less than `record_buffer_s`.
 - `desk {"record_late_s": 2}` (0.5–30 s, 2 by default, at once): how far the writer may be behind before
-  `recorder_late` says so. Set it below `record_buffer_s`: at that much or more it is first told when
+  `recorder_late` says so. Set it below the `buffer_s` in force: at that much or more it is first told when
   blocks are lost.
 - `desk {"record_late_clear_s": 30}` (5–3600 whole seconds, 30 by default, at once): how long the disk
   must keep up before `recorder_late` is over.
@@ -2302,7 +2339,14 @@ bell whose width follows its gain); `channel_count {n}` (from the next start; th
 state's `channels_next`) and `restart {}` (under the IDN Node: saved and started again;
 the state's `restartable`); the routing view's `network: [{name, channels}]`.
 The round trip: the state's `latency {input_ms, block_ms, plugins_ms, denoise_ms,
-bus_denoise_ms, outputs_late_ms, output_delay_ms, last_stage_ms, total_ms, measured}`; `latency_test {output, input}` sends a click out
+bus_denoise_ms, outputs_late_ms, output_delay_ms, last_stage_ms, total_ms, card_out, to_card_ms, measured}`;
+`card_out` is how the output card really plays (null while none does): `{delay_ms, wanted_ms, faults,
+stalls, falls_at_once, rises, missing_samples}`, the delay from a block's own time to when it is
+heard, played and wanted (the block, the last stage and the card's own buffer are in it; the first
+stays above the second only for a moment), how often the card ran empty, how often it stood still so
+long that it was begun anew, how often a delay too long was left at once, how often it had to rise,
+and samples not there at their moment. `to_card_ms` is the whole way from the inputs to that card's
+sound. `latency_test {output, input}` sends a click out
 of a desk output (silent otherwise while it runs) and listens for it on a desk input
 looped back to it (cable, card loopback or a network route), answering `{ms, samples}`
 within about 2 s. `input_ms`: the longest delay a source that is heard is played
@@ -2325,7 +2369,10 @@ not in snapshots.
 
 A link that loses packets: a packet sent again arrives late, and
 by default the desk waits for it: the source's delay grows until such packets are in time, and
-nothing is lost. `desk {"net_wait": MODE, "net_wait_ms": N}` (either alone too) sets that wait by
+nothing is lost. Not after a dead moment, though: when nothing at all came for more than 200 ms and then
+all of it at once (the next block more than half of that time later, against its own time, than
+the last one), that is missing once, counted in the source's `dead_moments`, and the delay stays as
+it was. `desk {"net_wait": MODE, "net_wait_ms": N}` (either alone too) sets that wait by
 hand, for all the desk's network sources: `"auto"` (the default) waits as long as the arrivals
 have shown to be needed; `"ceiling"` does the same, but never longer than N ms; `"fixed"` waits
 exactly N ms from the first block on, and neither grows nor falls. N is 0 to 1000 (20 until set;
@@ -2338,8 +2385,9 @@ played by its own numbers again after ten seconds in time, or a minute where its
 three quarters of what is set. The blocks, the converter
 and the cards are added to it as ever (`delay_ms` is the whole). A source's `net_ms` is what is
 waited now and `net_learned_ms` what the desk would wait by itself: it goes on learning in every
-mode, so that is the figure to tune by. A change counts at once: a longer wait with one short
-cross-fade, a shorter one gradually. Kept with the desk, not in snapshots.
+mode, so that is the figure to tune by. A change counts at once, with one short cross-fade; a
+shorter wait set again within 3 s of the last (then 6 s, and so on) is gone to gradually until that
+time is over. Kept with the desk, not in snapshots.
 
 What a source's path needs is remembered over a restart of the desk:
 a source heard again begins with the delay it needed, not from nothing (not with `net_wait` `fixed`). It is a starting value
@@ -2357,8 +2405,11 @@ same, in `audio/delays/NAME.json` in the state folder.
 
 A source that does not number its samples is counted by the desk as
 its blocks arrive and then played as the others are, `clock` `estimated` in the state's `lanes`: a
-hole in its stamps of more than 20 ms is counted in, a jump of more than 1 s begins it anew. A
-host's own feed is such a source; it has `feed` in place of `tx`.
+hole in its stamps of more than 20 ms is counted in, a jump of more than 1 s begins it anew. So
+does a new connection to it, unless its sound goes on without a gap. A
+host's own feed is such a source; it has `feed` in place of `tx`. (A program that receives by itself
+passes a new connection on: `RouterEvent::Connected` to `Places::connected`, or
+`Playback::another_connection`, `Aes67Sender::another_connection`.)
 
 **An AES67 stream sent** (`idn audio aes67 send`; Rust: `Aes67Sender`) says every 10 s how it goes,
 in one line, and to a host in `Aes67Sender::stats` (`SendStats`) and `playout`:
@@ -2371,7 +2422,7 @@ in one line, and to a host in `Aes67Sender::stats` (`SendStats`) and `playout`:
 | `(worst N ms)` | `worst_late_us` | the latest a packet went after it was due, µs, late or not, since the start |
 | `N send errors` | `send_errors` | packets the system refused; they are lost and not in `packets` |
 | `timed by …` | `ptp` | the site clock (true) or this machine's |
-| `sound engine: …` | `playout` | the delay played (`--latency`, at most 5 s) and needed, `TOO SHORT` when it needs more, the samples missing and the gaps covered; the fields of a route's `playout` |
+| `sound engine: …` | `playout` | the delay played (`--latency`, at most 5 s) and needed, `TOO SHORT` when it needs more, the samples missing and the gaps covered; the fields of a route's `playout`. In the line only: the network's dead moments (nothing for more than 200 ms, then all of it at once) and the longest |
 
 `worst_late_us` of some ms, or `send_errors` that grow, are this machine or its network interface,
 not the source; missing samples are the way from the source to here.
@@ -3687,7 +3738,13 @@ What a UI needs worked out, served (the page's logic once):
   configured public ones;
   `HOST` as the request reached the Site Manager, a DNS name or a dialable IP address,
   else the machine's name; `https` and `link` only where served), `{enabled: false}`
-  while Voice isn't running. In-process, without the LAN API too:
+  while Voice isn't running. With Voice in a program of its own (HOSTING.md, "Voice in a program
+  of its own") what that one last said of itself, with `elsewhere: true` and `local`
+  (`http://127.0.0.1:PORT/voice`, port 29205 unless set: where programs on that machine reach it,
+  the administrators' API with the site's API key), and in `urls` the Site Manager's own addresses
+  too, where `/voice` is passed on; `{enabled: false, elsewhere: true}` before it ever did.
+  In-process,
+  without the LAN API too:
   `host::Handle::voice_info()` (the same answer for the machine's name; `None` while
   Voice isn't running). A phone signs in to Voice with a token from `POST token
   {"aud": {"engine": "app:voice"}, "scope": "read"}` (any role; `"control"` for
@@ -4281,6 +4338,10 @@ a named key or access token with that role. The stream itself takes no answers.
 | `POST /api/voice/data` | `{keys: [person keys], topic, payload}` | `{sessions}`: how many connected sessions it was handed to; 0 is no error |
 | `GET /api/voice/sessions` | | `[{key, session, name, connected}]`: `connected` false while it may still resume |
 
+`sessions` counts sessions the push was handed to, not deliveries: a device that sleeps still
+counts as connected for up to 30 s, and a push in that time is lost. Pushes are hints; the app
+asks anew after it reconnects (`docs/VOICE-CLIENT.md` §4.5).
+
 The stream's notice, its answer, a push, and the list:
 
 ```
@@ -4310,6 +4371,7 @@ of UTF-8.
 | 409 `unsupported` | not an application's endpoint: a program that runs a whole Site Manager calls its `Handle` |
 | 413 `too_large` | the payload is over `data_max_bytes` |
 | 503 `not_running` | IDN Voice isn't running here |
+| 503 `not_reached` | it runs in a program of its own, which doesn't answer now |
 
 After 400, 413 and 422 the request still waits for its answer. Each endpoint has its own key,
 people and request numbers: one tenant's key reaches no other tenant's. None of the three is
@@ -4891,7 +4953,8 @@ Where the calls are:
    folder `from` and stages it; it is among this machine's own backups only once it is staged. The answer is `{ok, take_place: {running, last}}`, within 2 s:
    `running` `null` or `{from, started}`; `last` `null` or `{from, started, ended, stopped,
    error, code}` (`code`: the refusal's, null without an error), and once it is staged also
-   `restart: true, created, file, folder_known`. While
+   `restart: true, created, file, folder_known, stop_first` (what else to stop before the restart, in
+   words: `idn-voice-server`, where Voice runs in that program; else `null`). While
    `running` isn't null, ask `GET /api/v1/restore/sources`, whose answer has the same
    `take_place`. The same call made again meanwhile starts nothing and is answered the same; one
    for another `from` is refused. A call that is wrong in itself (no such location, no
@@ -5465,7 +5528,7 @@ an `idn-display` full screen on that screen; screens with no feed keep the deskt
     is that names the site's and isn't believed, more than 0: behind; left out while it is;
     `source_clock_looks_right`, only when true: it looks right again and is watched for a
     while before it is believed),
-    `sound` (`{latency_ms, net_ms, net_learned_ms, wait_set_ms?, wait_needs_ms?, missing_samples, off_pictures_ms?, apart?, not_heard?}`
+    `sound` (`{latency_ms, net_ms, net_learned_ms, wait_set_ms?, wait_needs_ms?, missing_samples, off_pictures_ms?, apart?, not_heard?, card_faults?, card_stalls?, card_silent_ms?, falls_at_once?, dead_moments?, longest_dead_ms?}`
     while it plays sound:
     how long after a sample was taken it is heard (the pictures are shown by the same
     delay), what of that is waited for the network, what would be by itself (see `audio`'s
@@ -5473,14 +5536,26 @@ an `idn-display` full screen on that screen; screens with no feed keep the deskt
     while it is enough), how many samples came too late or never, how long after its pictures it is
     heard (less than 0: before them; left out where this screen places no pictures), and,
     only when true, that this has been too far for a while (the problem `sound_apart`) and
-    that nothing of the sound is heard though it arrives (`sound_not_heard`). On a
+    that nothing of the sound is heard though it arrives (`sound_not_heard`), and, once there
+    were any since the card was opened, the gaps that are this screen's own: how often the
+    card ran empty (`card_faults`: the program or the machine stood still for a moment), how
+    often it stood still so long that it was begun anew (`card_stalls`), for how long it played
+    nothing because of that (`card_silent_ms`, not among the `missing_samples`), and how often a delay
+    that had become too long was left at once (`falls_at_once`); and once there was one, how often
+    the network brought nothing for more than 200 ms and then all of it at once (`dead_moments`), and
+    the longest time it did (`longest_dead_ms`): what that held up is missing, and neither sound nor
+    pictures wait longer for it from then on. What a source doesn't send
+    as it pauses for half a second or longer is not missing. What a network held up for as
+    long is, once it comes, if the source numbers its sound by the site's clock. On a
     wall the pictures don't follow the sound: where it is left more than 5 ms later than it
     need be (the wall's delay fell, the card has settled after its first second), it goes back
     at once, with one short cross-fade; by less, slowly. Those 5 ms are no warning and don't
     hold for sound that needs longer than the wall's delay (its `net_ms` or its card): that is
     heard as much later than the pictures as it needs, none of it lost, for as long as it needs
     it. `off_pictures_ms` says by how much, and `sound_apart` is the same figure over 80 ms for
-    5 s, on a wall as elsewhere; `audio.hold_pictures` makes the wall wait for it. Sound that
+    5 s, on a wall as elsewhere; `audio.hold_pictures` makes the wall wait for it. Where it is more
+    than 40 ms for 10 s and nothing in those 10 s was that late, it goes back at once. What came late
+    in the first minute after the program's start is let go of once nothing has been late for 7 s. Sound that
     comes without sample numbers (a file's) counts as taken one block before it arrives, so its
     `latency_ms` is that much more, 21 ms for AAC, than from its stamp to its being heard), `sound_card` (`{device, state,
     error?}` when one is set: `state` `open`, `lost` (it stopped taking sound) or `missing`
@@ -5490,10 +5565,11 @@ an `idn-display` full screen on that screen; screens with no feed keep the deskt
     and for any feed on a screen driven directly: whether each picture is shown at the
     refresh nearest its moment (only on a screen driven directly; `IDN_DISPLAY_BY_TIME=0`
     turns it off), the refresh period measured, and how far each picture's refresh was from
-    its moment, against half a refresh), `waits` (`{asked_ms, possible_ms, early}` off a
+    its moment, against half a refresh), `waits` (`{asked_ms, possible_ms, early,
+    dead_moments?, longest_dead_ms?}` (the last two as in `sound`, by the pictures) off a
     wall: how long pictures are to wait so that they are seen with their sound, how long
     they can, and how many were shown before their moment because there was no room to wait
-    longer). A picture is never left out for that: with more asked than possible, each is
+    longer). A picture that is ready is never left out for that: with more asked than possible, each is
     shown as late as it can be, before its sound. When less is needed again, the wait is held for
     20 to 40 s and then falls by 1 ms a second, so that nobody hears it; more than 100 ms too
     long for 3 s, it goes back at once, with one short cross-fade of the sound (that again only

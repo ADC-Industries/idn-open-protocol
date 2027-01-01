@@ -620,8 +620,8 @@ impl Handle {
         crate::voice::set_origins(self.running_voice(), origins, by)
     }
 
-    fn running_voice(&self) -> Option<idn_voice::Voice> {
-        self.voice.as_ref().and_then(crate::voice::Kept::voice)
+    fn running_voice(&self) -> Option<crate::voice::Asked> {
+        self.voice.as_ref().and_then(crate::voice::Kept::asked)
     }
 
     /// `payload` pushed under `topic` to every session of the people `keys` connected to IDN
@@ -682,7 +682,8 @@ impl Handle {
     /// one have joined the site, and not put in place when one joins before the start,
     /// nor after a week. The backup's API keys and login tokens are switched off when
     /// it is put in place unless kept (`keep_api_keys`, `keep_login_tokens`). What it
-    /// holds is given back.
+    /// holds is given back, and what else to stop before that start
+    /// ([`Staged::stop_first`]: a Voice server in a program of its own; the log says it too).
     ///
     /// (`idn_open_protocol::backup::stage` on the folder isn't the way: it holds the
     /// machine list against a file the Site Manager no longer keeps, and its restore is
@@ -693,7 +694,7 @@ impl Handle {
         passphrase: &str,
         keep_api_keys: bool,
         keep_login_tokens: bool,
-    ) -> io::Result<idn_open_protocol::backup::Manifest> {
+    ) -> io::Result<Staged> {
         crate::backups::only_on_redb(&self.dir, "restore")?;
         if crate::backups::machines_joined(&self.authority, &self.dir) {
             return Err(Code::Conflict.io(crate::backups::MACHINES_JOINED));
@@ -706,8 +707,9 @@ impl Handle {
             keep_login_tokens,
         )?;
         self.log(&format!(
-            "host: a backup of {} staged; restart the Site Manager to finish",
-            m.created
+            "host: a backup of {} staged; restart the Site Manager to finish{}",
+            m.created,
+            m.but_first()
         ));
         Ok(m)
     }
@@ -726,6 +728,8 @@ impl Handle {
         let dir = self.dir.clone();
         let name = self.log_name.clone();
         let redb = crate::files::store_of(&dir).is_some_and(|s| !s.is_postgres());
+        // (Another program's store isn't waited for: it goes on.)
+        let apart = self.voice.as_ref().is_some_and(crate::voice::Kept::apart);
         drop(self);
         if redb {
             // (One wait for both.)
@@ -738,7 +742,7 @@ impl Handle {
             // Voice's own beside it, where there is one (its tick may hold it a moment
             // longer).
             let voice = dir.join("voice").join("voice.redb");
-            if voice.exists() {
+            if voice.exists() && !apart {
                 wait_closed(&voice, until, name.as_deref());
             }
         }

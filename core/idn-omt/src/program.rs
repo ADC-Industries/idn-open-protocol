@@ -34,12 +34,12 @@ usage: idn omt list
 const SEND_ERROR_EVERY: Duration = Duration::from_secs(10);
 
 fn fail(m: &str) -> ! {
-    eprintln!("idn-omt: {m}");
-    std::process::exit(1)
+    idn_common::err_line!("idn-omt: {m}");
+    idn_common::log::exit(1)
 }
 
 pub fn main() {
-    idn_open_protocol::log::set_logger(|m| eprintln!("{m}"));
+    idn_open_protocol::log::set_logger(idn_open_protocol::log::eprint_logger);
     idn_open_protocol::diag::init("idn-omt");
     let (mut cmd, mut source, mut name, mut node, mut secs) = (
         None::<String>,
@@ -104,8 +104,8 @@ pub fn main() {
             send(&src, &name.unwrap_or(own), quality, node.as_ref(), until);
         }
         _ => {
-            eprintln!("{USAGE}");
-            std::process::exit(2)
+            idn_common::err_line!("{USAGE}");
+            idn_common::log::exit(2)
         }
     }
 }
@@ -124,7 +124,7 @@ fn recv(src: &str, name: &str, node: Option<&idn_open_protocol::node::Node>, unt
         ..Default::default()
     })
     .unwrap_or_else(|e| fail(&e.to_string()));
-    eprintln!("idn-omt: taking in {src} as {name:?}");
+    idn_common::err_line!("idn-omt: taking in {src} as {name:?}");
     // Made with the first picture's frame rate.
     // The output, its frame rate and whether it carries alpha.
     let mut out: Option<(Output, (u32, u32), bool)> = None;
@@ -147,9 +147,9 @@ fn recv(src: &str, name: &str, node: Option<&idn_open_protocol::node::Node>, unt
             None => {}
             Some(Event::Connected) => {
                 anchor = Anchor::new();
-                eprintln!("idn-omt: connected to {src}");
+                idn_common::err_line!("idn-omt: connected to {src}");
             }
-            Some(Event::Disconnected(why)) => eprintln!("idn-omt: {src}: {why}"),
+            Some(Event::Disconnected(why)) => idn_common::err_line!("idn-omt: {src}: {why}"),
             Some(Event::Video(p)) => 'picture: {
                 let stamp = anchor.stamp(p.timestamp, p.arrived).max(last_picture);
                 last_picture = stamp;
@@ -422,7 +422,7 @@ fn send(
         ..InputConfig::new(src)
     })
     .unwrap_or_else(|e| fail(&e.to_string()));
-    eprintln!(
+    idn_common::err_line!(
         "idn-omt: offering {src} as the OMT source {name:?} (port {})",
         tx.port()
     );
@@ -472,7 +472,7 @@ fn send(
             Some(InputEvent::Audio(a)) => {
                 tx.send_audio(&a.channels, a.header.sample_rate, a.header.timestamp);
             }
-            Some(InputEvent::Error(e)) => eprintln!("idn-omt: {src}: {e}"),
+            Some(InputEvent::Error(e)) => idn_common::err_line!("idn-omt: {src}: {e}"),
             _ => {}
         }
         // The OMT receivers' tally back to the IDN source.

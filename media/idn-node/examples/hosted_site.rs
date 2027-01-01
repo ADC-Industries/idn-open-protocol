@@ -9,14 +9,31 @@
 //! are stopped on Ctrl+C or SIGTERM, the Node first. `--restart N` stops both and starts
 //! them again N times in the same process.
 //!
+//! With `--voice-elsewhere` IDN Voice runs in a program of its own, started beside this one:
+//!
+//!   idn-voice-server --data STATE_DIR/site-manager
+//!
+//! Two of a host's calls can be made by hand while it runs, a line each on standard input,
+//! answered by one line on standard output:
+//!
+//! - `token NAME`: a site token for Voice (`app:voice`, scope `control`), as a host issues one
+//!   to a phone of its own. NAME need not be one of the site's users (`phone:7`).
+//! - `withdraw NAME`: all tokens issued for NAME until now are good no more.
+//!
+//! The end of standard input ends nothing. (Started in the background of a terminal's shell:
+//! give it `</dev/null`, or that shell stops it as it reads.) A token is a secret: whoever has
+//! this program's output can sign in with it.
+//!
 //! Every call that waits is made on a plain thread: neither library needs a runtime of
 //! the program's (each brings its own). A program that is async itself makes these calls
 //! with `tokio::task::spawn_blocking`.
 
 use idn_common::err::{invalid_input, other};
 use idn_node::host as node_host;
+use idn_open_protocol::trust::token::VOICE_APP;
 use idn_site_manager::host as site_host;
-use std::io;
+use idn_site_manager::typed::TokenAud;
+use std::io::{self, BufRead as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -36,6 +53,8 @@ usage: hosted_site STATE_DIR [OPTIONS]
   --api-port P          the Site Manager's HTTPS API (default 29202; 0: a free one)
   --http-port P         also the link component, on 127.0.0.1:P (default: none)
   --voice               also IDN Voice (its HTTPS port: IDN_VOICE_HTTPS, default 29203)
+  --voice-elsewhere     also IDN Voice, in a program of its own: start idn-voice-server
+                        --data STATE_DIR/site-manager beside this one
   --programs DIR        IDN's programs folder (default: this program's own)
   --announce            announce the site on the network (mDNS)
   --clock               the Node runs the site clock (PTP); for a new state folder
@@ -56,14 +75,20 @@ usage: hosted_site STATE_DIR [OPTIONS]
 
   IDN_SITE_PASSWORD     the site password, set at each start (default: none set)
   IDN_API_KEY           the link component's API key (default: one made and kept)
-  HOSTED_SITE_BACKUP_PASSPHRASE  the passphrase of --backup-to and --restore-from";
+  HOSTED_SITE_BACKUP_PASSPHRASE  the passphrase of --backup-to and --restore-from
+
+  While it runs, a line each on standard input:
+  token NAME            a site token for IDN Voice (app:voice, control) for NAME
+  withdraw NAME         NAME's tokens issued until now withdrawn";
 
 /// What the line said once both parts are up starts with.
 pub const BOTH_UP: &str = "both up:";
 /// What the line said once both parts have stopped starts with.
 pub const BOTH_STOPPED: &str = "both stopped";
-/// How often the two parts are looked at.
+/// How often the two parts are looked at, and the commands taken.
 const LOOK: Duration = Duration::from_millis(100);
+/// What a line that is no command is answered with.
+const COMMANDS: &str = "commands: token NAME | withdraw NAME";
 
 /// Where the program's lines go.
 pub type Say = Arc<dyn Fn(&str) + Send + Sync>;
@@ -81,6 +106,8 @@ pub struct Options {
     pub api_port: u16,
     pub http_port: Option<u16>,
     pub voice: bool,
+    /// Voice too, in a program of its own.
+    pub voice_elsewhere: bool,
     /// IDN's programs folder, given to both parts.
     pub programs_dir: Option<PathBuf>,
     pub announce: bool,
@@ -115,6 +142,7 @@ impl Options {
             api_port: idn_site_manager::PANEL_PORT,
             http_port: None,
             voice: false,
+            voice_elsewhere: false,
             programs_dir: None,
             announce: false,
             clock: false,
@@ -159,6 +187,7 @@ impl Options {
                 "--api-port" => o.api_port = number(port)? as u16,
                 "--http-port" => o.http_port = Some(number(port)? as u16),
                 "--voice" => o.voice = true,
+                "--voice-elsewhere" => o.voice_elsewhere = true,
                 "--announce" => o.announce = true,
                 "--clock" => o.clock = true,
                 "--restart" => o.restarts = number(1_000_000)? as u32,
@@ -233,7 +262,7 @@ fn main() -> ExitCode {
         );
     }
     let say: Say = Arc::new(|l: &str| println!("{l}"));
-    let r = signals().and_then(|stop| run(&o, &stop, &say));
+    let r = signals().and_then(|stop| run(&o, &stop, &typed()?, &say));
     // (A part that didn't stop in time ends with the process, here.)
     match r {
         Ok(()) => ExitCode::SUCCESS,
@@ -263,6 +292,28 @@ fn signals() -> io::Result<Receiver<()>> {
     Ok(rx)
 }
 
+/// The lines of standard input as they come. At its end no more do, and that is all.
+fn typed() -> io::Result<Receiver<String>> {
+    let (tx, rx) = channel();
+    // (A thread of its own: reading waits, also when the program stops, which it doesn't
+    // hold up.)
+    std::thread::Builder::new()
+        .name("commands".into())
+        .spawn(move || {
+            let mut from = io::stdin().lock();
+            let mut line = Vec::new();
+            // (Text that isn't UTF-8 is read lossily.)
+            while from.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+                let text = String::from_utf8_lossy(&line).trim().to_owned();
+                if tx.send(text).is_err() {
+                    return;
+                }
+                line.clear();
+            }
+        })?;
+    Ok(rx)
+}
+
 #[cfg(unix)]
 async fn one_signal() -> io::Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
@@ -279,10 +330,21 @@ async fn one_signal() -> io::Result<()> {
 }
 
 /// Runs both parts as `o` says until something comes on `stop` (or its sender is gone),
-/// or the last round's time is over with [`Options::then_exit`]. The error: a part that
-/// failed to start or stop, or not in time; whatever ran was told to stop first.
-pub fn run(o: &Options, stop: &Receiver<()>, say: &Say) -> io::Result<()> {
+/// or the last round's time is over with [`Options::then_exit`]. The `commands` that come
+/// meanwhile are done as they come (their sender gone: none come any more), one between two
+/// rounds once the site is there again. The error: a part that failed to start or stop, or not
+/// in time; whatever ran was told to stop first.
+pub fn run(
+    o: &Options,
+    stop: &Receiver<()>,
+    commands: &Receiver<String>,
+    say: &Say,
+) -> io::Result<()> {
     let mut seen = Seen::default();
+    let mut commands = Commands {
+        lines: commands,
+        issued: Vec::new(),
+    };
     for round in 0..=o.restarts {
         if round > 0 {
             // (Asked to stop while the round before was stopping.)
@@ -306,7 +368,7 @@ pub fn run(o: &Options, stop: &Receiver<()>, say: &Say) -> io::Result<()> {
         };
         let last = round == o.restarts;
         let up_for = (!last || o.then_exit).then_some(o.up_for);
-        let stayed = stay(&parts, o, up_for, stop, &mut seen, say);
+        let stayed = stay(&parts, o, up_for, stop, &mut commands, &mut seen, say);
         let stopped = parts.stop(o.stop_within);
         if stopped.is_ok() {
             say(BOTH_STOPPED);
@@ -356,12 +418,70 @@ fn first_round(
             "backup of {} staged for the next start",
             m.created
         ));
+        if let Some(first) = &m.stop_first {
+            say(first);
+        }
         std::thread::sleep(o.join_wait);
     }
     if !o.join_first {
         service = join()?;
     }
     Ok(service)
+}
+
+/// The commands typed, and what became of them.
+struct Commands<'a> {
+    lines: &'a Receiver<String>,
+    /// The tokens issued here and not withdrawn: for whom, and when each ends (Unix seconds).
+    issued: Vec<(String, u64)>,
+}
+
+impl Commands<'_> {
+    /// Those that came since the last time done on `site`, each answered with one line.
+    fn take(&mut self, site: &site_host::Handle, say: &Say) {
+        while let Ok(line) = self.lines.try_recv() {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            match words[..] {
+                [] => {}
+                ["token", name] => say(&self.token(site, name)),
+                ["withdraw", name] => say(&self.withdraw(site, name)),
+                _ => say(COMMANDS),
+            }
+        }
+    }
+
+    /// `token NAME TOKEN`. (A host asks its own rules first whether NAME may have it: the
+    /// Site Manager checks no role here.)
+    fn token(&mut self, site: &site_host::Handle, name: &str) -> String {
+        let aud = TokenAud {
+            engine: VOICE_APP.to_owned(),
+            machine: None,
+        };
+        match site.issue_token(name, &aud, "control", None) {
+            Ok(made) => {
+                let ends = made["exp"].as_u64().unwrap_or(0);
+                self.issued.push((name.to_owned(), ends));
+                format!(
+                    "token {name} {}",
+                    made["token"].as_str().unwrap_or_default()
+                )
+            }
+            Err(e) => format!("token {name}: refused: {}: {e}", e.code.as_str()),
+        }
+    }
+
+    /// `withdraw NAME: N token(s) …`, `N` those issued here that hadn't ended: the site
+    /// withdraws all there are by their time, and keeps no count.
+    fn withdraw(&mut self, site: &site_host::Handle, name: &str) -> String {
+        if let Err(e) = site.withdraw_tokens(name) {
+            return format!("withdraw {name}: refused: {}: {e}", e.code.as_str());
+        }
+        let now = idn_common::epoch::secs();
+        let good = |(n, ends): &&(String, u64)| n == name && *ends > now;
+        let count = self.issued.iter().filter(good).count();
+        self.issued.retain(|(n, _)| n != name);
+        format!("withdraw {name}: {count} token(s) of this run withdrawn, and any issued before it")
+    }
 }
 
 /// Why both parts are to stop.
@@ -379,6 +499,7 @@ fn stay(
     o: &Options,
     up_for: Option<Duration>,
     stop: &Receiver<()>,
+    commands: &mut Commands<'_>,
     seen: &mut Seen,
     say: &Say,
 ) -> io::Result<End> {
@@ -410,6 +531,7 @@ fn stay(
             told = Some(Instant::now());
             say(&format!("status: {}", now.line()));
         }
+        commands.take(&parts.site, say);
         match stop.recv_timeout(LOOK) {
             Err(RecvTimeoutError::Timeout) => {}
             Ok(()) | Err(RecvTimeoutError::Disconnected) => return Ok(End::Asked),
@@ -474,6 +596,12 @@ impl Parts {
         std::fs::create_dir_all(&site_dir)?;
         std::fs::create_dir_all(&node_dir)?;
         first_settings(&node_dir, o.clock)?;
+        if o.voice_elsewhere {
+            say(&format!(
+                "Voice runs in a program of its own: idn-voice-server --data {}",
+                site_dir.display()
+            ));
+        }
         let place = node_host::Place {
             state: node_dir,
             endpoint: o.endpoint.clone(),
@@ -593,7 +721,8 @@ fn start_site(o: &Options, dir: PathBuf, spki: String, say: Say) -> io::Result<s
             restored: false,
             host: Some((spki, idn_open_protocol::discovery::hostname())),
             node: Some(o.endpoint.clone()),
-            voice: o.voice,
+            voice: o.voice || o.voice_elsewhere,
+            voice_elsewhere: o.voice_elsewhere,
             voice_https: None,
             messaging: None,
             programs_dir: o.programs_dir.clone(),

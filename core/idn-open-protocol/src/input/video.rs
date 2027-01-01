@@ -994,7 +994,7 @@ impl Worker {
                     cpu,
                 },
             ));
-            let _ = wake.send(Incoming::Decoded);
+            let _ = wake.send((Instant::now(), Incoming::Decoded));
         }));
         self.video.ahead.in_flight.push_back((
             seq,

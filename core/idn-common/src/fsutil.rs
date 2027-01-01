@@ -1224,7 +1224,7 @@ fn remove_links(dir: &Path, each: &dyn Fn(&Path)) -> io::Result<()> {
                 std::fs::remove_file(&p)
                     .or_else(|_| std::fs::remove_dir(&p))
                     .map_err(|e| said(&p, e))?;
-                eprintln!("idn: {}: a link or junction, removed", p.display());
+                crate::err_line!("idn: {}: a link or junction, removed", p.display());
             } else if kind.is_dir() {
                 folders.push(p);
             }

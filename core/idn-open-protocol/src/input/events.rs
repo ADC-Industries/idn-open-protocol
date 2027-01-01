@@ -105,6 +105,10 @@ pub struct AudioIn {
     pub via: &'static str,
     /// When it arrived here.
     pub received: Instant,
+    /// When it was read from the network, before it waited for its turn in this input: no
+    /// later than [`received`](Self::received). What it is late by from then on is this
+    /// machine's doing (`idn_sound::ends::NetIn::lay_here`).
+    pub read: Instant,
     /// With sync, when this block's first sample should be heard, on this machine's
     /// monotonic clock (as [`VideoIn::present_at`]). `None` for unsynced inputs.
     pub present_at: Option<Instant>,
@@ -144,6 +148,7 @@ impl AudioIn {
             channels,
             via,
             received,
+            read: received,
             present_at: None,
             present_site_us: None,
             home: None,

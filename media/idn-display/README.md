@@ -8,7 +8,7 @@ a lobby screen (spec/extensions/idn-display.md). Usually started by the switcher
 idn-display SOURCE [--screen N|NAME] [--window] [--audio DEVICE] [--name NAME]
 idn-display --list-screens
 idn-display SOURCE --kms CONNECTOR          (Linux, no desktop)
-idn-display SOURCE --virtual-camera [--camera-size WxH] [--camera-fps N] [--camera-device /dev/videoN]
+idn-display SOURCE --virtual-camera [--camera-size WxH] [--camera-fps N] [--camera-device /dev/videoN] [--camera-name NAME]
 ```
 
 - `SOURCE`: `HOST (name)` as the sources are listed, or `address:port`.
@@ -29,7 +29,11 @@ exclusive_caps=1 card_label="IDN Camera"`). The source is received only while an
 the camera (and 5 s after), black written meanwhile; with a v4l2loopback before 0.13, which
 doesn't tell of its readers, or a pipe, all the time. Windows 11: "IDN Camera" appears while it
 runs (its part, `idn_camera.dll`, registered by the carrying application's installer:
-docs/WINDOWS-COMPONENTS.md section 8).
+docs/WINDOWS-COMPONENTS.md section 8). `--camera-name NAME` lists it under another name for this
+run (1 to 64 characters; Windows only: on Linux the name is the module's `card_label`, and the
+option is refused). A product that carries the camera builds with a class id and a name of its
+own (`IDN_CAMERA_CLSID`, `IDN_CAMERA_NAME`; same section), so that it doesn't share IDN's
+registration with another product on the PC.
 
 With the machine's IDN Node running it uses the site's encryption. It draws on the GPU
 (Vulkan, DX12 or Metal), or a software renderer where there is none.

@@ -27,11 +27,21 @@
 //!   When a desk's times are taken from here on, or no longer, or its clock is found to
 //!   have been set, the line is laid anew, what was learned is forgotten, and the delay in
 //!   force begins anew: what was held belongs to the old line. A clock that was only set
-//!   back takes the line and what was learned with it, and nothing of it is heard.
+//!   back takes the line and what was learned with it, and nothing of it is heard. Where the
+//!   desk's times can no longer be told on this machine's clock (the site's is gone) nothing
+//!   was wrong with them: the line goes on from where it is, by the arrivals less what the
+//!   way here was last found to take, and what was learned stays; so it does when they can
+//!   be told again.
 //! - **Delay.** The parts that are known, what the lateness of arrivals has taught
 //!   (`idn_sound::delay::Learned`), and a small safety. That sum is played and stated.
 //!   Without the site clock the shortest time a packet takes on the network cannot be seen
-//!   from one end: it is not in the sum then ([`Figures::network_whole`]).
+//!   from one end: it is not in the sum then ([`Figures::network_whole`]), unless it was
+//!   known until the site clock went.
+//! - **Held up for a while.** A sender short of processor sends in bursts: all its sound comes,
+//!   tens of milliseconds late. That is waited for from the first late frame on, and let go of
+//!   at once some seconds after the last (`idn_sound::brief`), beside what is learned. A frame
+//!   whose place was covered meanwhile is heard after all then. Where the desk says that it was
+//!   late itself ([`crate::wire::SENT_LATE`]), nothing is learned of the network from it.
 //! - **Missing sound.** A frame that is not here when its time comes is covered by the
 //!   codec, for [`TimedSettings::codec_conceal_ns`]. After that, and where the codec's
 //!   cover came too late, the engine's own (`idn_sound::conceal`) takes over, which fades
@@ -47,15 +57,18 @@
 
 use super::mixing::Compiled;
 use super::{Config, Counters, LockOk as _};
-use crate::wire::Audio;
+use crate::wire::{Audio, SENT_LATE, TIME_SITE};
+use idn_sound::brief::{Brief, BriefSettings};
 use idn_sound::conceal::{Conceal, ConcealSettings};
 use idn_sound::convert::Position;
+use idn_sound::dead::DeadTold;
 use idn_sound::delay::{Delay, Held, HoldSettings, LearnSettings, Learned, NetWait, PARTS, Part};
 use idn_sound::ends::{Grade, Judged, SoundJudge, TrustSettings};
-use idn_sound::fit::{Fit, FitSettings};
+use idn_sound::fit::{Fit, FitSettings, NetworkFit};
 use idn_sound::last::{Last, LastSettings};
 use idn_sound::play::{Edge, PlaySettings, Player};
 use idn_sound::ring::{Reader, Writer, ring};
+use idn_sound::still::Still;
 use idn_sound::time::{Account, Clock, Ns, SampleNo, length_ns, sample_at, samples_up};
 use idn_voice_audio::jitter::SeqExtend;
 use std::ops::Range;
@@ -83,6 +96,8 @@ const ROUNDING: i64 = 4;
 pub(crate) struct TimedSettings {
     /// What is learned of the network.
     pub learn: LearnSettings,
+    /// What is waited for a while where sound is held up again and again.
+    pub brief: BriefSettings,
     /// How the desk's count and the card's are fitted to this machine's clock. (The desk's
     /// by its arrivals: with the figures for a network, [`FitSettings::over_network`].)
     pub fit: FitSettings,
@@ -129,7 +144,15 @@ impl Default for TimedSettings {
     fn default() -> Self {
         TimedSettings {
             learn: LearnSettings::default(),
-            fit: FitSettings::default(),
+            brief: BriefSettings::default(),
+            fit: FitSettings {
+                // (A radio link is slower for some seconds now and then: no clock was set.)
+                network: NetworkFit {
+                    step_windows: 0,
+                    ..NetworkFit::default()
+                },
+                ..FitSettings::default()
+            },
             play: PlaySettings {
                 // (In the ear a delay left over from a break is not carried for long.)
                 most_ease_ns: 50_000_000,
@@ -245,8 +268,13 @@ struct Told {
     /// How often the line became another altogether: the delay begins anew with each.
     anew: u64,
     /// How often it was laid elsewhere at all: with each of those, and where it went back
-    /// with the desk's clock.
+    /// with the desk's clock; and how often more was waited at once for sound that is held up
+    /// ([`In::rises`]).
     lines: u64,
+    /// How often more was waited than is needed: as the flow's beginning turned out to have
+    /// asked for too much ([`Learned::start_over`]), or sound that was held up comes in time
+    /// again ([`Brief::let_go`]). The delay held is let go of at once, and the sound goes on.
+    waits: u64,
 }
 
 /// One channel on the card's side.
@@ -293,6 +321,8 @@ pub(crate) struct Shared {
     waiting: AtomicBool,
     /// The card told of a fault (frames lost).
     fault: AtomicBool,
+    /// When the card's thread stood still: what came meanwhile was not late on its way.
+    still: Still,
     /// For the status: the delay played, the delay wanted part by part, how often sound was
     /// missing at its time, and how often the delay moved at once.
     played_ns: AtomicI64,
@@ -309,6 +339,10 @@ pub(crate) struct Shared {
     /// set.
     net_ns: AtomicI64,
     net_learned_ns: AtomicI64,
+    /// And what of it only for a while ([`Brief::ns`]).
+    brief_ns: AtomicI64,
+    /// The network's dead moments ([`Learned::dead_moments`]).
+    dead: DeadTold,
     /// See [`Figures::network_whole`].
     network_whole: AtomicBool,
 }
@@ -323,6 +357,11 @@ pub(crate) struct Figures {
     /// What is allowed for the network, and what would be if nothing were set.
     pub net_ms: f32,
     pub net_learned_ms: f32,
+    /// What is waited at least for a while, for sound that is held up; 0: nothing.
+    pub brief_ms: f32,
+    /// How often the network was dead for a moment, and the longest of them.
+    pub dead_moments: u64,
+    pub longest_dead_ms: f64,
     /// The card's block and its own delay.
     pub output_ms: f32,
     /// From the first sample of a frame at the desk's coder to the ear, without the
@@ -330,8 +369,8 @@ pub(crate) struct Figures {
     /// the coder's, which the desk's own figure counts too.
     pub whole_ms: f32,
     pub source_ms: f32,
-    /// The desk's times are on this machine's clock: all of the time on the network is in
-    /// the figures.
+    /// The desk's times are on this machine's clock, or were until that was gone: all of the
+    /// time on the network is in the figures.
     pub network_whole: bool,
 }
 
@@ -348,6 +387,9 @@ impl Shared {
             target_ms: ms(wanted - source - output),
             net_ms: ms(self.net_ns.load(Ordering::Relaxed)),
             net_learned_ms: ms(self.net_learned_ns.load(Ordering::Relaxed)),
+            brief_ms: ms(self.brief_ns.load(Ordering::Relaxed)),
+            dead_moments: self.dead.now().count,
+            longest_dead_ms: self.dead.now().longest_ms(),
             output_ms: ms(output),
             whole_ms: ms(played),
             source_ms: ms(source),
@@ -386,6 +428,20 @@ impl<D: Decode> InChannel<D> {
         }
         self.next = Some(next + samples as i64);
         self.made_up += samples;
+    }
+
+    /// The frame that begins at `first` comes after it and others behind it were covered, and it
+    /// can still be heard, since more is waited from now on: the channel goes back to it. `false`:
+    /// sound of its own came after it already.
+    fn go_back(&mut self, first: SampleNo) -> bool {
+        let covered = |next: SampleNo| (next - self.made_up as i64..next).contains(&first);
+        if !self.next.is_some_and(covered) {
+            return false;
+        }
+        self.next = Some(first);
+        self.covers = None;
+        self.made_up = 0;
+        true
     }
 
     /// The frame that begins at `first` came after its cover was made, and its time is
@@ -498,15 +554,22 @@ pub(crate) struct In<D> {
     channels: Vec<InChannel<D>>,
     /// Whether the desk's own times lay its count (else the arrivals). `None`: no packet yet.
     by_desk: Option<bool>,
+    /// By the arrivals, where the desk's times were good until none could be told: what the
+    /// way here took at least by them, ns. The line lies that much before the arrivals.
+    way_ns: Option<i64>,
     /// Which of the two it is to be.
     judge: SoundJudge,
-    /// See [`Told::anew`] and [`Told::lines`].
+    /// See [`Told::anew`], [`Told::lines`] and [`Told::waits`].
     anew: u64,
     lines: u64,
+    waits: u64,
     fit: Fit,
     /// `fit`'s restarts as last seen.
     fits: u64,
     learned: Learned,
+    /// What is waited for a while beside that, and how often that became more.
+    brief: Brief,
+    rises: u64,
     usual: Usual,
     newest: Option<Newest>,
     /// The frames lately seen: their numbers and packets (a bit each).
@@ -528,12 +591,16 @@ impl<D: Decode> In<D> {
             shared,
             channels: Vec::new(),
             by_desk: None,
+            way_ns: None,
             judge: SoundJudge::new(settings.trust, settings.waited_ns()),
             anew: 0,
             lines: 0,
+            waits: 0,
             fit: Fit::new(crate::RATE, settings.fit.over_network()),
             fits: 0,
             learned: Learned::new(settings.learn),
+            brief: Brief::new(settings.brief, settings.learn.wait),
+            rises: 0,
             usual: Usual::default(),
             newest: None,
             seen: [(0, 0); SEEN as usize],
@@ -551,11 +618,11 @@ impl<D: Decode> In<D> {
         self.seen = [(0, 0); SEEN as usize];
         self.end += 2 * self.settings.ring().next_power_of_two() as i64;
         self.by_desk = None;
+        self.way_ns = None;
         self.judge.begin_again();
         self.lines += 1;
         self.fit.reset();
-        self.learned.forget();
-        self.usual = Usual::default();
+        self.forget_lateness();
         self.settled = 0;
         for c in &mut self.channels {
             c.next = None;
@@ -658,7 +725,11 @@ impl<D: Decode> In<D> {
         // (Its time as a number, not its place in the count, which goes on by itself.)
         let first = sample_at(Ns::from(a.time), crate::RATE);
         let numbers = Account::taken(first, crate::RATE, Clock::Unlocked);
-        self.judge.note(&numbers, samples as i64, off, now)
+        let here = match off {
+            1.. => self.shared.still.within(now - Ns::from(off), now),
+            _ => 0,
+        };
+        self.judge.note(&numbers, samples as i64, off, here, now)
     }
 
     /// By how much the desk's clock was set back before the frame that ends with the number
@@ -688,12 +759,70 @@ impl<D: Decode> In<D> {
         self.fit = Fit::new(crate::RATE, fit);
         self.fits = 0;
         self.by_desk = Some(by_desk);
+        self.way_ns = None;
+    }
+
+    /// The desk's times can no longer be told, and were good until the frame before: the line
+    /// goes on from where it is to the frame that ends with the number `end`, and from there by
+    /// the arrivals, each taken to be `way_ns` on its way at least. What was learned against it
+    /// is still true, and nothing is heard.
+    fn go_on_by_arrivals(&mut self, end: SampleNo, way_ns: i64) {
+        let line = self.line_to(end, 0, self.settings.fit.over_network());
+        self.lay_by(false);
+        self.fit = line;
+        self.way_ns = Some(way_ns.max(0));
+    }
+
+    /// The line as it is up to the number `end`, laid `sooner_ns` before that, for a fit with
+    /// other settings: its place and its slope.
+    fn line_to(&self, end: SampleNo, sooner_ns: i64, settings: FitSettings) -> Fit {
+        let apart = i64::from(crate::RATE) / 2;
+        let points = (0..LINE_POINTS).rev().filter_map(|k| {
+            let n = end - k * apart;
+            Some((n, self.fit.time_of(n as f64)? - Ns::from(sooner_ns)))
+        });
+        Fit::of_seen(crate::RATE, settings, points)
+    }
+
+    /// The desk's times can be told again, and place the frame that ends with the number `end`
+    /// where the line is that went on without them ([`In::go_on_by_arrivals`]), or close by:
+    /// they lay it from here on, and what was learned goes with it. `false`: there is no such
+    /// line, or it lies elsewhere.
+    fn go_on_by_desk(&mut self, end: SampleNo, taken: Option<Ns>) -> bool {
+        let due = self.way_ns.and_then(|_| self.fit.time_of(end as f64));
+        let (Some(due), Some(taken)) = (due, taken) else {
+            return false;
+        };
+        if (due - taken).abs() > Ns::from(SAME_LINE_NS) {
+            return false;
+        }
+        let earlier = (due - taken) as i64;
+        let line = self.line_to(end, earlier, self.settings.fit);
+        self.lay_by(true);
+        self.fit = line;
+        self.learned.all_later_by(earlier);
+        self.brief.all_later_by(earlier);
+        self.usual.ns = self.usual.ns.saturating_add(earlier).max(0);
+        self.lines += 1;
+        true
     }
 
     /// The delay in force belongs to the line before.
     fn begin_line_anew(&mut self) {
         self.anew += 1;
         self.lines += 1;
+    }
+
+    /// Lateness against the old line means something else from here on.
+    fn forget_lateness(&mut self) {
+        self.learned.forget();
+        self.waits += u64::from(self.brief.forget());
+        self.usual = Usual::default();
+    }
+
+    /// What is waited for the network at `now`, ns: as learned, or for a while more.
+    fn need(&mut self, now: Ns) -> i64 {
+        self.learned.need(now).max(self.brief.ns())
     }
 
     fn note_loss(&mut self, share: f32) {
@@ -740,8 +869,17 @@ impl<D: Decode> In<D> {
             Some(taken) => self.set_back_by(end, taken, now),
             None => 0,
         };
-        // (One look a frame: its packets have one time.)
-        let judged = if frame_begins {
+        // (Before the judge forgets it: it does where no time is told. And not what the way
+        // takes just now, perhaps slower: the line would lie too early once it is quick again.)
+        let way = match (was, taken) {
+            (Some(true), None) => self.judge.way_ns(),
+            _ => None,
+        };
+        let sent_late = a.flags & SENT_LATE != 0;
+        // (One look a frame: its packets have one time. And none at one that the desk itself sent
+        // late: it is not its clock that makes it old.)
+        let looks = !(sent_late && was == Some(true) && taken.is_some());
+        let judged = if frame_begins && looks {
             self.judge_times(a, samples, taken, back, now)
         } else {
             Judged {
@@ -751,9 +889,20 @@ impl<D: Decode> In<D> {
         };
         let by_desk = judged.by_numbers;
         let changed = was != Some(by_desk);
-        let other_way = changed && was.is_some();
         let set = judged.set && by_desk;
-        if changed {
+        // Only that its times can't be told any more, or can again, moves nothing.
+        let goes_on = match way {
+            Some(way) if changed => {
+                self.go_on_by_arrivals(end, way);
+                true
+            }
+            _ => changed && by_desk && self.go_on_by_desk(end, taken),
+        };
+        let changed = changed && !goes_on;
+        let other_way = changed && was.is_some();
+        if goes_on {
+            // (The line is laid.)
+        } else if changed {
             self.lay_by(by_desk);
         } else if set {
             // The desk's clock was set: the line is set down again, its slope stays.
@@ -764,26 +913,29 @@ impl<D: Decode> In<D> {
             // than is waited for, and none would be heard until that was learned.)
             self.fit.forget();
             self.learned.all_later_by(back);
+            self.brief.all_later_by(back);
             self.usual.ns = self.usual.ns.saturating_add(back);
             self.lines += 1;
         }
         if changed || set {
-            // Lateness against the old line means something else.
-            self.learned.forget();
-            self.usual = Usual::default();
+            self.forget_lateness();
         }
         if other_way || set {
             self.begin_line_anew();
         }
         // (By what was allowed up to here: that is what the card's side goes by.)
-        let allowed = self.allowed(now);
-        self.fit.note(end, taken.filter(|_| by_desk).unwrap_or(now));
+        let mut allowed = self.allowed(now);
+        let came = now - Ns::from(self.way_ns.unwrap_or(0));
+        let by_time = taken.filter(|_| by_desk);
+        // (When one came that was sent late says nothing of the line, once there is one.)
+        if by_time.is_some() || !sent_late || self.fit.time_of(end as f64).is_none() {
+            self.fit.note(end, by_time.unwrap_or(came));
+        }
         if self.fit.restarts() != self.fits {
             // The desk lost sound, or the way here is another: what was late against the
             // old line says nothing of the new.
             self.fits = self.fit.restarts();
-            self.learned.forget();
-            self.usual = Usual::default();
+            self.forget_lateness();
             // (By the arrivals that is the network, whose unrest the delay in force covers.
             // By the desk's own times it is the desk's clock.)
             if by_desk {
@@ -795,14 +947,39 @@ impl<D: Decode> In<D> {
                 }
             }
         }
-        let whole = self.by_desk == Some(true);
+        let whole = self.by_desk == Some(true) || self.way_ns.is_some();
         self.shared.network_whole.store(whole, Ordering::Relaxed);
         let late = self
             .fit
             .time_of(end as f64)
             .map_or(0, |due| (now - due).clamp(0, i128::from(i64::MAX)) as i64);
-        self.learned.note(late, now);
-        self.usual.note(late, self.settings.usual_step_ns);
+        // (Without the time it lay here because the program stood still.)
+        let stood = self.shared.still.within(now - Ns::from(late), now);
+        let on_its_way = (late - stood).max(0);
+        // (What a network that was dead for a moment held up says nothing of when frames
+        // usually come, either. Nor does what the desk was late with.)
+        let of_the_way = if sent_late {
+            self.counters.desk_late += u64::from(frame_begins);
+            self.learned.sent_late(on_its_way, now)
+        } else {
+            let learns = self.learned.came(on_its_way, now);
+            if learns {
+                self.usual.note(on_its_way, self.settings.usual_step_ns);
+            }
+            learns
+        };
+        self.waits += u64::from(self.brief.let_go(now));
+        if of_the_way && in_order {
+            let learned = self.learned.own_need(now);
+            let length = length_ns(samples as i64, crate::RATE);
+            if self.brief.note(on_its_way, learned, length, now) {
+                // (By more than the card's side goes by until its next call.)
+                self.rises += 1;
+                allowed = self.allowed(now);
+            }
+        }
+        self.shared.dead.tell(self.learned.dead_moments());
+        self.waits += u64::from(self.learned.start_over());
         // Whether a cover that stands for it can still give way.
         let in_time = late.saturating_add(self.settings.decode_ns) <= allowed;
         if frame_begins && self.settled < i64::MAX / 2 {
@@ -819,10 +996,12 @@ impl<D: Decode> In<D> {
                 // Covered already.
                 if in_time && c.give_way(first, &e.data, samples) {
                     self.covered.take_back(first);
-                } else {
-                    too_late = true;
+                    continue;
                 }
-                continue;
+                if !(in_time && c.go_back(first)) {
+                    too_late = true;
+                    continue;
+                }
             }
             // The frames before it that never came.
             while c.made_up < most && c.next.is_some_and(|n| n + samples as i64 <= first) {
@@ -885,7 +1064,7 @@ impl<D: Decode> In<D> {
         let mut first = n.first + n.samples as i64 + skipped as i64 * samples as i64;
         // Time that passed at the desk beyond the count: it sent nothing for a while (no
         // phone listened) or lost sound. (Only on one and the same clock.)
-        if a.flags == n.flags {
+        if a.flags & TIME_SITE == n.flags & TIME_SITE {
             let passed = i128::from(a.time) - i128::from(n.time);
             let beyond = passed - i128::from(length_ns(first - n.first, crate::RATE));
             if beyond > i128::from(self.settings.desk_gap_ns)
@@ -929,7 +1108,7 @@ impl<D: Decode> In<D> {
         // (By the desk's times a frame always comes after its place, by the way here.)
         let usual = match self.by_desk {
             Some(true) => self.judge.least_ns().unwrap_or(0),
-            _ => 0,
+            _ => self.way_ns.unwrap_or(0),
         };
         now - due - i128::from(usual) >= beyond / 2
     }
@@ -947,10 +1126,10 @@ impl<D: Decode> In<D> {
     fn allowed(&mut self, now: Ns) -> i64 {
         // (The card's side stores the line's number last. Until it has played by this line,
         // what it plays by is about to be this.)
-        let same_line = self.shared.in_force_of.load(Ordering::Acquire) == self.lines;
+        let same_line = self.shared.in_force_of.load(Ordering::Acquire) == self.lines + self.rises;
         match self.shared.in_force_ns.load(Ordering::Relaxed) {
             ns if ns > 0 && same_line => ns,
-            _ => self.learned.need(now) + self.settings.safety_ns,
+            _ => self.need(now) + self.settings.safety_ns,
         }
     }
 
@@ -997,10 +1176,12 @@ impl<D: Decode> In<D> {
         let Some(count) = self.fit.frame_at(now) else {
             return;
         };
-        let network = self.learned.need(now);
+        let network = self.need(now);
         self.shared.net_ns.store(network, Ordering::Relaxed);
         let learned = self.learned.own_need(now);
         self.shared.net_learned_ns.store(learned, Ordering::Relaxed);
+        let brief = self.brief.ns();
+        self.shared.brief_ns.store(brief, Ordering::Relaxed);
         let whole = count.floor();
         let told = Told {
             line: Some(Line {
@@ -1017,7 +1198,8 @@ impl<D: Decode> In<D> {
                 .with(Part::Network, network)
                 .with(Part::Safety, self.settings.safety_ns),
             anew: self.anew,
-            lines: self.lines,
+            lines: self.lines + self.rises,
+            waits: self.waits,
         };
         *self.shared.told.lock_ok() = told;
     }
@@ -1033,6 +1215,12 @@ impl<D: Decode> In<D> {
         (self.loss, counters)
     }
 }
+
+/// From how many of its places, half a second apart, a line is laid that goes on from another.
+const LINE_POINTS: i64 = 8;
+
+/// The desk's times are close to the line that went on without them up to this far, ns.
+const SAME_LINE_NS: i64 = 20_000_000;
 
 /// An hour in ns: a time further on than this is not a pause.
 const HOUR: i128 = 3_600_000_000_000;
@@ -1144,8 +1332,12 @@ impl Mixer {
             let one = &mut self.one[..n];
             let found = v.reader.read_gaps(at, one, &mut self.gaps);
             v.heard |= found.missing < n;
-            // (Nothing arrives any more for one that leaves.)
-            missing |= v.heard && !found.whole() && !leaves;
+            // (What lies before its first sound of all was never to come, also where the mix
+            // goes back there, to a longer delay. And nothing arrives any more for one that
+            // leaves.)
+            let begins = v.reader.first().unwrap_or(SampleNo::MAX);
+            let hole = (self.gaps.iter()).any(|gap| at + gap.end as i64 > begins);
+            missing |= v.heard && hole && !leaves;
             v.conceal.process(one, &self.gaps);
             for ((x, l), r) in one.iter().zip(&mut self.l[..n]).zip(&mut self.r[..n]) {
                 if v.left > 0 {
@@ -1176,12 +1368,20 @@ pub(crate) struct Out {
     player: Player,
     fit: Fit,
     held: Held,
-    /// [`Told::anew`] as last played by.
+    /// [`Told::anew`] and [`Told::waits`] as last played by.
     anew: u64,
+    waits: u64,
+    /// What the card's side of the delay asked for at most lately: all but the flow's needs.
+    /// It stays when the delay held for the network is let go of: begun anew from what one
+    /// call wants, the delay would be short until the next call that asks for more.
+    card: Held,
     /// The card's count of the next frame.
     frames: i64,
     /// Whether the fit has let go of the card's first second.
     begun: bool,
+    /// How often the fit had moved its line at once, and found it too late, as last seen here.
+    steps: u64,
+    sooner: u64,
     /// Where the playing end goes on reading. `None`: it begins anew.
     place: Option<SampleNo>,
     rows: [Box<[f32]>; 2],
@@ -1218,8 +1418,12 @@ impl Out {
             fit: Fit::new(crate::RATE, settings.fit),
             held: Held::new(settings.hold),
             anew: 0,
+            waits: 0,
+            card: Held::new(settings.hold),
             frames: 0,
             begun: false,
+            steps: 0,
+            sooner: 0,
             place: None,
             rows: [vec![0.0; MOST].into(), vec![0.0; MOST].into()],
             last: Last::new(crate::RATE, 2, settings.last),
@@ -1248,8 +1452,10 @@ impl Out {
         self.fit = Fit::new(card_rate, self.settings.fit);
         self.last = Last::new(card_rate, 2, self.settings.last);
         self.held = Held::new(self.settings.hold);
+        self.card = Held::new(self.settings.hold);
         self.frames = 0;
         self.begun = false;
+        self.steps = 0;
         self.place = None;
         true
     }
@@ -1274,8 +1480,10 @@ impl Out {
 
         // The card's clock.
         let call = now + i128::from(latency_ns.max(0));
+        let holds_ns = length_ns(len as i64, self.card_rate) + latency_ns.max(0);
+        self.shared.still.called(now, holds_ns);
         if self.shared.fault.swap(false, Ordering::Relaxed) {
-            self.fit.forget();
+            self.fit.lost_frames();
         }
         if let Some(t) = self.fit.time_of(self.frames as f64)
             && (call - t).abs() > i128::from(self.settings.card_gap_ns)
@@ -1290,8 +1498,16 @@ impl Out {
             self.begun = true;
             self.fit.forget();
             self.held.let_go();
+            self.card.let_go();
         }
         self.fit.note(self.frames, call);
+        let sooner = self.fit.sooner();
+        if std::mem::replace(&mut self.sooner, sooner) != sooner {
+            // (This machine's clock was set back, and the card seemed to hold its sound for
+            // longer than it does until this was found: that is not held.)
+            self.held.begin_anew();
+            self.card.begin_anew();
+        }
         let heard_at = self.fit.time_of(self.frames as f64).unwrap_or(call);
 
         // (The card's first calls only tell the time.)
@@ -1326,6 +1542,9 @@ impl Out {
     /// [`Out::block`] while there is a flow: `heard_at` is when the first frame is heard.
     fn play(&mut self, out: &mut [f32], now: Ns, heard_at: Ns, line: Line) {
         let len = out.len() / 2;
+        if std::mem::replace(&mut self.waits, self.told.waits) != self.told.waits {
+            self.held.not_needed();
+        }
         if self.told.anew != self.anew {
             // Another line: from its own delay, not from the one held for the old.
             self.anew = self.told.anew;
@@ -1344,7 +1563,9 @@ impl Out {
             .with(Part::Processing, length_ns(room, crate::RATE))
             .with(Part::Block, length_ns(len as i64, self.card_rate))
             .with(Part::Output, latency);
-        let delay = self.held.follow(stated.total_ns(), now);
+        let flow = self.told.needs.total_ns();
+        let card = self.card.follow(stated.total_ns() - flow, now);
+        let delay = self.held.follow(flow + card, now);
         self.player.set_drift(self.fit.ppm() - line.ppm);
 
         // The mix is made as late as it can be: up to what this call reads. The playing end
@@ -1352,7 +1573,23 @@ impl Out {
         // is made anew from there, with what has arrived since.
         let wanted = line.place_at(heard_at).whole() - samples_up(delay, crate::RATE);
         let most_back = samples_up(self.settings.play.jump_ns.max(0), crate::RATE);
-        let most_on = samples_up(self.settings.play.most_ease_ns.max(0), crate::RATE);
+        let steps = self.fit.steps();
+        if self.held.leaves(self.player.delay_ns(), delay, now) {
+            // What was waited turned out not to be needed. (All of it came long ago: the mix
+            // goes on through what is left out, so there is sound to fade from.)
+            self.player.at_once();
+        }
+        let most_on = if std::mem::replace(&mut self.steps, steps) != steps {
+            // The card's frames are heard at another time than was thought, all at once: the
+            // sound goes back to its delay at once too, or the next loss would come on top.
+            self.player.at_once();
+            let play = &self.settings.play;
+            let most = play.most_ease_ns.min(play.jump_ns).max(0);
+            // (Where it is not sure that it moves, the mix goes on without a hole.)
+            samples_up(most, crate::RATE) + 2 + steer
+        } else {
+            samples_up(self.settings.play.most_ease_ns.max(0), crate::RATE)
+        };
         let from = match self.place {
             Some(p) if p - wanted <= most_back + 2 + steer && wanted - p <= most_on => p,
             _ => {

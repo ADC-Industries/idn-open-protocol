@@ -525,6 +525,12 @@ pub struct WaitStats {
     pub possible_ms: f64,
     /// Pictures shown before their moment for want of room, since the feed was set.
     pub early: u64,
+    /// How often the network brought no picture for a while and then all of them at once, and
+    /// for how long at the most, ms: no wait is made for that. Left out while never.
+    #[serde(default, skip_serializing_if = "none")]
+    pub dead_moments: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub longest_dead_ms: Option<f64>,
 }
 
 /// The sound card a screen plays its feed's sound on (§D.8.7).
@@ -586,6 +592,35 @@ pub struct SoundStats {
     /// nothing is heard: the problem `sound_not_heard`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub not_heard: bool,
+    /// Gaps in what was played that were no fault of the source's or the network's, since the
+    /// card was opened: how often its buffer ran empty (this program or the machine stood
+    /// still for a moment), and how often for so long that it was begun anew. Left out while
+    /// there were none.
+    #[serde(default, skip_serializing_if = "none")]
+    pub card_faults: u64,
+    #[serde(default, skip_serializing_if = "none")]
+    pub card_stalls: u64,
+    /// For how long the card played nothing because of that or because this machine's clock
+    /// became another, ms, with its first calls after it (a twentieth of a second), which only
+    /// tell the time. These samples are not among `missing_samples`. Left out while never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_silent_ms: Option<f64>,
+    /// How often a delay that had become too long was left at once (after such a gap, or
+    /// with its pictures), what was due meanwhile being left out. Left out while never.
+    #[serde(default, skip_serializing_if = "none")]
+    pub falls_at_once: u64,
+    /// How often the network brought nothing for a while and then all of it at once, and for
+    /// how long at the most, ms: what that held up is missing, and no delay is made for it.
+    /// Left out while never.
+    #[serde(default, skip_serializing_if = "none")]
+    pub dead_moments: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub longest_dead_ms: Option<f64>,
+}
+
+/// Whether a count is left out of the status.
+fn none(count: &u64) -> bool {
+    *count == 0
 }
 
 impl SoundStats {
@@ -605,7 +640,34 @@ impl SoundStats {
             off_pictures_ms: None,
             apart: false,
             not_heard: false,
+            card_faults: 0,
+            card_stalls: 0,
+            card_silent_ms: None,
+            falls_at_once: 0,
+            dead_moments: 0,
+            longest_dead_ms: None,
         }
+    }
+
+    /// With how often its network was dead for a moment, and the longest time it was, ms.
+    pub fn dead_for(mut self, moments: u64, longest_ms: f64) -> Self {
+        self.dead_moments = moments;
+        self.longest_dead_ms = (moments > 0).then_some(longest_ms);
+        self
+    }
+
+    /// With what went wrong at the card: how often it ran empty, how often it stood still for
+    /// so long that it was begun anew, and how often a delay too long was left at once.
+    pub fn at_the_card(mut self, faults: u64, stalls: u64, falls: u64) -> Self {
+        (self.card_faults, self.card_stalls, self.falls_at_once) = (faults, stalls, falls);
+        self
+    }
+
+    /// With for how long the card played nothing because its end began anew, ms.
+    pub fn silent_for(mut self, ms: f64) -> Self {
+        // (To a tenth.)
+        self.card_silent_ms = (ms > 0.0).then(|| (ms * 10.0).round() / 10.0);
+        self
     }
 
     /// With how long after its pictures it is heard, in nanoseconds, and whether that has
@@ -844,6 +906,25 @@ mod tests {
             serde_json::json!({"latency_ms": 120, "net_ms": 20.0, "net_learned_ms": 34.57,
                 "wait_set_ms": 20.0, "wait_needs_ms": 34.6, "missing_samples": 5})
         );
+        // What went wrong at the card is said once something did.
+        let gaps = SoundStats::of(0, None, 0).at_the_card(3, 0, 2);
+        let j_gaps = serde_json::to_value(&gaps).unwrap();
+        assert_eq!(j_gaps["card_faults"], 3);
+        assert_eq!(j_gaps["falls_at_once"], 2);
+        assert!(j_gaps.get("card_stalls").is_none());
+        assert!(j_gaps.get("card_silent_ms").is_none());
+        assert_eq!(serde_json::from_value::<SoundStats>(j_gaps).unwrap(), gaps);
+        // For how long it was silent, when its end began anew.
+        let silent = SoundStats::of(0, None, 0).silent_for(0.0);
+        assert_eq!(silent.card_silent_ms, None);
+        let silent = serde_json::to_value(silent.silent_for(172.04)).unwrap();
+        assert_eq!(silent["card_silent_ms"], 172.0);
+        // And a network's dead moments once there was one.
+        let dead = SoundStats::of(0, None, 0).dead_for(2, 701.5);
+        let j_dead = serde_json::to_value(&dead).unwrap();
+        assert_eq!(j_dead["dead_moments"], 2);
+        assert_eq!(j_dead["longest_dead_ms"], 701.5);
+        assert_eq!(serde_json::from_value::<SoundStats>(j_dead).unwrap(), dead);
         // As long as it needs is waited: nothing is said of it.
         let enough = SoundStats::of(120_000_000, Some((20_000_000, 20_000_000)), 0);
         let j_enough = serde_json::to_value(&enough).unwrap();

@@ -525,6 +525,9 @@ pub struct DeskPatch {
     /// How much sound of a recording can wait for its disk, 1 to 30 s (4 by default); a disk that stalls longer loses blocks; in memory 192 kB a second and channel at 48 kHz; from the next recording; kept with the desk, not in snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record_buffer_s: Option<u64>,
+    /// The most memory that sound may take, 16 to 16384 MB (512 by default): where the seconds take more, they are cut to what fits (the answer of `record_start` and the state's `record` say `buffer_s` and `buffer_mb` in force); from the next recording; kept with the desk, not in snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_buffer_mb: Option<u64>,
     /// How far a recording's writing may be behind before the problem `recorder_late` says so, 0.5 to 30 s (2 by default); a block lost is one at once; kept with the desk, not in snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record_late_s: Option<f32>,

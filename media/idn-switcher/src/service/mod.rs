@@ -427,6 +427,10 @@ const DISK_NOT_ANSWERED: &str = "waiting for the disk its file is on to answer";
 /// once one took longer, the next aren't waited for.
 const FILE_WAIT: Duration = Duration::from_secs(2);
 
+/// How long `add_input` waits for a new input's files to open, unless it is set
+/// ([`ServiceConfig::open_wait`]).
+const OPEN_WAIT: Duration = Duration::from_secs(5);
+
 /// How often the saved inputs still to be made are tried again.
 const RETRY_EVERY: Duration = Duration::from_secs(30);
 
@@ -551,6 +555,8 @@ struct Media {
     lists: Mutex<std::collections::BTreeMap<u32, (Value, crate::clips::ListPlays)>>,
     /// The switcher is told to do without the IDN Node ([`ServiceConfig::no_node`]).
     no_node: bool,
+    /// How long a new input's files are waited for ([`ServiceConfig::open_wait`]).
+    open_wait: Duration,
     /// Stream inputs (§S.22), by input: the address and its `idn-codec ingest`.
     streams_in: Mutex<std::collections::BTreeMap<u32, (String, crate::streams::StreamIn)>>,
     /// The file inputs that loop (kept with the setup, §S.28).
@@ -643,6 +649,10 @@ pub struct ServiceConfig {
     /// The largest pictures read (stills, slides, titles' pictures, masks), and how long
     /// reading one may take.
     pub pictures: PictureBounds,
+    /// How long `add_input` waits for the files of a new input (`file`, `list`, `slideshow`)
+    /// to open (`--open-wait`); `None`: 5 s. One whose disk or server hasn't answered by
+    /// then is added all the same: it says what it waits for, and comes in once it answers.
+    pub open_wait: Option<Duration>,
 }
 
 /// When a file that ends the program playing it is given up: not tried again until it

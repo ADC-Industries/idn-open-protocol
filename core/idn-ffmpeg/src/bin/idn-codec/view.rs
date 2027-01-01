@@ -45,10 +45,10 @@ pub(super) fn view(mut args: idn_open_protocol::cli::Args) {
     let ff = Arc::new(Ffmpeg::probe());
     if !EncoderFactory::codecs(&*ff).contains(&Codec::H264) {
         match ff.cpu_h264() {
-            Some(b) => eprintln!(
+            Some(b) => idn_common::err_line!(
                 "idn view: no GPU H.264 encoder here: the CPU's ({b:?}) encodes for browsers"
             ),
-            None => eprintln!(
+            None => idn_common::err_line!(
                 "idn view: no H.264 encoder here: only NDI|HX H.264 sources can be watched"
             ),
         }
@@ -57,7 +57,7 @@ pub(super) fn view(mut args: idn_open_protocol::cli::Args) {
     let (bind, shared) = (cfg.bind, cfg.share_secured);
     let v = Viewer::start(port, cfg, ff)
         .unwrap_or_else(|e| args.fail(&format!("TCP port {port}: {e}")));
-    eprintln!(
+    idn_common::err_line!(
         "watching: WHEP at http://{}:{}/whep/SOURCE{}; the page is the host program's",
         match bind {
             None if !locked => "127.0.0.1".to_owned(),
@@ -75,7 +75,7 @@ pub(super) fn view(mut args: idn_open_protocol::cli::Args) {
         }
     );
     if !locked {
-        eprintln!(
+        idn_common::err_line!(
             "{}{}",
             if bind.is_none() {
                 "watching: from this machine only: --password, or --bind 0.0.0.0 for anyone on the network; "
@@ -94,7 +94,7 @@ pub(super) fn view(mut args: idn_open_protocol::cli::Args) {
         std::thread::sleep(Duration::from_secs(10));
         let w = v.watching();
         if !w.is_empty() {
-            eprintln!(
+            idn_common::err_line!(
                 "watching: {}",
                 w.iter()
                     .map(|(n, c)| format!("{n} ({c})"))

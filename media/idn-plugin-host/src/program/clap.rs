@@ -313,11 +313,10 @@ fn start(
     // that says 0 has thought of it, and means none.)
     let tail = {
         let h = processor.plugin_handle();
-        h.get_extension::<PluginTail>()
-            .map(|t| match t.get(&h) {
-                TailLength::Finite(samples) => samples.min(u32::MAX - 1),
-                TailLength::Infinite => u32::MAX,
-            })
+        h.get_extension::<PluginTail>().map(|t| match t.get(&h) {
+            TailLength::Finite(samples) => samples.min(u32::MAX - 1),
+            TailLength::Infinite => u32::MAX,
+        })
     };
     let (back, stopped) = channel();
     let audio = ClapProcessor {

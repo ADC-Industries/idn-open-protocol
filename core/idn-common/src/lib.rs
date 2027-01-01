@@ -6,7 +6,8 @@
 //! refused as a fixed word, and the error that carries it ([`code`]), retry waits
 //! ([`backoff`]), message bodies read as they come ([`body`]), the one logger ([`log`]), whether a peer's version works with this
 //! program's ([`compat`]), running helper programs, started again when they stop
-//! ([`supervisor`]), where IDN's programs are ([`paths`]), the speech-to-text models offered
+//! ([`supervisor`]), work done in order behind the thread that asks ([`line`]), where IDN's
+//! programs are ([`paths`]), the speech-to-text models offered
 //! ([`speech`]), the log of who listened to what as the library and Voice keep and give it
 //! ([`listened`]), media files read and made in a program of their own ([`media_worker`]),
 //! and owned tokio runtimes
@@ -36,6 +37,7 @@ pub mod heartbeat;
 pub mod hex;
 pub mod jpeg;
 pub mod lab_stall;
+pub mod line;
 pub mod listened;
 pub mod log;
 pub mod machine;
@@ -57,6 +59,7 @@ pub mod screens;
 pub mod secret;
 pub mod service;
 pub mod shm;
+pub mod soon;
 pub mod speech;
 pub mod supervisor;
 pub mod switches;

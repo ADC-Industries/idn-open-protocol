@@ -220,6 +220,13 @@ impl Console {
         self.joins(cmd, v) && with(&self.shared, last).flatten().is_some()
     }
 
+    /// What this thread's commands run together have changed so far is in force when this
+    /// returns: a command done on another thread finds it. (Where it can't be, that is said
+    /// of each of them.)
+    pub(crate) fn settle(&self) {
+        let _ = self.flush();
+    }
+
     /// What was changed together so far put in force, as one change, and written in the
     /// audit. `Err`: none of it is.
     fn flush(&self) -> Result<(), String> {

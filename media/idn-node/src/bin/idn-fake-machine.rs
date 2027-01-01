@@ -80,12 +80,12 @@ fn status(n: &LinkClient, event: &str) {
 
 fn main() {
     // The link's own lines to stderr (stdout is the test's).
-    idn_open_protocol::log::set_logger(|m| eprintln!("{m}"));
+    idn_open_protocol::log::set_logger(idn_open_protocol::log::eprint_logger);
     let a = match args() {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("idn-fake-machine: {e}");
-            std::process::exit(2);
+            idn_common::err_line!("idn-fake-machine: {e}");
+            idn_common::log::exit(2);
         }
     };
     let node = match LinkClient::start(LinkConfig {
@@ -98,8 +98,8 @@ fn main() {
     }) {
         Ok(n) => n,
         Err(e) => {
-            eprintln!("idn-fake-machine: {e}");
-            std::process::exit(1);
+            idn_common::err_line!("idn-fake-machine: {e}");
+            idn_common::log::exit(1);
         }
     };
     if let Some(t) = &a.token
@@ -107,7 +107,7 @@ fn main() {
         && let Err(e) = node.enrol(t)
     {
         error(format_args!("joining: {e}"));
-        std::process::exit(1);
+        idn_common::log::exit(1);
     }
     // Commands from the application: told on stdout, answered from stdin (or at once).
     let waiting: Arc<Mutex<HashMap<String, Command>>> = Arc::default();
@@ -118,8 +118,10 @@ fn main() {
             while let Some(c) = rx.blocking_recv() {
                 let payload = serde_json::from_slice::<serde_json::Value>(&c.payload)
                     .unwrap_or_else(|_| String::from_utf8_lossy(&c.payload).into_owned().into());
-                out(serde_json::json!({ "event": "command", "id": c.id, "type": c.kind,
-                    "payload": payload }));
+                out(
+                    serde_json::json!({ "event": "command", "id": c.id, "type": c.kind,
+                    "payload": payload }),
+                );
                 if echo {
                     let p = c.payload.clone();
                     c.answer(true, p);
@@ -152,7 +154,10 @@ fn main() {
             continue;
         }
         let r = if let Some(s) = v.get("send") {
-            let kind = s.get("type").and_then(|t| t.as_str()).unwrap_or("test.message");
+            let kind = s
+                .get("type")
+                .and_then(|t| t.as_str())
+                .unwrap_or("test.message");
             node.send(kind, bytes_of(s.get("payload")))
         } else if let Some(vals) = v.get("values") {
             match serde_json::from_value::<Vec<Value>>(vals.clone()) {

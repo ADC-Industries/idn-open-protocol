@@ -218,13 +218,13 @@ pub fn read_stdin(proxy: crate::Waker) {
                         break;
                     }
                 }
-                Err(e) => eprintln!("idn-display: a command not understood ({e})"),
+                Err(e) => idn_common::err_line!("idn-display: a command not understood ({e})"),
             }
         }
         if proxy.send_event(Wake::Quit).is_ok() {
             std::thread::sleep(Duration::from_secs(10));
         }
-        std::process::exit(0);
+        idn_common::log::exit(0);
     });
 }
 
@@ -242,7 +242,7 @@ pub fn find_node(proxy: crate::Waker) {
             loop {
                 std::thread::sleep(waits.next());
                 if let Ok(n) = idn_open_protocol::node::Node::connect("idn-display") {
-                    eprintln!(
+                    idn_common::err_line!(
                         "idn-display: this computer's IDN Node answers: the site's keys from now on"
                     );
                     let _ = proxy.send_event(Wake::Node(Box::new(n)));
@@ -251,7 +251,7 @@ pub fn find_node(proxy: crate::Waker) {
             }
         });
     if let Err(e) = started {
-        eprintln!("idn-display: the IDN Node isn't looked for ({e})");
+        idn_common::err_line!("idn-display: the IDN Node isn't looked for ({e})");
     }
 }
 
@@ -539,7 +539,7 @@ impl App {
         });
         match wanted {
             Some(v) => {
-                eprintln!(
+                idn_common::err_line!(
                     "idn-display: mode {}×{} at {:.2} Hz",
                     v.size().width,
                     v.size().height,
@@ -549,7 +549,9 @@ impl App {
             }
             None => {
                 if ch.settings.mode.is_some() {
-                    eprintln!("idn-display: the screen doesn't offer the mode asked for");
+                    idn_common::err_line!(
+                        "idn-display: the screen doesn't offer the mode asked for"
+                    );
                 }
                 w.set_fullscreen(Some(winit::window::Fullscreen::Borderless(monitor)));
             }
@@ -615,7 +617,7 @@ impl App {
         let with = rx.with.clone();
         let at = *ch.rx_again.get_or_insert_with(|| {
             let wait = ch.rx_waits.next();
-            eprintln!(
+            idn_common::err_line!(
                 "idn-display: {}: its receiver stopped by itself; started again in {} s",
                 with.0,
                 wait.as_secs()

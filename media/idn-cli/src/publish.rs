@@ -64,7 +64,7 @@ pub fn main() -> std::io::Result<()> {
         });
     }
     for s in &sources {
-        println!(
+        idn_common::tool_line!(
             "publishing \"{}\" port {} groups={}{} on {} ({}.local), listing port {}",
             s.name,
             s.port,
@@ -87,18 +87,18 @@ pub fn main() -> std::io::Result<()> {
             .iter()
             .map(|s| idn_open_protocol::discovery::ds::SourceRegistration::start(addr, s))
             .collect();
-        println!(
+        idn_common::tool_line!(
             "registered {} source(s) with discovery server {addr}",
             regs.len()
         );
         std::thread::sleep(Duration::from_secs(secs));
         drop(regs);
-        println!("stopped (registrations closed)");
+        idn_common::tool_line!("stopped (registrations closed)");
         return Ok(());
     }
     let r = Responder::start(host, sources, listing)?;
     std::thread::sleep(Duration::from_secs(secs));
     drop(r);
-    println!("stopped (goodbye sent)");
+    idn_common::tool_line!("stopped (goodbye sent)");
     Ok(())
 }

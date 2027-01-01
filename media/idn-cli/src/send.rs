@@ -359,7 +359,7 @@ impl Opts {
         };
         let o = idn_open_protocol::cli::site_options(&e);
         let view = o.for_output(&e.fingerprint(), &self.name);
-        println!(
+        idn_common::tool_line!(
             "site options version {} for output {:?}: {}",
             o.version,
             self.name,
@@ -589,7 +589,7 @@ pub fn main() -> std::io::Result<()> {
         routing: false,
         idn_ext: Some(ext),
     };
-    println!(
+    idn_common::tool_line!(
         "sending \"{full}\" on TCP port {} ({}x{} {:?} Q{} {}/{})",
         sender.port(),
         o.size.0,
@@ -735,7 +735,7 @@ fn advertise_source(
     );
     a.set("video-has-alpha", o.fourcc == Fourcc::Shq7);
     a.set("audio-present", "true");
-    println!(
+    idn_common::tool_line!(
         "advertised on the discovery server (source id {})",
         a.receiver_id
     );
@@ -822,7 +822,7 @@ fn send_hx(sender: &Sender, hx: Hx, report_status: &dyn Fn(u64)) -> std::io::Res
         None => Vec::new(),
     };
     let aac = AacTrack::parse(hx.aac.is_some(), &aac_bytes)?;
-    println!(
+    idn_common::tool_line!(
         "HX {} {} access units ({} keyframes), {} AAC frames",
         if hx.hevc { "HEVC" } else { "H.264" },
         aus.len(),
@@ -869,7 +869,7 @@ fn send_hx(sender: &Sender, hx: Hx, report_status: &dyn Fn(u64)) -> std::io::Res
         out.video(&aus[(n as usize + skip) % aus.len()], n, ts, aac.rate);
         out.audio(&aac, n, ts);
         for (who, m, _) in std::mem::take(&mut *sender.metadata.lock_ok()) {
-            println!("<- metadata from {who}: {m}");
+            idn_common::tool_line!("<- metadata from {who}: {m}");
         }
         n += 1;
         if n.is_multiple_of((fps.0 as u64 / fps.1 as u64).max(1)) {
@@ -1169,11 +1169,11 @@ fn send_frames(sender: &Sender, p: Pattern, report_status: &dyn Fn(u64)) -> std:
             });
         }
         for (who, m, _) in std::mem::take(&mut *sender.metadata.lock_ok()) {
-            println!("<- metadata from {who}: {m}");
+            idn_common::tool_line!("<- metadata from {who}: {m}");
         }
         n += 1;
         if n.is_multiple_of((fps.0 as u64 / fps.1 as u64).max(1)) {
-            eprint!("\r{n} frames, {} receiver(s)   ", sender.receivers());
+            idn_common::err_part!("\r{n} frames, {} receiver(s)   ", sender.receivers());
             report_status(n);
             // Every 5 s: each receiver's encode quality and skips (adapt/1 timing).
             if n.is_multiple_of(5 * (fps.0 as u64 / fps.1 as u64).max(1)) {
@@ -1181,7 +1181,7 @@ fn send_frames(sender: &Sender, p: Pattern, report_status: &dyn Fn(u64)) -> std:
                 if !st.per_receiver.is_empty() {
                     // (`encodes`: SpeedHQ pictures encoded since the start, as receivers
                     // are told in `x-idn-shq-encodes`.)
-                    println!(
+                    idn_common::tool_line!(
                         "\nt={:.0}s tally{}{} encodes {} receivers: {}",
                         start.elapsed().as_secs_f64(),
                         if st.on_program { " program" } else { "" },
@@ -1205,9 +1205,9 @@ fn send_frames(sender: &Sender, p: Pattern, report_status: &dyn Fn(u64)) -> std:
             }
         }
     }
-    eprintln!();
+    idn_common::err_line!();
     if let Some((changes, members)) = sender.mc_keys() {
-        println!(
+        idn_common::tool_line!(
             "encrypted multicast: {changes} key changes, {members} receiver(s) on it at the end"
         );
     }

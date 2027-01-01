@@ -5,6 +5,7 @@
 use crate::channels::TakeOver;
 use crate::timed_recv::ReceiverOut;
 use idn_common::sync::LockOk as _;
+use idn_sound::dead::{DeadMoments, DeadTold};
 use idn_sound::delay::{Delay, HoldSettings, LearnSettings, NetWait, PARTS, Part};
 use idn_sound::ends::{CardOut, Grade, NetIn};
 use idn_sound::fit::FitSettings;
@@ -12,6 +13,7 @@ use idn_sound::moment::{Moment, Moments};
 use idn_sound::needs::Needs;
 use idn_sound::play::{Edge, PlaySettings};
 use idn_sound::ring::ring;
+use idn_sound::still::Still;
 use idn_sound::take::TakeSettings;
 use idn_sound::time::{Account, Clock, Ns, Trip, length_ns};
 use idn_sound::together::SoundEnd;
@@ -165,6 +167,9 @@ pub(crate) struct Shared {
     stated_ns: AtomicI64,
     missing: AtomicU64,
     rises: AtomicU64,
+    /// The times a delay that was too long was left at once: with its group, or after a fault
+    /// of the card (what was due while it stood still is then left out, not played later).
+    falls: AtomicU64,
     /// The wanted delay part by part, the card's drift as fitted and what the player
     /// found on top (both as `f64` bits), and how often the fit began again.
     parts: [AtomicI64; PARTS.len()],
@@ -177,8 +182,26 @@ pub(crate) struct Shared {
     fits: AtomicU64,
     /// How often the playing end set the card's frames against the timeline anew.
     moves: AtomicU64,
+    /// How often more was stated for the card than it takes, until its clock was fitted again
+    /// ([`CardOut::overstated`]).
+    overstated: AtomicU64,
     /// Faults the card told of (frames lost), counted where they are told.
     faults: AtomicU64,
+    /// How often its calls stood still for so long that its end began anew ([`STALL_NS`]).
+    stalls: AtomicU64,
+    /// For how long the card played nothing because its end began anew in the middle of the
+    /// sound, in nanoseconds: what it stood still for beyond what it held, and its first
+    /// calls after that, which only tell the time. Not among the missing samples.
+    silent_ns: AtomicU64,
+    /// The time is read as it goes on from the clock the sound began by
+    /// ([`TimedIn::keeps_its_clock`]), and from which count of the clocks' jumps on
+    /// (`node::clock::turned_ns`).
+    keeps_clock: AtomicBool,
+    turned: AtomicI64,
+    /// When the card's thread stood still: what arrived meanwhile was not late on its way.
+    still: Arc<Still>,
+    /// The network's dead moments ([`TimedIn::dead_moments`]).
+    dead: DeadTold,
     /// Blocks that arrived, and their channels and rate.
     blocks: AtomicU64,
     source: [AtomicU64; 2],
@@ -188,6 +211,8 @@ pub(crate) struct Shared {
     /// The delay of the group this sound belongs to ([`TimedIn::follow_group`]), in
     /// nanoseconds; 0: it belongs to none.
     group_ns: AtomicI64,
+    /// Whoever tells that delay also says when it is gone to at once.
+    grouped: AtomicBool,
     /// How often that delay was to be gone to at once ([`TimedIn::group_anew`]).
     group_anew: AtomicU64,
     /// The most this sound needed by itself since it was last looked at, without the wait
@@ -201,6 +226,22 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+    /// The time at `mono` and its clock ([`TimedIn::read_at`]). `clock`: the one it was read
+    /// from last, kept by whoever reads. No lock and no allocation.
+    fn read_at(&self, mono: i64, clock: &mut Clock) -> (Ns, Clock) {
+        if self.keeps_clock.load(Ordering::Acquire) {
+            let from = self.turned.load(Ordering::Acquire);
+            let (heard, turned) = idn_open_protocol::node::clock::sound_clock_turned();
+            if turned != from {
+                let now = heard.map_or(Ns::from(mono), |c| c.mapping.site(mono));
+                return (now + Ns::from(turned) - Ns::from(from), *clock);
+            }
+        }
+        let read = at(mono);
+        *clock = read.1;
+        read
+    }
+
     /// The card told of a fault (frames lost). From any thread.
     pub(crate) fn card_fault(&self) {
         self.faults.fetch_add(1, Ordering::Relaxed);
@@ -211,6 +252,22 @@ impl Shared {
     pub(crate) fn play_receiver(&self, out: ReceiverOut) {
         *self.receiver.lock_ok() = Some(out);
         self.receiver_waiting.store(true, Ordering::Release);
+    }
+
+    /// For a state. `None` while nothing plays this way.
+    pub(crate) fn plays(&self) -> Option<CardPlays> {
+        let ms = |ns: &AtomicI64| ns.load(Ordering::Relaxed) as f64 / 1e6;
+        let count = |n: &AtomicU64| n.load(Ordering::Relaxed);
+        self.playing.load(Ordering::Relaxed).then(|| CardPlays {
+            delay_ms: ms(&self.played_ns),
+            wanted_ms: ms(&self.stated_ns),
+            faults: count(&self.faults),
+            stalls: count(&self.stalls),
+            silent_ms: count(&self.silent_ns) as f64 / 1e6,
+            falls: count(&self.falls),
+            rises: count(&self.rises),
+            missing_samples: count(&self.missing),
+        })
     }
 
     /// For a status line. `None` while nothing plays this way.
@@ -233,9 +290,11 @@ impl Shared {
             // (Begun again for the next reader; a block between the two reads is lost
             // to this figure only.)
             let top_ns = self.top_ns.swap(0, Ordering::Relaxed);
+            let dead = self.dead.now();
             format!(
                 "sound engine: {} blocks in ({} ch {} Hz), delay {:.2} ms (wanted {:.2}: {}; most since the last \
-                 look {:.2}: {}), card {:+.1} ppm ({:+.1} found, fitted {} times), missing {} samples, rises {}",
+                 look {:.2}: {}), card {:+.1} ppm ({:+.1} found, fitted {} times), missing {} samples, rises {}, \
+                 card faults {}, silent for {:.0} ms (it stood still {} times), falls at once {}, dead moments {} (the longest {:.0} ms)",
                 self.blocks.load(Ordering::Relaxed),
                 self.source[0].load(Ordering::Relaxed),
                 self.source[1].load(Ordering::Relaxed),
@@ -249,9 +308,39 @@ impl Shared {
                 self.fits.load(Ordering::Relaxed) + 1,
                 self.missing.load(Ordering::Relaxed),
                 self.rises.load(Ordering::Relaxed),
+                self.faults.load(Ordering::Relaxed),
+                self.silent_ns.load(Ordering::Relaxed) as f64 / 1e6,
+                self.stalls.load(Ordering::Relaxed),
+                self.falls.load(Ordering::Relaxed),
+                dead.count,
+                dead.longest_ms(),
             )
         })
     }
+}
+
+/// How a card plays what it is given ([`TimedIn::plays`],
+/// [`crate::timed_desk::DeskCards::output`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CardPlays {
+    /// The delay that is really played, from when the sound was taken by its numbers to when
+    /// it is heard, and the one that is wanted, in ms. The first above the second for long
+    /// is sound that is played later than it need be.
+    pub delay_ms: f64,
+    pub wanted_ms: f64,
+    /// Faults the card told of: its buffer ran empty, or it was opened again.
+    pub faults: u64,
+    /// How often its calls stood still for so long that it was begun anew.
+    pub stalls: u64,
+    /// For how long nothing was played of the sound because of that, or because the time
+    /// jumped (another clock), in ms, the card's first calls after it included. These samples
+    /// are not among the missing ones: nobody asked for them.
+    pub silent_ms: f64,
+    /// How often a delay that was too long was left at once, and how often it had to rise.
+    pub falls: u64,
+    pub rises: u64,
+    /// Samples that were not there at their moment.
+    pub missing_samples: u64,
 }
 
 /// The receiving side of a playback: blocks that arrive with an account go in here.
@@ -281,13 +370,27 @@ pub struct TimedIn {
     /// end counts it.
     wait: NetWait,
     net_waits: u64,
+    /// [`Shared::overstated`] as last seen here.
+    overstated: u64,
     /// What is allowed for the network, and what its arrivals ask for, in nanoseconds.
     network_ns: Option<(i64, i64)>,
+    /// When the thread that hands the sound on stood still ([`TimedIn::excused_by`]).
+    still: Option<Arc<Still>>,
+    /// How its lateness is learned.
+    learn: LearnSettings,
+    /// The clock the time was read from while there was no other ([`TimedIn::read_at`]).
+    clock: Clock,
+    /// How long the next block lay here ([`TimedIn::lay_here`]).
+    lay_ns: i64,
 }
 
 impl SoundEnd for TimedIn {
     fn how_taken(&self) -> Option<(bool, u64)> {
         TimedIn::how_taken(self)
+    }
+
+    fn waits_anew(&self) -> u64 {
+        TimedIn::waits_anew(self)
     }
 
     fn need(&mut self) -> Option<Delay> {
@@ -308,6 +411,12 @@ impl SoundEnd for TimedIn {
 
     fn group_anew(&self) {
         TimedIn::group_anew(self);
+    }
+
+    fn only_since(&mut self, from: Ns) {
+        if let Some(net) = &mut self.net {
+            net.only_since(from);
+        }
     }
 }
 
@@ -341,14 +450,101 @@ impl TimedIn {
             own_ns: 0,
             wait: NetWait::Auto,
             net_waits: 0,
+            overstated: 0,
             network_ns: None,
+            still: None,
+            learn: LearnSettings::default(),
+            clock: Clock::default(),
+            lay_ns: 0,
         }
     }
 
+    /// Sound that is numbered by no clock of this machine's goes on without a break when the
+    /// Node says another clock than before (the site's, a while after a program's start): the
+    /// time goes on as it was, for the blocks that arrive ([`TimedIn::read_at`]) and for the
+    /// card. Only sound numbered by the new clock goes over to it. Before the first block.
+    pub fn keeps_its_clock(self) -> Self {
+        self.go_over();
+        self.shared.keeps_clock.store(true, Ordering::Release);
+        self
+    }
+
+    /// The time at the moment this machine's steady clock shows `mono`, and its clock, as this
+    /// sound goes by it: [`at`], or as that would go on had the clock not changed
+    /// ([`TimedIn::keeps_its_clock`]).
+    pub fn read_at(&mut self, mono: i64) -> (Ns, Clock) {
+        if self.net.is_none() {
+            self.go_over();
+        }
+        self.shared.read_at(mono, &mut self.clock)
+    }
+
+    /// Before the time of a block is read: its numbers belong to `clock` (`None`: they are
+    /// counted here).
+    pub fn numbered_by(&self, clock: Option<Clock>) {
+        let heard = idn_open_protocol::node::clock::sound_clock();
+        if (clock.zip(heard)).is_some_and(|(theirs, heard)| theirs.same_as(&heard.clock)) {
+            self.go_over();
+        }
+    }
+
+    /// The time is read by the clock that is heard now from here on: nothing plays.
+    pub fn go_over(&self) {
+        let turned = idn_open_protocol::node::clock::turned_ns();
+        self.shared.turned.store(turned, Ordering::Release);
+    }
+
+    /// The next block had come `ns` nanoseconds before it is given to
+    /// [`TimedIn::arrived_at`]: by so much it is late through this program, not through the
+    /// network ([`NetIn::lay_here`]).
+    pub fn lay_here(&mut self, ns: i64) {
+        self.lay_ns = ns;
+    }
+
+    /// The source is played by a program that has only just started: what comes late in its
+    /// first seconds is waited for only a little longer than that, unless it goes on
+    /// ([`LearnSettings::just_started`]). Before the first block.
+    pub fn just_started(mut self) -> Self {
+        self.learn = self.learn.just_started();
+        self
+    }
+
+    /// A network that brings nothing for longer than `ns` nanoseconds, and then all of it at
+    /// once, was dead for a moment: that is not learned ([`LearnSettings::dead_ns`], which is
+    /// what holds until this is said; 0: all is learned). Before the first block.
+    pub fn dead_after(mut self, ns: i64) -> Self {
+        self.learn.dead_ns = ns;
+        self
+    }
+
+    /// The network's dead moments since the source began ([`NetIn::dead_moments`]).
+    pub fn dead_moments(&self) -> DeadMoments {
+        self.shared.dead.now()
+    }
+
+    /// How the card plays it, and what went wrong there. `None` while nothing plays.
+    pub fn plays(&self) -> Option<CardPlays> {
+        self.shared.plays()
+    }
+
+    /// `still` is told of each turn of the thread that hands this sound on (a desk's): what a
+    /// block is late by because that stood still is not learned either, as with the card's own
+    /// thread. Before the first block.
+    pub(crate) fn excused_by(&mut self, still: Arc<Still>) {
+        self.still = Some(still);
+    }
+
+    /// Both sides' figures, for whoever shows them ([`Shared::plays`]).
+    pub(crate) fn figures(&self) -> Arc<Shared> {
+        self.shared.clone()
+    }
+
     /// How long the network is waited for ([`NetWait`]), from the next block on. Changed
-    /// while it plays, the sound goes on: to a longer delay with one cross-fade, to a
-    /// shorter one a little faster or in a quiet moment. The pictures shown with it are
-    /// told the same ([`idn_sound::together::Together::set_wait`]).
+    /// while it plays, the sound goes on: to a longer delay with one cross-fade, and so to a
+    /// shorter one, but no more than once in a few seconds
+    /// ([`HoldSettings::leave_rest_ns`]); meanwhile it goes there a little faster. The
+    /// pictures shown with it are told the same
+    /// ([`idn_sound::together::Together::set_wait`]).
     pub fn set_wait(&mut self, wait: NetWait) {
         self.wait = wait;
     }
@@ -368,8 +564,11 @@ impl TimedIn {
     }
 
     /// The delay of the group this sound belongs to (`idn_sound::group`), in nanoseconds:
-    /// it is heard no sooner than that after it was taken. 0: it belongs to none.
+    /// it is heard no sooner than that after it was taken. 0: it waits for none. Whoever
+    /// tells it also says from then on when a shorter delay is gone to at once
+    /// ([`TimedIn::group_anew`]): sound that belongs to no group goes there by itself.
     pub fn follow_group(&self, delay_ns: i64) {
+        self.shared.grouped.store(true, Ordering::Relaxed);
         self.shared
             .group_ns
             .store(delay_ns.max(0), Ordering::Relaxed);
@@ -412,6 +611,13 @@ impl TimedIn {
     /// comes.
     pub fn taken_anew(&self) -> u64 {
         self.anew
+    }
+
+    /// How often it was let go of how long the source was waited for on the network's account
+    /// ([`NetIn::waits_anew`]), or for the card's where more was stated for it than it takes
+    /// ([`CardOut::overstated`]): the delay goes from where it is to what is needed now.
+    pub fn waits_anew(&self) -> u64 {
+        self.shared.waits_anew.load(Ordering::Relaxed)
     }
 
     /// Whether the source names this machine's clock and that cannot be right
@@ -534,16 +740,20 @@ impl TimedIn {
     /// change with the clock, and then neither is made nor freed. False if there can be
     /// none for this rate.
     fn make(&mut self, rate: u32, channels: usize) -> bool {
-        let net = NetIn::new(
+        let mut net = NetIn::new(
             rate,
             (0..channels).map(|_| ring(RING).0).collect(),
             LearnSettings {
                 wait: self.wait,
-                ..LearnSettings::default()
+                ..self.learn
             },
             FitSettings::default(),
             TakeSettings::default(),
         );
+        net.excused_by(self.shared.still.clone());
+        if let Some(still) = &self.still {
+            net.excused_by(still.clone());
+        }
         let Some(ends) = self.ends_of(&net, rate, channels) else {
             return false;
         };
@@ -570,7 +780,9 @@ impl TimedIn {
     /// sound thread: the first block of a source takes memory, unless its ends were made
     /// ready before (as a desk's are).
     pub fn arrived(&mut self, account: &Account, channels: &[Vec<f32>]) {
-        let (now, clock) = now();
+        // (By the clock it began by, where it keeps that.)
+        self.numbered_by(Some(account.clock));
+        let (now, clock) = self.read_at(idn_open_protocol::ptp::mono_ns());
         self.arrived_at(account, channels, now, clock);
     }
 
@@ -582,6 +794,7 @@ impl TimedIn {
         now: Ns,
         clock: Clock,
     ) {
+        let lay_ns = std::mem::take(&mut self.lay_ns);
         if channels.is_empty() {
             return;
         }
@@ -620,7 +833,9 @@ impl TimedIn {
         };
         net.set_wait(self.wait, now);
         net.follow_trip(self.trip, now);
+        net.lay_here(lay_ns);
         net.arrived(account, &channels[..used], now, clock);
+        self.shared.dead.tell(net.dead_moments());
         let needs = net.needs(now).with(Part::Safety, SAFETY_NS);
         self.network_ns = Some((needs.part(Part::Network), net.own_need(now)));
         let (wrote, net_anew) = (net.wrote(), net.taken_anew());
@@ -629,7 +844,10 @@ impl TimedIn {
             self.net_anew = net_anew;
             self.begin_anew();
         }
-        let changed = std::mem::replace(&mut self.net_waits, waits) != waits;
+        // (What the card was wrongly said to need is held by the group as well.)
+        let over = self.shared.overstated.load(Ordering::Relaxed);
+        let card = std::mem::replace(&mut self.overstated, over) != over;
+        let changed = std::mem::replace(&mut self.net_waits, waits) != waits || card;
         if changed {
             // (Its group's delay goes with it, as in [`TimedIn::begin_anew`].)
             self.own_ns = 0;
@@ -681,6 +899,10 @@ pub struct TimedOut {
     /// nanoseconds.
     moments: Moments,
     asked_ns: i64,
+    /// The clock it was read from ([`TimedIn::keeps_its_clock`]).
+    clock: Clock,
+    /// The end began anew in the middle of the sound, and has played nothing since.
+    silent: bool,
     /// How often the source was taken anew, and the wait for the network changed, as last
     /// seen here.
     anew: u64,
@@ -707,6 +929,8 @@ impl TimedOut {
             last: None,
             moments: Moments::default(),
             asked_ns: 0,
+            clock: Clock::default(),
+            silent: false,
             anew: 0,
             waits_anew: 0,
             group_anew: 0,
@@ -753,8 +977,14 @@ impl TimedOut {
         if self.out.is_none() && !self.shared.waiting.load(Ordering::Relaxed) {
             return;
         }
-        let (now, clock) = now();
+        let (now, clock) = self.read_at(idn_open_protocol::ptp::mono_ns());
         self.add_at(mix, channels, latency_ns, now, clock);
+    }
+
+    /// The time at the moment this machine's steady clock shows `mono`, and its clock, as the
+    /// sound given to the receiving side goes by it ([`TimedIn::read_at`]).
+    pub fn read_at(&mut self, mono: i64) -> (Ns, Clock) {
+        self.shared.read_at(mono, &mut self.clock)
     }
 
     /// Takes the playing ends made for it, if any wait, and leaves those it is done with in
@@ -815,18 +1045,31 @@ impl TimedOut {
         // A card that stood still ran dry, and lost the time since. Its count goes on as if
         // nothing had been: played by it, the sound of that time would come now.
         // Nor does it say anything where the time goes on somewhere else, by another clock.
-        anew |= self.last.is_some_and(|(at, on, held)| {
+        let empty = self.last.map_or(0, |(at, on, held)| {
             let gone = if on == clock {
                 now - at
             } else {
                 (now - at).abs()
             };
-            gone > Ns::from(held + STALL_NS)
+            gone - Ns::from(held)
         });
+        if empty > Ns::from(STALL_NS) {
+            anew = true;
+            self.silent = s.playing.load(Ordering::Relaxed);
+            // (By another clock the card did not stand still: it was called as ever.)
+            if self.last.is_some_and(|(_, on, _)| on == clock) {
+                s.stalls.fetch_add(1, Ordering::Relaxed);
+                let empty = empty.min(Ns::from(i64::MAX)) as u64;
+                s.silent_ns.fetch_add(empty, Ordering::Relaxed);
+            }
+        }
         let held = length + latency_ns.clamp(0, 1_000_000_000);
         self.last = Some((now, clock, held));
+        s.still.called(now, held);
         let (out, rows) = ends.playing(plain);
         if anew {
+            // (Nothing is silenced that wasn't heard.)
+            self.silent &= !out.player().paused();
             self.over.end();
             out.begin_anew();
             self.frames = 0;
@@ -840,10 +1083,16 @@ impl TimedOut {
             row.resize(frames, 0.0);
         }
         let waits_anew = s.waits_anew.load(Ordering::Acquire);
-        if waits_anew != self.waits_anew {
-            self.waits_anew = waits_anew;
+        let lets_go = std::mem::replace(&mut self.waits_anew, waits_anew) != waits_anew;
+        // (In a group they go to the new delay together, when the group says so.)
+        let alone = lets_go && !s.grouped.load(Ordering::Relaxed);
+        if lets_go {
             // (The sound goes on, and goes to its new place from where it is.)
-            out.hold_anew();
+            if alone {
+                out.let_go();
+            } else {
+                out.hold_anew();
+            }
             s.own_ns.store(0, Ordering::Relaxed);
         }
         // (Before the group's delay is read: that was let go of first.)
@@ -865,8 +1114,13 @@ impl TimedOut {
         let mut before = (self.before.as_mut())
             .filter(|_| !self.over.is_over())
             .map(|before| before.playing(plain));
-        if at_once && let Some((old, _)) = &mut before {
-            old.delay_at_once();
+        if let Some((old, _)) = &mut before {
+            if alone {
+                old.let_go();
+            }
+            if at_once {
+                old.delay_at_once();
+            }
         }
         let faults = s.faults.load(Ordering::Relaxed);
         if faults != self.faults {
@@ -884,8 +1138,17 @@ impl TimedOut {
             let hurry = s.waiting.load(Ordering::Relaxed);
             self.over.look(out.player(), old.player(), hurry);
         }
+        let before_it = out.overstated();
         let stated = out.block(rows, now, latency_ns, clock, needs);
+        if out.overstated() != before_it {
+            s.own_ns.store(0, Ordering::Relaxed);
+            s.overstated.fetch_add(1, Ordering::Relaxed);
+        }
         // (Nothing is stated while the card's first calls only tell the time.)
+        self.silent &= stated.total_ns() == 0;
+        if self.silent {
+            s.silent_ns.fetch_add(length as u64, Ordering::Relaxed);
+        }
         let own = stated.total_ns() - stated.part(Part::Together);
         if stated.total_ns() > 0 {
             self.frames += frames as i64;
@@ -936,7 +1199,9 @@ impl TimedOut {
             .max()
             .unwrap_or(0);
         s.missing.store(missing, Ordering::Relaxed);
-        s.rises.store(out.player().stats().rises, Ordering::Relaxed);
+        let stats = out.player().stats();
+        s.rises.store(stats.rises, Ordering::Relaxed);
+        s.falls.store(stats.far_jumps, Ordering::Relaxed);
         s.playing.store(true, Ordering::Relaxed);
         if stated.total_ns() > 0 {
             // Last: whoever sees it finds the figures of this block. (Not while the card's

@@ -490,7 +490,7 @@ fn a_source_that_stops_is_one_gap() {
     }
     let p = rig.playout("A");
     assert_eq!((p.concealed, p.faded_out), (1, 1), "{p:?}");
-    assert!((1..10_000).contains(&p.missing_samples), "{p:?}");
+    assert_eq!(p.missing_samples, 0, "it sent nothing: {p:?}");
     assert_eq!(rig.receiver.need_ms(), None);
     for _ in 0..100 {
         rig.step(&mut [&mut feed]);
@@ -517,6 +517,58 @@ fn a_cards_calls_are_as_late_as_two_moments_apart() {
     assert_eq!(run(&[1_500]), 0);
     assert_eq!(run(&[100, 300, 1_500]), 0, "the first seconds do not count");
     assert_eq!(run(&[1_500, 2_500]), 3 * MS);
+}
+
+/// One late moment in a source's first second is waited for while nothing else is known of its
+/// path, and not held once more is: in the third second the source is played at once at the
+/// delay of one that was never late, and nothing of it is missing.
+#[test]
+fn one_late_moment_at_the_start_is_not_held() {
+    let run = |late: &[i64]| {
+        let mut rig = Rig::new(0);
+        let mut feed = Feed::new("A", DelayMode::Lowest);
+        (feed.late, feed.late_ns) = (late.to_vec(), 30 * MS);
+        let mut told = Vec::new();
+        for k in 1..=1_200 {
+            rig.step(&mut [&mut feed]);
+            if [180, 600, 1_200].contains(&k) {
+                let p = rig.playout("A");
+                told.push((p.needs_ms, p.delay_ms, p.missing_samples));
+            }
+        }
+        told
+    };
+    let (usual, late) = (run(&[]), run(&[100]));
+    assert!(late[0].0 - usual[0].0 > 20.0, "{late:?}, usually {usual:?}");
+    assert!(late[0].1 - usual[0].1 > 20.0, "{late:?}, usually {usual:?}");
+    for k in [1, 2] {
+        assert!((late[k].0 - usual[k].0).abs() < 0.5, "{late:?}, {usual:?}");
+        assert!((late[k].1 - usual[k].1).abs() < 0.5, "{late:?}, {usual:?}");
+        assert_eq!(late[k].2, late[0].2, "{late:?}");
+    }
+}
+
+/// The card's calls are read by a clock that is set back by 12 ms: a few seconds later its
+/// sources need what they did, and its calls are not taken to come late.
+#[test]
+fn a_clock_that_is_set_back_leaves_no_delay_behind() {
+    let mut rig = Rig::new(0);
+    let mut feed = Feed::new("A", DelayMode::Lowest);
+    let mut before = None;
+    for k in 0..5_000 {
+        let back = Ns::from(if k < 1_000 { 0 } else { 12 * MS });
+        rig.step_by(&mut [&mut feed], |now| (now - back, CLOCK));
+        if k == 999 {
+            before = Some(rig.playout("A").needs_ms);
+        }
+        if k == 1_600 {
+            let needs = rig.playout("A").needs_ms;
+            let before = before.expect("it played");
+            assert!(needs < before + 0.5, "{needs} ms, {before} before");
+        }
+    }
+    let late = rig.receiver.calls_late_ns();
+    assert!(late.is_some_and(|ns| ns < 100_000), "{late:?}");
 }
 
 /// A source heard in another run begins at the delay its path was found to need then, not
@@ -629,5 +681,40 @@ fn routes_added_and_removed_are_not_heard_in_the_channel_that_stays() {
                 .any(|x| x.abs() > 0.2)
         );
         assert!(others[1_302 * BLOCK..].iter().all(|x| *x == 0.0), "{what}");
+    }
+}
+
+/// A receiver that stood still for 60 ms, three times, and whose card's buffer ran empty: each
+/// time its source is heard at its delay again from the first blocks on, not later by what was
+/// lost. What lay here meanwhile was not late on its way: the path needs no more than before.
+#[test]
+fn a_card_that_ran_empty_plays_its_sources_at_their_delay() {
+    for mode in [DelayMode::Set(40), DelayMode::Auto] {
+        let mut rig = Rig::new(4 * MS);
+        let mut feed = Feed::new("A", mode);
+        for _ in 0..600 {
+            rig.step(&mut [&mut feed]);
+        }
+        let before = rig.playout("A");
+        for _ in 0..3 {
+            // (Twelve blocks were never asked for.)
+            rig.calls += 12;
+            rig.out.card_fault(1);
+            // (And what came in that time is looked at after it.)
+            feed.before = start() + i128::from(rig.calls * BLOCK_NS);
+            for call in 0..400 {
+                let mix = rig.step(&mut [&mut feed]);
+                let (now, was) = (rig.playout("A").delay_ms, before.delay_ms);
+                assert!((now - was).abs() < 0.5, "{mode:?}: {now}, not {was}");
+                if mode == DelayMode::Set(40) && call > 4 {
+                    let off = off(&rig, &mix, 0, 440.0, 40);
+                    assert!(off < 0.02, "call {call}: off by {off}");
+                }
+            }
+        }
+        let after = rig.playout("A");
+        assert_eq!(after.missing_samples, before.missing_samples);
+        assert_eq!((after.rises, after.card_errors), (before.rises, 3));
+        assert!(after.needs_ms < before.needs_ms + 0.5, "{after:?}");
     }
 }

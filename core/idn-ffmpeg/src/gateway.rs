@@ -28,6 +28,7 @@ use crate::mux::{AacEncoder, FILL_MOST_S, Muxer, StreamSpec, redact};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::{Output, Samples, Tap, TappedFrame};
 use idn_open_protocol::codec::{Codec, EncoderConfig, VideoEncoder};
+use idn_sound::time::Clock;
 use std::collections::VecDeque;
 use std::io;
 use std::net::IpAddr;
@@ -193,13 +194,21 @@ pub struct StreamSettings {
     /// `gateway.sound_step_ms`). Until then such blocks are left out
     /// ([`DestinationStatus::sound_left_out`]): one wrong number costs its own block only.
     pub sound_step: Duration,
+    /// Sound that says its numbers, by a clock whose name isn't this machine's any more (a
+    /// site's clock led by another machine: the two learn of it seconds apart): it is still
+    /// placed by them for this long, while they go on from those before (default 30 s;
+    /// `gateway.sound_carry_s`). After that, or with 0, by its timestamps until the names
+    /// agree again; so too once they have lain more than 20 ms elsewhere beside its timestamps
+    /// than before for a second: the clock that took over shows another time.
+    pub sound_carry: Duration,
 }
 
 impl StreamSettings {
     /// Fills in what the site sets for this device (`options/1`, §E.20): `gateway.codec`,
     /// `gateway.video_mbps`, `gateway.audio_kbps`, `gateway.keyframe_s`,
     /// `gateway.cut_stops`, `gateway.file_buffer_mb`, `gateway.file_finish_s`,
-    /// `gateway.sound_step_ms`. Call it first, then set the user's own values: local wins.
+    /// `gateway.sound_step_ms`, `gateway.sound_carry_s`. Call it first, then set the user's
+    /// own values: local wins.
     pub fn apply_site(&mut self, site: &idn_open_protocol::trust::Resolved) {
         if let Some(c) = site.get("gateway.codec").and_then(Codec::from_name) {
             self.codec = c;
@@ -237,6 +246,13 @@ impl StreamSettings {
         {
             self.sound_step = d;
         }
+        if let Some(d) = site
+            .f64("gateway.sound_carry_s")
+            .filter(|s| *s >= 0.0)
+            .and_then(|s| Duration::try_from_secs_f64(s).ok())
+        {
+            self.sound_carry = d;
+        }
     }
 
     /// The same encode as `other`'s: what only says how a file is written aside.
@@ -263,6 +279,7 @@ impl Default for StreamSettings {
             file_buffer_mb: 256,
             file_finish: Duration::from_secs(60),
             sound_step: Duration::from_millis(250),
+            sound_carry: Duration::from_secs(30),
         }
     }
 }
@@ -375,6 +392,8 @@ pub struct Gateway {
     /// The rate the sound came at last (0: none yet): streams and recordings share an
     /// encode at 48 kHz, and a group opens its AAC encoder at it.
     rate: Arc<AtomicU32>,
+    /// Whether the sound's numbers are by the clock its stamps are.
+    names: Mutex<numbered::Names>,
     /// What its recordings' timecodes count from.
     starts: Arc<StartClock>,
 }
@@ -413,6 +432,7 @@ impl Gateway {
             gpu: Arc::default(),
             hdr: Arc::default(),
             rate: Arc::default(),
+            names: Mutex::default(),
             starts,
         }
     }
@@ -734,8 +754,15 @@ impl Gateway {
     /// placed by that alone, exact to the sample: missing numbers are silence, numbers that
     /// were there already are left out, and so is a block whose number can't be right
     /// ([`StreamSettings::sound_step`]). That takes numbers of the clock this machine
-    /// stamps pictures by; other sound goes by its timestamp.
+    /// stamps pictures by, or that were by it until a moment ago
+    /// ([`StreamSettings::sound_carry`]); other sound goes by its timestamp.
     pub fn send(&self, f: &TappedFrame) {
+        let clock = || idn_open_protocol::node::clock::sound_clock().map(|c| c.clock);
+        self.send_at(f, clock, Instant::now());
+    }
+
+    /// As [`send`](Self::send), `f` stamped by the clock `stamps` and come at `now`.
+    fn send_at(&self, f: &TappedFrame, stamps: impl FnOnce() -> Option<Clock>, now: Instant) {
         if !f.audio.is_empty() && f.sample_rate >= 8000 {
             self.rate.store(f.sample_rate, Ordering::Relaxed);
         }
@@ -746,14 +773,24 @@ impl Gateway {
         // One copy, shared by every encode: its sound and captions copied once, not once
         // per group.
         let mut f = f.clone();
-        let rate = f.sample_rate;
-        f.account = f.account.filter(|a| {
-            let stamps = || idn_open_protocol::node::clock::sound_clock().map(|c| c.clock);
-            numbered::usable(a, rate, stamps())
+        let len = f.audio.first().map_or(0, |c| c.len());
+        // (Nothing to place: nothing is learned from it.)
+        f.account = f.account.filter(|_| len > 0);
+        let named = f.account.map_or(numbered::Named::Other, |a| {
+            let mut names = self.names.lock_ok();
+            names.look(&a, (f.sample_rate, len), (f.timestamp, stamps()), now)
+        });
+        let by_number = |g: &Arc<Group>| named.placed(g.settings.sound_carry);
+        // Without its number, for those that don't go by it (mostly none, or all).
+        let by_stamp = (f.account.is_some() && !groups.iter().all(by_number)).then(|| {
+            let mut f = f.clone();
+            f.account = None;
+            Arc::new(f)
         });
         let f = Arc::new(f);
         for g in groups.iter() {
-            g.push(f.clone());
+            let by_stamp = by_stamp.as_ref().filter(|_| !by_number(g));
+            g.push(by_stamp.unwrap_or(&f).clone());
         }
     }
 

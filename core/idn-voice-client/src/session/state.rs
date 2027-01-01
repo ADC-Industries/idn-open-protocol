@@ -219,6 +219,10 @@ pub(crate) struct Shared {
     pub net: Notify,
     pub net_gen: AtomicU64,
     pub net_drive: Notify,
+    /// The app is awake again: the connection is checked at once (`wake_drive`), or a fresh
+    /// try begun where there is none (`net`; `wake_gen` counts them).
+    pub wake_gen: AtomicU64,
+    pub wake_drive: Notify,
     pub endpoints: Mutex<Endpoints>,
     /// The busy answers from QUIC's port in a row (`link_busy`): it is tried again soon.
     pub busy: Mutex<idn_nat::upgrade::Busy>,
@@ -286,6 +290,8 @@ impl Shared {
             net: Notify::new(),
             net_gen: AtomicU64::new(0),
             net_drive: Notify::new(),
+            wake_gen: AtomicU64::new(0),
+            wake_drive: Notify::new(),
             endpoints: Mutex::new(Endpoints::default()),
             busy,
             uplink: Mutex::new(Uplink::new(Instant::now())),
@@ -311,6 +317,12 @@ impl Shared {
         let before = IN_CALLBACK.with(|c| c.replace(self as *const Shared as usize));
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
         IN_CALLBACK.with(|c| c.set(before));
+    }
+
+    /// The reasons so far for a fresh try at connecting: the network changed, the app awake
+    /// again.
+    pub(super) fn try_gen(&self) -> u64 {
+        self.net_gen.load(Ordering::SeqCst) + self.wake_gen.load(Ordering::SeqCst)
     }
 
     pub(super) fn link(&self) -> Link {

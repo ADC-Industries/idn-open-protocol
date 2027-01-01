@@ -864,6 +864,7 @@ fn a_masked_address_is_answered_whole_to_an_administrator_only() {
     assert!(quoted.is_none(), "{quoted:?}");
     masked();
     stop(svc);
+    assert!(idn_open_protocol::log::flush(Duration::from_secs(20)));
     let log = LOG.lock().unwrap();
     assert!(
         log.iter().any(|l| l.contains("address_whole, input")),

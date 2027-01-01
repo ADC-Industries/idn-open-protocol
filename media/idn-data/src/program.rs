@@ -42,7 +42,7 @@ usage: idn data [--port N] [--lan-port N] [--no-lan] [--local-feeds] [--state-di
   (169.254.x.x), unless --local-feeds.";
 
 pub fn main() {
-    idn_open_protocol::log::set_logger(|m| eprintln!("{m}"));
+    idn_open_protocol::log::set_logger(idn_open_protocol::log::eprint_logger);
     // Its log file and crash reports (§N.16).
     idn_open_protocol::diag::init("idn-data");
     let (mut port, mut use_node, mut dir) = (idn_common::ports::DATA, true, None::<PathBuf>);
@@ -73,8 +73,8 @@ pub fn main() {
                 return;
             }
             other => {
-                eprintln!("idn-data: unknown argument {other:?}\n{USAGE}");
-                std::process::exit(2)
+                idn_common::err_line!("idn-data: unknown argument {other:?}\n{USAGE}");
+                idn_common::log::exit(2)
             }
         }
     }
@@ -84,15 +84,17 @@ pub fn main() {
         .then(|| idn_open_protocol::cli::node_to_send("idn-data"))
         .flatten();
     if use_node && node.is_none() {
-        eprintln!("idn-data: without the IDN Node: feeds without the site's identity, unencrypted");
+        idn_common::err_line!(
+            "idn-data: without the IDN Node: feeds without the site's identity, unencrypted"
+        );
     }
     let publisher = Publisher::new(PublisherConfig {
         secure: node.as_ref().map(|n| n.secure_config()),
         ..Default::default()
     })
     .unwrap_or_else(|e| {
-        eprintln!("idn-data: {e}");
-        std::process::exit(1)
+        idn_common::err_line!("idn-data: {e}");
+        idn_common::log::exit(1)
     });
     // Where the feeds are kept.
     let dir = dir.unwrap_or_else(|| idn_common::paths::program_dir("data"));
@@ -100,18 +102,18 @@ pub fn main() {
     let changes = Arc::new(idn_common::sync::Version::at(1));
     let feeds = Arc::new(
         Feeds::start_with(publisher, Some(dir.clone()), changes.clone()).unwrap_or_else(|e| {
-            eprintln!("idn-data: {e}");
-            std::process::exit(1)
+            idn_common::err_line!("idn-data: {e}");
+            idn_common::log::exit(1)
         }),
     );
     if let Some(y) = &ytdlp
         && !crate::ytdlp::answers(y)
     {
-        eprintln!(
+        idn_common::err_line!(
             "idn-data: --yt-dlp {}: it doesn't answer --version",
             y.display()
         );
-        std::process::exit(1)
+        idn_common::log::exit(1)
     }
     let tool = Arc::new(YtDlp::new(dir.join("tools"), ytdlp));
     let node = node.map(Arc::new);
@@ -198,8 +200,8 @@ pub fn main() {
         tokens: tokens.clone(),
     });
     let listener = TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|e| {
-        eprintln!("idn-data: port {port}: {e}");
-        std::process::exit(1)
+        idn_common::err_line!("idn-data: port {port}: {e}");
+        idn_common::log::exit(1)
     });
     let handler: Handler = {
         let app = app.clone();
@@ -214,8 +216,8 @@ pub fn main() {
     .start(listener, handler, stop.clone())
     .map(drop)
     .unwrap_or_else(|e| {
-        eprintln!("idn-data: {e}");
-        std::process::exit(1)
+        idn_common::err_line!("idn-data: {e}");
+        idn_common::log::exit(1)
     });
     // On the network once the machine is in a site: tokens only.
     if let (Some(t), false) = (tokens, no_lan) {
@@ -225,7 +227,7 @@ pub fn main() {
                 web::lan::front(
                     app.lan.as_ref(),
                     r,
-                    &|m| eprintln!("idn-data: {m}"),
+                    &|m| idn_common::err_line!("idn-data: {m}"),
                     |r, who| serve(&app, r, Some(who)),
                 )
             })
@@ -244,10 +246,10 @@ pub fn main() {
             handler,
             Some(large),
             move || t.available(),
-            |m| println!("idn-data: {m}"),
+            |m| idn_common::out_line!("idn-data: {m}"),
         );
     }
-    println!(
+    idn_common::out_line!(
         "idn-data: API http://127.0.0.1:{port}/api/v1/ (log in with the IDN Node's one-time token)"
     );
     idn_open_protocol::shutdown::install();

@@ -5,9 +5,9 @@
 //! microphone back as another talker's), and a wrong pin refused before anything is sent.
 //! (A session moving from the WebSocket to it: quic_server.rs, as Voice must offer it.)
 
-use crate::common::{Ear, block_rms, client, speak};
+use crate::common::{Ear, Events, block_rms, client, speak};
 use idn_common::sync::LockOk as _;
-use idn_voice_client::{AudioFrame, Event, Transport};
+use idn_voice_client::{AudioFrame, Client, Code, DataAnswer, Event, Refusal, Transport};
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
@@ -16,8 +16,9 @@ use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const S5: Duration = Duration::from_secs(5);
@@ -80,8 +81,11 @@ pub(crate) struct Fake {
     pub(crate) open: Arc<AtomicBool>,
     /// The error's text and code.
     pub(crate) refusal: Arc<Mutex<(&'static str, &'static str)>>,
-    /// On: a signed-in connection gets nothing more (a path that died without a word).
+    /// On: a signed-in connection gets nothing more (a path that died without a word), nor
+    /// once it is off again (a stream that asked meanwhile).
     pub(crate) mute: Arc<AtomicBool>,
+    /// The `id` of each request of app data that was answered.
+    pub(crate) answered: Arc<Mutex<Vec<Value>>>,
     _endpoint: quinn::Endpoint,
 }
 
@@ -144,14 +148,15 @@ pub(crate) fn fake(rt: &tokio::runtime::Runtime) -> Fake {
         "not_running",
     )));
     let mute = Arc::new(AtomicBool::new(false));
+    let answered: Arc<Mutex<Vec<Value>>> = Arc::default();
     // Where the link is, as the server's hello says it (§12).
     let quic = json!({"port": addr.port(), "addrs": [addr.to_string()], "cert_sha256": pin});
     let (ep, a2, o2, m2) = (endpoint.clone(), auths.clone(), open.clone(), mute.clone());
-    let r2 = refusal.clone();
+    let (r2, d2) = (refusal.clone(), answered.clone());
     rt.spawn(async move {
         while let Some(inc) = ep.accept().await {
             let (a, o, r, m) = (a2.clone(), o2.clone(), r2.clone(), m2.clone());
-            tokio::spawn(serve(inc, a, o, r, m, quic.clone()));
+            tokio::spawn(serve(inc, a, o, r, (m, d2.clone()), quic.clone()));
         }
     });
     Fake {
@@ -162,6 +167,7 @@ pub(crate) fn fake(rt: &tokio::runtime::Runtime) -> Fake {
         open,
         refusal,
         mute,
+        answered,
         _endpoint: endpoint,
     }
 }
@@ -173,7 +179,7 @@ async fn serve(
     auths: Arc<Mutex<Vec<Value>>>,
     open: Arc<AtomicBool>,
     refusal: Arc<Mutex<(&'static str, &'static str)>>,
-    mute: Arc<AtomicBool>,
+    (mute, answered): (Arc<AtomicBool>, Arc<Mutex<Vec<Value>>>),
     quic: Value,
 ) {
     let Ok(conn) = inc.await else { return };
@@ -210,10 +216,12 @@ async fn serve(
     if !write(&mut send, 0, hello.to_string().as_bytes()).await {
         return;
     }
-    tokio::spawn(serve_data(conn.clone()));
+    tokio::spawn(serve_data(conn.clone(), mute.clone(), answered));
     let mut seq = 0u32;
+    let mut dead = false;
     while let Some((kind, b)) = read(&mut recv).await {
-        if mute.load(Ordering::SeqCst) {
+        dead |= mute.load(Ordering::SeqCst);
+        if dead {
             continue;
         }
         let ok = match kind {
@@ -251,18 +259,28 @@ async fn serve(
 
 /// The app data's stream: each request answered with its own payload, a push after it; a
 /// request on the topic `end` ends the stream.
-async fn serve_data(conn: quinn::Connection) {
+async fn serve_data(
+    conn: quinn::Connection,
+    mute: Arc<AtomicBool>,
+    answered: Arc<Mutex<Vec<Value>>>,
+) {
     let Ok((mut send, mut recv)) = conn.accept_bi().await else {
         return;
     };
     if read(&mut recv).await != Some((0, br#"{"t":"data_stream"}"#.to_vec())) {
         return;
     }
+    let mut dead = false;
     while let Some((0, b)) = read(&mut recv).await {
+        dead |= mute.load(Ordering::SeqCst);
+        if dead {
+            continue;
+        }
         let v: Value = serde_json::from_slice(&b).unwrap();
         if v["topic"] == "end" {
             return;
         }
+        answered.lock_ok().push(v["id"].clone());
         let answer = json!({"t": "data_answer", "id": v["id"], "status": "stream",
                             "payload": v["payload"]});
         let push = json!({"t": "data", "topic": "pushed", "payload": "p"});
@@ -456,5 +474,140 @@ fn app_data_has_its_own_stream_and_falls_back_to_the_commands() {
     assert_eq!((a.status.as_str(), a.payload), ("commands", None));
     // By `send_json` it would be sent again after a drop: refused.
     assert!(c.send_json(r#"{"t": "data", "id": 1}"#).is_err());
+    c.close();
+}
+
+/// A client of `f` over QUIC alone, awake's check short, once it is connected.
+fn quic_client(f: &Fake) -> (Arc<Client>, Events) {
+    let (c, ev) = client(
+        &json!({"credential": "idnv1.h1.secret"}),
+        json!({"link": [f.addr.to_string()], "link_cert_sha256": f.pin, "transport": "quic",
+               "awake_ms": 500}),
+    );
+    ev.hello(0);
+    (c, ev)
+}
+
+/// A request of app data with this id: where its end is told.
+fn ask_with(c: &Client, id: &str) -> Receiver<Result<DataAnswer, Refusal>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let within = Duration::from_secs(20);
+    c.request_data("orders", "x", Some(id), within, move |r| {
+        let _ = tx.send(r);
+    });
+    rx
+}
+
+/// Awake on a link that died meanwhile: given up within `awake_ms` (not at the next ping's
+/// time), resumed at once. The request made on it is told lost, once, and isn't sent again by
+/// the library; the app's next try with the same id is answered, once.
+#[test]
+fn awake_on_a_dead_link_makes_it_again_at_once_and_a_request_is_answered_once() {
+    let rt = runtime();
+    let f = fake(&rt);
+    let (c, ev) = quic_client(&f);
+    let n = ev.all().len();
+    f.mute.store(true, Ordering::SeqCst);
+    let first = ask_with(&c, "order-1");
+    let t0 = Instant::now();
+    c.awake();
+    // (Asked again meanwhile: no later for it.)
+    std::thread::sleep(Duration::from_millis(200));
+    c.awake();
+    let (i, _) = ev.wait(
+        "given up",
+        n,
+        S5,
+        |e| matches!(e, Event::Reconnecting { why, .. } if why.ends_with("after waking")),
+    );
+    let lost = first.try_recv().expect("told before the event");
+    assert_eq!(lost.unwrap_err().code, Code::MachineOffline);
+    f.mute.store(false, Ordering::SeqCst);
+    let (j, _) = ev.wait("again", i, S5, |e| {
+        matches!(e, Event::Connected(Transport::Quic))
+    });
+    // (Without it: the next ping within 2 s, and 2 s more for its answer.)
+    assert!(
+        t0.elapsed() < Duration::from_millis(1_800),
+        "{:?}",
+        t0.elapsed()
+    );
+    let (_, resumed, _) = ev.hello(j);
+    assert!(resumed);
+    let again = ask_with(&c, "order-1").recv_timeout(S5).expect("its end");
+    assert_eq!(again.unwrap().status, "stream");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(*f.answered.lock_ok(), [json!("order-1")]);
+    assert!(first.try_recv().is_err(), "told once");
+    c.close();
+}
+
+/// Awake on a link that lives, again and again: the same connection, no event, and a request
+/// on its way answered.
+#[test]
+fn awake_on_a_live_link_changes_nothing() {
+    let rt = runtime();
+    let f = fake(&rt);
+    let (c, ev) = quic_client(&f);
+    let n = ev.all().len();
+    let asked = ask_with(&c, "order-2");
+    for _ in 0..3 {
+        c.awake();
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    // (Past the last check's time.)
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(asked.recv_timeout(S5).unwrap().unwrap().status, "stream");
+    let after = &ev.all()[n..];
+    assert!(
+        after.iter().all(|e| matches!(e, Event::Data { .. })),
+        "{after:#?}"
+    );
+    assert_eq!(f.auths.lock_ok().len(), 1);
+    assert_eq!(c.transport(), Some(Transport::Quic));
+    c.close();
+}
+
+/// Awake while the back-off waits for its next try: tried at once.
+#[test]
+fn awake_while_away_tries_at_once() {
+    let rt = runtime();
+    let f = fake(&rt);
+    f.open.store(false, Ordering::SeqCst);
+    let (c, ev) = client(
+        &json!({"credential": "idnv1.h1.secret"}),
+        json!({"link": [f.addr.to_string()], "link_cert_sha256": f.pin, "transport": "quic"}),
+    );
+    // The next try 2.8 to 4 s after the third that failed.
+    let (i, _) = ev.wait("the third try failed", 0, Duration::from_secs(10), |e| {
+        matches!(e, Event::Reconnecting { attempt: 3, .. })
+    });
+    f.open.store(true, Ordering::SeqCst);
+    c.awake();
+    ev.wait("connected", i, Duration::from_secs(2), |e| {
+        matches!(e, Event::Connected(Transport::Quic))
+    });
+    c.close();
+}
+
+/// A network change that QUIC's connection didn't survive is noticed by a ping sent at once,
+/// not at the next `ping_s`.
+#[test]
+fn a_network_change_asks_at_once_whether_quic_moved() {
+    let rt = runtime();
+    let f = fake(&rt);
+    let (c, ev) = quic_client(&f);
+    let n = ev.all().len();
+    f.mute.store(true, Ordering::SeqCst);
+    let t0 = Instant::now();
+    c.network_changed();
+    ev.wait(
+        "dropped",
+        n,
+        S5,
+        |e| matches!(e, Event::Reconnecting { why, .. } if why.starts_with("no answer to a ping")),
+    );
+    // (`link_connect_ms` 2000; the next ping by itself would add up to 2 s.)
+    assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
     c.close();
 }

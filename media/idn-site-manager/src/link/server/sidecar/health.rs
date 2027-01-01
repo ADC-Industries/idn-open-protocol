@@ -67,6 +67,7 @@ impl SiteManager {
                 voice_notices_dropped: 0,
                 voice_recordings: None,
                 voice: None,
+                voice_elsewhere: None,
                 voice_error: None,
                 voice_retry_at_ms: None,
                 door: None,
@@ -132,6 +133,7 @@ impl SiteManager {
             self.log(&format!("site manager: health: the inbox: {e}"));
         }
         let depth = depth.ok();
+        let found = self.voice_found();
         Health {
             ok: !self.stopping(),
             version: env!("CARGO_PKG_VERSION"),
@@ -147,8 +149,12 @@ impl SiteManager {
             inbox_by_machine: depth.map(|d| d.machines).unwrap_or_default(),
             stream_connected: self.stream_connected(),
             voice_notices_dropped: self.0.sidecar.voice_dropped.load(Ordering::Relaxed),
-            voice_recordings: self.voice_found().and_then(|f| f.recordings()).map(|s| {
-                let location = self.voice_recordings().store.location();
+            voice_recordings: found.as_ref().and_then(|f| f.recordings()).map(|s| {
+                // (A Voice server keeps them on this machine, whatever is set.)
+                let apart = found
+                    .as_ref()
+                    .is_some_and(|f| f.elsewhere_health().is_some());
+                let location = self.voice_recordings().store.location().filter(|_| !apart);
                 VoiceRecordingsHealth {
                     store: s.store.to_owned(),
                     location: location.map(str::to_owned),
@@ -164,7 +170,8 @@ impl SiteManager {
                     delete_waiting: s.delete_waiting,
                 }
             }),
-            voice: self.voice_found().and_then(|f| f.health()),
+            voice: found.as_ref().and_then(|f| f.health()),
+            voice_elsewhere: found.as_ref().and_then(|f| f.elsewhere_health()),
             voice_error: self.voice_trouble(),
             voice_retry_at_ms: self.voice_retry_at_ms(),
             door: self.door_health(),
@@ -295,9 +302,13 @@ pub(crate) struct Health {
     /// How Voice keeps its messages, entries and settings, and what is wrong with them;
     /// `None` while Voice isn't running.
     pub voice: Option<VoiceHealth>,
+    /// Voice in a program of its own: whether that one is heard; `None`: it runs here, or
+    /// wasn't asked for.
+    pub voice_elsewhere: Option<VoiceElsewhere>,
     /// What is wrong with the Voice asked for now: `not_started`, or (both tried again until
     /// they are there) `https_off`, it runs without the HTTPS port asked for, or `link_off`,
-    /// without IDN's link; `None`: nothing, or it wasn't asked for.
+    /// without IDN's link; `voice_away`: in a program of its own, which was there once and
+    /// isn't heard now; `None`: nothing, or it wasn't asked for.
     pub voice_error: Option<&'static str>,
     /// With `not_started`: when Voice is tried again (ms); `None`: the try is under way, or
     /// it isn't tried again (a wrong setting, a damaged database: the log says which).

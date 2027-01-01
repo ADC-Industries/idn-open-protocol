@@ -31,7 +31,8 @@ idn-site-manager-tenants.md, idn-site-manager-napi.md; idn-store.md §ST.10 (Pos
 ## Settings
 
 Environment variables include `IDN_DATA` (the state folder), `IDN_HTTP`, `IDN_QUIC`,
-`IDN_PUBLIC_URLS`, `IDN_API_KEY`, `IDN_TRUST_PROXY`, `IDN_MQTT`, `IDN_VOICE`,
+`IDN_PUBLIC_URLS`, `IDN_API_KEY`, `IDN_TRUST_PROXY`, `IDN_MQTT`, `IDN_VOICE`
+(`elsewhere`: in the program `idn-voice-server` beside it, core/idn-voice-server/README.md),
 `IDN_MESSAGING` (text messages in IDN Voice: as `IDN_VOICE` unless set), `IDN_STORE`
 (`postgres://…` with the `postgres` feature), `IDN_SIDECAR`, `IDN_TENANTS` and
 `IDN_SITE_MANAGER_ARGS` for the LAN side (e.g. `--no-announce` off the site's network).
@@ -112,6 +113,7 @@ next time it connects (idn-link.md §L.4.5).
 | TCP 5959 | the Discovery Server and the site's trust connections |
 | TCP 29202 | the HTTPS API for the LAN (`/api/v1/…`) |
 | TCP 29203 | Voice over HTTPS (the API's port + 1; `IDN_VOICE_HTTPS`) |
+| TCP 29205, this machine only | Voice for programs here, when `idn-voice-server` runs it (`IDN_VOICE_LOCAL_PORT`) |
 | UDP 29206 | the site's door (`IDN_QUIC`): the machines' link and Voice, over QUIC |
 | TCP 8080 | HTTP (`IDN_HTTP`): the API (`/api/…`), the link's WebSocket `/idn/link`, `/mqtt`, `/voice` |
 | TCP 1883 / 8883 | the MQTT broker, plain / TLS |

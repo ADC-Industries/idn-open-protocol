@@ -64,6 +64,11 @@ impl Routed {
         self.note(b.tx, delay.map(|p| (p.delay_ms * 1_000.0).ceil() as u32));
     }
 
+    /// A transmitter was connected to again: its count of samples begins anew.
+    pub(super) fn connected(&self, tx: &str) {
+        self.sound.connected(tx);
+    }
+
     pub(super) fn gone(&self, tx: &str) {
         self.sound.gone(tx);
         self.note(tx, None);

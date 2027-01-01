@@ -207,7 +207,11 @@ fn addresses_become_patches() {
         cmd("/cmd", Arg::Str("clear_solo".into())),
         ("clear_solo".into(), json!({}))
     );
-    // (Not waiting for the disk: the messages after it would.)
+    // (Not waiting for the disk.)
+    assert_eq!(
+        cmd("/record/start", Arg::Int(1)),
+        ("record_start".into(), json!({"wait": false}))
+    );
     assert_eq!(
         cmd("/record/stop", Arg::Int(1)),
         ("record_stop".into(), json!({"wait": false}))
@@ -587,7 +591,7 @@ fn senders_are_forgotten_oldest_first_and_after_the_keep_time() {
 }
 
 /// A port without its threads, for a desk of four channels.
-fn shared(name: &str) -> Shared {
+fn shared(name: &str) -> Arc<Shared> {
     let cfg = crate::engine::ConsoleConfig {
         name: name.into(),
         channels: 4,
@@ -645,10 +649,106 @@ fn one_address_cannot_take_every_subscription() {
 /// The state says when any sender on the network is listened to.
 #[test]
 fn a_port_without_an_allow_list_says_it_is_open() {
-    let mut sh = shared("OSC open test");
+    let sh = shared("OSC open test");
     assert_eq!(sh.counts()["open"], true);
-    sh.allow = vec!["192.168.7.1".parse().unwrap()];
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let only = vec!["192.168.7.1".parse().unwrap()];
+    let sh = Shared::new(sh.console.clone(), socket, 0, only);
     assert_eq!(sh.counts()["open"], false);
+}
+
+/// A recording started and stopped over OSC on a disk that doesn't answer holds up no message
+/// after it, `/cmd` with an answer to wait for neither; they are done in their order once it
+/// answers, and what is refused then is told to its sender.
+#[test]
+fn a_recordings_commands_hold_up_no_message_after_them() {
+    const LONG: Duration = Duration::from_secs(20);
+    let dir = idn_common::testing::TempDir::new("osc-recording");
+    let console = Console::start(crate::engine::ConsoleConfig {
+        name: "OSC recording test".into(),
+        channels: 4,
+        inputs: 4,
+        mdns: Some(false),
+        recordings: Some(dir.path().to_owned()),
+        ..Default::default()
+    });
+    let console = Arc::new(console.unwrap());
+    let sh = port_of(&console);
+    let pad = UdpSocket::bind("127.0.0.1:0").unwrap();
+    pad.set_read_timeout(Some(LONG)).unwrap();
+    let from = pad.local_addr().unwrap();
+    let cmd =
+        |c: &str, body: &str| Message::new("/cmd", vec![Arg::Str(c.into()), Arg::Str(body.into())]);
+    let send = |msgs: Vec<Message>| {
+        sh.arrived(from, msgs);
+        sh.packets(&sh.waiting.take(Duration::ZERO));
+    };
+    let fader = || console.settings_said().channels[0].fader;
+    // (A start under way for a disk that hangs holds the turn at starting.)
+    let hangs = console.hold_recording_starts();
+    send(vec![
+        cmd("record_start", r#"{"channels": [1], "name": "Take"}"#),
+        Message::new("/record/start", vec![Arg::Int(1)]),
+        cmd("record_stop", "{}"),
+        float("/ch/1/fader".into(), -7.0),
+    ]);
+    assert_eq!(fader(), -7.0, "in force though the others wait");
+    send(vec![float("/ch/1/fader".into(), -9.0)]);
+    assert_eq!(fader(), -9.0);
+    assert!(sh.behind.busy());
+    assert!(console.state()["record"].is_null());
+    drop(hangs);
+    // The second start came while the first one's recording was on.
+    let mut buf = [0u8; 2048];
+    let n = pad.recv(&mut buf).unwrap();
+    let told = decode(&buf[..n]).unwrap();
+    assert_eq!(
+        told,
+        [Message::new(
+            "/error",
+            vec![Arg::Str("/record/start: already recording".into())]
+        )]
+    );
+    idn_common::testing::wait_for("the stop", LONG, || !sh.behind.busy());
+    assert!(
+        console.state()["record"].is_null(),
+        "stopped after its start"
+    );
+    assert!(dir.path().join("Take").is_dir());
+}
+
+/// A packet whose slow commands have used up its time: a recall after them is left out and
+/// told, a recording's end is still done, as it takes none of that time.
+#[test]
+fn a_recordings_end_is_done_after_slow_commands() {
+    const LONG: Duration = Duration::from_secs(20);
+    let dir = idn_common::testing::TempDir::new("osc-late-stop");
+    let console = Console::start(crate::engine::ConsoleConfig {
+        name: "OSC late stop test".into(),
+        channels: 4,
+        inputs: 4,
+        mdns: Some(false),
+        recordings: Some(dir.path().to_owned()),
+        ..Default::default()
+    });
+    let console = Arc::new(console.unwrap());
+    let sh = port_of(&console);
+    let pad = UdpSocket::bind("127.0.0.1:0").unwrap();
+    pad.set_read_timeout(Some(LONG)).unwrap();
+    console.record_start(Some(vec![1]), Some("Take")).unwrap();
+    let recall = Message::new("/snapshot/recall", vec![Arg::Str("Sunday".into())]);
+    let stop = Message::new("/record/stop", vec![Arg::Int(1)]);
+    sh.arrived(pad.local_addr().unwrap(), vec![recall, stop]);
+    sh.packets_after(&sh.waiting.take(Duration::ZERO), PACKET_TIME);
+    idn_common::testing::wait_for("the stop", LONG, || !sh.behind.busy());
+    assert!(console.state()["record"].is_null(), "still recording");
+    let mut buf = [0u8; 2048];
+    let n = pad.recv(&mut buf).unwrap();
+    let told = decode(&buf[..n]).unwrap();
+    let Some(Arg::Str(e)) = told[0].args.first() else {
+        panic!("{told:?}");
+    };
+    assert!(e.contains("1 of 2 not done"), "{e}");
 }
 
 fn float(addr: String, x: f32) -> Message {
@@ -656,7 +756,7 @@ fn float(addr: String, x: f32) -> Message {
 }
 
 /// A port without its threads, on a desk whose blocks run in pretend time.
-fn port_of(console: &Arc<Console>) -> Shared {
+fn port_of(console: &Arc<Console>) -> Arc<Shared> {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     Shared::new(console.clone(), socket, 0, vec![])
 }

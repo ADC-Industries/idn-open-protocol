@@ -9,6 +9,7 @@
 
 use super::*;
 use idn_open_protocol::trust::token::{self, Scope};
+pub use idn_open_protocol::trust::token::{VOICE_APP, host_name_error};
 use serde_json::{Value, json};
 
 mod issued;
@@ -69,13 +70,6 @@ const ADMIN_ENGINES: &[&str] = &["node"];
 /// with the role [`verify_site_token`] gives it.
 pub const SITE_API: &str = "app:site-manager";
 
-/// The audience of IDN Voice's sign-in with a site token (§SM.12, idn-voice.md): a token
-/// for it (`aud.engine` = this, `aud.machine` `*`) signs its subject in to Voice with the
-/// role [`verify_site_token`] gives it (a named key signs nobody in).
-/// Every role may have one with `read`; operators and administrators with `control` too
-/// (what keeps an operator an operator in Voice).
-pub const VOICE_APP: &str = "app:voice";
-
 /// Whether `role` may have a token for `engine` with `scope`: a viewer reads; an operator
 /// also controls (a bus, an IEM mix, or everything) but not an administrators' engine,
 /// nor a program's (`app:*`) other than Voice's ([`VOICE_APP`]: a `control` token there
@@ -94,44 +88,6 @@ pub fn allowed(role: users::Role, engine: &str, scope: &Scope) -> bool {
         }
         users::Role::Viewer => *scope == Scope::Read,
     }
-}
-
-/// Longest name a host program issues tokens for (characters; §SM.3.5).
-pub const MAX_HOST_NAME: usize = 64;
-
-/// Starts of names a host program may not issue tokens for: the named API keys' subject
-/// (`key:<id>`, whose revocation such a name would share) and IDN Voice's handset keys
-/// (`handset:<id>`, `driver:<id>`, `person:<id>`, idn-voice.md §V.13.3).
-pub const RESERVED_NAME_PREFIXES: &[&str] = &["key:", "handset:", "driver:", "person:"];
-
-/// Ends of names a host program may not issue tokens for: the names IDN Voice gives its
-/// guests (`NAME (guest)`) and its programs (`SOURCE (feed)`, `NAME (source)`).
-pub const RESERVED_NAME_SUFFIXES: &[&str] = &[" (guest)", " (feed)", " (source)"];
-
-/// Why a host program may not issue a token for `name` (§SM.3.5), if it may not: 1 to
-/// [`MAX_HOST_NAME`] characters, no control characters, no space at either end, not
-/// starting with one of [`RESERVED_NAME_PREFIXES`] (the API key's caller `key:link` with
-/// the named keys') nor ending with one of [`RESERVED_NAME_SUFFIXES`]. (Such a name was taken as one of Voice's own: a
-/// guest's or a handset's recordings and calls were its.) `phone:alice`, `app:pc1`
-/// and every site user's name pass.
-pub fn host_name_error(name: &str) -> Option<String> {
-    let n = name.chars().count();
-    if n == 0 || n > MAX_HOST_NAME {
-        return Some(format!("a user name of 1 to {MAX_HOST_NAME} characters"));
-    }
-    if name.chars().any(char::is_control) || name.trim() != name {
-        return Some("a user name without control characters or spaces at its ends".into());
-    }
-    if let Some(p) = RESERVED_NAME_PREFIXES
-        .iter()
-        .find(|p| name.starts_with(**p))
-    {
-        return Some(format!("a user name not starting with {p:?}"));
-    }
-    if let Some(s) = RESERVED_NAME_SUFFIXES.iter().find(|s| name.ends_with(**s)) {
-        return Some(format!("a user name not ending with {s:?}"));
-    }
-    None
 }
 
 /// A site token checked ([`verify_site_token`]): its claims (`sub`, `scope`, `exp`, …,

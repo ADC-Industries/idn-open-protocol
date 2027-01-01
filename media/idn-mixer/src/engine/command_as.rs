@@ -106,7 +106,7 @@ impl Console {
                     "render" => self.render(v),
                     "record_start" => self
                         .record_start_command(v)
-                        .map(|name| json!({ "recording": name })),
+                        .map(|name| self.record_started(&name)),
                     _ => self.record_stop_command(v),
                 }
             });

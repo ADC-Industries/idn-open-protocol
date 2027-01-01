@@ -1,6 +1,17 @@
 //! The one logger every IDN crate's diagnostics go to (`idn_open_protocol::log` is this,
 //! with its extras): a program installs it once, and the library's lines and these
 //! shared pieces' lines both reach it.
+//!
+//! The logger runs on a thread of its own ([`queue`]): who logs never waits for a disk that
+//! hangs or a pipe nobody reads. What doesn't fit in its queue is left out, and counted.
+//! What waits is written before the process ends ([`exit`], [`before_exit`]).
+
+mod queue;
+
+pub use queue::{
+    LAST_LINES, LINES, before_exit, exit, flush, flush_log, hand, line_ms, stderr_later,
+    stderr_part_later, stdout_later, stdout_while_read,
+};
 
 use crate::sync::LockOk as _;
 use std::collections::BTreeMap;
@@ -9,21 +20,27 @@ use std::sync::{Mutex, OnceLock};
 
 static LOGGER: OnceLock<fn(&str)> = OnceLock::new();
 
-/// Installs the process-wide logger (first call wins).
+/// Installs the process-wide logger (first call wins). It is called on the log's own thread,
+/// one line at a time, in their order; [`line_ms`] tells it when the line was said.
 pub fn set_logger(f: fn(&str)) {
-    let _ = LOGGER.set(f);
+    if LOGGER.set(f).is_ok() {
+        queue::start();
+    }
 }
 
 /// Logs a diagnostic message through the installed logger ([`set_logger`]); nothing when
 /// none is installed (a library never writes to stdout or stderr itself). A host may call
 /// it for its own lines, to have them beside the library's.
 ///
-/// A logger that panics loses its line, not the thread that logs. (One written with
-/// `eprintln!` panics once standard error is gone or its disk is full: the first line after
-/// that ended whichever thread said it.)
+/// It never waits for the logger: the line is written by the log's own thread, and left out
+/// (and counted) when too many wait already. For a test that looks at what was logged:
+/// [`flush`] first.
+///
+/// A logger that panics loses its line, nothing else. (One written with `eprintln!` panics
+/// once standard error is gone or its disk is full.)
 pub fn log(msg: &str) {
     if let Some(f) = LOGGER.get() {
-        give(*f, msg);
+        queue::hand(*f, msg);
     }
 }
 
@@ -37,6 +54,40 @@ fn give(f: fn(&str), msg: &str) {
 pub fn to_stderr(msg: &str) {
     use std::io::Write as _;
     let _ = writeln!(std::io::stderr().lock(), "{msg}");
+}
+
+/// One line on standard output; one that can't be written there is lost.
+pub fn to_stdout(msg: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stdout().lock(), "{msg}");
+}
+
+/// `eprintln!` that never waits for whoever reads standard error ([`stderr_later`]): for all
+/// that a program says from its start on.
+#[macro_export]
+macro_rules! err_line {
+    () => { $crate::log::stderr_later("") };
+    ($($said:tt)*) => { $crate::log::stderr_later(&::std::format!($($said)*)) };
+}
+
+/// `eprint!` that never waits for whoever reads standard error ([`stderr_part_later`]).
+#[macro_export]
+macro_rules! err_part {
+    ($($said:tt)*) => { $crate::log::stderr_part_later(&::std::format!($($said)*)) };
+}
+
+/// `println!` that never waits for whoever reads standard output ([`stdout_later`]): for a
+/// service's own lines. (A command's answer is printed.)
+#[macro_export]
+macro_rules! out_line {
+    ($($said:tt)*) => { $crate::log::stdout_later(&::std::format!($($said)*)) };
+}
+
+/// [`out_line!`](crate::out_line) for a tool that ends once its output isn't read any more
+/// ([`stdout_while_read`]).
+#[macro_export]
+macro_rules! tool_line {
+    ($($said:tt)*) => { $crate::log::stdout_while_read(&::std::format!($($said)*)) };
 }
 
 /// A log line `msg` after `name` (`[name] msg`); as it is without a name (or a blank one).
@@ -62,8 +113,8 @@ pub fn log_as(name: Option<&str>, msg: &str) {
 #[doc(hidden)]
 pub fn log_or_stderr(msg: &str) {
     match LOGGER.get() {
-        Some(f) => give(*f, msg),
-        None => to_stderr(msg),
+        Some(f) => queue::hand(*f, msg),
+        None => stderr_later(msg),
     }
 }
 

@@ -31,6 +31,10 @@ pub struct SoundJudge {
     right: bool,
     /// Whether there was a block at all.
     heard: bool,
+    /// The numbers have lain where they do since then, and `true` until the first block there
+    /// is noted: how late the sound came before that says nothing of [`SoundJudge::way_ns`].
+    lies_since: Option<Ns>,
+    moved: bool,
 }
 
 /// What [`SoundJudge::note`] found.
@@ -57,6 +61,8 @@ impl SoundJudge {
             limit: Limit::default(),
             right: false,
             heard: false,
+            lies_since: None,
+            moved: false,
         }
     }
 
@@ -73,12 +79,25 @@ impl SoundJudge {
             self.trust = Trust::default();
             self.steps = Steps::default();
             (self.right, self.heard) = (false, false);
+            (self.lies_since, self.moved) = (None, false);
         }
     }
 
     /// Notes a block of `len` samples with the source's own numbers, `off_ns` old as it
-    /// arrives at `now` (less than 0: ahead).
-    pub fn note(&mut self, account: &Account, len: i64, off_ns: i64, now: Ns) -> Judged {
+    /// arrives at `now` (less than 0: ahead). `here_ns`: for how much of that it lay here while
+    /// this program stood still ([`Still::within`](crate::still::Still::within); 0: not known).
+    /// What was not heard for that alone speaks against no numbers.
+    pub fn note(
+        &mut self,
+        account: &Account,
+        len: i64,
+        off_ns: i64,
+        here_ns: i64,
+        now: Ns,
+    ) -> Judged {
+        if std::mem::take(&mut self.moved) {
+            self.lies_since = Some(now);
+        }
         let length = length_ns(len, account.rate);
         self.limit = self.trips.limit(&self.settings, length);
         let was = self.by_numbers();
@@ -89,6 +108,7 @@ impl SoundJudge {
         }
         let told = Told {
             off_ns,
+            here_ns,
             length_ns: length,
             now,
             most_ns: i64::MAX,
@@ -146,6 +166,7 @@ impl SoundJudge {
     /// Whether the numbers still are ones by which sound comes in time. (What was lost by
     /// them where they lay before counts no more.)
     fn look_again(&mut self) {
+        self.moved = true;
         self.trust.missed = Missed::default();
         self.right &= self.least_ns().is_none_or(|least| self.in_time(least));
     }
@@ -183,6 +204,18 @@ impl SoundJudge {
     /// ([`NetIn::late_least_ns`](super::NetIn::late_least_ns)).
     pub fn least_ns(&self) -> Option<i64> {
         self.trust.least_ns()
+    }
+
+    /// What the way here takes at least, as far as the numbers tell: the least by which any
+    /// block of the last half a minute or so was late by them (some 60 stretches of a sixth of
+    /// [`TrustSettings::slide_for_ns`]), since they lie where they do. More than
+    /// [`SoundJudge::least_ns`] it does not depend on whether the network is slow just now.
+    pub fn way_ns(&self) -> Option<i64> {
+        let least = self.least_ns()?;
+        let here = |at: Ns| self.lies_since.is_none_or(|since| at >= since);
+        let points = self.trust.slide.stretches().iter();
+        let before = points.filter(|p| here(p.at)).map(|p| p.off_ns).min();
+        Some(before.map_or(least, |before| before.min(least)))
     }
 
     /// While the numbers are not believed, and that may as well be for a way here that takes

@@ -137,7 +137,7 @@ pub fn run(cfg: receive::Config, connector: &str) -> Result<(), String> {
     }
     .map_err(|e| format!("{connector}: {e}"))?;
     let mut r = crate::render::Renderer::new(&instance, surface, w, h)?;
-    eprintln!(
+    idn_common::err_line!(
         "idn-display: {connector} at {w}x{h}@{} on {}",
         mode.vrefresh(),
         r.adapter
@@ -280,7 +280,7 @@ impl Lessor {
             .map(|(p, _)| p.clone())
             .collect();
         for p in gone {
-            eprintln!("idn-display: the graphics card {p} is gone");
+            idn_common::err_line!("idn-display: the graphics card {p} is gone");
             self.cards.remove(&p);
             self.leases.retain(|_, l| l.0 != p);
         }
@@ -493,7 +493,7 @@ pub fn run_screen(app: &mut App, rx: Receiver<Wake>, fd: i32) -> Result<(), Stri
         let clock = Arc::new(crate::timing::ScreenClock::new(Duration::from_millis(16)));
         match read_refreshes(&card, clock.clone(), app.proxy.clone(), reader_stop.clone()) {
             Ok(()) => app.paced = Some(clock),
-            Err(e) => eprintln!(
+            Err(e) => idn_common::err_line!(
                 "idn-display: the screen's refreshes can't be read ({e}): a wall's pictures shown as they come"
             ),
         }
@@ -542,7 +542,7 @@ pub fn run_screen(app: &mut App, rx: Receiver<Wake>, fd: i32) -> Result<(), Stri
                     .is_ok_and(|i| i.state() == connector::State::Connected);
                 if !on {
                     if !unplugged {
-                        eprintln!("idn-display: the display was unplugged");
+                        idn_common::err_line!("idn-display: the display was unplugged");
                     }
                     (unplugged, back) = (true, None);
                 } else if unplugged
@@ -550,7 +550,7 @@ pub fn run_screen(app: &mut App, rx: Receiver<Wake>, fd: i32) -> Result<(), Stri
                 {
                     // Back before the service's listing saw it gone: nothing would light it
                     // again (a new display knows nothing of the mode set before).
-                    eprintln!("idn-display: the display is back: set up again");
+                    idn_common::err_line!("idn-display: the display is back: set up again");
                     (unplugged, back) = (false, None);
                     replugged = true;
                 }
@@ -646,7 +646,7 @@ fn read_refreshes(
                     Err(e) => {
                         failed += 1;
                         if failed == 20 {
-                            eprintln!(
+                            idn_common::err_line!(
                                 "idn-display: the screen's refreshes can't be read ({e}): a wall's pictures shown as they come"
                             );
                         }
@@ -761,7 +761,7 @@ fn set_up(
         .as_ref()
         .is_some_and(|a| (a.width, a.height) != (mode.size().0 as u32, mode.size().1 as u32))
     {
-        eprintln!("idn-display: the screen doesn't offer the mode asked for");
+        idn_common::err_line!("idn-display: the screen doesn't offer the mode asked for");
     }
     let (w, h, mhz) = (
         mode.size().0 as u32,
@@ -803,7 +803,7 @@ fn set_up(
         Err(_) => return Err(format!("{n}: the GPU's driver refused the display")),
     };
     let r = crate::render::Renderer::new(&instance, surface, w, h)?;
-    eprintln!(
+    idn_common::err_line!(
         "idn-display: {n} at {w}x{h}@{:.2} on {}",
         hz(mhz),
         r.adapter

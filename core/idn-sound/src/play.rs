@@ -34,7 +34,10 @@
 //!   taken into the path for the time of the move and left again on a whole sample, and
 //!   from there the samples are copied again.
 //!   Where it is to be there at once ([`Player::at_once`]) it is: the player moves on in
-//!   the sound, cross-faded as for a longer delay.
+//!   the sound, cross-faded as for a longer delay. So it is where the output left samples
+//!   out on the site clock (a program that stood still): the sound of that time is over.
+//! - **In a pause of the source** ([`crate::pause`]) nothing is heard: the delay wanted is
+//!   there at once, whatever it was, and the sound after the pause begins at it.
 //! - The converter needs sound ahead of the place it plays. On the site clock that
 //!   sound is only sure to have arrived while the delay is still longer than wanted by
 //!   the look-ahead. So such a move ends one look-ahead above the wanted delay, and
@@ -58,6 +61,7 @@
 
 use crate::conceal::{Conceal, ConcealSettings, ConcealStats};
 use crate::convert::{Converter, Position, Settings};
+use crate::pause::{PAUSE_NS, Pause};
 use crate::ring::Reader;
 use crate::time::{SampleNo, fitted};
 use std::ops::Range;
@@ -94,6 +98,11 @@ pub struct PlaySettings {
     /// as a break. Less is made up by playing a little slower, which is not: a small
     /// rise is nearly always sound that is already here. In nanoseconds.
     pub jump_ns: i64,
+    /// A source of which nothing has come for this long has paused, in nanoseconds (0: it
+    /// never does): what is not there is not missing then, and the sound begins again at the
+    /// delay wanted. (Where its own numbers say that it had sent on, what was due is missing
+    /// after all: [`crate::pause`].)
+    pub pause_ns: i64,
     /// Sound whose highest sample is below this counts as quiet (1 is full scale).
     pub quiet: f32,
     /// At a foreign edge: how fast the player follows the place it is told, as the
@@ -115,6 +124,7 @@ impl Default for PlaySettings {
             ease_least_ns: 250_000,
             most_ease_ns: 500_000_000,
             jump_ns: 2_000_000,
+            pause_ns: PAUSE_NS,
             quiet: 0.001,
             follow: 1.0,
             most_drift_ppm: 1_000.0,
@@ -149,6 +159,32 @@ struct Channel {
     /// The last samples played as they are, the newest last: what the converter goes on
     /// from when it is taken into the path.
     past: Box<[f32]>,
+    pause: Pause,
+    /// The samples that were missing, without those of the source's pauses.
+    missing: u64,
+}
+
+impl Channel {
+    /// Reads the sound from ring number `first` on into `out`. What is not there is covered,
+    /// and counted if it was sent.
+    fn read(&mut self, first: SampleNo, out: &mut [f32], gaps: &mut Vec<Range<usize>>) {
+        let len = out.len();
+        // (Before the samples: what comes meanwhile is seen the next time.)
+        let came = self.reader.came();
+        self.reader.read_gaps(first, out, gaps);
+        let was = self.conceal.stats().missing_samples;
+        // (No delay goes back further before the beginning than the ring is long. Once sound
+        // was heard that is a place by another clock: nothing is heard there, and that counts.)
+        let held = self.reader.len() as i64;
+        let far = (self.reader.first()).is_some_and(|n| n.saturating_sub(first) > held);
+        let due = match far && self.conceal.heard() {
+            true => 0,
+            false => before(&self.reader, first, len),
+        };
+        self.conceal.process_due(out, gaps, due);
+        let absent = self.conceal.stats().missing_samples - was;
+        self.missing += self.pause.note(came, first, len, absent as usize);
+    }
 }
 
 /// Plays the channels of one path. See the module's text.
@@ -158,6 +194,8 @@ pub struct Player {
     out_rate: u32,
     /// On the site clock at the ring's rate: samples are copied unless a move runs.
     plain: bool,
+    /// On the site clock, whatever the ring's rate.
+    site: bool,
     channels: Vec<Channel>,
     /// The converter's look-ahead, in the ring's samples.
     half: i64,
@@ -170,6 +208,8 @@ pub struct Player {
     lag: f64,
     /// A shorter delay is to be there at the next block ([`Player::at_once`]).
     at_once: bool,
+    /// On the site clock: the place the next block is heard at if no samples are left out.
+    follows: Option<i128>,
     /// The stream that is read is numbered without breaks. Its sample `n` is the ring's
     /// sample `n + offset`; a move at once changes the offset.
     offset: i64,
@@ -209,6 +249,7 @@ impl Player {
         let most_block = settings.most_block.clamp(16, 1 << 20);
         let ratio = in_rate.div_ceil(out_rate.max(1)) as usize;
         let scratch = most_block * ratio + 2 * span;
+        let pause = Pause::new(crate::time::samples_up(settings.pause_ns.max(0), in_rate));
         let mut converters = vec![first];
         while converters.len() < readers.len() {
             converters.push(converters[0].another());
@@ -221,6 +262,8 @@ impl Player {
                 conceal: Conceal::new(in_rate, settings.conceal),
                 converter,
                 past: vec![0.0; span].into(),
+                pause,
+                missing: 0,
             })
             .collect();
         Some(Self {
@@ -231,6 +274,7 @@ impl Player {
             in_rate,
             out_rate,
             plain: edge == Edge::Site && in_rate == out_rate,
+            site: edge == Edge::Site,
             channels,
             half,
             started: false,
@@ -238,6 +282,7 @@ impl Player {
             slow: false,
             lag: 0.0,
             at_once: false,
+            follows: None,
             offset: 0,
             next: 0,
             found: 0.0,
@@ -305,9 +350,32 @@ impl Player {
     }
 
     /// What was missing in a channel so far: of the sound that was due since the first
-    /// of it arrived. The silence before that is not counted.
+    /// of it arrived. The silence before that is not counted, also where the player goes back
+    /// into it, to a longer delay, once the sound was heard (by no more than the ring is
+    /// long: further back is another clock's time); and no sound that the source
+    /// did not send, as it paused ([`PlaySettings::pause_ns`]): what is not there after all
+    /// that came is counted once more comes. (The gap itself is, at once, and the longest one
+    /// may be a pause.)
     pub fn missing(&self, channel: usize) -> Option<ConcealStats> {
-        self.channels.get(channel).map(|c| c.conceal.stats())
+        self.channels.get(channel).map(|c| ConcealStats {
+            missing_samples: c.missing,
+            ..c.conceal.stats()
+        })
+    }
+
+    /// Whether the source pauses ([`PlaySettings::pause_ns`]) as far as was played: nothing
+    /// of it is heard. The next block is played at just the delay it is given, so a delay
+    /// that is held for the sound's sake may be let go of before
+    /// ([`Held::begin_anew`](crate::delay::Held::begin_anew)).
+    pub fn paused(&self) -> bool {
+        let mut begun = false;
+        for c in self.channels.iter().filter(|c| c.reader.first().is_some()) {
+            if !c.pause.now() {
+                return false;
+            }
+            begun = true;
+        }
+        self.started && begun
     }
 
     /// Whether the sound of channel `channel` has begun where the player reads: `false` while
@@ -341,6 +409,7 @@ impl Player {
         }
         (self.started, self.engaged) = (old.started, old.engaged);
         (self.slow, self.lag, self.at_once) = (old.slow, old.lag, old.at_once);
+        self.follows = old.follows;
         (self.offset, self.next) = (old.offset, old.next);
         (self.found, self.drift_ppm) = (old.found, old.drift_ppm);
         (self.aim, self.played) = (old.aim, old.played);
@@ -351,6 +420,7 @@ impl Player {
                 c.conceal.go_on_from(&o.conceal);
                 c.converter.go_on_from(&o.converter);
                 c.past.copy_from_slice(&o.past);
+                (c.pause, c.missing) = (o.pause, o.missing);
             } else {
                 // (A player has one channel at least, and all are at one place.)
                 c.converter.go_on_beside(&old.channels[0].converter);
@@ -369,6 +439,7 @@ impl Player {
         self.engaged = false;
         self.slow = false;
         self.lag = 0.0;
+        self.follows = None;
     }
 
     /// A shorter delay than the one played is gone to at once from the next block on, with a
@@ -398,6 +469,15 @@ impl Player {
         let delay = Position::at_time(i128::from(delay_ns.max(0)), self.in_rate).0;
         // How far the place heard moves with each output sample.
         let pace = i128::from(self.in_rate) * ONE / i128::from(self.out_rate);
+        if self.paused() {
+            self.begin_anew();
+        }
+        if self.site {
+            let next = heard.0 + pace * len as i128;
+            let left_out = (self.follows.replace(next)).map_or(0, |next| heard.0 - next);
+            // (What was due meanwhile is not played later.)
+            self.at_once |= left_out > i128::from(self.samples(self.settings.jump_ns)) * ONE;
+        }
         let mut from = 0;
         while from < len {
             let to = (from + self.settings.most_block).min(len);
@@ -504,9 +584,7 @@ impl Player {
         let first = self.next + self.offset;
         for (c, out) in self.channels.iter_mut().zip(out.iter_mut()) {
             let block = &mut out.as_mut()[at.clone()];
-            c.reader.read_gaps(first, block, &mut self.gaps);
-            c.conceal
-                .process_due(block, &self.gaps, before(&c.reader, first, len));
+            c.read(first, block, &mut self.gaps);
             let keep = c.past.len();
             if len >= keep {
                 c.past.copy_from_slice(&block[len - keep..]);
@@ -753,9 +831,7 @@ impl Player {
                     break;
                 }
                 let input = &mut scratch[..need];
-                c.reader.read_gaps(next + offset, input, gaps);
-                c.conceal
-                    .process_due(input, gaps, before(&c.reader, next + offset, need));
+                c.read(next + offset, input, gaps);
                 c.converter.push(input);
                 next += need as i64;
             }

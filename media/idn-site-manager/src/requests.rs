@@ -467,12 +467,14 @@ impl State {
         match r2 {
             Ok(m) => {
                 self.log(&format!(
-                    "panel: a backup of {} staged; restart the Site Manager to finish",
-                    m.created
+                    "panel: a backup of {} staged; restart the Site Manager to finish{}",
+                    m.created,
+                    m.but_first()
                 ));
                 Response::json(
-                    serde_json::json!({"ok": true, "created": m.created, "files": m.files.len()})
-                        .to_string(),
+                    serde_json::json!({"ok": true, "created": m.created, "files": m.files.len(),
+                        "stop_first": m.stop_first})
+                    .to_string(),
                 )
             }
             Err(e) => Response::json_coded("400 Bad Request", &e.into()),

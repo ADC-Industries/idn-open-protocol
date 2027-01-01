@@ -63,8 +63,11 @@ mod console_plugins;
 mod edit;
 mod endpoints;
 mod front;
+pub(crate) use front::turn_of;
 mod iem_api;
 mod iem_link;
+mod keep_up;
+pub use keep_up::KeepUpConfig;
 mod kept_delays;
 mod late_node;
 mod late_settings;
@@ -117,6 +120,8 @@ pub struct ConsoleConfig {
     pub block: Option<usize>,
     /// The desk's sample rate, asked for (`--rate`): wins over its saved one (§N.40).
     pub rate: Option<u32>,
+    /// How the desk's clock keeps up on a machine short of processor.
+    pub keep_up: KeepUpConfig,
     /// The machine's rate as its Node gave it in the command (`--machine-rate`: a Node
     /// service starts again with a new one); `None`: asked of the Node at the start.
     pub machine_rate: Option<u32>,
@@ -190,6 +195,7 @@ impl Default for ConsoleConfig {
             discovery_server: None,
             block: None,
             rate: None,
+            keep_up: KeepUpConfig::default(),
             machine_rate: None,
             state_dir: None,
             plugin_host: None,
@@ -397,6 +403,11 @@ struct Shared {
     /// the Node; and the watch that finds them.
     events: Arc<idn_web::problems::Events>,
     watcher: Mutex<problems::Watcher>,
+    /// The recordings that ended last, for the watch: their final numbers.
+    ended: Mutex<std::collections::VecDeque<problems::EndedRecording>>,
+    /// The files that couldn't be read (`unread`) as last seen, for whoever may not wait for
+    /// one being read.
+    unread_seen: Mutex<UnreadFiles>,
     /// The sources on the network as last listed (with a Node): a lost source's cause.
     /// Set only once the watcher has browsed for `LISTING_SETTLE`.
     listed: Mutex<Option<std::collections::BTreeSet<String>>>,
@@ -494,6 +505,8 @@ pub struct Console {
     router: std::sync::OnceLock<Router>,
     clock: Option<std::thread::JoinHandle<()>>,
     watch: Option<std::thread::JoinHandle<()>>,
+    /// The failure watch (§M.27).
+    problems_watch: Option<std::thread::JoinHandle<()>>,
     /// Audio follows video's switcher watcher (§M.12).
     follow: Option<std::thread::JoinHandle<()>>,
     /// Brings switchers' outputs in (§M.17), with a Node (or once it answers).
@@ -582,8 +595,7 @@ impl Console {
             startup::iem_interface(&cfg),
             tokens.clone(),
             publisher.clone(),
-            desk.rate_hz(),
-            desk.block(),
+            cfg.keep_up.blocks_held(desk.rate_hz(), desk.block()),
         );
         // Typed failure events (§M.27): to the Site Manager's log through the Node.
         let events = idn_web::problems::Events::new();
@@ -649,6 +661,7 @@ impl Console {
             router: router.map(Into::into).unwrap_or_default(),
             clock: Some(threads.clock),
             watch: Some(threads.watch),
+            problems_watch: Some(threads.problems),
             follow: threads.follow,
             switcher_outputs: threads.switcher_outputs,
             x32_watch: threads.x32_watch,

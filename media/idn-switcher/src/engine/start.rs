@@ -591,6 +591,7 @@ fn start_routing(
         RouterConfig::default(),
         move |ev| match ev {
             RouterEvent::Block(b) => timed.routed(&b),
+            RouterEvent::Connected(tx) => timed.routed_connected(tx),
             RouterEvent::Gone(tx) => {
                 timed.routed_gone(tx);
                 late.lock_ok().remove(tx);

@@ -145,6 +145,11 @@ impl PulledIn {
         self.receiver().arrived_at(arrival, now, clock);
     }
 
+    /// A transmitter was connected to again: it may be another program by now.
+    pub fn connected(&self, tx: &str) {
+        self.places.lock_ok().connected(tx);
+    }
+
     /// A transmitter no longer routed: its sound fades out.
     pub fn gone(&self, tx: &str) {
         self.places.lock_ok().gone(tx);

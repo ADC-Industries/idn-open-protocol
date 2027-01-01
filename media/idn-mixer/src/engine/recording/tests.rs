@@ -993,3 +993,38 @@ fn a_recording_started_and_stopped_without_waiting() {
     c.command("record_stop", &json!({"wait": false})).unwrap();
     assert!(c.command("record_stop", &json!({"wait": "no"})).is_err());
 }
+
+/// A program's log that takes no lines (a pipe nobody reads) holds up neither a recording's
+/// start nor its end.
+#[test]
+fn a_log_that_hangs_holds_up_no_recording() {
+    const LONG: Duration = Duration::from_secs(20);
+    static PIPE: Mutex<()> = Mutex::new(());
+    static HANGS: AtomicBool = AtomicBool::new(false);
+    // (The one logger of this process: it hangs on this test's lines only.)
+    idn_open_protocol::log::set_logger(|line| {
+        if line.contains("Unread pipe") {
+            HANGS.store(true, Ordering::Relaxed);
+            drop(PIPE.lock_ok());
+        }
+    });
+    let folder = TempDir::new("mixer-log-hangs");
+    let c = Arc::new(desk("Hanging log test", None, folder.path()));
+    let full = PIPE.lock_ok();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let asks = {
+        let c = c.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(c.record_start(Some(vec![1]), Some("Unread pipe")));
+            let _ = tx.send(c.record_stop().map(|_| "stopped".to_owned()));
+        })
+    };
+    let answer = || rx.recv_timeout(LONG).expect("no answer");
+    assert_eq!(answer().as_deref(), Ok("Unread pipe"));
+    assert_eq!(answer().as_deref(), Ok("stopped"));
+    idn_common::testing::wait_for("the line at the log", LONG, || {
+        HANGS.load(Ordering::Relaxed)
+    });
+    drop(full);
+    asks.join().unwrap();
+}

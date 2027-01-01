@@ -286,7 +286,7 @@ fn status_stats(
         received: seen.pictures,
         shown: ch.shown_count,
         dropped: st.as_ref().map_or(0, |s| s.video_dropped as u64),
-        late: st.as_ref().map_or(0, |s| s.late as u64),
+        late: st.as_ref().map_or(0, |s| s.late as u64) + seen.left_out,
         fps: (ch.rates.1 * 10.0).round() / 10.0,
         decode: if seen.pictures == 0 {
             String::new()
@@ -328,6 +328,8 @@ fn status_stats(
                 asked_ms: ms(w.asked_ns),
                 possible_ms: ms(w.possible_ns),
                 early: w.early,
+                dead_moments: w.dead.count,
+                longest_dead_ms: (w.dead.count > 0).then(|| w.dead.longest_ms()),
             }
         }),
         // A wall's pictures: by time or as they come, and how they met their

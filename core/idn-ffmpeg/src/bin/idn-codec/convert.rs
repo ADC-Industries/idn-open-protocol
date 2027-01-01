@@ -80,7 +80,7 @@ pub(super) fn convert(mut args: idn_open_protocol::cli::Args) {
         args.help()
     };
     if !output.to_lowercase().ends_with(".mp4") {
-        eprintln!("idn codec convert: {output} is written as MP4 whatever its name");
+        idn_common::err_line!("idn codec convert: {output} is written as MP4 whatever its name");
     }
 
     // Ctrl+C or SIGTERM: the conversion is cancelled and its partial file removed before
@@ -96,7 +96,7 @@ pub(super) fn convert(mut args: idn_open_protocol::cli::Args) {
     });
 
     let ff = Ffmpeg::probe();
-    eprintln!("converting {input} to {output}");
+    idn_common::err_line!("converting {input} to {output}");
     let start = Instant::now();
     let mut last = None::<Instant>;
     let shown = |p: &ConvertProgress| {
@@ -111,7 +111,7 @@ pub(super) fn convert(mut args: idn_open_protocol::cli::Args) {
         let of = p
             .total
             .map_or(String::new(), |t| format!(" of {}", clock(t)));
-        eprintln!(
+        idn_common::err_line!(
             "progress: {pct}{}{of}, {} frames, {:.1} fps, {:.2}x real time",
             clock(p.done),
             p.frames,
@@ -163,11 +163,11 @@ pub(super) fn convert(mut args: idn_open_protocol::cli::Args) {
             let mut part = std::ffi::OsString::from(&output);
             part.push(".part");
             let _ = std::fs::remove_file(&part);
-            eprintln!("cancelled");
+            idn_common::err_line!("cancelled");
             finish(130)
         }
         Err(e) => {
-            eprintln!("idn codec convert: {input}: {e}");
+            idn_common::err_line!("idn codec convert: {input}: {e}");
             finish(1)
         }
     }
@@ -176,7 +176,7 @@ pub(super) fn convert(mut args: idn_open_protocol::cli::Args) {
 /// Ends the process with `code` once its last line is out, the signal hook released.
 fn finish(code: i32) -> ! {
     FINISHED.store(true, Ordering::SeqCst);
-    std::process::exit(code)
+    idn_common::log::exit(code)
 }
 
 /// `N`, `N/D` or a decimal; the NTSC rates (23.976, 29.97, 59.94, …) as N×1000/1001.

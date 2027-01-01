@@ -66,13 +66,28 @@ pub fn pack_yuyv(planes: &[Plane], w: usize, h: usize, out: &mut Vec<u8>) {
 
 /// What the webcam is: its device (Linux, `/dev/videoN`; `None`: the first v4l2loopback
 /// one), size and pictures a second (on Windows the camera's own: 1920×1080 at 30).
-// (Its fields read on Linux only: Windows takes the camera's own.)
+// (All but its name read on Linux only: Windows takes the camera's own.)
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct Camera {
     pub device: Option<String>,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// The camera's name for this run (Windows; `None`: the build's).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub name: Option<String>,
+}
+
+/// `--camera-name`'s value, or why it can't be the camera's name.
+#[cfg(windows)]
+pub fn camera_name(name: String) -> Result<String, String> {
+    idn_vcam::settings::check_name(&name).map(|()| name)
+}
+
+/// The same where the camera's name isn't this program's to give.
+#[cfg(not(windows))]
+pub fn camera_name(_name: String) -> Result<String, String> {
+    Err("it is for Windows 11 (on Linux the camera's name is given as v4l2loopback is loaded: card_label=\"NAME\")".into())
 }
 
 /// Shows the source as the webcam until the process is stopped.
@@ -97,9 +112,10 @@ pub fn run(cfg: receive::Config, cam: Camera) -> Result<(), String> {
     let (w, h) = ((cam.width.max(2) & !1) as usize, cam.height.max(2) as usize);
     let mut dev = v4l2::Loopback::open(cam.device.as_deref(), w as u32, h as u32)?;
     {
-        eprintln!(
+        idn_common::err_line!(
             "idn-display: virtual camera {} ({}) at {w}x{h}",
-            dev.path, dev.card
+            dev.path,
+            dev.card
         );
         let make = || InputConfig {
             receiver_name: cfg.receiver_name.clone(),
@@ -131,20 +147,22 @@ pub fn run(cfg: receive::Config, cam: Camera) -> Result<(), String> {
             }
             if read_at.is_none_or(|t| t.elapsed() > LET_GO) {
                 if input.take().is_some() {
-                    eprintln!("idn-display: no app reads the virtual camera: the source let go");
+                    idn_common::err_line!(
+                        "idn-display: no app reads the virtual camera: the source let go"
+                    );
                     (newest, last_picture) = (None, None);
                 }
             } else if input.is_none() && again.due() {
                 match Input::open(make()) {
                     Ok(i) => {
                         if again.opened() {
-                            eprintln!("idn-display: {}: opened", cfg.source);
+                            idn_common::err_line!("idn-display: {}: opened", cfg.source);
                         }
                         input = Some(i);
                     }
                     Err(e) => {
                         if again.failed(&e) {
-                            eprintln!("idn-display: {}: {e}; trying again", cfg.source);
+                            idn_common::err_line!("idn-display: {}: {e}; trying again", cfg.source);
                         }
                     }
                 }
@@ -203,7 +221,7 @@ mod mf {
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
     use windows::Win32::System::Memory::*;
     use windows::Win32::System::SystemInformation::GetTickCount64;
-    use windows::core::{HSTRING, w};
+    use windows::core::HSTRING;
 
     /// The shared memory, once the media source has made it (an app opened the camera).
     struct Shared {
@@ -302,7 +320,9 @@ mod mf {
         }
     }
 
-    pub fn run(cfg: receive::Config, _cam: Camera) -> Result<(), String> {
+    pub fn run(cfg: receive::Config, cam: Camera) -> Result<(), String> {
+        let name = cam.name.as_deref().unwrap_or(idn_vcam::CAMERA_NAME);
+        let class = idn_vcam::CLSID_TEXT;
         // SAFETY: COM and Media Foundation start for this process.
         let camera = unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -311,16 +331,16 @@ mod mf {
                 MFVirtualCameraType_SoftwareCameraSource,
                 MFVirtualCameraLifetime_Session,
                 MFVirtualCameraAccess_CurrentUser,
-                w!("IDN Camera"),
-                &HSTRING::from(idn_vcam::CLSID_TEXT),
+                &HSTRING::from(name),
+                &HSTRING::from(class),
                 None,
             )
-            .map_err(|e| format!("IDN Camera: {e} (it needs Windows 11 and the installer's camera part, idn_camera.dll, registered)"))?;
-            c.Start(None).map_err(|e| format!("IDN Camera: {e}"))?;
+            .map_err(|e| format!("{name}: {e} (it needs Windows 11 and the installer's camera part, idn_camera.dll, registered as {class})"))?;
+            c.Start(None).map_err(|e| format!("{name}: {e}"))?;
             c
         };
-        eprintln!(
-            "idn-display: IDN Camera is on ({}x{} at {}): choose it in the app",
+        idn_common::err_line!(
+            "idn-display: {name} is on ({}x{} at {}): choose it in the app",
             shm::WIDTH,
             shm::HEIGHT,
             shm::FPS
@@ -363,7 +383,9 @@ mod mf {
             }
             if shared.is_none() {
                 if input.take().is_some() {
-                    eprintln!("idn-display: IDN Camera closed by the app: the source let go");
+                    idn_common::err_line!(
+                        "idn-display: {name} closed by the app: the source let go"
+                    );
                 }
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
@@ -373,15 +395,18 @@ mod mf {
                     match open_input() {
                         Ok(i) => {
                             if again.opened() {
-                                eprintln!("idn-display: IDN Camera: {}: opened", cfg.source);
+                                idn_common::err_line!(
+                                    "idn-display: {name}: {}: opened",
+                                    cfg.source
+                                );
                             }
                             input = Some(i);
                             true
                         }
                         Err(e) => {
                             if again.failed(&e) {
-                                eprintln!(
-                                    "idn-display: IDN Camera: {}: {e}; trying again",
+                                idn_common::err_line!(
+                                    "idn-display: {name}: {}: {e}; trying again",
                                     cfg.source
                                 );
                             }

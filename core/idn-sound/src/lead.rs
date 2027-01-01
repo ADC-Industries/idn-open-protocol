@@ -106,10 +106,12 @@ impl Lead {
         first
     }
 
-    /// The card said it lost frames: its count no longer stands where the fit has it, and
-    /// the fit lets go of what it saw.
+    /// The card said it lost frames: its count stands behind the time by what was lost. The
+    /// timeline is set by its count anew at the next block, and once more when its calls have
+    /// settled ([`Fit::lost_frames`]): left to be found out, it would go on by the old line
+    /// for up to a second and then go back.
     pub fn card_fault(&mut self) {
-        self.fit.forget();
+        self.fit.lost_frames();
     }
 
     /// How much slower than its nominal rate the card runs against the machine's clock,

@@ -18,6 +18,10 @@ pub const MAX_LOG: u64 = 4 << 20;
 const RECENT: usize = 300;
 /// How often a log file that couldn't be opened is tried again.
 const OPEN_AGAIN: Duration = Duration::from_secs(10);
+/// How long a panicking thread waits for the lines logged before.
+const PANIC_LINES: Duration = Duration::from_millis(250);
+/// How long it waits for its crash report to be on the disk.
+const PANIC_REPORT: Duration = Duration::from_secs(2);
 
 struct State {
     app: String,
@@ -126,12 +130,22 @@ pub fn init_in(app: &str, dir: &Path) {
             // ended as a pipe's writer is when its reader leaves (SIGPIPE's
             // 128 + 13 on Unix). Another thread's print ends only that thread, as before.
             if std::thread::current().name() == Some("main") {
-                std::process::exit(if cfg!(unix) { 141 } else { 1 });
+                idn_common::log::exit(if cfg!(unix) { 141 } else { 1 });
             }
             return;
         }
-        let _ = crash_report(info);
-        previous(info);
+        // The lines before it first; a log that takes none holds the thread up no longer
+        // than that.
+        let taken = idn_common::log::flush_log(PANIC_LINES);
+        let report = CrashReport::of(info);
+        let said = report.said.clone();
+        report.save_within(PANIC_REPORT);
+        if taken {
+            previous(info);
+        } else {
+            // (Said on standard error here, it would wait for that log.)
+            idn_common::log::log_or_stderr(&said);
+        }
     }));
     // For trying the path to the Site Manager: a thread of its own panics a second after
     // start (the program goes on), with `IDN_CRASH_TEST` set.
@@ -227,47 +241,85 @@ pub fn recent_lines() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Writes a crash report for this panic: its path.
-fn crash_report(info: &std::panic::PanicHookInfo<'_>) -> std::io::Result<PathBuf> {
-    let st = STATE.get().ok_or(std::io::ErrorKind::NotFound)?;
-    let name = format!(
-        "crash-{}-{}-{}.txt",
-        st.app,
-        crate::localtime::now().file_stamp(),
-        std::process::id()
-    );
-    let what = info
-        .payload()
-        .downcast_ref::<&str>()
-        .map(|s| s.to_string())
-        .or_else(|| info.payload().downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "(no message)".into());
-    let at = info.location().map_or("(unknown)".into(), |l| {
-        format!("{}:{}:{}", l.file(), l.line(), l.column())
-    });
-    let thread = std::thread::current()
-        .name()
-        .unwrap_or("(unnamed)")
-        .to_owned();
-    let mut text = format!(
-        "{} crashed\nwhen: {}\nbuild: {}\nversion: {}\nsystem: {} {}\npid: {}\nthread: {thread}\nwhat: {what}\nwhere: {at}\n\nbacktrace:\n{}\n\nthe last lines logged:\n",
-        st.app,
-        now_text(),
-        crate::build_line(),
-        env!("CARGO_PKG_VERSION"),
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-        std::process::id(),
-        std::backtrace::Backtrace::force_capture(),
-    );
-    for l in recent_lines() {
-        text.push_str(&l);
-        text.push('\n');
+/// A panic's report, as it goes into its file.
+#[derive(Clone)]
+struct CrashReport {
+    name: String,
+    text: String,
+    /// The panic in one line, for the log.
+    said: String,
+}
+
+impl CrashReport {
+    fn of(info: &std::panic::PanicHookInfo<'_>) -> CrashReport {
+        let app = STATE.get().map_or("program", |s| s.app.as_str());
+        let name = format!(
+            "crash-{app}-{}-{}.txt",
+            crate::localtime::now().file_stamp(),
+            std::process::id()
+        );
+        let what = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "(no message)".into());
+        let at = info.location().map_or("(unknown)".into(), |l| {
+            format!("{}:{}:{}", l.file(), l.line(), l.column())
+        });
+        let thread = std::thread::current()
+            .name()
+            .unwrap_or("(unnamed)")
+            .to_owned();
+        let mut text = format!(
+            "{app} crashed\nwhen: {}\nbuild: {}\nversion: {}\nsystem: {} {}\npid: {}\nthread: {thread}\nwhat: {what}\nwhere: {at}\n\nbacktrace:\n{}\n\nthe last lines logged:\n",
+            now_text(),
+            crate::build_line(),
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            std::process::id(),
+            std::backtrace::Backtrace::force_capture(),
+        );
+        for l in recent_lines() {
+            text.push_str(&l);
+            text.push('\n');
+        }
+        CrashReport {
+            said: format!("crashed: {what} at {at} (report {name})"),
+            name,
+            text,
+        }
     }
-    let path = st.dir.join(&name);
-    std::fs::write(&path, text)?;
-    write_line(&format!("crashed: {what} at {at} (report {name})"));
-    Ok(path)
+
+    /// Writes the report, and its line into the log file.
+    fn save(&self) {
+        let Some(st) = STATE.get() else {
+            return;
+        };
+        if std::fs::write(st.dir.join(&self.name), &self.text).is_ok() {
+            write_line(&self.said);
+        }
+    }
+
+    /// [`CrashReport::save`] on a thread of its own, waited for `within` at most: a disk that
+    /// hangs keeps the thread that panicked no longer than that.
+    fn save_within(self, within: Duration) {
+        let (done, saved) = std::sync::mpsc::channel::<()>();
+        let report = self.clone();
+        let writer = std::thread::Builder::new().name("idn-crash-report".into());
+        let begun = writer.spawn(move || {
+            report.save();
+            drop(done);
+        });
+        match begun {
+            Ok(_) => {
+                // (Over as the thread lets go of its end.)
+                let _ = saved.recv_timeout(within);
+            }
+            Err(_) => self.save(),
+        }
+    }
 }
 
 /// Crash reports in `dir` not yet handed on (no `.reported` beside them), oldest first.
@@ -543,6 +595,8 @@ static TEE_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// ended without a word).
 #[cfg(unix)]
 extern "C" fn drain_at_exit() {
+    // The log's last lines go through the pipe too.
+    idn_common::log::before_exit();
     let (read, console) = (
         TEE_READ.load(std::sync::atomic::Ordering::Relaxed),
         TEE_CONSOLE.load(std::sync::atomic::Ordering::Relaxed),

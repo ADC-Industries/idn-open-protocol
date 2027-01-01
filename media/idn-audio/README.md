@@ -96,7 +96,8 @@ at least 1 ms and at most `--margin-most` (10 ms); a card not known yet starts w
 margin does not change while the card is open.
 
 The status line gives the delay played, wanted (part by part) and needed, the samples
-missing, the gaps covered and how often the delay had to rise. A routable receiver tells its
+missing, the gaps covered and how often the delay had to rise, and the network's dead moments (nothing
+for more than 200 ms and then all of it at once: missing, and not waited for later). A routable receiver tells its
 Node the same (`playout`, docs/MEDIA-API.md).
 
 `--device` takes a device's name or the audio system's identifier shown in brackets

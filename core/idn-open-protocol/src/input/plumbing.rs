@@ -88,7 +88,8 @@ impl Inbox {
             self.queue.stats.lock_ok().late += 1;
             return Ok(());
         }
-        let r = self.tx.send(m);
+        let r = (self.tx.send((Instant::now(), m)))
+            .map_err(|mpsc::SendError((_, m))| mpsc::SendError(m));
         if r.is_err() && video {
             self.video_waiting.fetch_sub(1, Ordering::Relaxed);
         }

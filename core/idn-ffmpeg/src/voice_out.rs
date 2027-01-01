@@ -125,8 +125,9 @@ impl Desk {
             }
             // (Played as stereo: a mono talk on both sides, an IEM channel's stereo.)
             let settings = TalkSettings::desk(limits);
-            let (into, out) = talk(Decoder::new(true)?, 2, RATE, settings)
+            let (mut into, out) = talk(Decoder::new(true)?, 2, RATE, settings)
                 .ok_or_else(|| idn_common::err::other("a talker can't be played"))?;
+            into.excused_by(self.speaker.still());
             if self.speaker.add(key, out, 1.0).is_some() {
                 return Ok(());
             }

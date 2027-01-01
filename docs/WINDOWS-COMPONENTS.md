@@ -348,7 +348,8 @@ and again if it moves. What they write:
   `HKLM\SOFTWARE\ASIO\IDN` (values `CLSID` and `Description`). A key "IDN" that another
   driver holds is refused, not written over.
 - `idn_camera.dll`: `HKLM\SOFTWARE\Classes\CLSID\{6EB55C36-2402-46E0-89C1-D28956A21F23}`
-  ("IDN Camera"; `InprocServer32` = the DLL, `ThreadingModel` `Both`).
+  ("IDN Camera"; `InprocServer32` = the DLL, `ThreadingModel` `Both`). With a class id and a
+  name of your own (below), those instead.
 
 `idn_asio.dll` puts "IDN" in every ASIO program's list of drivers. While the IDN Node doesn't
 answer, the program's outputs are not on the network and its inputs are silent; both join by
@@ -358,6 +359,44 @@ unencrypted). More instances are
 driver, those instances included. `regsvr32 /u` on `idn_camera.dll` deletes its key.
 The virtual camera itself lasts only while `idn-display` runs it: nothing of it is left
 to remove.
+
+**A camera of your product's own.** Windows finds the camera's DLL by its class id, and one
+class id has one registration on a PC. Two products that both carry the camera with IDN's
+default id share it: the one installed last serves both, and uninstalling either takes the
+camera from the other. So give yours its own, with two settings in the environment of the
+build (no change to IDN's source):
+
+| Build setting | What it is | Default |
+|---|---|---|
+| `IDN_CAMERA_CLSID` | the class id, `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` (the braces may be left out) | `{6EB55C36-2402-46E0-89C1-D28956A21F23}` |
+| `IDN_CAMERA_NAME` | the camera's name as programs list it, and the class's description in the registry: 1 to 64 characters, no control characters | `IDN Camera` |
+
+- **Make an id of your own, once**, and keep it for all your versions: `[guid]::NewGuid()` in
+  PowerShell, `uuidgen` on Linux. Never use the default id with another name (the build warns:
+  only the name would differ, the registration would still be shared), nor another product's id.
+- **Build both sides with the same settings**: `idn_camera.dll` and whatever carries
+  `idn-display` (`idn-display.exe`, or your own executable, docs/HOSTING.md section 6). Set
+  them for the whole build, as in section 16. A value that can't be used stops the build and says
+  why; a changed one builds what depends on it again.
+- **Register and remove** it as above, with your copy of the DLL; it knows its own id:
+
+  ```bat
+  "%SystemRoot%\System32\regsvr32.exe" /s "<bin>\idn_camera.dll"
+  "%SystemRoot%\System32\regsvr32.exe" /u /s "<bin>\idn_camera.dll"
+  ```
+
+  The first writes `HKLM\SOFTWARE\Classes\CLSID\<your id>`, the second deletes that key and no
+  other. Remove with the DLL you registered, before you delete or replace it with one of
+  another id: a DLL built with another id doesn't remove the old one's key.
+- **Two products on one PC**, each with its own id: both cameras are in the programs' lists,
+  each shows its own product's pictures (the memory the pictures go through is named after
+  the id too), both can run at once, and uninstalling one leaves the other working.
+
+`idn-display --virtual-camera --camera-name NAME` gives the camera another name for that run.
+The class id can't be given at run time: the DLL has to be built with it. The name alone
+doesn't make a second camera: for each id there is one memory in a session, so run one
+`--virtual-camera` at a time for each product. The switcher starts its camera with the
+build's name.
 
 ## 9. Plugins other programs load
 
@@ -694,12 +733,20 @@ and in a run with a program that opens sound cards they would get it.
 | `idn-aoip.exe` | `cargo build --release -p idn-aoip` | none |
 | `idn-release.exe` | `cargo build --release -p idn-release` | none |
 | `idn_asio.dll` | `cargo build --release -p idn-asio` | none |
-| `idn_camera.dll` | `cargo build --release -p idn-camera-source` | none |
+| `idn_camera.dll` | `cargo build --release -p idn-camera-source` (with `IDN_CAMERA_CLSID` and `IDN_CAMERA_NAME` for a camera of your own, section 8) | none |
 | `IDN.clap`, `IDN.vst3` (one library, `idn_audio_plugins.dll`, copied under both names) | `cargo build --release -p idn-audio-plugins` | none |
-| `idn-display.exe` | `cargo build --release -p idn-display` | none |
+| `idn-display.exe` | `cargo build --release -p idn-display` (with the same two settings as `idn_camera.dll`) | none |
 | `idn-codec.exe` | `cargo build --release -p idn-ffmpeg --features gpu,sound --bins` | 8.1 |
 | `idn-switcher.exe` | `cargo build --release -p idn-switcher --bins` | 8.1 |
 | `idn-session.exe` | `cargo build --release -p idn-node --features capture --bin idn-session` | 8.1 |
+
+For a virtual camera of your product's own, set its id and name before all of the runs, so
+that every program built has the same ones (section 8; with your own id, not this one):
+
+```sh
+export IDN_CAMERA_CLSID='{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}'
+export IDN_CAMERA_NAME='Your Product Camera'
+```
 
 The runs `scripts/package.sh` makes:
 

@@ -43,6 +43,7 @@ impl Hub {
                 endpoint: Some(SidecarOptions {
                     revocations_first,
                     voice: false,
+                    voice_elsewhere: false,
                     messaging: None,
                     voice_https: None,
                 }),

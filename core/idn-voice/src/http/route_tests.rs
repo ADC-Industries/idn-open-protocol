@@ -6,6 +6,7 @@ use crate::{Host, LoginRefused, User, Voice, VoiceConfig};
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use idn_common::code::{Code, Refusal};
 use idn_common::sync::LockOk as _;
 use idn_common::testing::TempDir;
 use serde_json::{Value, json};
@@ -13,7 +14,8 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use tower::ServiceExt as _;
 
-/// Signs a request in by its `x-test-user` (`admin`, or anyone else), and keeps the audit.
+/// Signs a request in by its `x-test-user` (`admin`, or anyone else; whether `untold` is
+/// somebody can't be told, nor whose the key of that name is), and keeps the audit.
 #[derive(Default)]
 struct ByHeader {
     audit: Mutex<Vec<(String, Value)>>,
@@ -22,11 +24,16 @@ struct ByHeader {
 impl Host for ByHeader {
     fn session_user(&self, headers: &HeaderMap) -> Option<User> {
         let name = headers.get("x-test-user")?.to_str().ok()?.to_owned();
-        Some(User {
+        (name != "untold").then(|| User {
             admin: name == "admin",
             roles: Vec::new(),
             name,
         })
+    }
+    fn unanswered(&self, headers: &HeaderMap) -> Option<Refusal> {
+        let named = headers.get("x-test-user").is_some_and(|u| u == "untold");
+        let untold = named || idn_web::bearer(headers) == Some("untold");
+        untold.then(|| Code::Busy.why("later"))
     }
     fn login(&self, _: &str, _: &str, _: std::net::IpAddr) -> Result<User, LoginRefused> {
         Err(LoginRefused::Wrong)
@@ -181,6 +188,22 @@ async fn every_route_is_behind_its_checks() {
     }
     let (_, v) = s.ask(&Method::POST, "/api/enrol", false, None).await;
     assert!(!v.to_string().contains("X-IDN-Voice"), "{v}");
+}
+
+/// Whoever can't be told now is asked to come again, never told that the credential is no
+/// good; one that is known to be nobody's is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_credential_not_told_is_not_refused_for_good() {
+    let s = Site::new("voice-untold");
+    let get = &Method::GET;
+    let (st, v) = s.ask(get, "/api/handsets", true, Some("untold")).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(v["code"], "busy");
+    for (key, code) in [("untold", Code::Busy), ("nobody's", Code::NotSignedIn)] {
+        let auth = json!({"t": "auth", "credential": key});
+        let refused = super::people::sign_in(&s.v, &auth, true).await.err();
+        assert_eq!(refused.map(|e| e.code), Some(code), "{key}");
+    }
 }
 
 /// A store that doesn't take a handset's revoke or removal: 500 and the audit's line, never

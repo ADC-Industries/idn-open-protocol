@@ -189,8 +189,8 @@ fn parse_args() -> Option<Args> {
             "--rate" => match idn_open_protocol::node::rate::parse(&it.value::<String>(&arg)) {
                 Some(r) => cfg.rate = Some(r),
                 None => {
-                    eprintln!("idn-mixer: --rate: 44100, 48000 or 96000");
-                    std::process::exit(2);
+                    idn_common::err_line!("idn-mixer: --rate: 44100, 48000 or 96000");
+                    idn_common::log::exit(2);
                 }
             },
             "--machine-rate" => {
@@ -199,8 +199,8 @@ fn parse_args() -> Option<Args> {
             "--block" => {
                 let b: usize = it.value(&arg);
                 if !crate::desk::BLOCKS.contains(&b) {
-                    eprintln!("idn-mixer: --block: 32, 64, 128 or 256 samples");
-                    std::process::exit(2);
+                    idn_common::err_line!("idn-mixer: --block: 32, 64, 128 or 256 samples");
+                    idn_common::log::exit(2);
                 }
                 cfg.block = Some(b);
             }
@@ -262,15 +262,17 @@ fn parse_args() -> Option<Args> {
                     .outputs = Some(it.value::<usize>(&arg))
                     .filter(|&n| n > 0)
                     .or_else(|| {
-                        eprintln!("idn-mixer: --network-audio-outputs N: 1 or more\n{USAGE}");
-                        std::process::exit(2)
+                        idn_common::err_line!(
+                            "idn-mixer: --network-audio-outputs N: 1 or more\n{USAGE}"
+                        );
+                        idn_common::log::exit(2)
                     })
             }
             "--surface" => a.surface = Some(it.value::<String>(&arg)),
             "--osc" => {
                 a.osc = Some(it.value::<String>(&arg).parse().unwrap_or_else(|_| {
-                    eprintln!("idn-mixer: --osc PORT\n{USAGE}");
-                    std::process::exit(2)
+                    idn_common::err_line!("idn-mixer: --osc PORT\n{USAGE}");
+                    idn_common::log::exit(2)
                 }))
             }
             "--osc-allow" => {
@@ -280,8 +282,10 @@ fn parse_args() -> Option<Args> {
                     .filter(|ip| !ip.trim().is_empty())
                 {
                     a.osc_allow.push(ip.trim().parse().unwrap_or_else(|_| {
-                        eprintln!("idn-mixer: --osc-allow: {ip:?} is not an IP address");
-                        std::process::exit(2)
+                        idn_common::err_line!(
+                            "idn-mixer: --osc-allow: {ip:?} is not an IP address"
+                        );
+                        idn_common::log::exit(2)
                     }));
                 }
             }
@@ -298,8 +302,8 @@ fn parse_args() -> Option<Args> {
             "--lan-password" => {
                 a.lan_password = Some(
                     web::lan::password_arg(&it.value::<String>(&arg)).unwrap_or_else(|e| {
-                        eprintln!("idn-mixer: {e}");
-                        std::process::exit(2)
+                        idn_common::err_line!("idn-mixer: {e}");
+                        idn_common::log::exit(2)
                     }),
                 )
             }
@@ -311,11 +315,15 @@ fn parse_args() -> Option<Args> {
                 a.lan_password = match std::env::var(&var) {
                     Ok(p) => Some(p),
                     Err(std::env::VarError::NotPresent) => {
-                        eprintln!("idn-mixer: --lan-password-env: {var} is not set: no password");
+                        idn_common::err_line!(
+                            "idn-mixer: --lan-password-env: {var} is not set: no password"
+                        );
                         None
                     }
                     Err(std::env::VarError::NotUnicode(_)) => {
-                        eprintln!("idn-mixer: --lan-password-env: {var} is not text: no password");
+                        idn_common::err_line!(
+                            "idn-mixer: --lan-password-env: {var} is not text: no password"
+                        );
                         None
                     }
                 };
@@ -333,8 +341,8 @@ fn parse_args() -> Option<Args> {
                 return None;
             }
             other => {
-                eprintln!("idn-mixer: unknown argument {other:?}\n{USAGE}");
-                std::process::exit(2)
+                idn_common::err_line!("idn-mixer: unknown argument {other:?}\n{USAGE}");
+                idn_common::log::exit(2)
             }
         }
     }
@@ -363,7 +371,7 @@ fn list_midi() {
             i.iter().for_each(|p| println!("in   {p}"));
             o.iter().for_each(|p| println!("out  {p}"));
         }
-        Err(e) => eprintln!("idn-mixer: {e}"),
+        Err(e) => idn_common::err_line!("idn-mixer: {e}"),
     }
 }
 
@@ -398,7 +406,7 @@ fn list_cards() {
                 );
             }
         }
-        Err(e) => eprintln!("idn-mixer: {e}"),
+        Err(e) => idn_common::err_line!("idn-mixer: {e}"),
     }
 }
 
@@ -407,14 +415,14 @@ fn list_cards() {
 fn one_clock(cfg: &ConsoleConfig) {
     if let Some(n) = &cfg.network_audio {
         if cfg.card_in.is_some() || cfg.card_out.is_some() {
-            eprintln!(
+            idn_common::err_line!(
                 "idn-mixer: --network-audio with --card-in or --card-out: the desk follows one clock (the card's, or site time with the device)"
             );
-            std::process::exit(2);
+            idn_common::log::exit(2);
         }
         if n.device.is_empty() {
-            eprintln!("idn-mixer: --network-audio DEVICE\n{USAGE}");
-            std::process::exit(2);
+            idn_common::err_line!("idn-mixer: --network-audio DEVICE\n{USAGE}");
+            idn_common::log::exit(2);
         }
     }
 }
@@ -449,7 +457,7 @@ fn without_node() -> Option<idn_open_protocol::secure::SecureConfig> {
     if idn_open_protocol::node::endpoints().is_empty() {
         return None;
     }
-    eprintln!(
+    idn_common::err_line!(
         "idn-mixer: its outputs take no receiver until the IDN Node answers (--no-node: \
          without one, and unencrypted)"
     );
@@ -488,7 +496,7 @@ fn take_node_later(console: Arc<Console>) {
                     }
                 };
                 let Err(e) = taken else {
-                    eprintln!(
+                    idn_common::err_line!(
                         "idn-mixer: the IDN Node answers now: the outputs take receivers, with \
                          its encryption, and inputs come from the routing matrix"
                     );
@@ -502,7 +510,7 @@ fn take_node_later(console: Arc<Console>) {
                     } else {
                         "the IDN Node refuses this program"
                     };
-                    eprintln!(
+                    idn_common::err_line!(
                         "idn-mixer: {what}: {text} (trying again every {} s)",
                         wait.as_secs()
                     );
@@ -511,7 +519,7 @@ fn take_node_later(console: Arc<Console>) {
             }
         });
     if let Err(e) = spawned {
-        eprintln!("idn-mixer: the IDN Node isn't looked for again ({e})");
+        idn_common::err_line!("idn-mixer: the IDN Node isn't looked for again ({e})");
     }
 }
 
@@ -528,7 +536,9 @@ fn complete_config(a: &mut Args) {
                 cfg.node = Some(n);
             }
             Err(e) => {
-                eprintln!("idn-mixer: no IDN Node ({e}): no inputs from the routing matrix");
+                idn_common::err_line!(
+                    "idn-mixer: no IDN Node ({e}): no inputs from the routing matrix"
+                );
                 cfg.secure = without_node();
             }
         }
@@ -557,7 +567,7 @@ fn complete_config(a: &mut Args) {
                 );
             }
             Err(e) => {
-                eprintln!("idn-mixer: no IDN Node ({e})");
+                idn_common::err_line!("idn-mixer: no IDN Node ({e})");
                 cfg.secure = without_node();
             }
         }
@@ -604,11 +614,11 @@ fn node_library(n: &idn_open_protocol::node::Node) -> Option<std::path::PathBuf>
         // (Its disk not there now: recordings are refused until it is back, never made
         // elsewhere unasked for good.)
         Err(e) if idn_common::code::code_of(&e) == idn_common::code::Code::Busy => {
-            eprintln!("idn-mixer: the library {}: {e}", root.display());
+            idn_common::err_line!("idn-mixer: the library {}: {e}", root.display());
             Some(root)
         }
         Err(e) => {
-            eprintln!(
+            idn_common::err_line!(
                 "idn-mixer: the library's {}: {e}: recordings go in the desk's folder",
                 root.join(recording::FOLDER).display()
             );
@@ -629,16 +639,18 @@ fn keep_surface(console: Arc<Console>, name: String) {
             loop {
                 if current.as_ref().is_none_or(|s| !s.alive()) {
                     if current.take().is_some() {
-                        eprintln!("idn-mixer: control surface {name:?} gone: opening it again");
+                        idn_common::err_line!(
+                            "idn-mixer: control surface {name:?} gone: opening it again"
+                        );
                     }
                     match crate::surface::Surface::start(console.clone(), &name) {
                         Ok(s) => {
-                            println!("idn-mixer: control surface on {name:?}");
+                            idn_common::out_line!("idn-mixer: control surface on {name:?}");
                             current = Some(s);
                             said = false;
                         }
                         Err(e) if !said => {
-                            eprintln!("idn-mixer: control surface: {e} (trying again)");
+                            idn_common::err_line!("idn-mixer: control surface: {e} (trying again)");
                             said = true;
                         }
                         Err(_) => {}
@@ -659,9 +671,9 @@ fn start_osc(
     port.and_then(
         |port| match crate::osc::Osc::start(console.clone(), port, allow) {
             Ok(o) => {
-                println!("idn-mixer: OSC control on UDP port {}", o.port());
+                idn_common::out_line!("idn-mixer: OSC control on UDP port {}", o.port());
                 if open {
-                    eprintln!(
+                    idn_common::err_line!(
                         "idn-mixer: OSC has no password: every machine on this network can move \
                          the desk (--osc-allow IP,IP…: only those)"
                     );
@@ -669,7 +681,7 @@ fn start_osc(
                 Some(o)
             }
             Err(e) => {
-                eprintln!("idn-mixer: {e}");
+                idn_common::err_line!("idn-mixer: {e}");
                 None
             }
         },
@@ -700,7 +712,7 @@ fn network_front(console: &Console, lan_password: Option<String>, no_lan: bool) 
         .filter(|p| !p.is_empty() && !no_lan)
         .filter(|p| {
             web::check_password_rules(p)
-                .map_err(|e| eprintln!("idn-mixer: LAN password not taken: {e}"))
+                .map_err(|e| idn_common::err_line!("idn-mixer: LAN password not taken: {e}"))
                 .is_ok()
         });
     let has_password = password.is_some();
@@ -713,8 +725,8 @@ fn network_front(console: &Console, lan_password: Option<String>, no_lan: bool) 
                 web::guard::DESK.header,
             )
             .unwrap_or_else(|e| {
-                eprintln!("idn-mixer: {e}");
-                std::process::exit(1)
+                idn_common::err_line!("idn-mixer: {e}");
+                idn_common::log::exit(1)
             });
             Some(match t {
                 Some(t) => g.with_tokens(t),
@@ -737,7 +749,7 @@ fn network_front(console: &Console, lan_password: Option<String>, no_lan: bool) 
 }
 
 pub fn main() {
-    idn_open_protocol::log::set_logger(|m| eprintln!("{m}"));
+    idn_open_protocol::log::set_logger(idn_open_protocol::log::eprint_logger);
     // Its log file and crash reports (§N.16).
     idn_open_protocol::diag::init("idn-mixer");
     let Some(mut args) = parse_args() else {
@@ -749,8 +761,8 @@ pub fn main() {
     let port = args.port;
     // The API's port before anything starts: taken, the program ends cleanly here.
     let listener = TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|e| {
-        eprintln!("idn-mixer: port {port}: {e}");
-        std::process::exit(1)
+        idn_common::err_line!("idn-mixer: port {port}: {e}");
+        idn_common::log::exit(1)
     });
     complete_config(&mut args);
     let Args {
@@ -791,8 +803,8 @@ pub fn main() {
         None => Console::start(cfg.clone()),
     };
     let console = Arc::new(started.unwrap_or_else(|e| {
-        eprintln!("idn-mixer: {e}");
-        std::process::exit(1)
+        idn_common::err_line!("idn-mixer: {e}");
+        idn_common::log::exit(1)
     }));
     if console.waits_for_node() {
         take_node_later(console.clone());
@@ -803,7 +815,7 @@ pub fn main() {
     let _osc = start_osc(&console, osc, osc_allow);
     // Snapshots from switchers' cue lists over IDN, from the site's machines (§M.21).
     let _cues = crate::cues::Cues::start(console.clone())
-        .map_err(|e| eprintln!("idn-mixer: cue snapshots: {e}"))
+        .map_err(|e| idn_common::err_line!("idn-mixer: cue snapshots: {e}"))
         .ok();
     let Front {
         gate,
@@ -822,8 +834,8 @@ pub fn main() {
         Arc::new(move |r: Request| api.handle(r))
     };
     serve(listener, None, handler, stop.clone()).unwrap_or_else(|e| {
-        eprintln!("idn-mixer: {e}");
-        std::process::exit(1)
+        idn_common::err_line!("idn-mixer: {e}");
+        idn_common::log::exit(1)
     });
     // On the network: at once with a password; else once the machine is in a site (its
     // tokens can be checked).
@@ -841,12 +853,13 @@ pub fn main() {
             stop.clone(),
             handler,
             move || has_password || tokens.as_ref().is_some_and(|t| t.available()),
-            |m| println!("idn-mixer: {m}"),
+            |m| idn_common::out_line!("idn-mixer: {m}"),
         );
     }
-    println!(
+    idn_common::out_line!(
         "idn-mixer: {:?}, {} channels; API http://127.0.0.1:{port}/api/v1/",
-        cfg.name, cfg.channels
+        cfg.name,
+        cfg.channels
     );
     idn_open_protocol::shutdown::install();
     loop {
@@ -866,7 +879,7 @@ impl Api {
         web::lan::front(
             self.gate.as_ref(),
             r,
-            &|m| eprintln!("idn-mixer: {m}"),
+            &|m| idn_common::err_line!("idn-mixer: {m}"),
             |r, who| self.handle_as(r, who),
         )
     }

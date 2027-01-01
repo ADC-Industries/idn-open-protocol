@@ -1,6 +1,7 @@
-//! What the sound's threads have to say for the log, written there by a thread of its own:
-//! a program's logger may write to a pipe nobody reads or a slow disk, and the desk's
-//! clock waited for it, at its worst moments (a late block, its priority lost).
+//! What the sound's threads, and the watch on what goes wrong, have to say for the log,
+//! written there by a thread of its own: a program's logger may write to a pipe nobody reads
+//! or a slow disk, and the desk's clock waited for it, at its worst moments (a late block,
+//! its priority lost).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,6 +14,8 @@ const WAITING: usize = 64;
 /// the thread that writes them makes (a line made on the desk's clock allocated there).
 pub(crate) enum Said {
     Line(&'static str),
+    /// Words made now: never from a sound thread.
+    Text(String),
     /// Network audio's writing further ahead by this many ms from now on.
     NetFurther(usize),
     /// Network audio's writing back to this many ms ahead of the usual.
@@ -29,6 +32,7 @@ impl std::fmt::Display for Said {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Said::Line(l) => f.write_str(l),
+            Said::Text(l) => f.write_str(l),
             Said::NetFurther(ms) => write!(
                 f,
                 "mixer: network audio: a block reached the device late; writing {ms} ms further ahead from now on"
@@ -56,7 +60,8 @@ pub(crate) fn ready() {
     });
 }
 
-/// `what` for the log, from a sound thread: never waits, and formats and allocates nothing.
+/// `what` for the log, from a sound thread or another that may not wait: never waits, and
+/// formats and allocates nothing.
 pub(crate) fn say(what: impl Into<Said>) {
     give(TO_LOG.get(), what.into());
 }
@@ -73,7 +78,7 @@ fn write(lines: &Receiver<Said>, log: impl Fn(&str)) {
         let lost = LOST.swap(0, Ordering::Relaxed);
         if lost > 0 {
             log(&format!(
-                "mixer: {lost} lines of the sound threads lost: the log didn't keep up"
+                "mixer: {lost} lines for the log lost: it didn't keep up"
             ));
         }
         match line {

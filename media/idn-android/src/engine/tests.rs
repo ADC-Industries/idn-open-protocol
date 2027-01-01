@@ -324,6 +324,7 @@ fn one_odd_moment_of_the_clock_moves_no_picture() {
                     stamp: at,
                     came: now.mono,
                     ready: now.mono + 12 * MS,
+                    held: 0,
                 };
                 engine.ready(&ready, &now);
                 seen.push(at);
@@ -335,6 +336,113 @@ fn one_odd_moment_of_the_clock_moves_no_picture() {
     let plain = run(&|_| false);
     assert!(run(&|ms| [504, 2_002, 2_003, 3_003].contains(&ms)) == plain);
     assert!(run(&|ms| ms >= 2_000) != plain);
+}
+
+/// Nothing comes for 60 ms, three times, and then all of it. If the program stood still, its
+/// pictures ask for no longer delay than before, also those that were still kept from a slow
+/// decoder; if it was the network, they do.
+#[test]
+fn pictures_that_lay_here_while_the_program_stood_still_ask_for_nothing() {
+    let more = |program: bool, decode: i64| {
+        let mut engine = Engine::new(settings(60.0, None));
+        // (It is told of stops with another feed as with the first.)
+        engine.new_feed();
+        let (mut queue, mut inside) = (Queue::default(), Pending::default());
+        let mut decoding: Vec<(u64, i64)> = Vec::new();
+        let (mut pictures, mut usual, mut delay) = (0i64, 0, 0);
+        // The player's turn, every 2 ms.
+        for ms in (0..18_000i64).step_by(2) {
+            let mut stands = [6_000, 10_000, 14_000].iter().map(|s| *s..*s + 60);
+            let stands = stands.any(|s| s.contains(&ms));
+            if stands && program {
+                continue;
+            }
+            let t = ms * MS;
+            let now = Now {
+                ns: Ns::from(START + t),
+                clock: SITE,
+                mono: MONO + t,
+            };
+            engine.awake(&now);
+            while !stands && pictures * PICTURE + 2 * MS <= t {
+                let at = When::stamped(MONO + pictures * PICTURE, now.mono);
+                let v = unit(pictures);
+                assert!(queue.take_shared(&v, Arc::default(), at, Some(&inside), now.mono));
+                pictures += 1;
+            }
+            while let Some(us) = queue.due(now.mono).map(|w| w.us) {
+                queue.fed(&mut inside);
+                decoding.push((us, t + decode));
+            }
+            // (The decoder goes on by itself.)
+            while decoding.first().is_some_and(|(_, at)| *at <= t) {
+                let (us, _) = decoding.remove(0);
+                queue.release(&mut inside, us, now.mono);
+            }
+            for r in queue.ready() {
+                engine.ready(&r, &now);
+            }
+            delay = engine.follow(&now);
+            queue.follow(delay);
+            engine.sleeps(Duration::from_millis(2), &now);
+            if ms == 5_000 {
+                usual = delay;
+            }
+        }
+        delay - usual
+    };
+    for decode in [10 * MS, 130 * MS] {
+        let own = more(true, decode);
+        assert!(own.abs() < 2 * MS, "its own stop: {own} ns more");
+        let network = more(false, decode);
+        assert!(network > 50 * MS, "the network's: {network} ns more");
+    }
+}
+
+/// A feed without numbers is started again within a second, and its sound comes 25 ms later
+/// against its stamps than that of the program before. Told that it was connected to again,
+/// no more is waited for than for one that has just begun; not told, all of it is taken for
+/// late.
+#[test]
+fn a_feed_started_again_is_not_late_against_the_one_before() {
+    let learned = |told: bool| {
+        let mut engine = Engine::new(settings(60.0, None));
+        let mut kept = None;
+        for (began, way) in [(0, 12), (2_700, 37)] {
+            if told && began > 0 {
+                engine.connected();
+            }
+            for b in 0..200 {
+                let taken = (began + b * 10) * MS;
+                let came = taken + way * MS;
+                let now = Now {
+                    ns: Ns::from(START + came),
+                    clock: SITE,
+                    mono: MONO + came,
+                };
+                let block = Block {
+                    channels: &[vec![0.5; 2 * BLOCK]],
+                    rate: RATE,
+                    timestamp: (1_700_000_000 * SECOND + taken) / 100,
+                    account: None,
+                    trip: None,
+                    present: None,
+                    present_site_us: None,
+                };
+                engine.sound(&block, &[0, 1], 1.0, &now, || {
+                    let (input, out) = timed::ends(RATE, 2);
+                    kept = Some(out);
+                    Some(input)
+                });
+            }
+        }
+        assert!(kept.is_some());
+        let end = engine.end.as_ref().expect("the output was started");
+        end.network_ns().expect("sound has come").1
+    };
+    let (told, not_told) = (learned(true), learned(false));
+    assert!(told <= 10 * MS, "{told} ns");
+    assert!(not_told > 20 * MS, "{not_told} ns");
 }
 
 /// Left and right are the channels picked (one picked, or a feed of one channel: on both; a
@@ -369,6 +477,7 @@ fn settings_from_what_the_app_says() {
         (20 * MS, 40 * MS, 0)
     );
     assert_eq!(settings(0.0, None).refresh_ns, 16_666_666);
+    assert_eq!(s.learn, LearnSettings::default().just_started());
     assert_eq!(settings(60.0, Some(35.5)).screen_ns, 35_500_000);
     assert_eq!(settings(60.0, Some(9_000.0)).screen_ns, 500 * MS);
     assert_eq!(settings(60.0, Some(-1.0)).screen_ns, 0);

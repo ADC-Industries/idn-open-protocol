@@ -29,7 +29,7 @@ impl Worker {
         queue: Arc<Queue>,
         stop: Arc<AtomicBool>,
     ) -> io::Result<Self> {
-        let (tx, rx) = mpsc::channel::<Incoming>();
+        let (tx, rx) = mpsc::channel();
         let tx = Inbox {
             tx,
             video_waiting: Arc::default(),
@@ -63,6 +63,7 @@ impl Worker {
             stop,
             tx,
             rx,
+            read: None,
             conns: BTreeMap::new(),
             next_conn: 0,
             active: 0,
@@ -292,8 +293,14 @@ impl Worker {
         })
     }
 
-    /// How long to wait for the next thing to arrive, 50 ms at most.
+    /// How long to wait for the next thing to arrive, 50 ms at most; with sync, while a source
+    /// is connected, [`LOOK_SOON`](crate::sync::LOOK_SOON).
     pub(super) fn longest_wait(&self) -> Duration {
+        let most = if self.sync.is_some() && !self.conns.is_empty() {
+            crate::sync::LOOK_SOON
+        } else {
+            Duration::from_millis(50)
+        };
         // With sync, wake up when the next held frame is due (§E.14.5); likewise for
         // multicast messages waiting for a re-sent one (§E.17.6), and ring sound held at
         // the hand-over (§E.26).
@@ -305,9 +312,8 @@ impl Worker {
             .chain(self.session.mc_seq.iter().filter_map(|q| q.next_deadline()))
             .chain(ring_sound.map(|h| h.until))
             .min()
-            .map_or(Duration::from_millis(50), |at| {
-                at.saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(50))
+            .map_or(most, |at| {
+                at.saturating_duration_since(Instant::now()).min(most)
             })
             // A pipelined decoder's pictures are collected as they finish: while
             // access units given to it within the last second still wait for their
@@ -332,7 +338,17 @@ impl Worker {
     /// Waits for the next thing to arrive. What concerns the worker itself is dealt with
     /// here; a message is given to the loop, for [`Self::handle`].
     fn next_message(&mut self, retry_at: &mut Option<Instant>) -> Next {
-        match self.rx.recv_timeout(self.longest_wait()) {
+        let most = self.longest_wait();
+        if let Some(s) = &self.sync {
+            s.sleeps(Instant::now(), most);
+        }
+        let came = self.rx.recv_timeout(most);
+        self.read = came.as_ref().ok().map(|(at, _)| *at);
+        let came = came.map(|(_, m)| m);
+        if let Some(s) = &self.sync {
+            s.awake(Instant::now());
+        }
+        match came {
             Ok(Incoming::Resolved(r)) => {
                 if !self.on_resolved(r, retry_at) {
                     return Next::End;

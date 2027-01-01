@@ -29,15 +29,16 @@ pub(crate) use health::{DoorHealth, DoorTurnedAway};
 pub(crate) use health::{Health, RefusedHealth, StoreHealth};
 pub use pump::{DEFAULT_WINDOW, EventPump, MAX_WINDOW, PumpHandle, blocking};
 
+pub(crate) use idn_voice_server::health::VoiceHealth;
+#[cfg(test)]
+pub(crate) use idn_voice_server::health::{VoiceProblem, VoiceSetAside, VoiceStoreHealth};
 pub(crate) use snapshot::MOVED_STORE;
 pub use snapshot::{
     SnapshotOptions, SnapshotRestored, backup_copy, move_redb_into, put_snapshot,
     renew_after_restore, renew_after_restore_store, restore_snapshot,
 };
 pub use stop::{Closed, StillOpen};
-pub(crate) use voice_health::{Unread, VoiceHealth, VoiceRecordingsHealth};
-#[cfg(test)]
-pub(crate) use voice_health::{VoiceProblem, VoiceSetAside, VoiceStoreHealth};
+pub(crate) use voice_health::{VoiceElsewhere, VoiceRecordingsHealth};
 #[cfg(test)]
 pub(crate) use voice_notices::VoiceNotice;
 
@@ -64,6 +65,10 @@ pub struct SidecarOptions {
     /// Whether IDN Voice is served too (`/voice` and its ports; off: the API, `/healthz`
     /// and `/idn/link` only).
     pub voice: bool,
+    /// Voice (with `voice` or `messaging` on) runs in a program of its own,
+    /// `idn-voice-server`, on this Site Manager's folder: `/voice` is passed on to it, what
+    /// that program asks of the site is answered, and `GET /api/voice` tells where it is.
+    pub voice_elsewhere: bool,
     /// Text messages in it: `None` as `voice`. `Some(true)` with `voice` off: Voice is served
     /// with messages alone. Neither on: it isn't ([`voice_options`](Self::voice_options)).
     pub messaging: Option<bool>,
@@ -78,6 +83,7 @@ impl Default for SidecarOptions {
         SidecarOptions {
             revocations_first: true,
             voice: false,
+            voice_elsewhere: false,
             messaging: None,
             voice_https: None,
         }
@@ -189,6 +195,7 @@ impl SiteManager {
     /// The three switches of the Voice this endpoint runs changed for the site while it runs
     /// (one not given stays as it is), as `by`; what is on now. Voice and messaging off:
     /// sign-in, presence, SOS and app data go on. Kept over a restart with the same options.
+    /// `not_reached` when it is a Voice server's that doesn't answer now;
     /// `not_running` when it runs none (a whole Site Manager's is changed at
     /// [`Handle::set_voice_features`](crate::host::Handle::set_voice_features)). On a thread
     /// that may wait (the store).
@@ -217,12 +224,12 @@ impl SiteManager {
 
     /// The Voice this endpoint runs itself. (Not used under the lock: a stop takes Voice out
     /// meanwhile.)
-    fn own_voice(&self) -> Option<idn_voice::Voice> {
+    fn own_voice(&self) -> Option<crate::voice::Asked> {
         self.0
             .voice
             .lock_ok()
             .as_ref()
-            .and_then(crate::voice::Kept::voice)
+            .and_then(crate::voice::Kept::asked)
     }
 
     /// Where Voice's recordings are kept ([`Config::voice_recordings`]).
@@ -403,6 +410,7 @@ mod tests {
             endpoint: Some(SidecarOptions {
                 revocations_first: false,
                 voice: false,
+                voice_elsewhere: false,
                 messaging: None,
                 voice_https: Some(None),
             }),

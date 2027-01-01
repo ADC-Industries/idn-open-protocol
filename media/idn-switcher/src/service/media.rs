@@ -296,7 +296,18 @@ impl MediaFiles {
         x: &Value,
         most: Duration,
     ) -> Option<Result<Ready, String>> {
-        let (files, x) = (self.clone(), x.clone());
+        let x = x.clone();
+        self.within(most, move |files, gone| files.make_ready(&x, gone))
+    }
+
+    /// `work` (what waits for a disk or a server) on a thread of its own, waited for `most`
+    /// long: `None` when it hasn't ended by then; it is told so, and what it gives is dropped.
+    pub(super) fn within<T: Send + 'static>(
+        self: &Arc<Self>,
+        most: Duration,
+        work: impl FnOnce(&Self, &(dyn Fn() -> bool + Sync)) -> Result<T, String> + Send + 'static,
+    ) -> Option<Result<T, String>> {
+        let files = self.clone();
         let late = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let gone = late.clone();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -304,7 +315,7 @@ impl MediaFiles {
             .name("idn-switcher-open".into())
             .spawn(move || {
                 let gone = || gone.load(std::sync::atomic::Ordering::Relaxed);
-                let _ = tx.send(files.make_ready(&x, &gone));
+                let _ = tx.send(work(&files, &gone));
             });
         if let Err(e) = started {
             return Some(Err(e.to_string()));

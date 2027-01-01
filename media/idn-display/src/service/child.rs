@@ -111,7 +111,9 @@ impl Driver for Programs {
                 }
                 let mut k = crate::kms::Lessor::open()
                     .map_err(|e| format!("no desktop on this computer, and {e}"))?;
-                eprintln!("idn-display: no desktop: the screens are driven directly (KMS)");
+                idn_common::err_line!(
+                    "idn-display: no desktop: the screens are driven directly (KMS)"
+                );
                 let l = k.list()?;
                 *self.kms.lock_ok() = Some(k);
                 return Ok(l);
@@ -217,7 +219,7 @@ impl Driver for Programs {
             let said = said.clone();
             let screen = screen.name.clone();
             // (The service's own error output: a Node that runs it has it in its log.)
-            let status = move |line: &str| eprintln!("idn-display: {screen}: {line}");
+            let status = move |line: &str| idn_common::err_line!("idn-display: {screen}: {line}");
             std::thread::spawn(move || read_said(BufReader::new(err), &said, status));
         }
         Ok(Box::new(Proc {

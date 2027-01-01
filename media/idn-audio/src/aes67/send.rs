@@ -308,6 +308,9 @@ impl Aes67Sender {
                             continue;
                         }
                     }
+                    // (The media clock's time now: the packet's own, and how late it is.)
+                    let behind = idn_open_protocol::ptp::mono_ns() - due;
+                    packets.called(site_time_of(next, d.rate) + Ns::from(behind));
                     packets.fill(next, &mut buf);
                     encode(&buf, d.encoding, &mut bytes);
                     let ts = rtp_timestamp(next, d.offset);
@@ -404,6 +407,13 @@ impl Aes67Sender {
             channels: &block.channels,
         };
         self.sound.arrived_at(&block, now, here);
+    }
+
+    /// The source of the sound was connected to again: it may be another program by now. If
+    /// its blocks say no place on the timeline their count begins anew, unless the sound goes
+    /// on without a gap. To be said before the first block over the new connection.
+    pub fn another_connection(&self) {
+        self.sound.another_connection();
     }
 
     pub fn stats(&self) -> SendStats {

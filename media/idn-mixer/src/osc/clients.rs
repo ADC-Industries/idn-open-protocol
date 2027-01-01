@@ -14,7 +14,13 @@ pub(super) struct Subscriber {
 /// The settings by address, in their order ([`flatten`]).
 type FlatList = Vec<(String, Value)>;
 
+/// The commands that may wait behind the port's thread ([`Shared::behind`]); one more is
+/// answered `/error`.
+const BEHIND_AT_MOST: usize = 64;
+
 pub(super) struct Shared {
+    /// Itself, for what is done behind it.
+    me: Weak<Shared>,
     pub(super) console: Arc<Console>,
     pub(super) socket: UdpSocket,
     /// The UDP port it listens on.
@@ -23,6 +29,9 @@ pub(super) struct Shared {
     pub(super) allow: Vec<IpAddr>,
     /// What has come and is not done yet.
     pub(super) waiting: Waiting,
+    /// The commands that may wait on a disk ([`Turn::Behind`]) are done here, in their
+    /// order: the messages after them go on.
+    pub(super) behind: Line,
     pub(super) subscribers: Mutex<Vec<Subscriber>>,
     pub(super) stop: AtomicBool,
     /// The desk's settings as JSON, by the desk's version: made again only when it
@@ -242,20 +251,22 @@ impl Shared {
         socket: UdpSocket,
         port: u16,
         allow: Vec<IpAddr>,
-    ) -> Shared {
-        Shared {
+    ) -> Arc<Shared> {
+        Arc::new_cyclic(|me| Shared {
+            me: me.clone(),
             console,
             socket,
             port,
             allow,
             waiting: Waiting::default(),
+            behind: Line::new("idn-mixer-osc-behind", BEHIND_AT_MOST),
             subscribers: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
             cached: Mutex::new(None),
             flat: Mutex::new(None),
             answered: Mutex::new(Answered::default()),
             book: Mutex::new(Book::default()),
-        }
+        })
     }
 
     /// The subscribers now.
@@ -551,10 +562,15 @@ impl Shared {
     /// force together, from one sample, when this returns, and only then are they answered
     /// (what a query finds has every change before it).
     pub(super) fn packets(&self, packets: &[Packet]) {
+        self.packets_after(packets, Duration::ZERO);
+    }
+
+    /// [`Self::packets`], `spent` of each one's [`PACKET_TIME`] gone already.
+    pub(super) fn packets_after(&self, packets: &[Packet], spent: Duration) {
         let mut work = Work::default();
         let ((), failed) = self.console.together(|| {
             for p in packets {
-                self.packet(p, &mut work);
+                self.packet(p, spent, &mut work);
             }
         });
         let Work { mut answers, asked } = work;
@@ -564,22 +580,50 @@ impl Shared {
             }
         }
         for a in answers {
-            let mut msgs = Vec::new();
-            if let Some(addr) = &a.values_of {
-                msgs = query_flat(addr, &self.flat());
-                if a.error.is_none() {
-                    msgs.extend(self.preamps(addr));
-                }
-            }
-            msgs.extend((a.error).map(|e| Message::new("/error", vec![Arg::Str(e)])));
-            self.answer(a.to, &msgs);
+            self.say_answer(a);
         }
     }
 
-    /// One packet's messages. What only changes settings is always done; the other commands
-    /// for [`PACKET_TIME`] together, and those left out are told.
-    fn packet(&self, p: &Packet, work: &mut Work) {
-        let mut time = Duration::ZERO;
+    /// `a` sent, its values as they are now.
+    fn say_answer(&self, a: Answer) {
+        let mut msgs = Vec::new();
+        if let Some(addr) = &a.values_of {
+            msgs = query_flat(addr, &self.flat());
+            if a.error.is_none() {
+                msgs.extend(self.preamps(addr));
+            }
+        }
+        msgs.extend((a.error).map(|e| Message::new("/error", vec![Arg::Str(e)])));
+        self.answer(a.to, &msgs);
+    }
+
+    /// `cmd` of `from`'s message `addr`, done behind this thread; refused, `from` is told as
+    /// of any other. `Err`: too many wait already.
+    fn do_behind(
+        &self,
+        from: SocketAddr,
+        addr: &str,
+        cmd: String,
+        body: Value,
+    ) -> Result<(), Full> {
+        // (It finds the changes before it in force.)
+        self.console.settle();
+        let (me, addr) = (self.me.clone(), addr.to_owned());
+        self.behind.give(move || {
+            let Some(sh) = me.upgrade() else { return };
+            let who = idn_web::Who::osc(from.ip());
+            if let Err(e) = sh.console.command_as(&who, &cmd, &body)
+                && let Some(a) = sh.refused_answer(from, &addr, &e)
+            {
+                sh.say_answer(a);
+            }
+        })
+    }
+
+    /// One packet's messages. What only changes settings is always done, and what goes behind
+    /// this thread; the other commands for [`PACKET_TIME`] together (`time` of it gone), and
+    /// those left out are told.
+    fn packet(&self, p: &Packet, mut time: Duration, work: &mut Work) {
         let mut left = 0;
         for m in p.msgs.iter().flatten() {
             if time >= PACKET_TIME && self.takes_time(m) {
@@ -597,10 +641,21 @@ impl Shared {
         }
     }
 
-    /// Whether `msg` is a command that does more than change settings.
+    /// Whether `msg` is a command that takes this thread's time: it does more than change
+    /// settings, and is done here. (A recording's end was left out after a slow recall, and
+    /// the recording went on.)
     fn takes_time(&self, msg: &Message) -> bool {
         matches!(command_for(msg, &self.settings()),
-            Ok(Some((cmd, body))) if !self.console.joins(&cmd, &body))
+            Ok(Some((cmd, body))) if !self.console.joins(&cmd, &body) && !self.goes_behind(&cmd))
+    }
+
+    /// Whether `cmd` is done behind this thread now.
+    fn goes_behind(&self, cmd: &str) -> bool {
+        match turn_of(cmd) {
+            Turn::Now => false,
+            Turn::Behind => true,
+            Turn::AfterThose => self.behind.busy(),
+        }
     }
 
     /// One message from `from`; the time it took, when it is a command that does more than
@@ -629,6 +684,13 @@ impl Shared {
             }
             Ok(Some((cmd, _))) if cmd.is_empty() => {}
             Ok(Some((cmd, body))) => {
+                if self.goes_behind(&cmd) {
+                    if let Err(e) = self.do_behind(from, &msg.addr, cmd, body) {
+                        let e = format!("{}: busy: {e}", msg.addr);
+                        work.answers.push(Answer::error(from, e));
+                    }
+                    return Duration::ZERO;
+                }
                 let started = (!self.console.joins(&cmd, &body)).then(Instant::now);
                 // Written in the audit as this sender's (§M.25).
                 let who = idn_web::Who::osc(from.ip());

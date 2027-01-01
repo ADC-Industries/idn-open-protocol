@@ -1280,6 +1280,8 @@ fn the_inputs_delay_is_the_longest_that_is_heard() {
         late_least_ms: None,
         clock_left_out: 0,
         learned_from_kept_ms: None,
+        dead_moments: 0,
+        longest_dead_ms: 0.0,
         away,
     };
     let ms = super::state::longest_input_ms;
@@ -1398,6 +1400,7 @@ fn a_recordings_slow_disk_has_settings() {
     let c = small("Slow disk setting test");
     let now = |c: &Console| {
         let s = c.settings();
+        assert_eq!(s.record_buffer_mb, 512);
         (s.record_buffer_s, s.record_late_s, s.record_late_clear_s)
     };
     let watched = |c: &Console| {
@@ -1414,6 +1417,9 @@ fn a_recordings_slow_disk_has_settings() {
         ("record_buffer_s", json!(0)),
         ("record_buffer_s", json!(31)),
         ("record_buffer_s", json!(1.5)),
+        ("record_buffer_mb", json!(15)),
+        ("record_buffer_mb", json!(16_385)),
+        ("record_buffer_mb", json!("512")),
         ("record_late_s", json!(0.4)),
         ("record_late_s", json!(31)),
         ("record_late_clear_s", json!(4)),
@@ -1772,7 +1778,7 @@ fn a_locked_desk_still_hears_which_mix_a_phone_plays() {
 }
 
 /// The `desk` keys a null leaves as they are.
-const DESK_KEYS: [&str; 34] = [
+const DESK_KEYS: [&str; 35] = [
     "solo_afl",
     "auto_park",
     "automix",
@@ -1801,6 +1807,7 @@ const DESK_KEYS: [&str; 34] = [
     "sound_missing_clear_s",
     "record_gap_max_s",
     "record_buffer_s",
+    "record_buffer_mb",
     "record_late_s",
     "record_late_clear_s",
     "plugins_run_without_failed",
@@ -2418,6 +2425,7 @@ fn what_is_kept_with_the_desk_is_taken_from_no_snapshot() {
     other.sound_missing_clear_s = 71;
     other.record_gap_max_s = 11;
     other.record_buffer_s = 12;
+    other.record_buffer_mb = 100;
     other.record_late_s = 6.0;
     other.record_late_clear_s = 72;
     other.plugins_run_without_failed = !desk.plugins_run_without_failed;

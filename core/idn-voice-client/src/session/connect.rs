@@ -135,9 +135,9 @@ async fn connect_overlapped(sh: &Shared) -> Result<(Conn, Value, u64), Refused> 
         return tries.next().await.expect("one try");
     }
     let mut more = every(Instant::now() + gap, gap);
-    // The network changes counted when the newest try began: a wakeup for a change
-    // from before it (a permit left from while connected) starts nothing.
-    let mut newest = sh.net_gen.load(Ordering::SeqCst);
+    // The network changes (and the app's wakings) counted when the newest try began: a
+    // wakeup for one from before it (a permit left from while connected) starts nothing.
+    let mut newest = sh.try_gen();
     loop {
         tokio::select! {
             Some(r) = tries.next() => match r {
@@ -147,13 +147,13 @@ async fn connect_overlapped(sh: &Shared) -> Result<(Conn, Value, u64), Refused> 
                 Err(_) => {}
             },
             _ = more.tick(), if tries.len() < TRIES => {
-                newest = sh.net_gen.load(Ordering::SeqCst);
+                newest = sh.try_gen();
                 tries.push(one());
             }
-            // A new network since the newest try began: a try on it now, not after the
-            // ones begun on the old one give up (one more than the usual most).
+            // A new network, or the app awake again, since the newest try began: a try
+            // now, not after the ones begun before give up (one more than the usual most).
             _ = sh.net.notified(), if tries.len() <= TRIES => {
-                let now = sh.net_gen.load(Ordering::SeqCst);
+                let now = sh.try_gen();
                 if now > newest {
                     newest = now;
                     tries.push(one());

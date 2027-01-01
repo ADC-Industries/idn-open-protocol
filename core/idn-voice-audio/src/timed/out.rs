@@ -4,12 +4,19 @@
 //! The card is only known by its calls: how many samples it has asked for, and when. Its
 //! clock is fitted from them (`idn_sound::fit`), so a call that comes late moves nothing.
 //! Lives on the sound card's thread: after it is made it takes no memory and never waits.
+//!
+//! Where a card ran empty (the program stood still, or the machine was busy), its samples are
+//! heard that much later from then on. The talkers go back to their delays at once, with a
+//! cross-fade: gone back to slowly, the next time would come on top. And what came in while
+//! the card did not ask is not taken for late on its way ([`Speaker::still`]).
 
 use super::{Block, TalkOut};
 use idn_sound::delay::{Delay, Part};
 use idn_sound::fit::{Fit, FitSettings};
 use idn_sound::last::{Last, LastSettings, LastStats};
+use idn_sound::still::Still;
 use idn_sound::time::{Ns, length_ns};
+use std::sync::Arc;
 
 /// How many samples are worked out at a time.
 const PIECE: usize = 480;
@@ -51,6 +58,12 @@ pub struct Speaker<K> {
     settings: SpeakerSettings,
     rate: u32,
     fit: Fit,
+    /// How often the fit had moved its line at once, as last seen here.
+    steps: u64,
+    /// How often it had found it too late, the same.
+    sooner: u64,
+    /// When the card's thread stood still.
+    still: Arc<Still>,
     /// The samples the card has asked for, and how many of them since it was fitted.
     frames: i64,
     since: i64,
@@ -68,6 +81,9 @@ impl<K: Copy + PartialEq> Speaker<K> {
             settings,
             rate,
             fit: Fit::new(rate, settings.fit),
+            steps: 0,
+            sooner: 0,
+            still: Arc::default(),
             frames: 0,
             since: 0,
             slots: Vec::with_capacity(settings.talkers),
@@ -103,6 +119,18 @@ impl<K: Copy + PartialEq> Speaker<K> {
         }
     }
 
+    /// When the card's thread stood still, by its calls ([`Speaker::pull`]): for each talker
+    /// ([`TalkIn::excused_by`](super::TalkIn::excused_by)).
+    pub fn still(&self) -> Arc<Still> {
+        self.still.clone()
+    }
+
+    /// The card said that it lost samples (it ran empty): at its next call each talker goes
+    /// back to its delay at once. Not told, it is found out within a second or two.
+    pub fn card_fault(&mut self) {
+        self.fit.lost_frames();
+    }
+
     /// The card asked for `samples` that were filled in some other way.
     pub fn passed(&mut self, samples: u64) {
         self.frames += samples as i64;
@@ -121,16 +149,33 @@ impl<K: Copy + PartialEq> Speaker<K> {
         }
         let latency = latency_ns.max(0);
         let at = now + Ns::from(latency);
+        let block_ns = length_ns(len as i64, self.rate);
+        self.still.called(now, latency.saturating_add(block_ns));
         let stopped = Ns::from(self.settings.stopped_ns);
-        if self
+        let stopped = self
             .fit
             .time_of(self.frames as f64)
-            .is_some_and(|t| at - t > stopped)
-        {
+            .is_some_and(|t| at - t > stopped);
+        if stopped {
             self.fit.reset();
             self.since = 0;
         }
         self.fit.note(self.frames, at);
+        let steps = self.fit.steps();
+        if std::mem::replace(&mut self.steps, steps) != steps || stopped {
+            // The card's samples are heard at another time than was thought.
+            for s in &mut self.slots {
+                s.out.at_once();
+            }
+        }
+        let sooner = self.fit.sooner();
+        if std::mem::replace(&mut self.sooner, sooner) != sooner {
+            // (The clock was set back, and until this was found the card seemed to hold its
+            // sound for longer than it does.)
+            for s in &mut self.slots {
+                s.out.hold_anew();
+            }
+        }
         let second = i64::from(self.rate);
         if (second..second + len as i64).contains(&self.since) {
             // A card's first second is not like the rest: the fit lets go of it.
@@ -142,7 +187,7 @@ impl<K: Copy + PartialEq> Speaker<K> {
         let mut block = Block {
             now,
             heard: begin,
-            block_ns: length_ns(len as i64, self.rate),
+            block_ns,
             output_ns: (begin - now).clamp(0, Ns::from(latency)) as i64,
             card_ppm: self.fit.ppm(),
         };

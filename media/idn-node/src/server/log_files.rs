@@ -7,7 +7,7 @@ use idn_open_protocol::diag::Owner;
 impl NodeCore {
     /// A line for the log (the panel shows the last 200; also on standard error, for the
     /// service manager's journal, and lost there when that is closed: a line never ends the
-    /// thread that writes it, nor waits for it with the list held).
+    /// thread that says it, nor makes it wait).
     pub fn log(&self, m: &str) {
         // One line: names read from the network are in some (a device named
         // with a line break wrote lines of its own into the log).
@@ -15,7 +15,7 @@ impl NodeCore {
             .chars()
             .map(|c| if c.is_control() { ' ' } else { c })
             .collect();
-        let line = format!("{} {m}", utc_now());
+        let line = format!("{} {m}", utc_text(idn_common::log::line_ms() / 1000));
         {
             let mut l = self.log.lock_ok();
             if l.len() >= 200 {
@@ -23,7 +23,7 @@ impl NodeCore {
             }
             l.push_back(line.clone());
         }
-        idn_common::log::to_stderr(&line);
+        idn_common::log::stderr_later(&line);
     }
 
     /// The last log lines.

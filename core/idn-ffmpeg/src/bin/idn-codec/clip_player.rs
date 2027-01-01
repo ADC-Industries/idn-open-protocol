@@ -54,17 +54,17 @@ pub(super) fn clip_player(mut args: idn_open_protocol::cli::Args) {
                     let _ = tx.send(c);
                 }
                 // (Not repeated: it may hold an address.)
-                None => eprintln!("a line that is no command"),
+                None => idn_common::err_line!("a line that is no command"),
             }
         }
         // Whoever started it is gone, or done with it: also while a file is being opened.
-        std::process::exit(0);
+        idn_common::log::exit(0);
     });
     let node = site
         .then(|| {
             // (Why is said here alone: it can name an address.)
             let said = |why: &str| {
-                eprintln!("waiting for the IDN Node ({why})");
+                idn_common::err_line!("waiting for the IDN Node ({why})");
                 say(&Report::NodeAway.line());
             };
             // (One that answers slowly takes seconds before it is said to be away.)
@@ -83,8 +83,8 @@ pub(super) fn clip_player(mut args: idn_open_protocol::cli::Args) {
         ..Default::default()
     })
     .unwrap_or_else(|e| {
-        eprintln!("publisher: {e}");
-        std::process::exit(1)
+        idn_common::err_line!("publisher: {e}");
+        idn_common::log::exit(1)
     });
     // (Opening the graphics device has a limit of its own with whoever started it, told by
     // this word: one that starts slowly doesn't hang.)
@@ -134,8 +134,8 @@ fn says_alive(every: Duration) {
             Look::Reads => say(&Report::Waits.line()),
             Look::Stands => {}
             Look::Died => {
-                eprintln!("a thread that plays ended by a fault in the program");
-                std::process::exit(1);
+                idn_common::err_line!("a thread that plays ended by a fault in the program");
+                idn_common::log::exit(1);
             }
         }
         std::thread::sleep(every);
@@ -205,7 +205,7 @@ impl Player {
         self.say(Report::CantSend {
             error: e.to_string(),
         });
-        std::process::exit(1);
+        idn_common::log::exit(1);
     }
 
     fn status(&self) -> Option<Report> {
@@ -265,7 +265,7 @@ impl Player {
             Command::Items(items) => {
                 if let Plays::List(p) = &self.plays {
                     if let Err(e) = p.set_items(items.clone()) {
-                        eprintln!("the list's items: {e}");
+                        idn_common::err_line!("the list's items: {e}");
                         return;
                     }
                     self.numbered(&items);

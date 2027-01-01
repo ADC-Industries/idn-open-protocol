@@ -20,7 +20,7 @@ pub fn serve_if_asked() {
         _ => Priority::Low,
     };
     let Ok((input, mut output)) = protocol_pipes() else {
-        std::process::exit(1)
+        idn_common::log::exit(1)
     };
     // Hello first, at the priority it was started with (a busy machine would otherwise
     // hold up the greeting past the engine's patience). No thread exists yet.
@@ -29,12 +29,12 @@ pub fn serve_if_asked() {
         .and_then(|()| output.flush())
         .is_err()
     {
-        std::process::exit(1)
+        idn_common::log::exit(1)
     }
     // Then the priority: still before any thread exists.
     let priority = set_priority(level);
     serve(input, output, priority);
-    std::process::exit(0)
+    idn_common::log::exit(0)
 }
 
 /// This process's standard input and output for the frames, standard output then pointed

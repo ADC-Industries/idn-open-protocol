@@ -228,7 +228,7 @@ fn run(standalone: bool) -> std::io::Result<()> {
     let password = start_password(env, from_file);
     let config = crate::config::SmConfig::load(&dir, &cli, false)?;
     let link = if link {
-        println!("{}", config.describe());
+        idn_common::out_line!("{}", config.describe());
         Some(config.link_component()?)
     } else {
         None
@@ -250,7 +250,7 @@ fn run(standalone: bool) -> std::io::Result<()> {
             restored,
             ..config.host_config(link)
         },
-        |line| println!("{line}"),
+        |line| idn_common::out_line!("{line}"),
     )?;
     let a = site.authority().clone();
     // Operator commands on stdin. Without a console (stdin closed), it keeps serving
@@ -260,9 +260,9 @@ fn run(standalone: bool) -> std::io::Result<()> {
     // (The authority's handle let go first: it holds the site's database, which the stop
     // waits to see closed.)
     drop(a);
-    println!("stopping");
+    idn_common::out_line!("stopping");
     site.stop();
-    println!("stopped");
+    idn_common::out_line!("stopped");
     Ok(())
 }
 
@@ -394,19 +394,19 @@ fn restore_first(
             crate::restores::restore_begins(dir, &crate::tokens::restore_note(keep, keep_logins))?;
             idn_open_protocol::backup::restore(&files, dir, true)?;
             crate::restores::restore_in_place(dir)?;
-            println!(
+            idn_common::out_line!(
                 "restored {} files from the backup of {} ({})",
                 files.len(),
                 m.created,
                 m.build
             );
-            println!("{}", crate::REVOKED_SINCE);
+            idn_common::out_line!("{}", crate::REVOKED_SINCE);
             restored = true;
         }
         // The panel's staged backup here too (`--setup`, and before a password file is
         // set: the backup's folder mustn't then replace it).
         if crate::site_lists::apply_staged(dir)? {
-            println!("restored the backup the panel staged");
+            idn_common::out_line!("restored the backup the panel staged");
             restored = true;
         }
     } else if restore.is_some() {
@@ -418,11 +418,11 @@ fn restore_first(
 /// A discovery server alone (no site), until a stop.
 fn discovery_alone(port: u16) -> std::io::Result<()> {
     let server = idn_open_protocol::discovery::DiscoveryServer::start(port)?;
-    println!("discovery server listening on port {}", server.port());
+    idn_common::out_line!("discovery server listening on port {}", server.port());
     let rx = inputs(false);
     while next_line(&rx).is_some() {}
     drop(server);
-    println!("discovery server stopped");
+    idn_common::out_line!("discovery server stopped");
     Ok(())
 }
 
@@ -448,7 +448,7 @@ fn set_up(
     crate::restores::refuse_under_way(dir)?;
     let mut restored = restored;
     if crate::site_lists::apply_staged(dir)? {
-        println!("restored the backup the panel staged");
+        idn_common::out_line!("restored the backup the panel staged");
         restored = true;
     }
     let file = dir.join(crate::site_lists::STORE_FILE);
@@ -488,7 +488,7 @@ fn password_from_file(password_file: &Option<String>) -> std::io::Result<Option<
                     idn_web::PasswordGate::MIN_PASSWORD
                 ))
             })?;
-            println!("site password from {f}");
+            idn_common::out_line!("site password from {f}");
             Some(p)
         }
         None => None,

@@ -28,10 +28,15 @@ const COMMANDS: [&str; 9] = [
     "player_patch",
 ];
 
+/// Whether `cmd` is one of them.
+pub(super) fn is_player_command(cmd: &str) -> bool {
+    COMMANDS.contains(&cmd)
+}
+
 /// The player's commands that run while the desk is locked: all but its patch (they
 /// change no setting of the desk's; a service is played through a locked desk).
 pub(super) fn works_locked(cmd: &str) -> bool {
-    cmd != "player_patch" && COMMANDS.contains(&cmd)
+    cmd != "player_patch" && is_player_command(cmd)
 }
 
 /// How much of the tracks converted to the desk's rate is kept, GB, when

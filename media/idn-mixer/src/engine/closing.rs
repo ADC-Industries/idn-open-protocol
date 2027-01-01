@@ -43,6 +43,9 @@ impl Drop for Console {
         if let Some(t) = self.watch.take() {
             let _ = t.join();
         }
+        if let Some(t) = self.problems_watch.take() {
+            let _ = t.join();
+        }
         if let Some(t) = self.follow.take() {
             let _ = t.join();
         }

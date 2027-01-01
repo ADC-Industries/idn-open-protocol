@@ -189,6 +189,11 @@ pub fn voice_https(api_port: Option<u16>) -> io::Result<Option<SocketAddr>> {
     address("IDN_VOICE_HTTPS", &default.to_string())
 }
 
+/// Whether `IDN_VOICE` says that Voice runs in a program of its own.
+fn voice_elsewhere() -> bool {
+    switches::value("IDN_VOICE").is_some_and(|v| v.trim().eq_ignore_ascii_case("elsewhere"))
+}
+
 /// The most addresses in `IDN_DISCOVERY_PUBLIC`.
 const DISCOVERY_PUBLIC_MOST: usize = 8;
 
@@ -252,6 +257,9 @@ pub struct SmConfig {
     pub mqtt_commands: Setting<bool>,
     /// IDN Voice at `/voice` (`IDN_VOICE`; on by default, off for a sidecar).
     pub voice: Setting<bool>,
+    /// It runs in a program of its own, `idn-voice-server` (`IDN_VOICE=elsewhere`, which also
+    /// turns [`voice`](Self::voice) on).
+    pub voice_elsewhere: bool,
     /// Text messages in it (`IDN_MESSAGING`): `None` as `voice`; on with Voice off, messages
     /// alone.
     pub messaging: Setting<Option<bool>>,
@@ -325,10 +333,18 @@ impl SmConfig {
                 value: on_off("IDN_MQTT_COMMANDS", false),
                 from: on_off_layer("IDN_MQTT_COMMANDS"),
             },
-            voice: Setting {
-                value: on_off("IDN_VOICE", !sidecar),
-                from: on_off_layer("IDN_VOICE"),
+            voice: if voice_elsewhere() {
+                Setting {
+                    value: true,
+                    from: layer("IDN_VOICE"),
+                }
+            } else {
+                Setting {
+                    value: on_off("IDN_VOICE", !sidecar),
+                    from: on_off_layer("IDN_VOICE"),
+                }
             },
+            voice_elsewhere: voice_elsewhere(),
             messaging: Setting {
                 value: on_off_given("IDN_MESSAGING", "as Voice"),
                 from: on_off_layer("IDN_MESSAGING"),
@@ -390,6 +406,7 @@ impl SmConfig {
             host: None,
             node: None,
             voice: self.voice.value,
+            voice_elsewhere: self.voice_elsewhere,
             voice_https: None,
             messaging: self.messaging.value,
             programs_dir: None,
@@ -412,7 +429,11 @@ impl SmConfig {
             self.quic.from.as_str(),
             addr(self.mqtt.value),
             self.mqtt.from.as_str(),
-            if self.voice.value { "on" } else { "off" },
+            match (self.voice.value, self.voice_elsewhere) {
+                (true, true) => "elsewhere",
+                (true, false) => "on",
+                (false, _) => "off",
+            },
             self.voice.from.as_str(),
             if self.messaging.value.unwrap_or(self.voice.value) {
                 "on"

@@ -308,6 +308,8 @@ pub(super) fn shared(
         audit: audit.clone(),
         events,
         watcher: Mutex::default(),
+        ended: Mutex::default(),
+        unread_seen: Mutex::default(),
         listed: Mutex::new(None),
         unlisted_heard: Mutex::default(),
         slow_blocks: AtomicU64::new(0),
@@ -404,6 +406,7 @@ impl RoutedInputs {
     fn on_event(&self, ev: RouterEvent<'_>) {
         match ev {
             RouterEvent::Block(b) => self.on_block(b),
+            RouterEvent::Connected(tx) => self.engine.net_connected(tx),
             RouterEvent::Gone(tx) => {
                 self.engine.net_gone(tx);
                 self.heard.lock_ok().remove(tx);
@@ -463,6 +466,7 @@ impl RoutedInputs {
 pub(super) struct Threads {
     pub(super) clock: std::thread::JoinHandle<()>,
     pub(super) watch: std::thread::JoinHandle<()>,
+    pub(super) problems: std::thread::JoinHandle<()>,
     pub(super) follow: Option<std::thread::JoinHandle<()>>,
     pub(super) switcher_outputs: Option<std::thread::JoinHandle<()>>,
     pub(super) x32_watch: Option<std::thread::JoinHandle<()>>,
@@ -471,9 +475,9 @@ pub(super) struct Threads {
     pub(super) following: Option<std::thread::JoinHandle<()>>,
 }
 
-/// Starts the desk's threads, in this order: the clock, the plugins' watch, audio follows
-/// video, switchers' outputs (with a Node, or one to come), the X32, feedback detection. An
-/// offline desk has the first two only (it follows no switcher, reaches no X32, and has no
+/// Starts the desk's threads, in this order: the clock, the plugins' watch, the failure
+/// watch, audio follows video, switchers' outputs (with a Node, or one to come), the X32,
+/// feedback detection. An offline desk has the first three only (it follows no switcher, reaches no X32, and has no
 /// room to feed back in), and its watch on a recording being made that it follows.
 pub(super) fn threads(shared: &Arc<Shared>) -> io::Result<Threads> {
     crate::said::ready();
@@ -482,6 +486,7 @@ pub(super) fn threads(shared: &Arc<Shared>) -> io::Result<Threads> {
         return Ok(Threads {
             clock: std::thread::spawn(|| ()),
             watch: std::thread::spawn(|| ()),
+            problems: std::thread::spawn(|| ()),
             follow: None,
             switcher_outputs: None,
             x32_watch: None,
@@ -530,6 +535,19 @@ pub(super) fn threads(shared: &Arc<Shared>) -> io::Result<Threads> {
                 )
             })?
     };
+    let problems = {
+        let shared = shared.clone();
+        std::thread::Builder::new()
+            .name("idn-mixer-problems".into())
+            .spawn(move || {
+                idn_common::heartbeat::keep_running(
+                    "the desk's failure watch",
+                    &shared.stop,
+                    &idn_common::heartbeat::Heartbeat::new(),
+                    || problems::keep_watching(&shared),
+                )
+            })?
+    };
     if shared.cfg.offline {
         // A recording another desk is still making, followed (§M.36): its markers read
         // again as they change, its end told.
@@ -542,6 +560,7 @@ pub(super) fn threads(shared: &Arc<Shared>) -> io::Result<Threads> {
         return Ok(Threads {
             clock,
             watch,
+            problems,
             follow: None,
             switcher_outputs: None,
             x32_watch: None,
@@ -586,6 +605,7 @@ pub(super) fn threads(shared: &Arc<Shared>) -> io::Result<Threads> {
     Ok(Threads {
         clock,
         watch,
+        problems,
         follow: Some(follow),
         switcher_outputs,
         x32_watch: Some(x32_watch),

@@ -155,6 +155,8 @@ struct Queue {
 struct Waiting {
     events: VecDeque<InputEvent>,
     sound: Duration,
+    /// Whoever waits for the next one is to look at something else ([`Input::wake`]).
+    woken: bool,
 }
 
 impl Waiting {
@@ -523,7 +525,8 @@ const MAX_AUDIO_WAITING: usize = 4096;
 /// busy), so it is skipped. Drop frames, never stall.
 #[derive(Clone)]
 struct Inbox {
-    tx: Sender<Incoming>,
+    /// Each with when it was handed in.
+    tx: Sender<(Instant, Incoming)>,
     video_waiting: Arc<AtomicUsize>,
     audio_waiting: Arc<AtomicUsize>,
     /// A video message was dropped on arrival: the reference picture is stale (§E.15.4).
@@ -588,7 +591,10 @@ struct Worker {
     queue: Arc<Queue>,
     stop: Arc<AtomicBool>,
     tx: Inbox,
-    rx: Receiver<Incoming>,
+    rx: Receiver<(Instant, Incoming)>,
+    /// When the message being handled was handed in, until it is said of its sound
+    /// ([`AudioIn::read`]).
+    read: Option<Instant>,
     /// What belongs to the session, and to its source ([`Worker::replace_session`]).
     session: Session,
     /// The endpoints media comes in on.

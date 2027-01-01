@@ -16,10 +16,22 @@
 //! lost frames or the clock has stepped: the line is moved to where the calls are now,
 //! with the slope it had, and the fit says so.
 //!
+//! A card that says itself that it lost frames is not waited for so long
+//! ([`Fit::lost_frames`]): the line is moved to its next call at once, and once more, to
+//! where its calls really are, when they have come evenly again
+//! ([`FitSettings::settle_ns`]).
+//!
 //! The same fit follows a source on another clock by when its blocks arrive. There a
 //! network lies between, and the figures for a card are wrong: a network that is slower
 //! for a second is lateness, to be learned, and not another clock. Such a fit is made
-//! with [`FitSettings::over_network`].
+//! with [`FitSettings::over_network`]. A smaller step is followed there too, once it has
+//! stayed: when for some windows running every earliest call is off the line by as much
+//! ([`FitSettings::step_windows`]). And a source that made no sound for a while, because it
+//! paused or its own time was set back, is followed sooner than a line that broke: a network
+//! that held its blocks up hands them all on at once, so blocks that come at their usual pace
+//! after such a gap were made that much later ([`FitSettings::resume_ns`]). That is about the
+//! line alone, and after a short gap too; what the playing end makes of a long one is said in
+//! [`crate::pause`].
 
 use crate::time::Ns;
 use std::collections::VecDeque;
@@ -43,6 +55,24 @@ pub struct FitSettings {
     /// before, once they lie on a line of their own; 0: this is not looked for. What was
     /// seen before them is then forgotten at once, not after all the windows.
     pub turn_windows: usize,
+    /// How long a card that lost frames ([`Fit::lost_frames`]) is watched before its line is
+    /// set down for good, in nanoseconds: on the earliest call of the second half of that
+    /// time. In the first half its buffer fills again, and it says that it holds less than
+    /// it does. 0: its next call alone counts.
+    pub settle_ns: i64,
+    /// A step of less than [`FitSettings::break_ns`] is looked for from this on, in
+    /// nanoseconds.
+    pub step_least_ns: i64,
+    /// For how many windows running the earliest call must be later than the line by as much
+    /// each time, to within a quarter, until the line is set down there; 0: such a step is
+    /// not looked for. A step that is taken back after it was followed doubles this, up to
+    /// half of [`FitSettings::windows`]: it was the way here, which is slower at times. A step
+    /// the other way is followed at once, since no call is early.
+    pub step_windows: usize,
+    /// After a gap that makes a call later than the line by [`FitSettings::break_ns`] or more:
+    /// for how long the calls after it must come at their usual pace, in nanoseconds, until
+    /// the line is set down there; 0: only a line that is broken is.
+    pub resume_ns: i64,
     /// What takes the place of some of these where a network lies between.
     pub network: NetworkFit,
 }
@@ -58,6 +88,15 @@ pub struct NetworkFit {
     /// moves the line in the end, when the last blocks that came the quicker way are
     /// forgotten. All of it at once would be heard as a break; this slowly it is not.
     pub most_rise_ns_per_s: i64,
+    /// In place of [`FitSettings::step_least_ns`]: more than a network that stays as it is
+    /// makes its quickest blocks differ by.
+    pub step_least_ns: i64,
+    /// In place of [`FitSettings::step_windows`]: longer than a network is mostly busy
+    /// without a quick block in between.
+    pub step_windows: usize,
+    /// In place of [`FitSettings::resume_ns`]: longer than a network takes to hand on what it
+    /// held up, and long enough for a few of the longest blocks.
+    pub resume_ns: i64,
     /// For a source whose clock was found to slide ([`FitSettings::of_slide`]), in place
     /// of [`FitSettings::most_ppm`]: such a clock is broken, and runs as far off as it
     /// likes. (No more than the converter can follow, 50,000.)
@@ -73,6 +112,9 @@ impl Default for NetworkFit {
         Self {
             break_ns: 60_000_000,
             most_rise_ns_per_s: 500_000,
+            step_least_ns: 8_000_000,
+            step_windows: 6,
+            resume_ns: 200_000_000,
             slide_most_ppm: 20_000.0,
             slide_windows: 32,
             slide_turn_windows: 7,
@@ -86,6 +128,9 @@ impl FitSettings {
         Self {
             break_ns: self.network.break_ns,
             most_rise_ns_per_s: self.network.most_rise_ns_per_s,
+            step_least_ns: self.network.step_least_ns,
+            step_windows: self.network.step_windows,
+            resume_ns: self.network.resume_ns,
             ..self
         }
     }
@@ -96,6 +141,7 @@ impl FitSettings {
             most_ppm: self.network.slide_most_ppm.max(self.most_ppm),
             windows: self.network.slide_windows,
             turn_windows: self.network.slide_turn_windows,
+            step_windows: 0,
             ..self
         }
     }
@@ -110,6 +156,10 @@ impl Default for FitSettings {
             break_ns: 2_000_000,
             most_rise_ns_per_s: 0,
             turn_windows: 0,
+            settle_ns: 100_000_000,
+            step_least_ns: 0,
+            step_windows: 0,
+            resume_ns: 0,
             network: NetworkFit::default(),
         }
     }
@@ -128,6 +178,29 @@ const TURN_PACE: f64 = 500e-6;
 const TURN_OFF_NS: f64 = 2e6;
 /// How far the newest calls may lie off their own line then, in nanoseconds.
 const TURN_BEND_NS: f64 = 1e6;
+
+/// Windows running whose earliest calls are later than the line by as much each time.
+#[derive(Clone, Copy, Debug)]
+struct Above {
+    windows: usize,
+    /// The least and the most they were later by, in nanoseconds.
+    least: f64,
+    most: f64,
+    /// [`Fit::on_line`] before the first of them.
+    from: Ns,
+}
+
+/// The calls since a gap after which they were later than the line.
+#[derive(Clone, Copy, Debug)]
+struct Paused {
+    since: Ns,
+    /// In the first half of [`FitSettings::resume_ns`] and in the second: how many calls, and
+    /// how much later than the line the earliest was, in nanoseconds.
+    calls: [u32; 2],
+    least: [f64; 2],
+    /// The earliest of all: frame, time, and how far off the line.
+    best: (f64, f64, f64),
+}
 
 /// The fit of one card. See the module's text.
 #[derive(Clone, Debug)]
@@ -148,12 +221,31 @@ pub struct Fit {
     on_line: Ns,
     /// The last time the fit started again ([`Fit::broke`]).
     broke: Option<(Ns, i64)>,
+    /// A step that may be one, how many windows it takes to be sure of it
+    /// ([`FitSettings::step_windows`]), and how far the last one was that was followed, in
+    /// nanoseconds, until it is taken back.
+    above: Option<Above>,
+    sure_after: usize,
+    stepped: Option<f64>,
+    /// The call before, and a gap that may have been a pause.
+    last: Option<(f64, f64)>,
+    paused: Option<Paused>,
     kept: VecDeque<(f64, f64)>,
     /// Room for [`Fit::under`]'s work, so that it takes no memory on a sound thread.
     hull: Vec<(f64, f64)>,
     off_line: u32,
     restarts: u64,
     turns: u64,
+    /// The calls before were let go of, and none has come since: a window begins with the
+    /// next, so that not one late call alone says where the line lies.
+    forgot: bool,
+    /// The card lost frames, and has not called since.
+    lost: bool,
+    /// Until when its calls are watched after that ([`FitSettings::settle_ns`]).
+    settles: Option<Ns>,
+    /// How often the line was moved at once, and how often it had lain too late until then.
+    steps: u64,
+    sooner: u64,
     /// From how many kept calls on the slope is taken: more after [`Fit::forget`],
     /// which keeps a slope that was good.
     least: usize,
@@ -180,11 +272,21 @@ impl Fit {
             window_end: 0,
             on_line: 0,
             broke: None,
+            above: None,
+            sure_after: settings.step_windows,
+            stepped: None,
+            last: None,
+            paused: None,
             kept: VecDeque::with_capacity(settings.windows + 1),
             hull: Vec::with_capacity(settings.windows + 1),
             off_line: 0,
             restarts: 0,
             turns: 0,
+            forgot: false,
+            lost: false,
+            settles: None,
+            steps: 0,
+            sooner: 0,
             least: LEAST_FOR_SLOPE,
         }
     }
@@ -239,6 +341,26 @@ impl Fit {
         };
         let x = (frame - frame0) as f64;
         let y = (at - at0) as f64;
+        if std::mem::take(&mut self.lost) {
+            // (Nor is what comes a step back from one that was followed, or a gap.)
+            (self.stepped, self.last) = (None, None);
+            self.forget();
+            if (y - self.line(x)).abs() > self.settings.break_ns as f64 {
+                self.begin_again(frame, at);
+                self.steps += 1;
+            }
+            let settle = self.settings.settle_ns;
+            self.settles = (settle > 0).then(|| at + Ns::from(settle));
+            return;
+        }
+        if let Some(end) = self.settles {
+            self.settle(x, y, at, end);
+            return;
+        }
+        if std::mem::take(&mut self.forgot) {
+            self.window_begin = at;
+            self.window_end = at + Ns::from(self.settings.window_ns);
+        }
         let mut off = y - self.line(x);
         // A call cannot be early. While the line is young it is set down on such a call
         // at once, and what was seen before lies that much further above it.
@@ -252,6 +374,7 @@ impl Fit {
         if self.best.is_none_or(|(_, _, best)| off < best) {
             self.best = Some((x, y, off));
         }
+        self.look_for_a_pause((x, y, off), at);
         let window = i128::from(self.settings.window_ns);
         if self.window_end - at > 2 * window {
             // The time went back: the running window would last until it is there again.
@@ -279,10 +402,47 @@ impl Fit {
         self.best = None;
         self.kept.clear();
         self.off_line = 0;
+        (self.forgot, self.lost, self.settles) = (false, false, None);
+        self.above = None;
+        self.sure_after = self.settings.step_windows;
+        self.stepped = None;
+        (self.last, self.paused) = (None, None);
         self.least = LEAST_FOR_SLOPE;
         self.window_begin = at;
         self.on_line = at;
         self.window_end = at + i128::from(self.settings.window_ns);
+    }
+
+    /// A call while a card that lost frames is watched, until `end`. The line stays where it
+    /// is until then; it is then set down on the earliest call of the second half.
+    fn settle(&mut self, x: f64, y: f64, at: Ns, end: Ns) {
+        let settle = Ns::from(self.settings.settle_ns);
+        let left = end - at;
+        if left > settle {
+            // The time went back: it would last until it is there again.
+            self.settles = Some(at + settle);
+            return;
+        }
+        if left > settle / 2 {
+            return;
+        }
+        let off = y - self.line(x);
+        if self.best.is_none_or(|(_, _, best)| off < best) {
+            self.best = Some((x, y, off));
+        }
+        if left > 0 {
+            return;
+        }
+        self.settles = None;
+        if let Some((x, y, off)) = self.best.take() {
+            self.offset += off;
+            self.kept.push_back((x, y));
+            self.steps += 1;
+        }
+        self.forgot = false;
+        self.window_begin = at;
+        self.on_line = at;
+        self.window_end = at + Ns::from(self.settings.window_ns);
     }
 
     /// A window ends: its earliest call is kept and the line is laid again.
@@ -304,21 +464,27 @@ impl Fit {
                 // where the calls are now, on this window's earliest and not on one
                 // call, and keeps its slope, which the step did not change.
                 self.restarts += 1;
+                self.steps += 1;
+                self.sooner += u64::from(off < 0.0);
                 self.broke = Some((self.on_line, off as i64));
                 self.on_line = began;
-                self.forget();
+                self.let_go();
                 self.offset = y - x * self.period * (1.0 + self.drift);
                 self.kept.push_back((x, y));
             }
             return;
         }
         self.off_line = 0;
+        if self.has_stepped((x, y), off, began) {
+            return;
+        }
         if on_line {
             self.on_line = began;
         }
         if self.kept.len() == self.settings.windows {
             self.kept.pop_front();
         }
+        let anew = self.kept.is_empty();
         self.kept.push_back((x, y));
         let turned = self.turned();
         self.lay();
@@ -327,6 +493,130 @@ impl Fit {
             let over = self.line(x) - was - most * 1e-9;
             self.offset -= over.max(0.0);
         }
+        if anew && (self.line(x) - was).abs() > self.settings.break_ns as f64 {
+            // (Nothing holds it where it was: a card's first moments, or what came before
+            // [`Fit::forget`], told the time wrong.)
+            self.steps += 1;
+        }
+    }
+
+    /// Sets the line down where the calls are after a gap, once it is known that nothing was
+    /// held up in it: `call` is the newest (frame, time, how far off the line), at the moment
+    /// `at`. What was held up comes all at once, and is caught up with the line then.
+    fn look_for_a_pause(&mut self, call: (f64, f64, f64), at: Ns) {
+        let for_ns = Ns::from(self.settings.resume_ns);
+        if for_ns <= 0 {
+            return;
+        }
+        let (x, y, off) = call;
+        let before = self.last.replace((x, y));
+        let breaks = self.settings.break_ns as f64;
+        if off <= breaks {
+            self.paused = None;
+            return;
+        }
+        if self.paused.is_none() {
+            // (Later than the one before by all of it: there was a gap.)
+            let gap = before.map_or(0.0, |(x0, y0)| {
+                y - y0 - (x - x0) * self.period * (1.0 + self.drift)
+            });
+            if gap < breaks || self.kept.len() < LEAST_FOR_SLOPE {
+                return;
+            }
+        }
+        let paused = self.paused.get_or_insert(Paused {
+            since: at,
+            calls: [0; 2],
+            least: [f64::INFINITY; 2],
+            best: call,
+        });
+        let passed = at - paused.since;
+        let half = usize::from(passed >= for_ns / 2);
+        paused.calls[half] += 1;
+        paused.least[half] = paused.least[half].min(off);
+        if off < paused.best.2 {
+            paused.best = call;
+        }
+        if passed < for_ns {
+            return;
+        }
+        let Paused {
+            calls, least, best, ..
+        } = *paused;
+        self.paused = None;
+        let even = (least[0] - least[1]).abs() <= breaks / 16.0;
+        if calls.iter().any(|n| *n < 2) || !even {
+            // (Still on the way to where they were, or not to be told: as a line that breaks.)
+            return;
+        }
+        let (x, y, by) = best;
+        self.restarts += 1;
+        self.broke = Some((self.on_line, by as i64));
+        self.on_line = at;
+        self.let_go();
+        self.offset += by;
+        self.kept.push_back((x, y));
+    }
+
+    /// Whether the clock has stepped by less than breaks the line, by the earliest call of the
+    /// window that `began` then, which is `off` the line. The line is then set down where the
+    /// calls are now and keeps its slope: what was kept from before the step would tilt it.
+    fn has_stepped(&mut self, call: (f64, f64), off: f64, began: Ns) -> bool {
+        let least = self.settings.step_least_ns.max(0) as f64;
+        if self.settings.step_windows == 0 || self.kept.len() < LEAST_FOR_SLOPE {
+            self.above = None;
+            return false;
+        }
+        if off < -least {
+            if self.stepped.take().is_some_and(|by| -off > by / 2.0) {
+                let most = (self.settings.windows / 2).max(self.sure_after);
+                self.sure_after = self.sure_after.saturating_mul(2).min(most);
+            }
+            self.on_line = began;
+            self.let_go();
+            self.offset += off;
+            self.kept.push_back(call);
+            return true;
+        }
+        if off <= least {
+            self.above = None;
+            return false;
+        }
+        let first = Above {
+            windows: 1,
+            least: off,
+            most: off,
+            from: self.on_line,
+        };
+        let above = self
+            .above
+            .map(|a| Above {
+                windows: a.windows + 1,
+                least: a.least.min(off),
+                most: a.most.max(off),
+                ..a
+            })
+            .filter(|a| (a.most - a.least) * 4.0 <= a.least)
+            .unwrap_or(first);
+        self.above = Some(above);
+        if above.windows < self.sure_after {
+            return false;
+        }
+        self.restarts += 1;
+        self.broke = Some((above.from, above.least as i64));
+        self.on_line = began;
+        // (Those since the step are of the new line.)
+        let mut kept = std::mem::take(&mut self.kept);
+        kept.drain(..kept.len().saturating_sub(above.windows - 1));
+        self.let_go();
+        self.kept = kept;
+        self.offset += above.least;
+        self.stepped = Some(above.least);
+        if self.kept.len() == self.settings.windows {
+            self.kept.pop_front();
+        }
+        self.kept.push_back(call);
+        true
     }
 
     /// Lays the line under the kept calls.
@@ -438,6 +728,33 @@ impl Fit {
         self.restarts
     }
 
+    /// How often the line was moved at once, not a little at a time: when it was found to be
+    /// off the calls ([`Fit::restarts`]), when it was laid the first time after
+    /// [`Fit::forget`] and lay elsewhere, and after the card lost frames
+    /// ([`Fit::lost_frames`]). What is played by the line lies that much elsewhere from
+    /// then on, and whoever plays it goes back to its delay at once
+    /// ([`Player::at_once`](crate::play::Player::at_once)).
+    ///
+    /// Of a card, that is. The steps and pauses of a source that are only followed over a
+    /// network ([`FitSettings::step_windows`], [`FitSettings::resume_ns`]) are not among them:
+    /// no card's frames are heard elsewhere for those. ([`Fit::restarts`] tells of them.)
+    pub fn steps(&self) -> u64 {
+        self.steps
+    }
+
+    /// How often the line was found to lie too late ([`Fit::restarts`] with [`Fit::broke`]
+    /// below 0): this machine's clock was set back, say. Until then a card seemed to hold its
+    /// sound for longer than it does, by as much. Whoever holds the delay wanted lets go of it
+    /// then ([`Held::begin_anew`](crate::delay::Held::begin_anew)): it was never needed.
+    pub fn sooner(&self) -> u64 {
+        self.sooner
+    }
+
+    /// Whether a card that lost frames is still watched ([`FitSettings::settle_ns`]).
+    pub fn settling(&self) -> bool {
+        self.settles.is_some()
+    }
+
     /// The last time it had to: from when on calls were off the line it had (or a little
     /// before), and by how much the line was moved, in nanoseconds (above 0: later).
     pub fn broke(&self) -> Option<(Ns, i64)> {
@@ -453,13 +770,29 @@ impl Fit {
     /// Lets go of the calls kept so far and keeps the line: it is set down again on
     /// the calls from here on, a window at a time, without a step from one late call,
     /// and keeps its slope until there are enough of them to take a better one from.
-    /// For when what was seen so far is not like what comes: a card's first moments, a
-    /// card that lost frames.
+    /// For when what was seen so far is not like what comes: a card's first moments. (A
+    /// card that lost frames: [`Fit::lost_frames`].)
     pub fn forget(&mut self) {
+        self.let_go();
+        self.forgot = true;
+    }
+
+    /// The same where the line is set down anew right after it.
+    fn let_go(&mut self) {
         self.kept.clear();
         self.best = None;
         self.off_line = 0;
+        self.forgot = false;
+        self.above = None;
+        self.paused = None;
         self.keep_slope();
+    }
+
+    /// The card said that it lost frames: its count stands behind the time from here on. The
+    /// line is moved to its next call at once, unless nothing was lost after all, and once
+    /// more when its calls have settled ([`FitSettings::settle_ns`]). It keeps its slope.
+    pub fn lost_frames(&mut self) {
+        self.lost = true;
     }
 
     /// The slope in hand, if there is one, holds until many calls say better.
@@ -551,6 +884,72 @@ mod tests {
         assert!((fit.ppm() - 10.0).abs() < 2.0, "{}", fit.ppm());
     }
 
+    /// A card that says it lost 60 ms is on its line again at its next call, and exactly there
+    /// a tenth of a second later, though it says at first that it holds 6 ms less than it does.
+    /// Its slope is kept.
+    #[test]
+    fn a_card_that_says_it_lost_frames_is_on_its_line_at_once() {
+        for early in [0i128, 6_000_000] {
+            let mut fit = Fit::new(RATE, FitSettings::default());
+            let mut frames = run(&mut fit, 0, 20, 40.0, 0, 5);
+            let start: Ns = 60_000_000;
+            fit.lost_frames();
+            for k in 0..20 * i64::from(RATE) / BLOCK {
+                frames += BLOCK;
+                let heard = truth(frames as f64, 40.0, start);
+                let says = if k < 8 { early } else { 0 };
+                fit.note(frames, heard + 20_000 - says);
+                let off = fit.time_of(frames as f64).unwrap() - heard;
+                let least = if k < 80 { -50_000 - early } else { -50_000 };
+                assert!((least..100_000).contains(&off), "call {k}: off by {off} ns");
+            }
+            assert_eq!((fit.restarts(), fit.steps()), (0, 2), "{early}");
+            assert!((fit.ppm() - 40.0).abs() < 2.0, "{}", fit.ppm());
+        }
+    }
+
+    /// A card that tells of a fault and lost nothing stays on its line, also where its next
+    /// call comes late.
+    #[test]
+    fn a_fault_that_lost_nothing_moves_no_line() {
+        let mut fit = Fit::new(RATE, FitSettings::default());
+        let mut frames = run(&mut fit, 0, 20, 40.0, 0, 5);
+        fit.lost_frames();
+        for k in 0..5 * i64::from(RATE) / BLOCK {
+            frames += BLOCK;
+            let heard = truth(frames as f64, 40.0, 0);
+            let late = if k == 0 { 1_500_000 } else { 20_000 };
+            fit.note(frames, heard + late);
+            let off = fit.time_of(frames as f64).unwrap() - heard;
+            assert!((-50_000..100_000).contains(&off), "call {k}: {off} ns");
+        }
+        assert_eq!(fit.restarts(), 0);
+    }
+
+    /// A card that says in its first second that it holds 6 ms less than it does: once that
+    /// second is let go of the line is where the calls are within a window, and says that it
+    /// went there at once. One that was right all along moves nothing.
+    #[test]
+    fn a_wrong_first_second_is_gone_at_once_when_it_is_let_go_of() {
+        for early in [0i128, 6_000_000] {
+            let mut fit = Fit::new(RATE, FitSettings::default());
+            for k in 1..=3 * i64::from(RATE) / BLOCK {
+                let frames = k * BLOCK;
+                let first = frames <= i64::from(RATE);
+                if (1..=BLOCK).contains(&(frames - i64::from(RATE))) {
+                    fit.forget();
+                }
+                let heard = truth(frames as f64, 0.0, 0);
+                fit.note(frames, heard + 20_000 - if first { early } else { 0 });
+                let off = fit.time_of(frames as f64).unwrap() - heard;
+                if frames > i64::from(RATE) / 2 * 3 + 2 * BLOCK {
+                    assert!((-50_000..100_000).contains(&off), "{frames}: {off} ns");
+                }
+            }
+            assert_eq!(fit.steps(), u64::from(early > 0));
+        }
+    }
+
     /// All blocks 5 ms later for two seconds in every ten: over a network the line stays
     /// where it was, drift and all. (With a card's figures it is moved each time.)
     #[test]
@@ -597,6 +996,116 @@ mod tests {
         assert_eq!(fit.restarts(), 0);
         assert!((5_010_000..5_030_000).contains(&before), "{before}");
         assert!(fit.ppm().abs() < 1.0, "{}", fit.ppm());
+    }
+
+    /// The time steps by less than breaks the line, ahead and later back: each time the line
+    /// is there within seconds, with the slope it had. A step ahead is told with its
+    /// beginning, so what came since can be told from what was late.
+    #[test]
+    fn a_small_step_that_stays_is_followed() {
+        for step in [12_000_000i64, 40_000_000, -12_000_000, -40_000_000] {
+            let mut fit = Fit::new(RATE, FitSettings::default().over_network());
+            let mut frames = run(&mut fit, 0, 20, 40.0, 0, 1);
+            for (turn, start) in [(0, Ns::from(step)), (1, 0)] {
+                let stepped = truth(frames as f64, 40.0, start);
+                frames = run(&mut fit, frames, 4, 40.0, start, 2 + turn);
+                for second in 0..40 {
+                    let off =
+                        fit.time_of(frames as f64).unwrap() - truth(frames as f64, 40.0, start);
+                    assert!(
+                        (-100_000..200_000).contains(&off),
+                        "{step}, {turn}: off by {off} ns after {second} s"
+                    );
+                    assert!((fit.ppm() - 40.0).abs() < 5.0, "{step}: {}", fit.ppm());
+                    frames = run(&mut fit, frames, 1, 40.0, start, 10 + second);
+                }
+                if (step > 0) == (turn == 0) {
+                    let (from, by) = fit.broke().expect("it started again");
+                    assert!((by - step.abs()).abs() < 200_000, "{step}: {by}");
+                    // (By the new time, which is ahead by the step.)
+                    let before = stepped - from;
+                    assert!((0..=1_200_000_000).contains(&before), "{before} before");
+                }
+            }
+            // (No card's frames were heard elsewhere for it.)
+            assert_eq!((fit.restarts(), fit.steps()), (1, 0), "{step}");
+        }
+    }
+
+    /// The time a card's calls are read by is set back by 12 ms: the line, too late by that
+    /// until it is found, says so, and one that was too early (frames lost) doesn't.
+    #[test]
+    fn a_line_that_was_too_late_says_so() {
+        for step in [-12_000_000, 12_000_000] {
+            let mut fit = Fit::new(RATE, FitSettings::default());
+            let frames = run(&mut fit, 0, 20, 10.0, 0, 5);
+            run(&mut fit, frames, 5, 10.0, step, 6);
+            assert_eq!((fit.restarts(), fit.steps()), (1, 1), "{step}");
+            assert_eq!(fit.sooner(), u64::from(step < 0), "{step}");
+        }
+    }
+
+    /// A way that is 20 ms slower for five seconds in every ten: that is no clock. The line
+    /// goes with it once or twice, then waits longer to be sure, and stays.
+    #[test]
+    fn a_step_that_is_always_taken_back_is_no_longer_followed() {
+        let mut fit = Fit::new(RATE, FitSettings::default().over_network());
+        let mut frames = 0;
+        for second in 0..100 {
+            let late = if second % 10 >= 5 { 20_000_000 } else { 0 };
+            frames = run(&mut fit, frames, 1, 0.0, late, 100 + second);
+            if second >= 30 {
+                let off = fit.time_of(frames as f64).unwrap() - truth(frames as f64, 0.0, 0);
+                assert!((-100_000..200_000).contains(&off), "{second}: {off} ns");
+            }
+        }
+        assert!((1..=2).contains(&fit.restarts()), "{}", fit.restarts());
+    }
+
+    /// Blocks of 5 to 40 ms stop coming for a while and go on where they were: they were made
+    /// later, and the line is there a quarter of a second after them. The same blocks held up
+    /// on the way, which then come all at once or ten times as fast as they are made, move
+    /// nothing.
+    #[test]
+    fn a_source_that_paused_is_followed_and_one_that_was_held_up_is_not() {
+        for len_ms in [5i64, 10, 21, 40] {
+            for gap_ms in [90i64, 300, 800, 3_000] {
+                for pace in [None, Some(0), Some(10)] {
+                    let what = format!("{len_ms} ms, a gap of {gap_ms} ms, {pace:?}");
+                    let mut fit = Fit::new(RATE, FitSettings::default().over_network());
+                    let ms = |ms: i64| Ns::from(ms) * 1_000_000;
+                    let (begin, frames) = (10_000 / len_ms, len_ms * i64::from(RATE) / 1_000);
+                    let after = begin * len_ms + gap_ms;
+                    let mut found = None;
+                    for b in 0..begin + 6_000 / len_ms {
+                        let due = b * len_ms;
+                        let at = match pace {
+                            _ if b < begin => due,
+                            // It paused.
+                            None => due + gap_ms,
+                            // Held up.
+                            Some(times) => due.max(after + (b - begin) * times * len_ms / 100),
+                        };
+                        // (Up to 2 ms late.)
+                        let uneven = Ns::from(b * 1_597 % 2_001) * 1_000;
+                        fit.note((b + 1) * frames, ms(at) + uneven);
+                        if fit.restarts() > 0 {
+                            found.get_or_insert(at - after);
+                        }
+                    }
+                    match pace {
+                        None => {
+                            assert!(found.is_some_and(|after| after <= 250), "{what}: {found:?}");
+                            let (_, by) = fit.broke().expect("it started again");
+                            assert!((by - gap_ms * 1_000_000).abs() < 2_500_000, "{what}: {by}");
+                        }
+                        Some(_) => assert_eq!(found, None, "{what}"),
+                    }
+                    assert_eq!(fit.restarts(), u64::from(pace.is_none()), "{what}");
+                    assert_eq!(fit.steps(), 0, "{what}");
+                }
+            }
+        }
     }
 
     /// The time steps ahead by 80 ms: the line is found again, and the fit says from when on

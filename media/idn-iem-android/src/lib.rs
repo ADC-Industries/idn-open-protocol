@@ -86,6 +86,12 @@ impl Phone {
         lock(&self.out).as_ref().is_some_and(sound::Output::playing)
     }
 
+    /// What the device gave for the sound output, which may be less than was asked for
+    /// (the status' `output`); `None` while there is none.
+    pub fn output_given(&self) -> Option<sound::Given> {
+        lock(&self.out).as_ref().and_then(sound::Output::given)
+    }
+
     /// The next event as JSON (`{"type": …}`), waiting up to `timeout`.
     pub fn next_event(&self, timeout: Duration) -> Option<String> {
         self.rx
@@ -507,6 +513,7 @@ mod jni_api {
     json_getter!(Java_org_idn_iem_IdnIem_nativeStatus, |p: &Phone| {
         let mut v = p.receiver().status().to_json();
         v["playing"] = p.playing().into();
+        v["output"] = p.output_given().map(|g| g.to_json()).into();
         Some(v.to_string())
     });
     json_getter!(Java_org_idn_iem_IdnIem_nativeMeters, |p: &Phone| Some(

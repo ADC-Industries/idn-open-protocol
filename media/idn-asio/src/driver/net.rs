@@ -75,6 +75,7 @@ impl Net {
                                     );
                                 }
                             }
+                            RouterEvent::Connected(tx) => routed.connected(tx),
                             RouterEvent::Gone(tx) => {
                                 routed.gone(tx);
                                 desk.gone(tx);

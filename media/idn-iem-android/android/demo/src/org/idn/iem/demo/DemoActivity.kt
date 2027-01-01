@@ -108,7 +108,10 @@ class DemoActivity : Activity() {
                 text.text = "mix ${st.opt("mix")}\n" +
                     "mixes ${c.mixes().joinToString { it.id }}\n" +
                     "latency ${st.opt("latency_ms")} ms, buffer ${st.opt("buffer_ms")} ms, " +
-                    "loss ${st.opt("loss_pct")} %\n$st"
+                    "loss ${st.opt("loss_pct")} %\n" +
+                    (if (st.optJSONObject("output")?.optBoolean("slow") == true)
+                        "this phone has a slow sound output\n" else "") +
+                    "$st"
             } catch (e: IdnIemException) {
                 text.text = "error ${e.kind}: ${e.message}"
             }

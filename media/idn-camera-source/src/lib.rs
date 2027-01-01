@@ -34,9 +34,9 @@ use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::core::{GUID, HRESULT, IUnknown, Interface, PCWSTR, Ref, Result, implement, w};
 use windows_core::{BOOL, IUnknownImpl};
 
-/// IDN Camera's media source.
+/// IDN Camera's media source (this build's: `IDN_CAMERA_CLSID`).
 pub const CLSID: GUID = GUID::from_u128(idn_vcam::CLSID_U128);
-use idn_vcam::CLSID_TEXT;
+use idn_vcam::{CAMERA_NAME, CLSID_TEXT};
 
 fn err(hr: HRESULT) -> windows::core::Error {
     windows::core::Error::from_hresult(hr)
@@ -57,7 +57,7 @@ fn guarded_code(entry: &'static str, f: impl FnOnce() -> HRESULT) -> HRESULT {
 
 /// A line where a service without a log of ours can say one: the debugger's output.
 fn debug_line(text: &str) {
-    let line = wide(&format!("IDN Camera: {text}\n"));
+    let line = wide(&format!("{CAMERA_NAME}: {text}\n"));
     // SAFETY: a wide string with its terminating zero, alive for the call.
     unsafe { OutputDebugStringW(PCWSTR(line.as_ptr())) };
 }
@@ -843,7 +843,8 @@ fn set_value(key: HKEY, name: PCWSTR, value: &[u16]) -> Result<()> {
 }
 
 /// COM: registers the media source (the carrying application runs `regsvr32 idn_camera.dll`, as an
-/// administrator): `HKLM\SOFTWARE\Classes\CLSID\{…}\InprocServer32`.
+/// administrator): `HKLM\SOFTWARE\Classes\CLSID\{…}\InprocServer32`, the class id and the
+/// name this build was set to.
 #[unsafe(no_mangle)]
 extern "system" fn DllRegisterServer() -> HRESULT {
     let r = guarded("DllRegisterServer", || {
@@ -867,7 +868,7 @@ extern "system" fn DllRegisterServer() -> HRESULT {
                 None,
             )
             .ok()?;
-            set_value(k, PCWSTR::null(), &wide("IDN Camera"))?;
+            set_value(k, PCWSTR::null(), &wide(CAMERA_NAME))?;
             let _ = RegCloseKey(k);
             RegCreateKeyExW(
                 HKEY_LOCAL_MACHINE,
@@ -890,7 +891,7 @@ extern "system" fn DllRegisterServer() -> HRESULT {
     r.map_or_else(|e| e.code(), |()| S_OK)
 }
 
-/// COM: removes the registration.
+/// COM: removes the registration (this build's class id; another product's stays).
 #[unsafe(no_mangle)]
 extern "system" fn DllUnregisterServer() -> HRESULT {
     guarded_code("DllUnregisterServer", || {

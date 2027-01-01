@@ -49,8 +49,8 @@ pub fn main(args: Vec<String>) {
                 return;
             }
             other => {
-                eprintln!("idn-display: unknown argument {other:?}\n{USAGE}");
-                std::process::exit(2)
+                idn_common::err_line!("idn-display: unknown argument {other:?}\n{USAGE}");
+                idn_common::log::exit(2)
             }
         }
     }
@@ -73,10 +73,12 @@ pub fn main(args: Vec<String>) {
     // The screens' settings copied once a day, 14 days kept (idn-node.md §N.42).
     idn_common::fsutil::keep_daily_settings_copies(dir.clone());
     if let Err(e) = api::serve(&svc, Some(port), (!no_lan).then_some(lan_port)) {
-        eprintln!("idn-display: port {port}: {e}");
-        std::process::exit(1);
+        idn_common::err_line!("idn-display: port {port}: {e}");
+        idn_common::log::exit(1);
     }
-    println!("idn-display: the display service's API on http://127.0.0.1:{port}/api/v1/");
+    idn_common::out_line!(
+        "idn-display: the display service's API on http://127.0.0.1:{port}/api/v1/"
+    );
     idn_open_protocol::shutdown::install();
     loop {
         std::thread::park();

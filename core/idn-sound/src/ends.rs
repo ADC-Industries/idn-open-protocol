@@ -19,15 +19,18 @@
 use crate::aside::{Aside, Creep, Jump, unexplained};
 use crate::behind::{Behind, Share};
 use crate::convert::Position;
+use crate::dead::DeadMoments;
 use crate::delay::{Delay, Held, HoldSettings, LearnSettings, Learned, NetWait, Part, Remembered};
 use crate::fit::{Fit, FitSettings};
 use crate::missed::Missed;
 use crate::play::{Edge, PlaySettings, Player};
 use crate::ring::{Reader, Writer, ring};
 use crate::slide::{ByCount, Numbers, Point, Seen, Slid, Slide, Telling};
+use crate::still::Still;
 use crate::take::{TakeSettings, Taker, moved};
 use crate::time::{Account, Clock, Ns, SampleNo, Trip, length_ns, sample_at, samples_up, start_of};
 use crate::way::{Limit, Trips};
+use std::sync::Arc;
 
 mod sound_judge;
 pub use sound_judge::{Judged, SoundJudge};
@@ -273,7 +276,8 @@ pub struct TrustSettings {
     /// by them until then, and whose sound goes on at the same time. When the site has another
     /// leader the machines hear of it seconds apart, and both names mean the same time until
     /// the last of them has. All limits here count meanwhile. After that the source is placed
-    /// by its arrivals, from where its sound is.
+    /// by its arrivals, from where its sound is, and when the names agree again by its numbers,
+    /// from there too: what was learned of its way is kept both times.
     pub carry_ns: i64,
 }
 
@@ -389,8 +393,10 @@ struct Trust {
 /// What a block says of its source's clock.
 #[derive(Clone, Copy, Debug)]
 struct Told {
-    /// How old it was as it arrived, how long it is and when that was.
+    /// How old it was as it arrived, for how much of that it lay here while the program stood
+    /// still, how long it is and when that was.
     off_ns: i64,
+    here_ns: i64,
     length_ns: i64,
     now: Ns,
     /// Older than that, in nanoseconds, it is always left out.
@@ -437,6 +443,7 @@ impl Trust {
     fn judge(&mut self, s: &TrustSettings, told: Told) -> (Option<bool>, bool) {
         let Told {
             off_ns: off,
+            here_ns,
             length_ns,
             now,
             most_ns,
@@ -451,7 +458,7 @@ impl Trust {
         self.note_least(off, now);
         self.slide.note(s, off, now, block);
         match waited_ns {
-            Some(most) => self.missed.note(s, off, share, most),
+            Some(most) => self.missed.note(s, (off, here_ns), share, most),
             None => self.missed = Missed::default(),
         }
         // (With what is waited for, too: later than that nothing is heard.)
@@ -625,6 +632,7 @@ impl Judge {
     pub fn note(&mut self, off_ns: i64, length_ns: i64, now: Ns) -> bool {
         let told = Told {
             off_ns,
+            here_ns: 0,
             length_ns,
             now,
             most_ns: i64::MAX,
@@ -792,6 +800,9 @@ struct Foreign {
     way_ns: i64,
     /// Its fit follows a clock that slides ([`FitSettings::of_slide`]).
     slides: bool,
+    /// Its numbers placed its sound until its clock had had another name than this machine's
+    /// for [`TrustSettings::carry_ns`]: nothing was wrong with them.
+    carried: bool,
 }
 
 /// How long a hole is left between a source's sound taken one way and its sound taken
@@ -929,6 +940,31 @@ pub struct NetIn {
     odd: Option<(Clock, Ns)>,
     /// Three quarters of a ring, in nanoseconds: sound older than that has no place.
     ring_ns: i64,
+    /// When the side that plays stood still ([`NetIn::excused_by`]).
+    still: Vec<Arc<Still>>,
+    /// How long the next block lay in this program ([`NetIn::lay_here`]).
+    lay_ns: i64,
+}
+
+/// For how much of `late`, a block's lateness in nanoseconds as it is looked at at `now`, it
+/// lay here because the program stood still.
+fn lay_here(still: &[Arc<Still>], late: i64, now: Ns) -> i64 {
+    if late <= 0 {
+        return 0;
+    }
+    // (Those that stood still did at the same time, mostly: the longest counts.)
+    let stood = still
+        .iter()
+        .map(|still| still.within(now - Ns::from(late), now));
+    stood.max().unwrap_or(0)
+}
+
+/// The rest of it: what it was late on its way.
+fn on_its_way(still: &[Arc<Still>], late: i64, now: Ns) -> i64 {
+    match lay_here(still, late, now) {
+        0 => late,
+        here => (late - here).max(0),
+    }
 }
 
 impl NetIn {
@@ -985,7 +1021,31 @@ impl NetIn {
             arrived_at: None,
             odd: None,
             ring_ns,
+            still: Vec::new(),
+            lay_ns: 0,
         }
+    }
+
+    /// `still` is told of each call of the card that plays this sound. What a block is late
+    /// by because this program stood still is then not learned as the network's
+    /// ([`crate::still`]), and speaks against no numbers where the wait is set
+    /// ([`TrustSettings::lost_most_percent`]). Where another thread hands the sound on before
+    /// the card plays it, one of its own may be given too. Takes memory.
+    pub fn excused_by(&mut self, still: Arc<Still>) {
+        self.still.push(still);
+    }
+
+    /// The next block had come `ns` nanoseconds before it is given to [`NetIn::arrived`], and
+    /// lay in this program since. By so much it is late through this program, not through the
+    /// network ([`Learned::came_from`]).
+    pub fn lay_here(&mut self, ns: i64) {
+        self.lay_ns = ns.max(0);
+    }
+
+    /// Asks only the blocks that came from `from` on how long the network is to be waited for,
+    /// where less would do for them ([`Learned::only_since`]).
+    pub fn only_since(&mut self, from: Ns) {
+        self.learned.only_since(from);
     }
 
     /// Begins the path with what it was found to need another time
@@ -1125,6 +1185,17 @@ impl NetIn {
         self.trust.least_ns()
     }
 
+    /// What the way here takes at least, in nanoseconds, of a source of `rate` that is placed
+    /// by its numbers: as [`NetIn::late_least_ns`], but of all that is known of it, some half a
+    /// minute. The network may be slow just now.
+    fn quickest_ns(&self, rate: u32) -> Option<i64> {
+        let points = self.trust.slide.stretches().iter();
+        points
+            .map(|p| late_there(p, rate))
+            .chain(self.late_least_ns())
+            .min()
+    }
+
     /// How many blocks came whose numbers were left out while their source was still
     /// believed: far from right (more than twice a limit of [`TrustSettings`], or older
     /// than the rings hold), or after a jump, until it is known what they are worth. After
@@ -1136,6 +1207,13 @@ impl NetIn {
     /// ([`LearnSettings::most_ns`]): nothing is learned from either.
     pub fn left_out(&self) -> u64 {
         self.left_out
+    }
+
+    /// How often the network brought nothing for a while and then all of it at once, and the
+    /// longest time it did ([`LearnSettings::dead_ns`]): what that held up is late and
+    /// missing, and not learned. What was lost meanwhile and never came is only missing.
+    pub fn dead_moments(&self) -> DeadMoments {
+        self.learned.dead_moments()
     }
 
     /// How often the way the source is taken has changed (by its numbers, or by its
@@ -1440,6 +1518,9 @@ impl NetIn {
             }
         }
         self.creep.note(by, len);
+        // (Sound thrown away out of a queue is only as late as before that filled.)
+        let sooner =
+            (self.trust.slide.least_ns()).is_none_or(|least| off < least) && self.may_be_right(off);
         match &mut self.aside {
             Some(aside) if aside.crept() => {
                 // (Ahead, and no sooner than usual: time that passed, or sound that was lost.)
@@ -1457,9 +1538,30 @@ impl NetIn {
                 // (From where the last block ended: what the steps before it left out is over.)
                 self.aside = Some(Aside::creeping(by, usual_ns, now));
             }
+            None if by >= self.creep.least.max(1)
+                && self.creep.calm()
+                && sooner
+                && late(0) < -(length_ns(by, rate) / 2) =>
+            {
+                self.all_sooner_by(length_ns(by, rate), now);
+            }
             _ => {}
         }
         false
+    }
+
+    /// The clock of a source that is placed by its numbers was set ahead by `by_ns`, less than
+    /// jumps count from ([`TrustSettings::step_least_ns`]), and it still is where time and
+    /// network allow: all its sound comes that much sooner by its numbers, and what was
+    /// learned with the numbers before is that much less. Without this what a step back had
+    /// added would be waited for long after the clock was right again.
+    fn all_sooner_by(&mut self, by_ns: i64, now: Ns) {
+        let before = self.learned.own_need(now);
+        self.learned.all_later_by(by_ns.saturating_neg());
+        self.behind = Behind::default();
+        let less = before - self.learned.own_need(now);
+        // (The pictures that are stamped by that clock learned the same.)
+        self.taken_anew += u64::from(less > self.learned.settings().start_off_ns.max(0));
     }
 
     /// Whether a source whose blocks are `least` late at least may be on this machine's
@@ -1496,6 +1598,7 @@ impl NetIn {
         let missed_from_ns = self.missed_from_ns();
         let told = Told {
             off_ns: off,
+            here_ns: lay_here(&self.still, off, now),
             length_ns: length_ns(len, account.rate),
             now,
             most_ns: self.ring_ns,
@@ -1528,7 +1631,7 @@ impl NetIn {
                 }
                 leave_a_hole(&mut self.writers, account.taken_at(), self.rate);
             } else if self.trust.slid.is_none() {
-                self.go_on_by_count(account, len, aside);
+                self.go_on_by_count(account, len, aside, false);
             } else if let Some(seen) = self.trust.slide.seen(account.rate) {
                 self.go_on_by_arrivals(account, &seen, aside);
             }
@@ -1549,10 +1652,16 @@ impl NetIn {
                 self.in_time = true;
                 if !by_count && self.foreign.is_some() {
                     // It comes in time by its numbers now: placed by them from here on. How
-                    // the blocks before lay says nothing of them.
+                    // the blocks before lay says nothing of them, unless it is only the name
+                    // of its clock that was another for a while.
                     self.steps = Steps::default();
                     self.trust.set_anew();
-                    self.take_anew();
+                    if let Some(by_ns) = self.later_by_its_numbers(account, len) {
+                        self.learned.all_later_by(by_ns);
+                        self.foreign = None;
+                    } else {
+                        self.take_anew();
+                    }
                     leave_a_hole(&mut self.writers, account.taken_at(), self.rate);
                 }
             } else {
@@ -1567,6 +1676,19 @@ impl NetIn {
             None if by_count => Some(false),
             how => how,
         }
+    }
+
+    /// How much later the block `account` of `len` samples comes by its numbers than by the
+    /// line of its arrivals, in nanoseconds. Of a source whose clock had another name for so
+    /// long that it was placed by that line, and has this machine's again: its sound goes on by
+    /// its numbers as it had gone on by the line, and what was learned of its way is still
+    /// true. `None`: it went another way, or the two have come apart meanwhile.
+    fn later_by_its_numbers(&self, account: &Account, len: i64) -> Option<i64> {
+        let foreign = self.foreign.as_ref().filter(|foreign| foreign.carried)?;
+        let end = account.first.saturating_add(len);
+        let end = end.saturating_sub(foreign.count.ahead);
+        let by = foreign.fit.time_of(end as f64)? - account.earliest();
+        (by.abs() <= Ns::from(SAME_TIME_NS)).then_some(by as i64)
     }
 
     /// A source that is no longer believed, whose numbers slid but whose sound came evenly:
@@ -1607,29 +1729,38 @@ impl NetIn {
 
     /// A source that is no longer believed, whose sound was placed evenly until now: by its
     /// numbers, or beside them where they are `aside`. It goes on from there. Whatever was
-    /// seen that does not fit to how it comes now is left out.
-    fn go_on_by_count(&mut self, account: &Account, len: i64, aside: Option<Aside>) {
+    /// seen that does not fit to how it comes now is left out. `by_numbers`: nothing is wrong
+    /// with them, and its line lies where they are, however slow its way is just now.
+    fn go_on_by_count(
+        &mut self,
+        account: &Account,
+        len: i64,
+        aside: Option<Aside>,
+        by_numbers: bool,
+    ) {
         if !self.wrote || (aside.is_none() && self.trust_settings.step_least_ns <= 0) {
             // (Nothing to go on from, or not known whether its numbers jumped.)
             return;
         }
         let rate = account.rate;
         // The place of a block's end by the numbers was this long before it arrived.
-        let way_ns = aside.map_or(0, |aside| {
-            let held = i64::from(account.added_ns).saturating_sub(length_ns(len, rate));
-            match self.way_of(aside) {
-                way if way > 0 => way.saturating_add(held).max(0),
-                _ => 0,
-            }
+        let held = i64::from(account.added_ns).saturating_sub(length_ns(len, rate));
+        let way_ns = aside.map_or(0, |aside| match self.way_of(aside) {
+            way if way > 0 => way.saturating_add(held).max(0),
+            _ => 0,
         });
         let points = alike(self.trust.slide.stretches(), rate);
         if points.is_empty() {
             return;
         }
+        let way_at = |p: &Point| match by_numbers && way_ns > 0 {
+            true => late_there(p, rate).max(0).saturating_add(held).max(0),
+            false => way_ns,
+        };
         let fit = Fit::of_seen(
             rate,
             self.fit_settings,
-            (points.iter()).map(|p| (p.end - p.by, p.at - Ns::from(way_ns))),
+            (points.iter()).map(|p| (p.end - p.by, p.at - Ns::from(way_at(p)))),
         );
         for p in points {
             let due = fit.time_of((p.end - p.by) as f64).unwrap_or(p.at);
@@ -1665,6 +1796,7 @@ impl NetIn {
             moved_at: None,
             way_ns,
             slides,
+            carried: false,
         });
     }
 
@@ -1718,6 +1850,7 @@ impl NetIn {
         here: Clock,
     ) -> i64 {
         let len = channels.iter().map(|c| c.as_ref().len()).min().unwrap_or(0);
+        let lay = std::mem::take(&mut self.lay_ns);
         let odd = self.odd;
         let Some((now, here)) = self.moment_of(account, len as i64, now, here) else {
             return 0;
@@ -1779,8 +1912,12 @@ impl NetIn {
             self.carried = None;
             // (Known to the full, also where it takes no time at all.)
             let level = |usual_ns: i64| Aside::level(usual_ns.max(1), now);
-            let aside = self.aside.or_else(|| self.late_least_ns().map(level));
-            self.go_on_by_count(account, len as i64, aside);
+            let by_numbers = self.aside.is_none();
+            let aside = (self.aside).or_else(|| self.quickest_ns(account.rate).map(level));
+            self.go_on_by_count(account, len as i64, aside, by_numbers);
+            if let Some(foreign) = &mut self.foreign {
+                foreign.carried = true;
+            }
         }
         let same = account.clock.same_as(&here) || self.carried.is_some();
         let believed = if same {
@@ -1816,7 +1953,15 @@ impl NetIn {
                 Some(believed) => believed,
                 // Numbers far from right, perhaps only for a moment: not played by
                 // them, and nothing learned from them.
-                None => return 0,
+                None => {
+                    if off > 0 && account.rate == self.rate && self.foreign.is_none() {
+                        // (If they are right, the source had sent all the same.)
+                        for writer in &mut self.writers {
+                            writer.came_too_late(account.first, len);
+                        }
+                    }
+                    return 0;
+                }
             }
         } else {
             if self.trust.least_since.is_some() {
@@ -1851,12 +1996,15 @@ impl NetIn {
                 ..*account
             };
             for (writer, channel) in self.writers.iter_mut().zip(channels) {
-                writer.write(account.first, &channel.as_ref()[..len]);
+                writer.write_numbered(account.first, &channel.as_ref()[..len]);
             }
             self.wrote = true;
             self.known = Delay::none().with(Part::Source, i64::from(account.added_ns));
-            let late = self.learned.arrived(account, now);
-            self.is_it_behind(late, allowed, len as i64, now);
+            let late = (now - account.earliest()).clamp(0, i128::from(i64::MAX)) as i64;
+            let learned = on_its_way(&self.still, late, now);
+            self.learned.came_from(learned, lay, now);
+            self.waits_anew += u64::from(self.learned.start_over());
+            self.is_it_behind(learned, allowed, len as i64, now);
             return late;
         }
         // Numbers of another clock: fitted to this one by when they arrive.
@@ -1880,6 +2028,7 @@ impl NetIn {
                 moved_at: None,
                 way_ns: 0,
                 slides: false,
+                carried: false,
             });
         }
         let Some(Foreign {
@@ -1916,6 +2065,11 @@ impl NetIn {
         let end = begin + len as i64;
         let (turns, restarts) = (fit.turns(), fit.restarts());
         fit.note(end, placed);
+        if fit.restarts() != restarts
+            && let Some((from, by)) = fit.broke()
+        {
+            self.learned.later_since(from + Ns::from(*way_ns), by);
+        }
         if fit.turns() != turns || (same && fit.restarts() != restarts) {
             // It slides no more, or otherwise than it did, or the way here takes longer, and
             // its sound has another place from here on, by milliseconds or more. What it needs
@@ -1947,8 +2101,10 @@ impl NetIn {
         // (Later than any way takes: it was not the way. The line finds its place anew, and
         // until then nothing is to wait for it.)
         let believable = late <= self.learned.settings().most_ns;
+        let learned = on_its_way(&self.still, late, now);
         if believable {
-            self.learned.note(late, now);
+            self.learned.came_from(learned, lay, now);
+            self.waits_anew += u64::from(self.learned.start_over());
         } else {
             self.left_out += 1;
         }
@@ -1983,7 +2139,7 @@ impl NetIn {
         }
         self.wrote = true;
         if same && believable {
-            self.is_it_behind(late, allowed, len as i64, now);
+            self.is_it_behind(learned, allowed, len as i64, now);
         }
         late
     }
@@ -2051,10 +2207,13 @@ impl NetIn {
         }
     }
 
-    /// How often that was changed. The playing side begins the delay it holds anew each
-    /// time ([`CardOut::hold_anew`], [`Held::begin_anew`]), and only that: the sound goes
-    /// on, and goes to its new place slowly, in a quiet moment or with one cross-fade as
-    /// for any other change.
+    /// How often that was changed, or the source's first moments turned out to have made it
+    /// be waited for too long ([`Learned::start_over`]). The playing side lets go of the delay
+    /// it holds each time ([`CardOut::let_go`], [`Held::not_needed`]), and only of that: the
+    /// sound goes on, and goes to its new place at once, with one cross-fade. (Where it is
+    /// played with its pictures they say when, so that both go together:
+    /// [`Together::with_sound`](crate::together::Together::with_sound). The playing side only
+    /// begins what it holds anew then: [`CardOut::hold_anew`].)
     pub fn waits_anew(&self) -> u64 {
         self.waits_anew
     }
@@ -2133,6 +2292,9 @@ pub struct CardOut {
     group_ns: i64,
     /// The longest delay the rings hold sound for, in nanoseconds.
     most_ns: i64,
+    /// How often the fit had moved its line at once, and found it too late, as last seen here.
+    steps: u64,
+    sooner: u64,
     /// When the last block was asked for.
     asked_at: Option<Ns>,
     stated: Delay,
@@ -2169,6 +2331,8 @@ impl CardOut {
             moves: 0,
             group_ns: 0,
             most_ns,
+            steps: 0,
+            sooner: 0,
             asked_at: None,
             stated: Delay::none(),
         })
@@ -2224,7 +2388,21 @@ impl CardOut {
             self.fit.forget();
             self.held.let_go();
         }
+        let settling = self.fit.settling();
         self.fit.note(self.frames, now + i128::from(latency));
+        let steps = self.fit.steps();
+        if std::mem::replace(&mut self.steps, steps) != steps {
+            // The card's frames are heard at another time than was thought, all at once: the
+            // sound is that much further from its delay, and goes back to it at once too.
+            // Moved to slowly, the next loss would come on top.
+            self.player.at_once();
+        }
+        let sooner = self.fit.sooner();
+        if std::mem::replace(&mut self.sooner, sooner) != sooner {
+            // The clock was set back, and until this was found the card seemed to hold its
+            // sound for longer than it does: what was wanted for that is not held.
+            self.held.begin_anew();
+        }
         let time = self.fit.time_of(self.frames as f64).unwrap_or(now);
         // How long the card holds the block before it is heard, by the fit: what the
         // card says at one call can be stale.
@@ -2248,7 +2426,8 @@ impl CardOut {
             let offset = match self.offset {
                 Some(offset) if (offset - wanted).abs() <= 2 => offset,
                 before => {
-                    self.moves += u64::from(before.is_some());
+                    // (Set right once its calls have settled, it is the same loss.)
+                    self.moves += u64::from(before.is_some() && !settling);
                     wanted
                 }
             };
@@ -2263,17 +2442,28 @@ impl CardOut {
             .with(Part::Output, latency);
         let waits = self.group_ns - self.stated.total_ns();
         self.stated = self.stated.with(Part::Together, waits.max(0));
+        if self.player.paused() {
+            // (Nothing is heard: what was held is let go of.)
+            self.held.begin_anew();
+        }
         let delay = self.held.follow(self.stated.total_ns(), now);
+        if self.held.leaves(self.player.delay_ns(), delay, now) {
+            self.player.at_once();
+        }
         self.player.set_drift(self.fit.ppm());
         self.player.play(heard, delay, out);
         self.frames += len as i64;
         self.stated
     }
 
-    /// The card said it lost frames (it was not served in time): what its calls told
-    /// before no longer holds, and the fit lets go of it.
+    /// The card said it lost frames (it was not served in time): its count stands behind the
+    /// time by what was lost, and what its calls told before no longer holds. Its frames are
+    /// set against the timeline anew at the next block, and the sound goes to the delay
+    /// wanted there with one cross-fade: what was due meanwhile is not played later. Where
+    /// the card said wrong at first how long it holds its sound, that is put right once more
+    /// when its calls have settled ([`FitSettings::settle_ns`]).
     pub fn card_fault(&mut self) {
-        self.fit.forget();
+        self.fit.lost_frames();
     }
 
     /// Begins anew, as an end newly made does, and takes no memory for it: the card's
@@ -2305,6 +2495,7 @@ impl CardOut {
         (self.clock, self.frames, self.begun) = (old.clock, old.frames, old.begun);
         (self.offset, self.moves) = (old.offset, old.moves);
         self.stated = old.stated;
+        (self.steps, self.sooner) = (old.steps, old.sooner);
         self.asked_at = old.asked_at;
         true
     }
@@ -2324,9 +2515,16 @@ impl CardOut {
         self.player.at_once();
     }
 
-    /// Lets go of the delay that is held: the next block goes towards what is wanted then,
-    /// and the sound goes on. For when how long the network is waited for was changed
-    /// ([`NetIn::waits_anew`]).
+    /// Lets go of a delay that turned out not to be needed, or that is no longer to be waited
+    /// ([`NetIn::waits_anew`]): the sound goes on, and goes to what is wanted at the next block
+    /// at once, with one cross-fade; so soon after the last time that it has to wait, a little
+    /// later ([`Held::leaves`]).
+    pub fn let_go(&mut self) {
+        self.held.not_needed();
+    }
+
+    /// The same where others are heard or seen with it: only what is held is let go of. When
+    /// the sound goes there at once they say ([`CardOut::delay_at_once`]).
     pub fn hold_anew(&mut self) {
         self.held.begin_anew();
     }
@@ -2360,5 +2558,12 @@ impl CardOut {
     /// How often the card's clock had to be fitted again.
     pub fn restarts(&self) -> u64 {
         self.fit.restarts()
+    }
+
+    /// How often more was stated for the card than it takes, until its clock was fitted again
+    /// ([`Fit::sooner`]). The delay held here is let go of by itself then; whoever holds what
+    /// was stated elsewhere (a group's delay) lets go of it too.
+    pub fn overstated(&self) -> u64 {
+        self.fit.sooner()
     }
 }

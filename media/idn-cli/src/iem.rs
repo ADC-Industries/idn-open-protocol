@@ -91,7 +91,7 @@ pub fn main() -> std::io::Result<()> {
     cfg.token = token.unwrap_or_default();
     let rx = Receiver::connect(cfg).map_err(|e| std::io::Error::other(e.to_string()))?;
     let st = rx.status();
-    println!(
+    idn_common::tool_line!(
         "idn iem: {} (mix {}), {} channels, {}",
         st.desk,
         st.mix.as_deref().unwrap_or("?"),
@@ -100,7 +100,7 @@ pub fn main() -> std::io::Result<()> {
     );
     for c in rx.channels() {
         let side = c.side.map_or(String::new(), |s| format!(" {s:?}"));
-        println!("  ch {:>2}  {}{side}", c.id, c.name);
+        idn_common::tool_line!("  ch {:>2}  {}{side}", c.id, c.name);
     }
     // The sound card, or nothing at the sound card's pace.
     let _player = if no_sound {
@@ -118,20 +118,20 @@ pub fn main() -> std::io::Result<()> {
     } else {
         let p =
             idn_iem::play::Player::start(&rx, device.as_deref()).map_err(std::io::Error::other)?;
-        println!("playing on {} ({} Hz, {} ch)", p.device, p.rate, p.channels);
+        idn_common::tool_line!("playing on {} ({} Hz, {} ch)", p.device, p.rate, p.channels);
         Some(p)
     };
     let start = Instant::now();
     loop {
         std::thread::sleep(Duration::from_secs(1));
         while let Some(e) = rx.next_event(Duration::ZERO) {
-            println!("event: {}", e.to_json());
+            idn_common::tool_line!("event: {}", e.to_json());
         }
         let s = rx.status();
         let stopped = rx.output_stopped();
-        println!(
+        idn_common::tool_line!(
             "{} {:<9} buffer {:>5.1} ms (target {:>4.1}, network {:.1}, learned {:.1})  loss {:>4.1}%  rtt {}  latency ~{:.0} ms  \
-             concealed {}  late {}  output errors {}{}{}",
+             concealed {}  late {}  desk late {}  held up {:.1} ms  dead {}  output errors {}{}{}",
             word(s.connected, stopped.is_some()),
             s.transport.name(),
             s.buffer_ms,
@@ -143,6 +143,9 @@ pub fn main() -> std::io::Result<()> {
             s.latency_ms,
             s.counters.concealed,
             s.counters.late,
+            s.counters.desk_late,
+            s.brief_ms,
+            s.dead_moments,
             s.output_errors,
             clock(s.clock, s.clock_off_ms, s.way_or_clock_ms),
             stopped.map_or(String::new(), |why| {

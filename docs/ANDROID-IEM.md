@@ -14,21 +14,24 @@ the C ABI for iOS: spec `idn-iem.md`, `media/idn-iem/README.md`. The desk's side
     aligned for 16 KB memory pages.
   - It is separate from the display library (`idn-android-VER-TAG.aar`,
     `docs/ANDROID.md`): a phone app carries no video code.
-- **Requirements:** Android 14 (API 34) or later; Kotlin's standard library, which your
-  Kotlin app already has.
+- **Requirements:** Android 10 (API 29) or later; Kotlin's standard library, which your
+  Kotlin app already has. (The display library needs Android 14.)
 - **Sound:** played by AAudio in its low-latency mode, an exclusive stream where the
   device gives one, with a buffer of two bursts that grows by one at each underrun.
   Headphones plugged in or out, or a Bluetooth device coming or going, reopen the stream
   by themselves. (Bluetooth adds its own latency, often 100 ms or more: wired
   headphones or a USB adapter are what musicians use.) Or play the mix with your own
   output through `render()`.
+- **Older and simpler phones** may refuse the exclusive or the low-latency mode. The mix
+  plays all the same, but later; `status()`'s `output` says what the phone gave
+  ("The phone's sound output" below).
 
 ## Adding it
 
 ```kotlin
 // app/build.gradle.kts
 dependencies {
-    implementation(files("libs/idn-iem-0.4.58-Beta93.aar"))
+    implementation(files("libs/idn-iem-0.4.59-Beta94.aar"))
 }
 ```
 
@@ -72,12 +75,29 @@ iem.close()
   otherwise, and tries multicast again when the desk starts again; `setTransport()`
   changes it while playing.
 - **Status:** `status()` is JSON: `session`, `transport`, `buffer_ms`, `net_ms` (what
-  of it is waited for the network), `net_learned_ms` (what would be by itself), `loss_pct`,
+  of it is waited for the network), `net_learned_ms` (what would be by itself), `brief_ms` (what is
+  waited for some seconds only, since sound was held up a moment ago), `dead_moments`
+  and `longest_dead_ms` (how often the network brought nothing for more than 200 ms and then all
+  of it at once, and the longest time it did; no delay is made for that), `loss_pct`,
   `latency_ms` (the desk's tap to the phone's output), `playing`, … . `clock` is
   `"measured"` (frames placed by the desk's own times), `"estimated"` (by when they arrive) or
   `"not_believed"`: the desk's clock can't be right, and its sound is played by when it arrives.
   Worth showing: `clock_off_ms` says how old its times are (less than 0: ahead);
   `way_or_clock_ms`, if not null, that it may be the network instead, taking longer than that.
+- **The phone's sound output:** `status()`'s `output` is what the phone really gave `play()`;
+  `null` in the first tenth of a second, when not playing, with `render()`, and while a
+  lost output can't be opened again.
+
+  | Field | |
+  |---|---|
+  | `slow` | `true`: no low-latency output on this phone. Worth telling the musician |
+  | `performance` | `"low_latency"`, `"none"` (the ordinary, slower way) or `"power_saving"` |
+  | `sharing` | `"exclusive"` (the shortest path) or `"shared"` (mixed with other apps' sound; not slow by itself) |
+  | `burst_frames`, `burst_ms` | what the phone takes at once (48 frames are 1 ms) |
+  | `buffer_ms` | the output's own buffer now: two bursts, one more after each underrun (the `buffer_ms` beside `output` is the wait for the network) |
+
+  How late the output is in all is `output_ms`. It can change when headphones are plugged in
+  or out: read it again then.
 - **The delay by hand:** `IdnIemConfig.netWait` is `"ceiling"` (the default: the wait for the
   network is learned, `netWaitMs` = 95 ms at the most), `"auto"` (learned, no ceiling) or
   `"fixed"` (always exactly `netWaitMs`: it never grows by itself; what comes later is

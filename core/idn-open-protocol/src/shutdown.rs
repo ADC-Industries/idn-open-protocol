@@ -79,6 +79,8 @@ fn run_hooks_bounded() {
             let _ = tx.send(());
         });
     let _ = rx.recv_timeout(hook_time());
+    // What the log has not written yet, the hooks' lines too: the process ends now.
+    idn_common::log::before_exit();
 }
 
 #[cfg(unix)]
@@ -440,7 +442,7 @@ mod win {
                 } else {
                     super::run_hooks_bounded();
                 }
-                std::process::exit(0);
+                idn_common::log::exit(0);
             });
     }
 

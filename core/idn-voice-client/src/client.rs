@@ -468,6 +468,13 @@ impl Client {
         }
     }
 
+    /// The app's output ran empty (an underrun: Android's `AAudioStream_getXRunCount` went
+    /// up): from the next pull on each talker is back at its delay at once. Without it that
+    /// is found out within a second or two. From any thread; it never waits.
+    pub fn speaker_fault(&self) {
+        self.sh.speaker.card_fault();
+    }
+
     /// A channel's volume (1 as it comes, 0 silent, up to 4).
     pub fn set_channel_volume(&self, channel: u32, gain: f32) {
         self.sh.speaker.set_volume(channel, gain);
@@ -475,7 +482,8 @@ impl Client {
 
     /// The device's network changed (Android's `ConnectivityManager` callback): QUIC
     /// moves to a fresh socket and goes on (connection migration); a WebSocket on the old
-    /// network is given up and the session resumed on the new one at once.
+    /// network is given up and the session resumed on the new one at once. Whether QUIC did
+    /// move is asked at once too: with no answer the session is resumed on a new connection.
     pub fn network_changed(&self) {
         // (A socket is made inside the runtime: tokio's needs its reactor.)
         {
@@ -485,6 +493,22 @@ impl Client {
         self.sh.net_gen.fetch_add(1, Ordering::SeqCst);
         self.sh.net.notify_one();
         self.sh.net_drive.notify_one();
+    }
+
+    /// The app runs again after it was stopped for a while (the phone's screen was off, the
+    /// app in the background): the link is checked now. The library's clocks may have stood
+    /// still with the app, so it can't know by itself that the link is long gone.
+    ///
+    /// The server answers: nothing changes and no event comes. No answer within
+    /// [`Config::awake_ms`]: the link is given up and the session resumed on a new connection
+    /// at once, with the usual events ([`Event::Reconnecting`], [`Event::Connected`],
+    /// [`Event::Hello`]); a request of app data still waiting ends as at any lost link. Not
+    /// connected: tried again at once, not at the back-off's next time. If the network
+    /// changed too, call [`Client::network_changed`] as well.
+    pub fn awake(&self) {
+        self.sh.wake_gen.fetch_add(1, Ordering::SeqCst);
+        self.sh.net.notify_one();
+        self.sh.wake_drive.notify_one();
     }
 
     /// The transport now (none while connecting).

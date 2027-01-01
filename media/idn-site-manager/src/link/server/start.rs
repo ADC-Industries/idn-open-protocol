@@ -435,7 +435,13 @@ fn open_store(cfg: &Config, given: Option<(Store, Backend)>) -> io::Result<(Stor
             crate::backups::sweep_half_made(&cfg.data_dir);
             // The folders the store's copy leaves out. (Which of Voice's recordings it has, Voice
             // says once it runs: until then every one stays, and is written back.)
-            store.files_skip(cfg.voice_recordings.folders_left_out(&cfg.data_dir));
+            let mut left_out = cfg.voice_recordings.folders_left_out(&cfg.data_dir);
+            if cfg.endpoint.as_ref().is_some_and(|e| e.voice_elsewhere) {
+                // (Its own program's, which writes them while this one is away: an older copy
+                // was put over them at each start.)
+                left_out.push("voice".into());
+            }
+            store.files_skip(left_out);
             store.files_start(&cfg.data_dir)?;
             (store, backend, true)
         }

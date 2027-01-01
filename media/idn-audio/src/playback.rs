@@ -311,6 +311,15 @@ impl Playback {
         sound.arrived_at(&account, channels, now, clock);
     }
 
+    /// The source of what is [pushed](Self::push_timed) was connected to again: it may be
+    /// another program by now. Its count begins anew, unless its sound goes on without a gap.
+    /// To be said before the first block over the new connection.
+    pub fn another_connection(&self) {
+        if let Some((_, counted)) = &mut *self.pushed.lock_ok() {
+            counted.another_connection();
+        }
+    }
+
     /// How long after the device asks for a block it is heard (its buffer and output
     /// latency, from its callback timestamps; zero until the first).
     pub fn output_delay(&self) -> std::time::Duration {

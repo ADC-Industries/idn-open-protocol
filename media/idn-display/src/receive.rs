@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+mod aside;
 mod card;
 mod engine;
 mod handlers;
@@ -146,23 +147,27 @@ impl ToneOnGpu {
     ) -> Option<idn_open_protocol::gpu::GpuPicture> {
         if self.off {
             if let Some(why) = self.off_why.take() {
-                eprintln!("idn-display: HDR tone-mapped on the CPU ({why})");
+                idn_common::err_line!("idn-display: HDR tone-mapped on the CPU ({why})");
             }
             return None;
         }
         if self.map.is_none() {
             if !idn_common::switches::on("IDN_DISPLAY_GPU_TONEMAP") {
-                eprintln!("idn-display: HDR tone-mapped on the CPU (IDN_DISPLAY_GPU_TONEMAP=0)");
+                idn_common::err_line!(
+                    "idn-display: HDR tone-mapped on the CPU (IDN_DISPLAY_GPU_TONEMAP=0)"
+                );
                 self.off = true;
                 return None;
             }
             match idn_open_protocol::gpu::GpuToneMap::new(hand) {
                 Ok(t) => {
-                    eprintln!("idn-display: HDR tone-mapped on the GPU");
+                    idn_common::err_line!("idn-display: HDR tone-mapped on the GPU");
                     self.map = Some(t);
                 }
                 Err(e) => {
-                    eprintln!("idn-display: HDR tone-mapped on the CPU (the GPU's shader: {e})");
+                    idn_common::err_line!(
+                        "idn-display: HDR tone-mapped on the CPU (the GPU's shader: {e})"
+                    );
                     self.off = true;
                     return None;
                 }
@@ -177,7 +182,7 @@ impl ToneOnGpu {
             Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
                 if !self.too_large_said {
                     self.too_large_said = true;
-                    eprintln!(
+                    idn_common::err_line!(
                         "idn-display: HDR pictures too large for the GPU tone-mapped on the CPU ({e})"
                     );
                 }
@@ -186,7 +191,7 @@ impl ToneOnGpu {
             // (A picture its planes don't describe: the CPU's checks have the last word.)
             Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => None,
             Err(e) => {
-                eprintln!("idn-display: HDR tone-mapped on the CPU from now ({e})");
+                idn_common::err_line!("idn-display: HDR tone-mapped on the CPU from now ({e})");
                 self.off = true;
                 self.map = None;
                 None
@@ -314,6 +319,8 @@ pub struct Seen {
     /// Pictures that came but couldn't be shown: HDR on the GPU that could be neither
     /// tone-mapped there nor read back.
     pub unshown: u64,
+    /// Pictures left out because the ones before took too long to be made ready to draw.
+    pub left_out: u64,
     /// How the sound plays on the card, about once a second while sound comes.
     pub sound: Option<idn_display_proto::proto::SoundStats>,
     /// The sound card, when one is asked for: open, or why not.
@@ -388,7 +395,9 @@ fn receive(
     let input = Arc::new(input);
     *link.input.lock_ok() = Some(input.clone());
     if cfg.game && !idn_common::rt::audio_this_thread() {
-        eprintln!("idn-display: no real-time priority here (an rtprio limit or RealtimeKit)");
+        idn_common::err_line!(
+            "idn-display: no real-time priority here (an rtprio limit or RealtimeKit)"
+        );
     }
     // The sound card, opened (and again: an HDMI output or a USB card there late).
     let card = card::Card::keep(&cfg.audio, link);
@@ -398,22 +407,20 @@ fn receive(
     let mut sound_last: Option<std::time::Instant> = None;
     // (An error from before this receiver isn't its work's.)
     cfg.gpu_errors.lock_ok().take();
-    // A picture too large for the GPU's buffers on the CPU alone; every one once the
-    // GPU fails (one 8K picture kept a display on the CPU for good: A2).
-    let mut pics = Pictures {
-        on_gpu_said: false,
-        unshown_said: false,
-        tone: ToneOnGpu::new(cfg.gpu_software, cfg.gpu_errors.clone()),
-        down: Default::default(),
-        recon: match &cfg.gpu {
-            Some(h) => idn_shq_gpu::OrCpu::new(Some(idn_shq_gpu::Reconstructor::new(Arc::new(
-                idn_shq_gpu::Gpu::adopt(h.device.clone(), h.queue.clone())
-                    .with_errors(cfg.gpu_errors.clone()),
-            )))),
-            None => idn_shq_gpu::OrCpu::new(None),
-        },
-        engine: engine::Engine::new(cfg),
+    // The pictures are made ready to draw on a thread of their own: the sound goes by this
+    // one, and never waits for them.
+    let making = Making {
+        source: cfg.source.clone(),
+        gpu: cfg.gpu.clone(),
+        gpu_software: cfg.gpu_software,
+        gpu_errors: cfg.gpu_errors.clone(),
+        game: cfg.game,
+        link: link.clone(),
     };
+    let waker = input.clone();
+    let mut pics = pictures_aside(making, move || waker.wake()).expect("a thread");
+    let (mut decodes_alone, mut left_out) = (false, 0);
+    let mut engine = engine::Engine::new(cfg);
     while !stop.load(Ordering::Relaxed) {
         if let Some(i) = input.take_identify() {
             identify(&cfg.source, i);
@@ -426,7 +433,7 @@ fn receive(
             link.seen.lock_ok().sound = None;
             // (Nor does the group wait for it any more.)
             input.set_sync_sound(None);
-            pics.engine.sound_gone();
+            engine.sound_gone();
         }
         // Other channels chosen, or the card closed or opened: asked for from now on.
         let want = channels_asked(
@@ -437,14 +444,31 @@ fn receive(
             input.set_audio_channels(want.clone());
             asked = want;
         }
+        // The pictures that are ready by now.
+        while let Some(made) = pics.ready(std::time::Instant::now()) {
+            if made.gpu_gone && !decodes_alone {
+                // The input's own decoder from now on (all the cores).
+                input.set_coefficients(false);
+                decodes_alone = true;
+            }
+            if let Some(ready) = made.ready {
+                on_ready(ready, cfg, &mut engine, latest, woken);
+            }
+        }
+        if pics.left_out() != left_out {
+            left_out = pics.left_out();
+            link.seen.lock_ok().left_out = left_out;
+        }
         // The pictures whose moment has come, and when the next one's does.
-        pics.engine.say(&cfg.source);
-        pics.engine.tell(link);
-        pics.engine.follow_wait(link);
-        let wait = pics.engine.hand_over(latest, woken);
-        match input.recv(wait) {
+        engine.say(&cfg.source);
+        engine.tell(link);
+        engine.follow_wait(link);
+        let wait = engine.hand_over(latest, woken);
+        let event = input.recv(wait);
+        engine.awake();
+        match event {
             Some(InputEvent::Video(v)) => {
-                on_video(v, cfg, &input, &mut pics, link, latest, woken);
+                pics.put(v, std::time::Instant::now());
             }
             // The source's capabilities: whether it takes keyboard and mouse.
             Some(InputEvent::Metadata { xml, .. }) if xml.contains("ndi_capabilities") => {
@@ -462,13 +486,12 @@ fn receive(
             }
             Some(InputEvent::State(st)) => {
                 if matches!(st, ConnectionState::Connected(_)) {
-                    pics.engine.connected();
+                    engine.connected();
                 }
                 on_state(st, link);
             }
             Some(InputEvent::Audio(a)) => {
-                let e = &mut pics.engine;
-                if e.sound(&a, card.as_ref(), &input, link, &mut sound_said) {
+                if engine.sound(&a, card.as_ref(), &input, link, &mut sound_said) {
                     sound_last = Some(std::time::Instant::now());
                 }
             }
@@ -496,7 +519,7 @@ pub fn identify(from: &str, i: idn_open_protocol::ext::Identify) {
         }
         *g = (Some(end), true);
     }
-    eprintln!("idn-display: asked to identify this display by {from}: {secs} s");
+    idn_common::err_line!("idn-display: asked to identify this display by {from}: {secs} s");
     let spawned = std::thread::Builder::new()
         .name("idn-display-identify".into())
         .spawn(move || {
@@ -520,12 +543,12 @@ pub(crate) fn open_kept(
     let stopped = || stop.load(Ordering::Relaxed);
     let (input, said) = idn_open_protocol::input::open_kept(make, stopped, |e, say| {
         if say {
-            eprintln!("idn-display: {source}: {e} (trying again)");
+            idn_common::err_line!("idn-display: {source}: {e} (trying again)");
         }
         failed(e);
     })?;
     if said {
-        eprintln!("idn-display: {source}: opened");
+        idn_common::err_line!("idn-display: {source}: opened");
     }
     Some(input)
 }

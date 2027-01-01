@@ -227,6 +227,7 @@ fn run(
                 };
                 receiver.arrived_at(&arrival, now, clock);
             }
+            RouterEvent::Connected(tx) => places.lock_ok().connected(tx),
             RouterEvent::Gone(tx) => {
                 receiver.gone(tx);
                 places.lock_ok().gone(tx);

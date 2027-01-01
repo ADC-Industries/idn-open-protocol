@@ -75,7 +75,7 @@ pub(super) fn send(mut args: idn_open_protocol::cli::Args) {
     let encoding = policy
         .or(idn_open_protocol::node::video::machine().encoding)
         .unwrap_or(Encoding::Auto);
-    eprintln!(
+    idn_common::err_line!(
         "encoding: {}{}",
         encoding.name(),
         if policy.is_none() && idn_open_protocol::node::video::machine().encoding.is_some() {
@@ -91,7 +91,7 @@ pub(super) fn send(mut args: idn_open_protocol::cli::Args) {
         ndi,
         ..c
     });
-    eprintln!(
+    idn_common::err_line!(
         "offering: {}",
         match &codec {
             Some(c) => {
@@ -120,7 +120,7 @@ pub(super) fn send(mut args: idn_open_protocol::cli::Args) {
         },
     )
     .unwrap_or_else(|e| args.fail(&format!("output: {e}")));
-    eprintln!("sending \"{}\" on port {}", name, out.port());
+    idn_common::err_line!("sending \"{}\" on port {}", name, out.port());
     let gw = Arc::new(Gateway::new(ff.clone()));
     for d in dests {
         let r = if own {
@@ -165,7 +165,7 @@ pub(super) fn send(mut args: idn_open_protocol::cli::Args) {
                 .iter()
                 .map(|s| format!("{} {:?} {:.1} MB", s.target, s.state, s.bytes as f64 / 1e6))
                 .collect();
-            eprint!(
+            idn_common::err_part!(
                 "\r{n} frames, {} receiver(s) {}   ",
                 out.receivers(),
                 gws.join("; ")
@@ -174,7 +174,7 @@ pub(super) fn send(mut args: idn_open_protocol::cli::Args) {
         let due = start + Duration::from_secs_f64(n as f64 / fps as f64);
         std::thread::sleep(due.saturating_duration_since(Instant::now()));
     }
-    eprintln!();
+    idn_common::err_line!();
     // Recordings get their trailer before the process ends.
     drop(_tap);
     gw.close(Duration::from_secs(5));

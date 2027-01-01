@@ -11,7 +11,7 @@ impl Console {
     /// `net_wait_ms`,
     /// `net_kept_days`,
     /// `clock_held_max`, `clock_restarted_keep_s`, `sound_missing_clear_s`,
-    /// `record_gap_max_s`, `record_buffer_s`, `record_late_s`, `record_late_clear_s`,
+    /// `record_gap_max_s`, `record_buffer_s`, `record_buffer_mb`, `record_late_s`, `record_late_clear_s`,
     /// `plugins_run_without_failed`, `plugins_sleep`, `plugins_sleep_after_s`,
     /// `plugins_over_share`.
     /// A key given as null is unchanged (as the typed `desk` takes it), but for `rate`,
@@ -240,6 +240,14 @@ impl Console {
                     .filter(|n| (1..=MAX).contains(n))
                     .ok_or_else(|| format!("record_buffer_s: 1 to {MAX} seconds"))?;
             }
+            // The memory that may take at most.
+            if let Some(v) = patch.get("record_buffer_mb") {
+                use crate::desk::{RECORD_BUFFER_MAX_MB as MAX, RECORD_BUFFER_MIN_MB as MIN};
+                s.record_buffer_mb = v
+                    .as_u64()
+                    .filter(|n| (MIN..=MAX).contains(n))
+                    .ok_or_else(|| format!("record_buffer_mb: {MIN} to {MAX} MB"))?;
+            }
             // How far a recording may be behind before that is a problem, and how long its
             // disk must keep up before it is over.
             if let Some(v) = patch.get("record_late_s") {
@@ -338,6 +346,7 @@ const DESK_NULL_UNCHANGED: &[&str] = &[
     "sound_missing_clear_s",
     "record_gap_max_s",
     "record_buffer_s",
+    "record_buffer_mb",
     "record_late_s",
     "record_late_clear_s",
     "plugins_run_without_failed",

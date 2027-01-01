@@ -40,6 +40,7 @@ pub(super) fn keep_parking(s: &mut Settings, desk: &Settings) {
     s.record_gap_max_s = desk.record_gap_max_s;
     // How much of one can wait for its disk, and when one that is behind is a problem.
     s.record_buffer_s = desk.record_buffer_s;
+    s.record_buffer_mb = desk.record_buffer_mb;
     s.record_late_s = desk.record_late_s;
     s.record_late_clear_s = desk.record_late_clear_s;
     // Whether a strip plays without a plugin that can't be loaded.

@@ -42,7 +42,7 @@ fn not_done(e: Refusal) -> Response {
         Code::TurnedOff => StatusCode::FORBIDDEN,
         Code::NotFound => StatusCode::NOT_FOUND,
         Code::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-        Code::NotRunning => StatusCode::SERVICE_UNAVAILABLE,
+        Code::NotRunning | Code::NotReached => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     refused_as(status, e.code, e)
@@ -121,12 +121,23 @@ mod tests {
 
     impl Endpoint {
         async fn start(dir: std::path::PathBuf, key: &'static str) -> Endpoint {
+            Endpoint::start_as(dir, key, false, None).await
+        }
+
+        /// `elsewhere`: Voice is a program's of its own. `messaging`: the option.
+        async fn start_as(
+            dir: std::path::PathBuf,
+            key: &'static str,
+            elsewhere: bool,
+            messaging: Option<bool>,
+        ) -> Endpoint {
             let sm = SiteManager::start(Config {
                 data_dir: dir,
                 endpoint: Some(SidecarOptions {
                     revocations_first: false,
                     voice: true,
-                    messaging: None,
+                    voice_elsewhere: elsewhere,
+                    messaging,
                     voice_https: Some(None),
                 }),
                 off_site: OffSite {
@@ -153,6 +164,15 @@ mod tests {
                 stop,
                 served,
             }
+        }
+
+        /// [`stop`](Self::stop), its store closed after it: it can be started again.
+        fn stop_whole(self, rt: &tokio::runtime::Runtime) {
+            let closed = self.sm.closed_probe();
+            rt.block_on(self.stop());
+            idn_common::testing::wait_for("the endpoint closed", Duration::from_secs(30), || {
+                closed.is_closed()
+            });
         }
 
         async fn stop(self) {
@@ -361,6 +381,270 @@ mod tests {
             a.stop().await;
             b.stop().await;
         });
+    }
+
+    /// With Voice in a program of its own an application goes on as before at the endpoint's
+    /// address and with its key: it makes its talkback channel and writes the list of who may
+    /// use it, its phones and people connect, app data goes both ways, the switches and the
+    /// sessions are there. With that program gone each says `not_reached`; with the endpoint
+    /// gone the key is good at the address on this machine.
+    #[test]
+    fn voice_in_a_program_of_its_own_is_at_the_endpoint_s_address() {
+        let d = idn_common::testing::TempDir::new("idn-sm-endpoint-voice-elsewhere");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let start = || {
+            let dir = d.path().to_owned();
+            rt.block_on(Endpoint::start_as(dir, "key-of-a", true, None))
+        };
+        let a = start();
+        let (none, channels) = (Value::Null, "/voice/api/channels");
+        let gone = |(status, v): (u16, Value)| {
+            assert_eq!(
+                (status, v["code"].as_str()),
+                (503, Some("not_reached")),
+                "{v}"
+            );
+        };
+        gone(a.call("GET", channels, &none));
+
+        // An HTTPS port that another program has: Voice runs without it, and the endpoint
+        // hears of it.
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cfg = idn_voice_server::Config::new(d.path());
+        cfg.https = Some(held.local_addr().unwrap());
+        (cfg.link, cfg.local_port) = (None, Some(0));
+        cfg.site.refresh = Duration::from_millis(200);
+        let server = idn_voice_server::run(cfg.clone()).unwrap();
+        assert!(server.voice().is_some(), "{:?}", server.error());
+
+        // The channel made, and its list written.
+        let mut talkback = json!({"name": "Talkback", "kind": "walkie", "access": "auth",
+            "talkback": true, "allow": []});
+        let (status, made) = a.call("POST", channels, &talkback);
+        assert_eq!(status, 200, "{made}");
+        talkback["id"] = made["id"].clone();
+        talkback["allow"] = json!([{"user": "phone:7"}, {"user": "phone:8"}]);
+        let (status, changed) = a.call("POST", channels, &talkback);
+        assert_eq!(status, 200, "{changed}");
+        assert_eq!(
+            changed["allow"].as_array().map(Vec::len),
+            Some(2),
+            "{changed}"
+        );
+        assert_eq!(a.call_as("another key", "GET", channels, &none).0, 401);
+        let bad = a.call(
+            "POST",
+            channels,
+            &json!({"name": "x", "kind": "y", "access": "z"}),
+        );
+        assert_eq!(bad.0, 400, "its own refusals go through: {}", bad.1);
+
+        // A phone of the application's, and a person with app data.
+        let (voice, scope) = (
+            crate::tokens::VOICE_APP,
+            idn_open_protocol::trust::token::Scope::Control,
+        );
+        let (token, _) =
+            a.sm.authority()
+                .issue_token("phone:7", "phone:7", voice, "*", scope, 600)
+                .unwrap();
+        let mut phone = a.socket("/voice/ws", &token);
+        next(&mut phone, "t", "hello");
+        let (mut stream, mut ann) = (a.reader(), a.person());
+        let n = ask(&mut ann, &mut stream, "r-1");
+        let ok = json!({"status": "ok", "payload": "taken"});
+        assert_eq!(a.answer(n, &ok), (204, Value::Null));
+        let got = next(&mut ann, "t", "data_answer");
+        assert_eq!(
+            (&got["id"], &got["payload"]),
+            (&json!("r-1"), &json!("taken"))
+        );
+        let push = json!({"keys": ["person:U17"], "topic": "due", "payload": "now"});
+        let pushed = a.call("POST", "/api/voice/data", &push);
+        assert_eq!(pushed, (200, json!({"sessions": 1})));
+        assert_eq!(next(&mut ann, "t", "data")["payload"], "now");
+        let sessions = "/api/voice/sessions";
+        let (status, list) = a.call("GET", sessions, &none);
+        assert_eq!(
+            (status, list.as_array().map(Vec::len)),
+            (200, Some(2)),
+            "{list}"
+        );
+
+        // The switches, the health, and what is told of Voice.
+        let on = a.sm.set_voice_features(None, None, Some(false), "test");
+        assert!(!on.unwrap().data);
+        a.sm.set_voice_origins(&["https://app.example.com".to_owned()], "test")
+            .unwrap();
+        let within = Duration::from_secs(30);
+        let health = || a.call("GET", "/api/health", &none).1;
+        idn_common::testing::wait_for("the switch in the health", within, || {
+            health()["voice"]["features"]["data"] == false
+        });
+        let now = health();
+        assert_eq!(now["voice_elsewhere"]["reached"], true, "{now}");
+        assert_eq!(now["voice_error"], "https_off", "{now}");
+        let told = || {
+            let all = a.sm.journal_log().after(0, 1000).unwrap();
+            let mut failed = all
+                .iter()
+                .filter(|e| e["event"] == idn_voice_server::FAILED);
+            failed.any(|e| e["part"] == "https")
+        };
+        idn_common::testing::wait_for("its event", within, told);
+        let (_, info) = a.call("GET", "/api/voice", &none);
+        assert_eq!(
+            (&info["enabled"], &info["elsewhere"]),
+            (&json!(true), &json!(true))
+        );
+        let local = info["local"].as_str().unwrap().to_owned();
+
+        // A backup's copy of its open store: its own, whole.
+        let vdir = d.join("voice");
+        let copy = crate::backups::voice_store(&vdir).unwrap();
+        let crate::backups::VoiceStore::Copy(bytes) = copy else {
+            panic!("no copy of the store");
+        };
+        let copied = d.join("copied");
+        std::fs::create_dir_all(&copied).unwrap();
+        std::fs::write(copied.join("voice.redb"), bytes).unwrap();
+        let copied = idn_voice::store::Store::open(&copied, None).unwrap();
+        assert!(
+            copied
+                .channels()
+                .unwrap()
+                .iter()
+                .any(|c| c.name == "Talkback")
+        );
+        drop((copied, phone, stream, ann));
+
+        // The endpoint gone: the address on this machine takes the key as before. One the
+        // endpoint said is nobody's (asked again here: that is remembered for a minute after its
+        // last use) is still nobody's; one it was never asked about can't be told now.
+        assert_eq!(a.call_as("another key", "GET", channels, &none).0, 401);
+        a.stop_whole(&rt);
+        let at_home = |key: &str| {
+            let (status, _) = idn_web::httpc::request(
+                "GET",
+                &format!("{local}/api/channels"),
+                &[("Authorization".into(), format!("Bearer {key}"))],
+                None,
+                false,
+                Duration::from_secs(10),
+            )
+            .unwrap();
+            status
+        };
+        assert_eq!(at_home("key-of-a"), 200);
+        idn_common::testing::wait_for("the endpoint missed", within, || {
+            server.health()["site"]["reached"] == false
+        });
+        assert_eq!((at_home("key-of-a"), at_home("another key")), (200, 401));
+        assert_eq!(at_home("a-key-never-used-before"), 503);
+        assert_eq!(at_home("idn1.bad.token"), 401);
+
+        // Back, and then that program gone.
+        let a = start();
+        let (status, list) = a.call("GET", channels, &none);
+        assert_eq!(status, 200, "{list}");
+        assert!(
+            list.as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["name"] == "Talkback")
+        );
+        server.stop();
+        gone(a.call("GET", channels, &none));
+        gone(a.call("POST", channels, &talkback));
+        gone(a.call("GET", sessions, &none));
+        gone(a.call("POST", "/api/voice/data", &push));
+        let e = a.sm.set_voice_features(Some(false), None, None, "test");
+        assert_eq!(e.unwrap_err().code, Code::NotReached);
+
+        // And there again, with what it kept.
+        let server = idn_voice_server::run(cfg).unwrap();
+        idn_common::testing::wait_for("Voice running again", within, || {
+            a.call("GET", channels, &none).0 == 200
+        });
+        assert_eq!(a.call("POST", channels, &talkback).0, 200);
+        server.stop();
+        rt.block_on(a.stop());
+        drop(held);
+    }
+
+    /// The endpoint's `messaging` option is the Voice server's, taken when either starts, and by
+    /// the rule it has in process: it counts where it differs from the last start's, so a switch
+    /// changed since outlives a restart with the same option.
+    #[test]
+    fn the_endpoint_s_options_are_the_voice_server_s() {
+        let d = idn_common::testing::TempDir::new("idn-sm-endpoint-voice-options");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let start = |messaging: Option<bool>| {
+            let dir = d.path().to_owned();
+            rt.block_on(Endpoint::start_as(dir, "key-of-a", true, messaging))
+        };
+        // Whether messaging is on, once this endpoint has heard how Voice is: told after its
+        // options were taken. (Voice is on throughout.)
+        let messaging = |a: &Endpoint| {
+            let voice = || a.call("GET", "/api/health", &Value::Null).1["voice"].clone();
+            idn_common::testing::wait_for("Voice's health", Duration::from_secs(30), || {
+                !voice().is_null()
+            });
+            let on = voice()["features"].clone();
+            assert_eq!(on["voice"], true, "{on}");
+            on["messaging"] == true
+        };
+        let a = start(Some(false));
+        let mut cfg = idn_voice_server::Config::new(d.path());
+        (cfg.https, cfg.link, cfg.local_port) = (None, None, Some(0));
+        cfg.site.refresh = Duration::from_millis(200);
+        let server = idn_voice_server::run(cfg.clone()).unwrap();
+        let on = server.voice().unwrap().hub.settings();
+        assert_eq!((on.voice_on, on.messaging_on), (true, false));
+        assert!(!messaging(&a));
+
+        // Switched on by hand: the same option again leaves it.
+        let on = a.sm.set_voice_features(None, Some(true), None, "test");
+        assert!(on.unwrap().messaging);
+        a.stop_whole(&rt);
+        let a = start(Some(false));
+        assert!(messaging(&a));
+        a.stop_whole(&rt);
+        // Another one counts, the Voice server running on.
+        let a = start(None);
+        assert!(messaging(&a));
+        a.stop_whole(&rt);
+        let a = start(Some(false));
+        assert!(!messaging(&a));
+        a.stop_whole(&rt);
+        // A change asked for at once comes after the option, whichever got there first.
+        let a = start(None);
+        let on = a.sm.set_voice_features(None, Some(false), None, "test");
+        assert!(!on.unwrap().messaging);
+        idn_common::testing::wait_for("messaging off", Duration::from_secs(30), || !messaging(&a));
+        assert!(!server.voice().unwrap().hub.settings().messaging_on);
+
+        // Another option while the Voice server is stopped: taken as that one starts.
+        server.stop();
+        a.stop_whole(&rt);
+        let a = start(Some(false));
+        let server = idn_voice_server::run(cfg.clone()).unwrap();
+        assert!(!messaging(&a));
+        server.stop();
+        a.stop_whole(&rt);
+        let a = start(None);
+        let server = idn_voice_server::run(cfg).unwrap();
+        assert!(messaging(&a));
+        server.stop();
+        a.stop_whole(&rt);
     }
 
     /// An endpoint whose Voice couldn't start has it once what was in the way is gone, on the

@@ -29,6 +29,13 @@ struct Shared {
     newest: AtomicI64,
     /// The lowest number written so far; `i64::MAX` before the first write.
     first: AtomicI64,
+    /// How often sound was written.
+    writes: AtomicU64,
+    /// Where the last run of numbers without a jump began that tell the time
+    /// ([`Writer::write_numbered`]); `i64::MAX`: not known.
+    run: AtomicI64,
+    /// How often it was begun again ([`Writer::begin_again`]).
+    begun: AtomicU64,
 }
 
 impl Shared {
@@ -55,10 +62,14 @@ pub fn ring(samples: usize) -> (Writer, Reader) {
         shift: len.trailing_zeros(),
         newest: AtomicI64::new(i64::MIN),
         first: AtomicI64::new(i64::MAX),
+        writes: AtomicU64::new(0),
+        run: AtomicI64::new(i64::MAX),
+        begun: AtomicU64::new(0),
     });
     (
         Writer {
             shared: shared.clone(),
+            sent: i64::MIN,
         },
         Reader { shared },
     )
@@ -67,12 +78,41 @@ pub fn ring(samples: usize) -> (Writer, Reader) {
 /// The writing end of a ring. There is one.
 pub struct Writer {
     shared: Arc<Shared>,
+    /// One past the highest number that is known to have been sent.
+    sent: SampleNo,
 }
 
 impl Writer {
     /// Puts `samples` at the numbers from `first` on. Any order is fine: a late block
     /// fills its own place. More than a ring's length keeps the last of it.
     pub fn write(&mut self, first: SampleNo, samples: &[f32]) {
+        self.shared.run.store(i64::MAX, Ordering::Relaxed);
+        self.sent = self.sent.max(first + samples.len() as i64);
+        self.put(first, samples);
+    }
+
+    /// [`Writer::write`] for sound whose numbers are the source's own and tell the time it
+    /// was taken at, whether it sends or not. So where they go on without a jump after
+    /// nothing came for a while, the source had sent all along ([`Came::run`]).
+    pub fn write_numbered(&mut self, first: SampleNo, samples: &[f32]) {
+        let run = &self.shared.run;
+        if first > self.sent || run.load(Ordering::Relaxed) == i64::MAX {
+            run.store(first, Ordering::Relaxed);
+        }
+        self.sent = self.sent.max(first + samples.len() as i64);
+        self.put(first, samples);
+    }
+
+    /// Notes that the source had sent the `len` samples from `first` on, numbered as for
+    /// [`Writer::write_numbered`], though they came too late to be written: its numbers have
+    /// not jumped there.
+    pub fn came_too_late(&mut self, first: SampleNo, len: usize) {
+        if first <= self.sent {
+            self.sent = self.sent.max(first + len as i64);
+        }
+    }
+
+    fn put(&mut self, first: SampleNo, samples: &[f32]) {
         let s = &*self.shared;
         let len = s.slots.len();
         let skip = samples.len().saturating_sub(len);
@@ -83,6 +123,7 @@ impl Writer {
         }
         if !samples.is_empty() {
             s.first.fetch_min(first, Ordering::Relaxed);
+            s.writes.fetch_add(1, Ordering::Relaxed);
         }
         let end = first + samples.len() as i64;
         // Published last: a reader that sees the new end finds the samples there.
@@ -93,7 +134,9 @@ impl Writer {
     /// written. For when what is written from here on does not go on from what was there:
     /// whoever reads across the place finds a hole to cover, not a step.
     pub fn forget_from(&mut self, from: SampleNo) {
+        self.sent = i64::MIN;
         let s = &*self.shared;
+        s.run.store(i64::MAX, Ordering::Relaxed);
         let newest = s.newest.load(Ordering::Relaxed);
         if newest == i64::MIN {
             return;
@@ -106,7 +149,10 @@ impl Writer {
     /// Lets go of all sound, and of where it began and ended: as a ring newly made. For
     /// when the numbers from here on are of another time than those before.
     pub fn begin_again(&mut self) {
+        self.sent = i64::MIN;
         let s = &*self.shared;
+        s.run.store(i64::MAX, Ordering::Relaxed);
+        s.begun.fetch_add(1, Ordering::Relaxed);
         s.newest.store(i64::MIN, Ordering::Release);
         s.first.store(i64::MAX, Ordering::Relaxed);
         for slot in &s.slots {
@@ -130,6 +176,21 @@ impl Writer {
     pub fn is_empty(&self) -> bool {
         false
     }
+}
+
+/// What a ring has been given so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Came {
+    /// One past the highest number ([`Reader::newest`]).
+    pub newest: Option<SampleNo>,
+    /// How often something was written, wherever it belongs.
+    pub writes: u64,
+    /// The first number of the sound that came last and that the source sent without a break,
+    /// by its own numbers ([`Writer::write_numbered`]). `None`: they don't tell.
+    pub run: Option<SampleNo>,
+    /// How often the ring was begun again ([`Writer::begin_again`]): what was read before says
+    /// nothing of what is in it now.
+    pub begun: u64,
 }
 
 /// What a read found.
@@ -243,6 +304,18 @@ impl Reader {
         (n != i64::MIN).then_some(n)
     }
 
+    /// What has been written so far: as long as it is the same, nothing more came.
+    pub fn came(&self) -> Came {
+        let newest = self.newest();
+        let run = self.shared.run.load(Ordering::Relaxed);
+        Came {
+            newest,
+            writes: self.shared.writes.load(Ordering::Relaxed),
+            run: (run != i64::MAX).then_some(run),
+            begun: self.shared.begun.load(Ordering::Relaxed),
+        }
+    }
+
     /// The lowest number ever written: where the sound begins. `None` before the first
     /// write.
     pub fn first(&self) -> Option<SampleNo> {
@@ -312,6 +385,38 @@ mod tests {
         // From before all that is there: all of it.
         w.forget_from(-5_000);
         assert_eq!(r.read(1_100, &mut out).missing, 100);
+    }
+
+    /// Numbers that tell the time: a run goes on over blocks that come out of turn or too
+    /// late to be written, and begins where they jump. Of others nothing is known.
+    #[test]
+    fn a_run_begins_where_the_sources_numbers_jump() {
+        let (mut w, r) = ring(1_024);
+        assert_eq!(r.came(), Came::default());
+        w.write_numbered(1_000, &[1.0; 100]);
+        w.write_numbered(1_100, &[1.0; 100]);
+        assert_eq!(r.came().run, Some(1_000));
+        w.came_too_late(1_200, 100);
+        w.write_numbered(1_300, &[1.0; 100]);
+        assert_eq!(r.came().run, Some(1_000));
+        w.write_numbered(1_200, &[1.0; 100]);
+        assert_eq!(r.came().run, Some(1_000), "out of turn");
+        w.came_too_late(1_500, 100);
+        w.write_numbered(1_600, &[1.0; 100]);
+        assert_eq!(r.came().run, Some(1_600), "it jumped");
+        w.write(1_700, &[1.0; 100]);
+        assert_eq!(r.came().run, None);
+        w.write_numbered(1_800, &[1.0; 100]);
+        assert_eq!(r.came().run, Some(1_800));
+        w.forget_from(1_850);
+        assert_eq!(r.came().run, None);
+        w.write_numbered(1_900, &[1.0; 100]);
+        assert_eq!(r.came().run, Some(1_900));
+        assert_eq!(r.came().begun, 0);
+        w.begin_again();
+        assert_eq!((r.came().run, r.came().begun), (None, 1));
+        w.write_numbered(100, &[1.0; 100]);
+        assert_eq!((r.came().newest, r.came().run), (Some(200), Some(100)));
     }
 
     /// Begun again, numbers far below those before are the newest there are.

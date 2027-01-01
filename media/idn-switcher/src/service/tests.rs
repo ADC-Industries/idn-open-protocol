@@ -221,7 +221,12 @@ pub(super) fn small_service(dir: &std::path::Path) -> Arc<Service> {
 
 /// As [`small_service`], its stop waiting `stop_wait` for the engine's end.
 fn small_service_waiting(dir: &std::path::Path, stop_wait: Duration) -> Arc<Service> {
-    Service::start(ServiceConfig {
+    Service::start(small_config(dir, stop_wait)).unwrap()
+}
+
+/// How they are started.
+fn small_config(dir: &std::path::Path, stop_wait: Duration) -> ServiceConfig {
+    ServiceConfig {
         no_node: true,
         switcher: SwitcherConfig {
             name: "RetryTest".into(),
@@ -241,8 +246,7 @@ fn small_service_waiting(dir: &std::path::Path, stop_wait: Duration) -> Arc<Serv
         recordings: None,
         clips_in_process: true,
         ..Default::default()
-    })
-    .unwrap()
+    }
 }
 
 /// The saved inputs that couldn't be made tried again now, as their thread does.
@@ -834,6 +838,73 @@ fn an_input_waits_for_its_sender_in_its_place() {
     assert!(wait_until(within, || svc.unrestored.lock_ok().is_empty()));
     let made = source().expect("gone");
     assert!(made["waiting"].is_null(), "{made}");
+    svc.close(Duration::from_secs(1));
+}
+
+/// A new input whose file isn't opened in time (its server takes the connection and never
+/// answers; a share whose server is gone does the same) holds up neither its command nor the
+/// next: it has its id and its place, says what it waits for, and comes in there once the
+/// server answers.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn a_new_input_whose_file_doesnt_open_in_time_waits_in_its_place() {
+    use idn_common::testing::wait_until;
+    let dir = idn_common::testing::TempDir::new("switcher-open-wait");
+    let svc = Service::start(ServiceConfig {
+        open_wait: Some(Duration::from_millis(100)),
+        ..small_config(&dir, SwitcherConfig::default().stop_wait)
+    })
+    .unwrap();
+    let (server, url) = silent_server("a.jpg");
+    let begun = Instant::now();
+    let added = svc.command("add_input", &json!({"file": url})).unwrap();
+    assert!(
+        begun.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        begun.elapsed()
+    );
+    assert_eq!(added["waiting"], NOT_ANSWERED);
+    let source = || {
+        let st = svc.state();
+        let mut inputs = st["inputs"].as_array().unwrap().iter();
+        let input = inputs.find(|i| i["id"] == added["id"]).expect("no input");
+        assert_eq!(input["label"], stream_label(&url));
+        input["source"].clone()
+    };
+    assert_eq!(source(), json!({"waiting": NOT_ANSWERED}));
+    svc.command("add_input", &json!({"colour": "#ff0000"}))
+        .unwrap();
+    // Kept with the setup meanwhile, and it comes in at the same id.
+    let kept = svc.store.list(SOURCES_FILE).unwrap_or_default();
+    assert_eq!(kept[0]["file"], url);
+    answer(server, Frame::solid(64, 36, Ycc(120, 128, 128)).jpeg(90));
+    assert!(wait_until(Duration::from_secs(60), || {
+        retry(&svc);
+        svc.unrestored.lock_ok().is_empty()
+    }));
+    assert!(source()["waiting"].is_null());
+    svc.close(Duration::from_secs(1));
+}
+
+/// Work on a disk that hangs is given up at the limit and told so; work that ends in time
+/// gives what it found.
+#[test]
+fn what_waits_for_a_disk_is_waited_for_so_long_only() {
+    let dir = idn_common::testing::TempDir::new("switcher-within");
+    let svc = small_service(&dir);
+    let files = &svc.media.files;
+    let long = Duration::from_secs(60);
+    assert_eq!(files.within(long, |_, _| Ok(1)), Some(Ok(1)));
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (told, tells) = std::sync::mpsc::channel();
+    let given = files.within(Duration::from_millis(1), move |_, gone| {
+        let _ = wait.recv();
+        let _ = told.send(gone());
+        Ok(2)
+    });
+    assert_eq!(given, None);
+    drop(go);
+    assert_eq!(tells.recv_timeout(long), Ok(true));
     svc.close(Duration::from_secs(1));
 }
 

@@ -20,12 +20,14 @@ use idn_display_proto::proto::SoundStats;
 use idn_open_protocol::audio::site_time;
 use idn_open_protocol::input::{AudioIn, CompressedVideo};
 use idn_sound::counted::{Counted, stamp_of};
-use idn_sound::delay::NetWait;
+use idn_sound::delay::{LearnSettings, NetWait};
 use idn_sound::last::{Last, LastSettings};
 use idn_sound::moment::Moments;
+use idn_sound::still::{Still, StillSettings};
 use idn_sound::time::{Account, Clock, Ns, Trip};
 use idn_sound::together::{Settings, Stamps, Together};
 use idn_sound::unheard::Unheard;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How early a wall's sound is handed over: at once. It waits for its moment in the
@@ -43,6 +45,9 @@ const USUAL_HZ: f64 = 60.0;
 const MOST_SCREEN_MS: f64 = 500.0;
 /// Frames the last stage is given at once.
 const PIECE: usize = 256;
+/// What the player's thread does between two sleeps (it opens decoders) is never taken for
+/// standing still up to this long: that is the time it needs.
+const AT_WORK: Duration = Duration::from_secs(1);
 
 /// How picture and sound are kept together on a screen of `refresh_hz` that takes
 /// `screen_ms` to show what it is given (not known: taken as nothing).
@@ -58,6 +63,7 @@ pub fn settings(refresh_hz: f64, screen_ms: Option<f64>) -> Settings {
         // to be shown at.
         draw_ns: 2 * refresh_ns,
         screen_ns: (screen_ms.clamp(0.0, MOST_SCREEN_MS) * 1e6) as i64,
+        learn: LearnSettings::default().just_started(),
         ..Settings::default()
     }
 }
@@ -128,6 +134,8 @@ pub struct Engine {
     settings: Settings,
     /// (The pictures themselves wait at the decoder.)
     together: Together<()>,
+    /// When the player's thread stood still: what came meanwhile was not late on its way.
+    still: Arc<Still>,
     stamps: Stamps,
     /// Numbers for sound that comes without.
     counted: Counted,
@@ -148,9 +156,11 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(settings: Settings) -> Engine {
+        let still = Arc::new(Still::new(StillSettings::of_a_thread()));
         Engine {
             settings,
-            together: Together::new(settings),
+            together: together(settings, &still),
+            still,
             stamps: Stamps::default(),
             counted: Counted::default(),
             unheard: Unheard::default(),
@@ -161,6 +171,19 @@ impl Engine {
             heard: None,
             told: (0, None),
         }
+    }
+
+    /// The player's thread has nothing to do for `most` at the longest, and sleeps. It says
+    /// when it is [`awake`](Engine::awake).
+    pub fn sleeps(&mut self, most: Duration, now: &Now) {
+        let now = self.on_clock(now);
+        self.still.called(now.ns, most.as_nanos() as i64);
+    }
+
+    /// The player's thread is awake again, whatever for: what it does until it
+    /// [`sleeps`](Engine::sleeps) is its work.
+    pub fn awake(&mut self, now: &Now) {
+        self.sleeps(AT_WORK, now);
     }
 
     /// How long the network is waited for from here on, for picture and sound. (The sound
@@ -218,7 +241,8 @@ impl Engine {
     pub fn ready(&mut self, r: &Ready, now: &Now) {
         let now = self.on_clock(now);
         let on = |mono| now.of_mono(mono);
-        self.together.seen(on(r.stamp), on(r.came), on(r.ready));
+        self.together
+            .seen_held(on(r.stamp), on(r.came), on(r.ready), r.held);
     }
 
     /// How long after its stamp a picture is given to the screen, in nanoseconds, from now
@@ -294,6 +318,11 @@ impl Engine {
         self.together.with_sound(end, now.ns);
     }
 
+    /// The feed was connected to (again): it may be another program by now.
+    pub fn connected(&mut self) {
+        self.counted.another_connection();
+    }
+
     fn no_sound(&mut self) {
         self.heard = None;
         self.unheard = Unheard::default();
@@ -310,7 +339,7 @@ impl Engine {
 
     /// Another feed: nothing learned of the one before it counts.
     pub fn new_feed(&mut self) {
-        self.together = Together::new(self.settings);
+        self.together = together(self.settings, &self.still);
         self.stamps = Stamps::default();
         self.counted = Counted::default();
     }
@@ -320,7 +349,16 @@ impl Engine {
         let end = self.end.as_ref()?;
         let apart = self.together.apart().map(|a| (a.off_ns, a.too_far));
         let sound = SoundStats::of(end.played_ns()?, end.network_ns(), end.missing_samples());
-        Some(sound.beside_pictures(apart).unheard(self.unheard.told()))
+        let dead = end.dead_moments();
+        let sound = (sound.beside_pictures(apart))
+            .unheard(self.unheard.told())
+            .dead_for(dead.count, dead.longest_ms());
+        Some(match end.plays() {
+            Some(card) => {
+                (sound.at_the_card(card.faults, card.stalls, card.falls)).silent_for(card.silent_ms)
+            }
+            None => sound,
+        })
     }
 
     /// The sound that was missing since this was last told, for the log: every ten seconds
@@ -343,6 +381,13 @@ impl Engine {
             self.together.line()
         ))
     }
+}
+
+/// Nothing seen or heard yet. What comes late because `still` tells of a stop is not learned.
+fn together(settings: Settings, still: &Arc<Still>) -> Together<()> {
+    let mut together = Together::new(settings);
+    together.excused_by(still.clone());
+    together
 }
 
 /// The `picked` channels of a block for left and right (one picked, or a feed of one

@@ -86,10 +86,15 @@ struct Bench<D> {
     frame: usize,
     /// How much slower than 48 kHz the card runs, in parts in a million.
     card_ppm: f64,
+    /// How long the card had nothing to play in all, ns: its count stands behind by that.
+    card_lost: i64,
     /// The same of the desk.
     desk_ppm: f64,
     /// What the desk's clock was set by, ns: its packets' times and nothing else.
     set_by: i64,
+    /// The desk says which frames it sent late itself, as the real one does.
+    tells: bool,
+    told: bool,
     /// The thread that covers late frames wakes this much too late, ns, and looks next at
     /// `look_at`. `None`: it looks whenever the card asks.
     wakes_late: Option<i64>,
@@ -99,6 +104,8 @@ struct Bench<D> {
     /// Frames of the source so far, and the next number to send.
     taken: i64,
     seq: u32,
+    /// How much later than its time the card's call of this number comes, ns.
+    card_late: fn(i64) -> i64,
     /// The desk and this machine are on the site clock, the desk's this much ahead, ns.
     site: Option<i64>,
     /// The desk stamps its frames this much off, ns: its own clock is wrong.
@@ -138,13 +145,17 @@ impl<D: Decode> Bench<D> {
             coders,
             frame,
             card_ppm: 0.0,
+            card_lost: 0,
             desk_ppm: 0.0,
             set_by: 0,
+            tells: false,
+            told: false,
             wakes_late: None,
             look_at: START,
             most_covered: 0,
             taken: 0,
             seq: u32::MAX - 100,
+            card_late: |_| 0,
             site: None,
             desk_off: 0,
             trip: None,
@@ -157,7 +168,8 @@ impl<D: Decode> Bench<D> {
 
     /// When the card's frame `n` is asked for.
     fn card_time(&self, n: i64) -> Ns {
-        START + (n as f64 * 1e9 / RATE * (1.0 + self.card_ppm * 1e-6)).round() as i128
+        let played = n as f64 * 1e9 / RATE * (1.0 + self.card_ppm * 1e-6);
+        START + i128::from(self.card_lost) + played.round() as i128
     }
 
     /// Runs until `seconds` after the start; `fate` is asked for each frame by the second
@@ -195,7 +207,8 @@ impl<D: Decode> Bench<D> {
                 self.input.overdue(now);
             }
             let mut block = [9.0f32; 2 * BLOCK];
-            self.out.block(&mut block, now, LATENCY);
+            let late = (self.card_late)(self.asked / BLOCK as i64);
+            self.out.block(&mut block, now + Ns::from(late), LATENCY);
             for (i, pair) in block.as_chunks::<2>().0.iter().enumerate() {
                 let at = self.card_time(self.asked + i as i64) + i128::from(LATENCY) - START;
                 self.heard.push((*pair, at as f64 * RATE / 1e9));
@@ -238,6 +251,7 @@ impl<D: Decode> Bench<D> {
             let Fate::Comes(late) = fate else {
                 continue;
             };
+            self.told = self.tells && late > if self.told { 2 * MS } else { 10 * MS };
             let packet = Audio {
                 flow: 1,
                 layout: 1,
@@ -246,7 +260,7 @@ impl<D: Decode> Bench<D> {
                 frame_samples: self.frame as u16,
                 part: 0,
                 parts: 1,
-                flags: 0,
+                flags: if self.told { SENT_LATE } else { 0 },
                 entries,
             };
             let came = at(self.taken) + i128::from(TRANSIT + late);
@@ -407,6 +421,258 @@ fn two_late_seconds_raise_the_delay_and_one_does_not() {
     heard_as_stated(&b, 1.5, 1.0);
 }
 
+/// Nothing comes for 0.7 s, twice, and then all of it at once: that is counted, and the delay
+/// is what it was.
+#[test]
+fn a_dead_network_is_not_waited_for() {
+    let mut b = plain(stair, 240);
+    b.run(7.0, on_time);
+    let before = b.stated().0;
+    let dead = |t: f64| {
+        let mut until = [8.7, 12.7].into_iter();
+        let until = until.find(|until| (until - 0.7..*until).contains(&t));
+        Fate::Comes(until.map_or(0, |until| ((until - t) * 1e9) as i64))
+    };
+    b.run(16.0, dead);
+    near(b.part(Part::Network) as f64, 0.0, 1e4, "the network, ns");
+    near(b.stated().0, before, 1.0, "the delay");
+    heard_as_stated(&b, 1.5, 1.0);
+    let figures = b.shared.figures();
+    assert_eq!(figures.dead_moments, 2);
+    near(figures.longest_dead_ms, 705.0, 6.0, "the longest, ms");
+}
+
+/// A desk short of processor from the tenth second on, for twelve: every 400 ms it stands still
+/// for 20 to 150 ms, and sends all of that time at once.
+fn short_of_processor(t: f64) -> Fate {
+    const STOPS: [i64; 7] = [40, 70, 120, 150, 20, 90, 60];
+    let ms = (t * 200.0).round() as i64 * 5 - 10_000;
+    if !(0..12_000).contains(&ms) {
+        return Fate::Comes(0);
+    }
+    let stop = STOPS[(ms / 400) as usize % STOPS.len()];
+    Fate::Comes((stop - ms % 400).max(0) * MS)
+}
+
+/// Its sound is heard but for what is missing until the longest stop so far was met once,
+/// whether it says that it is late or not; and the state says which it is.
+#[test]
+fn a_desk_short_of_processor_is_heard() {
+    for tells in [true, false] {
+        let mut b = plain(flat, 240);
+        b.tells = tells;
+        b.run(9.9, on_time);
+        assert_eq!(b.missed(), 0);
+        b.run(11.5, short_of_processor);
+        // (The stops: 40, and 30, 45 and 25 ms more than was waited for by then.)
+        let silent = b.silent(1.6) as f64 / 48.0;
+        assert!(silent < 150.0, "{silent} ms, {tells}");
+        b.run(22.5, short_of_processor);
+        let silent = b.silent(11.0) as f64 / 48.0;
+        assert!(silent < 1.0, "{silent} ms after that, {tells}");
+        assert_eq!(b.counters().lost, 0, "late, never lost");
+        assert_eq!(b.counters().desk_late > 0, tells);
+    }
+}
+
+/// Once a desk that says so is in time again its sound is back at the delay it had, within a few
+/// seconds. Of one that does not say it the lateness is the network's: two late seconds keep the
+/// delay.
+#[test]
+fn a_desk_in_time_again_leaves_no_delay_behind() {
+    for tells in [true, false] {
+        let mut b = plain(stair, 240);
+        b.tells = tells;
+        b.run(9.9, on_time);
+        let before = b.stated().0;
+        b.run(22.0, short_of_processor);
+        assert!(b.part(Part::Network) >= 149 * MS, "{tells}");
+        assert!(b.shared.figures().brief_ms >= 90.0 || !tells);
+        b.run(27.0, short_of_processor);
+        assert_eq!(b.shared.figures().brief_ms, 0.0, "{tells}");
+        let network = if tells { 0.0 } else { 150e6 };
+        near(b.part(Part::Network) as f64, network, 1e4, "after it, ns");
+        if tells {
+            near(b.stated().0, before, 1.0, "the delay");
+        }
+        heard_as_stated(&b, 1.0, 1.0);
+    }
+}
+
+/// The same on a network where every ninth frame takes 1.8 ms longer.
+fn short_on_a_rough_network(t: f64) -> Fate {
+    let rough = match (t * 200.0).round() as i64 % 9 {
+        0 => 1_800_000,
+        _ => 0,
+    };
+    match short_of_processor(t) {
+        Fate::Comes(late) => Fate::Comes(late.max(rough)),
+        other => other,
+    }
+}
+
+/// A card whose calls come 1.5 ms late but for one in ten: the delay in force is what those
+/// few ask for. It still is once the wait held for a desk short of processor is let go of,
+/// whichever call that falls on: the sound is at its delay at once, and no frame of the
+/// network's usual unrest is late then.
+#[test]
+fn back_at_the_shorter_wait_the_card_s_own_need_is_still_held() {
+    let mut b = plain(stair, 240);
+    b.tells = true;
+    b.card_late = |call| if call % 10 == 0 { 0 } else { 1_500_000 };
+    b.run(22.5, short_on_a_rough_network);
+    assert!(b.shared.figures().brief_ms > 0.0);
+    let before = b.counters();
+    let mut t = 22.5;
+    while b.shared.figures().brief_ms > 0.0 {
+        assert!(t < 40.0, "still held");
+        t += 0.1;
+        b.run(t, short_on_a_rough_network);
+    }
+    b.run(t + 0.2, short_on_a_rough_network);
+    let (_, soon) = b.stated();
+    b.run(t + 8.0, short_on_a_rough_network);
+    let (_, later) = b.stated();
+    // (Not short by the 1.5 ms at first, to rise to them in the seconds after.)
+    near(soon, later, 5.0, "the delay played right after");
+    let after = b.counters();
+    assert_eq!(after.late, before.late, "late");
+    assert_eq!(after.concealed, before.concealed, "covered");
+}
+
+/// A desk that is a little short of processor from the tenth second on, for twelve: it stands
+/// still every 400 ms, for 9 ms at first, and after 2.4 s for up to 30.
+fn a_little_short(t: f64) -> Fate {
+    const STOPS: [i64; 4] = [30, 9, 14, 8];
+    let ms = (t * 200.0).round() as i64 * 5 - 10_000;
+    if !(0..12_000).contains(&ms) {
+        return Fate::Comes(0);
+    }
+    let stop = match ms / 400 {
+        ..6 => 9,
+        n => STOPS[n as usize % STOPS.len()],
+    };
+    Fate::Comes((stop - ms % 400).max(0) * MS)
+}
+
+/// The stops too short for the desk to say that it was late are not learned as the network's
+/// either, those before the first long one neither: a few seconds after the last late frame
+/// what is learned and the delay are what they were. Of a desk that says nothing the same
+/// lateness is learned as ever.
+#[test]
+fn what_a_desk_does_not_say_leaves_no_delay_behind_either() {
+    for tells in [true, false] {
+        let mut b = plain(stair, 240);
+        b.tells = tells;
+        b.run(9.9, on_time);
+        let before = b.stated().0;
+        b.run(21.5, a_little_short);
+        assert!(b.part(Part::Network) >= 29 * MS, "{tells}");
+        b.run(27.0, a_little_short);
+        let figures = b.shared.figures();
+        assert_eq!(figures.brief_ms, 0.0, "{tells}");
+        let network = if tells { 0.0 } else { 30.0 };
+        near(figures.net_learned_ms.into(), network, 0.01, "learned, ms");
+        near(
+            b.part(Part::Network) as f64,
+            network * 1e6,
+            1e4,
+            "after it, ns",
+        );
+        if tells {
+            near(b.stated().0, before, 1.0, "the delay");
+        }
+        heard_as_stated(&b, 1.0, 1.0);
+    }
+}
+
+/// The same with a network that is never quite even: a frame in ten is up to 1.8 ms late, and
+/// from the seventh second on 2.5. What was learned of that is not less at any time while the
+/// desk is late, nor after it, so nothing is missing once the delay has gone back.
+#[test]
+fn a_desk_that_is_late_takes_nothing_from_what_the_network_needs() {
+    let uneven = |t: f64| {
+        let late = match (t * 200.0).round() as i64 % 10 {
+            0 if t < 7.0 => 1_800_000,
+            0 => 2_500_000,
+            _ => 0,
+        };
+        match a_little_short(t) {
+            Fate::Comes(ns) => Fate::Comes(ns.max(late)),
+            other => other,
+        }
+    };
+    let mut b = plain(stair, 240);
+    b.tells = true;
+    b.run(9.9, uneven);
+    let learned = |b: &Bench<Plain>| f64::from(b.shared.figures().net_learned_ms);
+    let (before, stated) = (learned(&b), b.stated().0);
+    near(before, 2.5, 0.05, "learned, ms");
+    for half in 20..50 {
+        b.run(f64::from(half) / 2.0, uneven);
+        let now = learned(&b);
+        assert!(now > before - 0.05, "{now} ms at {half} halves");
+    }
+    assert_eq!(b.shared.figures().brief_ms, 0.0);
+    let (covered, holes) = (b.counters().concealed, b.holes());
+    b.run(32.0, uneven);
+    near(learned(&b), before, 0.05, "after it, ms");
+    near(b.stated().0, stated, 3.0, "the delay");
+    assert_eq!((b.counters().concealed, b.holes()), (covered, holes));
+}
+
+/// The network holds the sound up for 60 ms, once: it is heard late from there, not lost, and
+/// four seconds later it is at the delay it had.
+#[test]
+fn a_single_hiccup_is_waited_for_a_moment_only() {
+    let once = |t: f64| {
+        let ms = (t * 200.0).round() as i64 * 5 - 7_000;
+        Fate::Comes(if (0..60).contains(&ms) {
+            (60 - ms) * MS
+        } else {
+            0
+        })
+    };
+    let mut b = plain(stair, 240);
+    b.run(6.9, on_time);
+    let (before, jumps) = (b.stated().0, b.jumps());
+    b.run(8.0, once);
+    near(b.part(Part::Network) as f64, 60e6, 1e4, "for a while, ns");
+    assert_eq!(b.counters().late, 0, "all of it can be heard");
+    heard_as_stated(&b, 0.7, 1.0);
+    b.run(11.5, once);
+    near(b.part(Part::Network) as f64, 0.0, 1e4, "after it, ns");
+    near(b.stated().0, before, 1.0, "the delay");
+    heard_as_stated(&b, 1.0, 1.0);
+    // (There and back.)
+    assert_eq!(b.jumps(), jumps + 2);
+}
+
+/// One late moment in a flow's first second is waited for, and as soon as enough has come
+/// without it the delay is let go of at once, with no hole: it is neither held for as long as
+/// one that may come back nor made up slowly.
+#[test]
+fn one_late_moment_at_the_start_is_not_held() {
+    let mut b = plain(stair, 240);
+    // (The card's own first second is over by then.)
+    let late = |t: f64| match t {
+        ..3.0 => Fate::Unsent,
+        3.3..3.35 => Fate::Comes(20 * MS),
+        _ => Fate::Comes(0),
+    };
+    b.run(4.5, late);
+    let (stated, before) = b.stated();
+    assert!(before - stated > 500.0, "{before}, wanted {stated}");
+    let (jumps, missed) = (b.jumps(), b.missed());
+    b.run(5.5, on_time);
+    let (stated, after) = b.stated();
+    near(after, stated, 1.0, "the delay said to be played");
+    assert!(before - after > 500.0, "{before}, then {after}");
+    b.run(8.0, on_time);
+    heard_as_stated(&b, 1.5, 1.0);
+    assert_eq!((b.jumps(), b.missed()), (jumps + 1, missed));
+}
+
 /// A lost packet is covered by the codec before its time comes and counted; a long loss
 /// fades to silence after the codec's share, and comes back, with no step anywhere and the
 /// delay as before.
@@ -553,7 +819,8 @@ fn on_the_site_clock_the_network_s_time_is_stated() {
 }
 
 /// A desk whose site clock is not this one's (its packets come before they were taken): the
-/// arrivals are gone by. A clock that is lost on the way is let go of at once.
+/// arrivals are gone by. A clock that is lost on the way is let go of at once; the way here is
+/// still counted in, as it was last seen.
 #[test]
 fn times_of_another_clock_are_not_taken() {
     let mut b = plain(stair, 240);
@@ -572,8 +839,67 @@ fn times_of_another_clock_are_not_taken() {
     assert_eq!(b.input.desk_clock().name, "measured");
     b.site = None;
     b.run(15.6, on_time);
-    assert!(!b.shared.figures().network_whole);
+    assert!(b.shared.figures().network_whole);
     assert_eq!(b.input.desk_clock().name, "estimated");
+}
+
+/// The site's clock goes away while the sound goes on, and is back later. What was learned of
+/// the way is kept both times: the delay stays, late frames are still heard, and every sample
+/// is heard as long after it was taken as before.
+#[test]
+fn what_was_learned_stays_when_the_site_s_clock_goes() {
+    // Every third packet of one second in four comes 4 ms late.
+    let late = |t: f64| {
+        let frame = (t * RATE / 240.0).round() as i64;
+        let late = t.rem_euclid(4.0) >= 3.0 && frame % 3 == 1;
+        Fate::Comes(if late { 4 * MS } else { 0 })
+    };
+    let mut b = plain(stair, 240);
+    b.site = Some(0);
+    b.run(10.5, late);
+    near(b.part(Part::Network) as f64, 7e6, 1e4, "learned, ns");
+    let before = b.stated().0;
+    let was = (b.missed(), b.jumps());
+    for (site, until, clock) in [
+        (None, 11.5, "estimated"),
+        (None, 25.5, "estimated"),
+        (Some(0), 26.5, "measured"),
+        (Some(0), 40.5, "measured"),
+    ] {
+        b.site = site;
+        b.run(until, late);
+        assert_eq!(b.input.desk_clock().name, clock, "{until} s");
+        assert_eq!((b.missed(), b.jumps()), was, "{until} s");
+        near(b.part(Part::Network) as f64, 7e6, 1e4, "still learned, ns");
+        near(b.stated().0, before, 1.0, "the delay");
+        heard_as_stated(&b, 0.9, 1.0);
+    }
+}
+
+/// The site's clock goes away while the network has been slow for some seconds, and it is quick
+/// again a second later: the delay stays as it was, and so does every sample's time.
+#[test]
+fn a_clock_that_goes_while_the_network_is_slow_leaves_no_delay_behind() {
+    // All packets 5 ms later, for two seconds and then for four and a half.
+    let slow = |t: f64| {
+        let late = (4.999..7.0).contains(&t) || (14.999..19.5).contains(&t);
+        Fate::Comes(if late { 5 * MS } else { 0 })
+    };
+    let mut b = plain(stair, 240);
+    b.site = Some(0);
+    b.run(18.5, slow);
+    near(b.part(Part::Network) as f64, 8e6, 1e4, "learned, ns");
+    let before = b.stated().0;
+    let was = (b.missed(), b.jumps());
+    b.site = None;
+    for until in [19.4, 20.5, 22.0, 30.0] {
+        b.run(until, slow);
+        assert_eq!(b.input.desk_clock().name, "estimated", "{until} s");
+        assert_eq!((b.missed(), b.jumps()), was, "{until} s");
+        near(b.part(Part::Network) as f64, 8e6, 1e4, "still learned, ns");
+        near(b.stated().0, before, 1.0, "the delay");
+        heard_as_stated(&b, 0.8, 1.0);
+    }
 }
 
 /// A desk whose site clock is too old for 5 s and then right: by 150 ms, which may be a slow
@@ -1245,4 +1571,61 @@ fn the_app_s_buffer_is_held_to_what_the_rings_take() {
     }
     let (first, wait, _) = of(0.0, NetWait::Fixed(0));
     assert_eq!((first, wait), (0, NetWait::Fixed(0)));
+}
+
+/// A card whose buffer ran empty for 40 ms, three times: the mix is heard at its delay again
+/// each time, and not later by what was lost.
+#[test]
+fn a_card_that_ran_empty_does_not_add_to_the_delay() {
+    let mut b = plain(stair, 240);
+    b.run(4.0, on_time);
+    let before = b.stated().0;
+    for time in 1..=3 {
+        b.card_lost += 40 * MS;
+        b.shared.fault.store(true, Ordering::Relaxed);
+        b.run(4.0 + 2.0 * f64::from(time), on_time);
+        near(b.stated().0, before, 1.0, "the delay wanted");
+        heard_as_stated(&b, 1.5, 1.0);
+    }
+}
+
+/// A moment after a channel's sound began the mix goes back to before its beginning, to a
+/// longer delay: that is no hole. One in the sound itself is.
+#[test]
+fn a_beginning_that_is_mixed_again_is_no_hole() {
+    let (mut writer, reader) = ring(1 << 14);
+    let voice = Voice {
+        reader,
+        conceal: Conceal::new(crate::RATE, Default::default()),
+        now: (1.0, 1.0),
+        step: (0.0, 0.0),
+        left: 0,
+        heard: false,
+    };
+    let mut mixer = Mixer {
+        slots: vec![Slot {
+            id: 1,
+            gains: (1.0, 1.0),
+            voice: Some(voice),
+        }],
+        before: None,
+        left: ring(1 << 14).0,
+        right: ring(1 << 14).0,
+        next: None,
+        missing: false,
+        holes: 0,
+        gaps: Vec::with_capacity(PIECE / 2 + 2),
+        one: [0.0; PIECE],
+        l: [0.0; PIECE],
+        r: [0.0; PIECE],
+    };
+    writer.write(10_000, &[0.5; 2_000]);
+    writer.write(12_100, &[0.5; 900]);
+    mixer.mix(9_900, 11_000);
+    assert_eq!(mixer.holes, 0);
+    mixer.next = None;
+    mixer.mix(5_000, 11_000);
+    assert_eq!(mixer.holes, 0, "before its beginning");
+    mixer.mix(11_000, 13_000);
+    assert_eq!(mixer.holes, 1, "a hole of 100 samples");
 }

@@ -79,7 +79,7 @@ impl Service {
                 // (Last: what is on air as it leaves.)
                 let on_air = super::kept_program::on_air(&sw.state_to_keep());
                 back.hand_on_air(on_air);
-                std::process::exit(idn_common::supervisor::AGAIN_NOW);
+                idn_common::log::exit(idn_common::supervisor::AGAIN_NOW);
             });
             return Ok(json!({ "restart": true }));
         }

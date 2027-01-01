@@ -61,7 +61,7 @@ typedef void (*IdnVoiceEventCallback)(void *user_data, const char *event_json);
  *               "app": "Fleet Driver", "version": "2.4.0",
  *               "transport": "auto"|"quic"|"websocket",
  *               "link_connect_ms": 3000, "link_retry_s": 60, "link_keepalive_ms": 5000,
- *               "ws_connect_ms": 10000, "retry_overlap_ms": 3000,
+ *               "ws_connect_ms": 10000, "retry_overlap_ms": 3000, "awake_ms": 1500,
  *               "hold_mic_s": 30, "hold_cmd_s": 30, "hold_message_s": 600,
  *               "hold_sos_s": 3600, "hold_cmds": 100, "fec_loss_pct": 10,
  *               "listen": true, "allow_plain": false,
@@ -147,9 +147,21 @@ int32_t idn_voice_pull_speaker_i16(const IdnVoiceClient *client, int16_t *out,
 int32_t idn_voice_pull_speaker_i16_at(const IdnVoiceClient *client, int16_t *out,
                                       size_t samples, float output_ms);
 
+/* The app's output ran empty (an underrun: AAudioStream_getXRunCount went up): from the
+ * next pull on each talker is back at its delay at once. Without it that is found out
+ * within a second or two. From any thread, the audio output callback too. */
+int32_t idn_voice_speaker_fault(const IdnVoiceClient *client);
+
 /* The device's network changed (ConnectivityManager.NetworkCallback): QUIC moves to a
- * fresh socket and goes on; a WebSocket on the old network is resumed on the new one. */
+ * fresh socket and goes on (asked at once; with no answer the session is resumed on a new
+ * connection); a WebSocket on the old network is resumed on the new one. */
 int32_t idn_voice_network_changed(const IdnVoiceClient *client);
+
+/* The app runs again after it was stopped for a while (the screen was off, the app in the
+ * background): the link is checked now. The server answers: no event. No answer within
+ * "awake_ms": the session is resumed on a new connection at once ("reconnecting",
+ * "connected", "hello"). Not connected: tried again at once. */
+int32_t idn_voice_awake(const IdnVoiceClient *client);
 
 /* A channel's id by its name (hello's channel list), or -1 (none of that name, no hello
  * yet, or a bad argument). Channels joined (idn_voice_send_json "join") are joined again

@@ -166,9 +166,10 @@ impl Hub {
         let recordings = self.recordings_status();
         let writes = self.store.write_status();
         let (settings_error, set_aside) = (self.settings_error(), self.set_aside());
+        let site = self.host.site_state();
         let mut st = self.st.lock_ok();
         let guests_unrecorded = Self::guest_limits_reached(&mut st);
-        json!({
+        let mut out = json!({
             "sessions": st.sessions.len(),
             "users": Self::presence(&st),
             "talking": st.sessions.values().filter(|s| s.talk.is_some()).count(),
@@ -190,6 +191,11 @@ impl Hub {
             "store": writes,
             "records_unread": self.store.records_unread(),
             "settings_error": settings_error,
-        })
+        });
+        // (Only where Voice is a program of its own.)
+        if let Some(site) = site {
+            out["site"] = site;
+        }
+        out
     }
 }

@@ -5,7 +5,7 @@
 
 use super::*;
 use idn_common::code::Code;
-use idn_web::engine::{Engine, Refusal, StateText};
+use idn_web::engine::{Engine, Refusal, StateText, Turn};
 use idn_web::{Request, Response, Who};
 
 impl Console {
@@ -87,6 +87,27 @@ fn said(e: &str) -> Option<Code> {
         Some(Code::NotFound)
     } else {
         None
+    }
+}
+
+/// When a client's or a control's command is done: a recording's start and its end wait for
+/// its disk, so behind the commands sent after them; what is done with recordings keeps its
+/// place after those two, and so does the track player, which a soundcheck excludes.
+pub(crate) fn turn_of(cmd: &str) -> Turn {
+    let with_recordings = markers::is_marker_command(cmd)
+        || moves::is_moves_command(cmd)
+        || edit::is_edit_command(cmd)
+        || player::is_player_command(cmd)
+        || cmd.starts_with("recording_")
+        || cmd.starts_with("soundcheck")
+        || matches!(
+            cmd,
+            "snapshot_from_recording" | "peaks_make" | "render" | "render_cancel"
+        );
+    match cmd {
+        "record_start" | "record_stop" => Turn::Behind,
+        _ if with_recordings => Turn::AfterThose,
+        _ => Turn::Now,
     }
 }
 
@@ -178,6 +199,14 @@ impl Engine for Console {
         // one's id, `latency_test` its measurement.)
         self.command_answer_as(who, cmd, body)
             .map_err(|e| self.refusal(cmd, e))
+    }
+
+    fn turn_of(&self, cmd: &str) -> Turn {
+        turn_of(cmd)
+    }
+
+    fn settle(&self) {
+        Console::settle(self);
     }
 
     /// The commands a client has sent by the time its channel looks are one change (§M.5): a

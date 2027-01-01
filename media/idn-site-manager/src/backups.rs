@@ -26,9 +26,10 @@ mod names;
 mod schedule;
 mod send;
 
+pub use archive::Staged;
 pub(crate) use archive::{
-    keep_locations, make, make_stopped, on_postgres, only_on_redb, stage, sweep_half_made,
-    voice_store_copy,
+    VOICE_LEFT_OUT, VoiceStore, keep_locations, make, make_stopped, on_postgres, only_on_redb,
+    stage, sweep_half_made, voice_store,
 };
 use due::{ended, is_due, shown_error, without_passphrase};
 pub(crate) use members::{

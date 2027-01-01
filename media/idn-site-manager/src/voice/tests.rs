@@ -6,12 +6,24 @@ const BOTH: idn_voice::model::StartOptions = idn_voice::model::StartOptions {
     messaging: None,
 };
 
-fn runtime() -> tokio::runtime::Runtime {
+pub(super) fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
         .build()
         .unwrap()
+}
+
+/// A start's result with no Voice in it.
+fn nothing_running() -> Running {
+    Running::Here(Box::new(idn_voice_server::Running {
+        kept: None,
+        voice: None,
+        ports: Default::default(),
+        rt: idn_common::runtime::OwnedRuntime::new(runtime()),
+        store: None,
+        local: None,
+    }))
 }
 
 /// Voice dropped inside async code (a host's `Handle` dropped in a task, or while a
@@ -22,21 +34,9 @@ fn dropped_inside_async_code_without_a_panic() {
         .enable_all()
         .build()
         .unwrap();
-    let r = Running {
-        voice: None,
-        ports: Default::default(),
-        _rt: idn_common::runtime::OwnedRuntime::new(runtime()),
-        _kept: None,
-        store: None,
-    };
+    let r = nothing_running();
     outer.block_on(async move { drop(r) });
-    drop(Running {
-        voice: None,
-        ports: Default::default(),
-        _rt: idn_common::runtime::OwnedRuntime::new(runtime()),
-        _kept: None,
-        store: None,
-    });
+    drop(nothing_running());
 }
 
 /// An HTTPS port another program holds is said, as an event too, and taken as soon as it is
@@ -353,6 +353,7 @@ fn phones_are_told_where_a_running_voice_is() {
         hub: Arc::downgrade(&v.hub),
         ports: super::Ports::serving(https.then(|| (29203, Some("AA:BB".to_owned())))),
         urls: v.cfg.urls.clone(),
+        elsewhere: None,
     };
     // Its health while it runs: nothing wrong.
     let health = serde_json::to_value(found(true).health().unwrap()).unwrap();
@@ -493,6 +494,7 @@ fn recordings_waiting_for_their_location_are_told_from_older_ones() {
         hub: Arc::downgrade(&v.hub),
         ports: Default::default(),
         urls: Vec::new(),
+        elsewhere: None,
     };
     let talk = |id: u64| -> idn_voice::store::Transmission {
         std::fs::write(idn_voice::record::path(&v.hub.dir, id), b"sound").unwrap();
@@ -1265,9 +1267,9 @@ fn recordings_kept_here_outlive_a_change_of_the_setting() {
                 journal: None,
             })
             .unwrap();
-            f(&running.voice.as_ref().unwrap().hub, &dir.join("voice"));
+            f(&running.voice().unwrap().hub, &dir.join("voice"));
             store.files_sync(&dir).unwrap();
-            let closed = [running.store.clone().unwrap(), store.probe()];
+            let closed = [running.store().unwrap(), store.probe()];
             drop(running);
             drop(kept);
             drop(store);
@@ -1348,7 +1350,7 @@ fn how_recordings_are_sent_comes_from_the_site_managers_settings() {
 
 /// What Voice is started with on `dir`, with the options `voice` and `messaging`; what is
 /// audited goes to `audited`.
-fn parts_on(
+pub(super) fn parts_on(
     dir: &std::path::Path,
     a: &idn_authority::Authority,
     (voice, messaging): (bool, Option<bool>),
@@ -1556,7 +1558,7 @@ fn a_damaged_database_is_not_tried_again() {
 
 /// `running` stopped, its database closed: the folder is free for the next start.
 fn stopped(running: Running) {
-    let store = running.store.clone().unwrap();
+    let store = running.store().unwrap();
     drop(running);
     idn_common::testing::wait_for(
         "Voice's store closed",
@@ -1577,7 +1579,7 @@ fn features(running: &Running) -> (bool, bool) {
     )
 }
 
-fn authority_in(dir: &std::path::Path) -> idn_authority::Authority {
+pub(super) fn authority_in(dir: &std::path::Path) -> idn_authority::Authority {
     idn_authority::Authority::open(idn_authority::AuthorityConfig {
         state_dir: dir.join("authority"),
         passphrase: Some("voice passphrase".into()),
@@ -1616,7 +1618,7 @@ fn a_switch_changed_live_outlives_a_restart() {
     let audited = Arc::default();
     let sm = dir.join("sm");
     let r = started(&sm, &a, (true, None), &audited).unwrap();
-    super::set_features(r.voice(), Some(false), None, None, "ann").unwrap();
+    super::set_features(r.asked(), Some(false), None, None, "ann").unwrap();
     stopped(r);
     let r = started(&sm, &a, (true, None), &audited).unwrap();
     assert_eq!(features(&r), (false, true));
@@ -1640,7 +1642,7 @@ fn the_switches_are_changed_while_voice_runs() {
     let audited = Arc::default();
     let r = started(&dir.join("sm"), &a, (true, None), &audited).unwrap();
     let set = |voice, messaging| {
-        let now = super::set_features(r.voice(), voice, messaging, None, "ann").unwrap();
+        let now = super::set_features(r.asked(), voice, messaging, None, "ann").unwrap();
         assert_eq!(features(&r), (now.voice, now.messaging));
         (now.voice, now.messaging)
     };
@@ -1659,7 +1661,7 @@ fn the_switches_are_changed_while_voice_runs() {
             .count()
     };
     // App data's by itself, whatever the other two are.
-    let now = super::set_features(r.voice(), None, None, Some(false), "ann").unwrap();
+    let now = super::set_features(r.asked(), None, None, Some(false), "ann").unwrap();
     assert_eq!((now.voice, now.messaging, now.data), (false, true, false));
     idn_common::testing::wait_for(
         "the changes audited",
@@ -1667,15 +1669,15 @@ fn the_switches_are_changed_while_voice_runs() {
         || changes() >= 4,
     );
     assert_eq!(changes(), 4, "a call that changes nothing isn't one");
-    let e = super::send_data(r.voice(), &["person:ann".into()], "t", "p").unwrap_err();
+    let e = super::send_data(r.asked(), &["person:ann".into()], "t", "p").unwrap_err();
     assert_eq!(e.code, crate::Code::TurnedOff);
-    let now = super::set_features(r.voice(), Some(false), Some(false), Some(true), "ann").unwrap();
+    let now = super::set_features(r.asked(), Some(false), Some(false), Some(true), "ann").unwrap();
     assert_eq!((now.voice, now.messaging, now.data), (false, false, true));
-    let sent = super::send_data(r.voice(), &["person:ann".into()], "t", "p").unwrap();
+    let sent = super::send_data(r.asked(), &["person:ann".into()], "t", "p").unwrap();
     assert_eq!(sent, 0, "nobody is connected");
-    let e = super::send_data(r.voice(), &["person:ann".into()], "no spaces", "p").unwrap_err();
+    let e = super::send_data(r.asked(), &["person:ann".into()], "no spaces", "p").unwrap_err();
     assert_eq!(e.code, crate::Code::BadRequest);
-    assert!(super::sessions(r.voice()).unwrap().is_empty());
+    assert!(super::sessions(r.asked()).unwrap().is_empty());
     let e = super::set_features(None, Some(true), None, None, "ann").unwrap_err();
     assert_eq!(e.code, crate::Code::NotRunning);
     stopped(r);
@@ -1691,8 +1693,8 @@ fn the_origins_are_set_while_voice_runs() {
     let audited = Arc::default();
     let r = started(&dir.join("sm"), &a, (true, None), &audited).unwrap();
     let app = ["https://app.example.com".to_owned()];
-    super::set_origins(r.voice(), &app, "ann").unwrap();
-    let e = super::set_origins(r.voice(), &["not an origin".to_owned()], "ann").unwrap_err();
+    super::set_origins(r.asked(), &app, "ann").unwrap();
+    let e = super::set_origins(r.asked(), &["not an origin".to_owned()], "ann").unwrap_err();
     assert_eq!(e.code, crate::Code::BadRequest);
     // (Voice hands its audit records on from a thread of its own.)
     let changes = || {
@@ -1816,7 +1818,7 @@ fn voice_may_be_dropped_in_a_call_to_the_program() {
     let dir = idn_common::testing::TempDir::new("idn-sm-voice-dropped-within");
     let a = authority_in(&dir);
     let r = started(&dir.join("sm"), &a, (true, None), &Arc::default()).unwrap();
-    let store = r.store.clone().unwrap();
+    let store = r.store().unwrap();
     let v = r.voice().unwrap();
     let holds = Arc::new(Holds::default());
     *holds.running.lock_ok() = Some(r);

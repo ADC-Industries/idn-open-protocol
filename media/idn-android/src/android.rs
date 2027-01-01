@@ -613,7 +613,7 @@ impl AudioOut for Audio {
         self.slot.made.fetch_add(1, Ordering::Relaxed);
         self.put(Some(Playing::new(out, RATE as u32, faults)));
         kept.want(true);
-        Some(sound)
+        Some(sound.just_started())
     }
 
     fn stop(&mut self) {

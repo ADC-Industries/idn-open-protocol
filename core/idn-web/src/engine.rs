@@ -4,11 +4,13 @@
 //! out-of-scope caller refused and audited); and the push channel (`GET /api/v1/events`):
 //! the state when what this caller sees changes, typed events, topics a client subscribes
 //! to (`stats`, `meters`, `audit`, the desk's `iem_meters`), and commands answered in
-//! order. Each engine says what is its own through [`Engine`].
+//! order, but for those an engine does behind the channel ([`Engine::turn_of`]). Each engine
+//! says what is its own through [`Engine`].
 
 use super::events::{self, Sequencer};
 use super::{Code, Request, Response, WebSocket, Who, audit};
 use idn_common::code;
+use idn_common::line::Line;
 use idn_common::sync::LockOk as _;
 use serde_json::{Map, Value, json};
 use std::sync::{Arc, Mutex};
@@ -196,6 +198,22 @@ fn changes(at: &str, was: &Value, now: &Value, out: &mut Vec<Value>) {
     }
 }
 
+/// When a push channel does a command its client sent ([`Engine::turn_of`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Turn {
+    /// In its place among the others.
+    Now,
+    /// Behind the channel, which goes on with the commands after it: one that may wait on a
+    /// disk. Those behind are done one after another, in the order sent, and each is answered
+    /// once it is done.
+    Behind,
+    /// In its place; but while one sent before it is behind, after that one.
+    AfterThose,
+}
+
+/// The commands of one push channel that may wait behind it; one more is refused as `busy`.
+const BEHIND_AT_MOST: usize = 64;
+
 /// What an engine brings to the shared front.
 pub trait Engine: Send + Sync + 'static {
     /// The header a change over HTTP must carry (`X-IDN-Mixer`): no cross-site form can
@@ -251,6 +269,14 @@ pub trait Engine: Send + Sync + 'static {
     /// Runs `cmd` for `who`, written in the audit as theirs by the engine: its answer (an
     /// object, merged into `{"ok": true}`), or why not.
     fn run_for(&self, who: &Who, cmd: &str, body: &Value) -> Result<Value, Refusal>;
+    /// When a push channel does `cmd`.
+    fn turn_of(&self, cmd: &str) -> Turn {
+        let _ = cmd;
+        Turn::Now
+    }
+    /// What the commands before have changed [`together`](Self::together) on this thread is
+    /// put in force now: before a command goes behind the channel.
+    fn settle(&self) {}
     /// How many of the commands a push channel's client has sent by the time the channel
     /// looks are done [`together`](Self::together), at most. 1: each by itself.
     fn most_together(&self) -> usize {
@@ -463,6 +489,28 @@ impl StateSent {
 /// A command's control and the number it used up, with the number before it.
 type Used = (String, u64, Option<u64>);
 
+/// How a command done behind its push channel went.
+struct Late {
+    id: Value,
+    cmd: String,
+    used: Option<Used>,
+    done: Result<Value, Refusal>,
+}
+
+/// `cmd` run for `who` behind a push channel.
+fn run_behind<E: Engine>(e: &E, who: &Who, cmd: &str, body: &Value) -> Result<Value, Refusal> {
+    // (An engine that closes ends its own recordings.)
+    if e.closing() {
+        return Err(Refusal::new("503 Service Unavailable", "closing"));
+    }
+    let run = std::panic::AssertUnwindSafe(|| e.run_for(who, cmd, body));
+    // (Answered whatever happens: a client waits for it.)
+    std::panic::catch_unwind(run).unwrap_or_else(|_| {
+        let why = format!("{cmd}: failed inside");
+        Err(Refusal::new("500 Internal Server Error", why))
+    })
+}
+
 /// One client's push channel: the state when what `who` sees changes (`{"type":
 /// "state", "version", "state"}`; at most every 40 ms, and looked at again each second
 /// for changes the version doesn't count; to a client that subscribes to `state_patch`, once
@@ -471,8 +519,10 @@ type Used = (String, u64, Option<u64>);
 /// event when its command is refused for its rights or a lock, the topics it subscribes
 /// to (`{"subscribe": ["stats" | "meters" | "audit" | "iem_meters", …]}`), and its
 /// commands (`{"id", "cmd", "body"}`) answered in order (an engine may do those that are here
-/// at once together: [`Engine::together`]). Opened on the network without a token, it sends
-/// nothing until its first message gives one (`{"token": …}`, idn-site-manager.md §SM.3.5).
+/// at once together: [`Engine::together`]), those that may wait on a disk behind the others,
+/// each answered once it is done ([`Engine::turn_of`]). Opened on the network without a
+/// token, it sends nothing until its first message gives one (`{"token": …}`,
+/// idn-site-manager.md §SM.3.5).
 ///
 /// A subscription's reply: `{"type": "subscribe", "ok": true}`; a topic refused (the
 /// audit to a scoped token) leaves the others subscribed, and is said: `"ok": false`,
@@ -490,6 +540,9 @@ pub fn events_as<E: Engine>(e: &Arc<E>, ws: WebSocket, who: Who) {
     let ran: std::cell::RefCell<Vec<Option<Used>>> = std::cell::RefCell::default();
     let mut ev_seen = e.event_seq();
     let denied: std::cell::RefCell<Vec<String>> = std::cell::RefCell::default();
+    // The commands done behind this thread, and how they went.
+    let behind = Line::new("idn-web-behind", BEHIND_AT_MOST);
+    let (went, late) = std::sync::mpsc::channel::<Late>();
     let next = || {
         let mut out = Vec::new();
         if caller.ended() || e.closing() {
@@ -500,6 +553,23 @@ pub fn events_as<E: Engine>(e: &Arc<E>, ws: WebSocket, who: Who) {
         }
         if !caller.ready() {
             return out.into();
+        }
+        for l in late.try_iter() {
+            let done = l.done.map_err(|no| {
+                // Refused: its number isn't used up.
+                if let Some((c, n, before)) = l.used {
+                    seq.borrow_mut().give_back(&c, n, before);
+                }
+                let denies = no.denies();
+                let no = no.code.why(no.why);
+                if denies {
+                    denied
+                        .borrow_mut()
+                        .push(super::problems::denied(&l.cmd, &no));
+                }
+                no
+            });
+            out.push(events::reply(l.id, done).to_string());
         }
         let who = caller.who();
         out.extend(state.borrow_mut().next(&**e, &who, Instant::now()));
@@ -598,6 +668,38 @@ pub fn events_as<E: Engine>(e: &Arc<E>, ws: WebSocket, who: Who) {
             && !seq.borrow_mut().fresh(c, *n)
         {
             return Some(events::skipped(id));
+        }
+        let is_behind = match e.turn_of(&cmd) {
+            Turn::Now => false,
+            Turn::Behind => true,
+            Turn::AfterThose => behind.busy(),
+        };
+        if is_behind {
+            // (It finds those before it in force.)
+            e.settle();
+            let used = key.map(|(c, n)| {
+                let before = seq.borrow().before(&c);
+                (c, n, before)
+            });
+            let (e, went) = (e.clone(), went.clone());
+            let (used_up, asked) = (used.clone(), id.clone());
+            let given = behind.give(move || {
+                let done = run_behind(&*e, &who, &cmd, &body);
+                // (Its client may have gone meanwhile.)
+                let _ = went.send(Late {
+                    id: asked,
+                    cmd,
+                    used: used_up,
+                    done,
+                });
+            });
+            let Err(full) = given else {
+                return None;
+            };
+            if let Some((c, n, before)) = used {
+                seq.borrow_mut().give_back(&c, n, before);
+            }
+            return Some(events::reply(id, Err(Code::Busy.why(full))));
         }
         let done = e.run_for(&who, &cmd, &body).map_err(|no| {
             // Refused: its number isn't used up.
@@ -795,6 +897,60 @@ mod tests {
         /// The commands run together, and whether they come to nothing after all.
         ran: std::sync::atomic::AtomicUsize,
         fails: std::sync::atomic::AtomicBool,
+        /// What a `slow` command waits for: a disk that doesn't answer.
+        disk: Mutex<()>,
+    }
+
+    impl Counted {
+        fn new(role: Option<&str>, fails: bool) -> Counted {
+            Counted {
+                audit: audit::Audit::new(None),
+                seq: Mutex::default(),
+                version: 1.into(),
+                made: 0.into(),
+                role: Mutex::new(role.map(str::to_owned)),
+                ran: 0.into(),
+                fails: fails.into(),
+                disk: Mutex::default(),
+            }
+        }
+    }
+
+    type Client = tungstenite::WebSocket<std::net::TcpStream>;
+
+    /// A push channel of `e`'s: its client, and the thread that serves it.
+    fn channel_of(e: &Arc<Counted>) -> (Client, std::thread::JoinHandle<()>) {
+        use tungstenite::protocol::Role;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server.set_read_timeout(Some(events::TICK)).unwrap();
+        let wait = Some(Duration::from_secs(10));
+        client.set_read_timeout(wait).unwrap();
+        let client = tungstenite::WebSocket::from_raw_socket(client, Role::Client, None);
+        let io: Box<dyn crate::Duplex> = Box::new(server);
+        let ws = tungstenite::WebSocket::from_raw_socket(io, Role::Server, None);
+        let e = e.clone();
+        let run = std::thread::spawn(move || events_as(&e, ws, Who::host("")));
+        (client, run)
+    }
+
+    fn send(client: &mut Client, m: Value) {
+        client
+            .send(tungstenite::Message::text(m.to_string()))
+            .unwrap();
+    }
+
+    /// The next reply `client` gets.
+    fn reply(client: &mut Client) -> Value {
+        loop {
+            if let tungstenite::Message::Text(t) = client.read().unwrap() {
+                let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                if v["type"] == "reply" {
+                    return v;
+                }
+            }
+        }
     }
 
     impl Engine for Counted {
@@ -822,9 +978,24 @@ mod tests {
         fn schema(&self) -> Value {
             Value::Null
         }
-        fn run_for(&self, _who: &Who, _cmd: &str, _body: &Value) -> Result<Value, Refusal> {
+        fn run_for(&self, _who: &Who, cmd: &str, body: &Value) -> Result<Value, Refusal> {
+            if cmd == "slow" {
+                drop(self.disk.lock_ok());
+                assert!(body["breaks"] != true, "a command that fails inside");
+                if body["refused"] == true {
+                    return Err(Refusal::new("423 Locked", "the desk is locked"));
+                }
+                return Ok(json!({"slow": true}));
+            }
             self.ran.fetch_add(1, Ordering::Relaxed);
             Ok(Value::Null)
+        }
+        fn turn_of(&self, cmd: &str) -> Turn {
+            match cmd {
+                "slow" => Turn::Behind,
+                "after" => Turn::AfterThose,
+                _ => Turn::Now,
+            }
         }
         fn most_together(&self) -> usize {
             8
@@ -848,44 +1019,14 @@ mod tests {
     /// numbers: sent again with the same ones they are done.
     #[test]
     fn a_failed_groups_numbers_may_be_sent_again() {
-        use tungstenite::{Message, protocol::Role};
-        let e = Arc::new(Counted {
-            audit: audit::Audit::new(None),
-            seq: Mutex::default(),
-            version: 1.into(),
-            made: 0.into(),
-            role: Mutex::new(None),
-            ran: 0.into(),
-            fails: true.into(),
-        });
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (server, _) = listener.accept().unwrap();
-        server.set_read_timeout(Some(events::TICK)).unwrap();
-        let wait = Some(Duration::from_secs(10));
-        client.set_read_timeout(wait).unwrap();
-        let mut client = tungstenite::WebSocket::from_raw_socket(client, Role::Client, None);
-        let io: Box<dyn crate::Duplex> = Box::new(server);
-        let ws = tungstenite::WebSocket::from_raw_socket(io, Role::Server, None);
-        let run = {
-            let e = e.clone();
-            std::thread::spawn(move || events_as(&e, ws, Who::host("")))
-        };
+        let e = Arc::new(Counted::new(None, true));
+        let (mut client, run) = channel_of(&e);
         let mut both = || {
             for n in [5, 6] {
                 let m = json!({"id": n, "cmd": "move", "control": "fader", "seq": n});
-                client.send(Message::text(m.to_string())).unwrap();
+                send(&mut client, m);
             }
-            let mut replies = Vec::new();
-            while replies.len() < 2 {
-                if let Message::Text(t) = client.read().unwrap() {
-                    let v: Value = serde_json::from_str(t.as_str()).unwrap();
-                    if v["type"] == "reply" {
-                        replies.push(v);
-                    }
-                }
-            }
-            replies
+            [reply(&mut client), reply(&mut client)]
         };
         for (n, r) in [5, 6].into_iter().zip(both()) {
             assert_eq!((&r["id"], &r["ok"]), (&json!(n), &json!(false)), "{r}");
@@ -901,20 +1042,45 @@ mod tests {
         run.join().unwrap();
     }
 
+    /// A command that waits on a disk holds up none that its client sends after it: those are
+    /// answered meanwhile. The ones behind are done in the order sent, each answered with its
+    /// own id, whatever becomes of it; a refused one's number may be sent again.
+    #[test]
+    fn a_waiting_command_holds_up_none_after_it() {
+        let e = Arc::new(Counted::new(None, false));
+        let (mut client, run) = channel_of(&e);
+        let hangs = e.disk.lock_ok();
+        let slow = |id: u64, body: Value| json!({"id": id, "cmd": "slow", "body": body, "control": "disk", "seq": id});
+        send(&mut client, slow(1, json!({})));
+        send(&mut client, json!({"id": 2, "cmd": "after"}));
+        send(&mut client, slow(3, json!({"breaks": true})));
+        send(&mut client, slow(4, json!({"refused": true})));
+        for id in [5, 6] {
+            send(&mut client, json!({"id": id, "cmd": "move"}));
+            let r = reply(&mut client);
+            assert_eq!((&r["id"], &r["ok"]), (&json!(id), &json!(true)), "{r}");
+        }
+        drop(hangs);
+        let late: Vec<Value> = (0..4).map(|_| reply(&mut client)).collect();
+        let of = |k: &str| late.iter().map(|r| r[k].clone()).collect::<Vec<_>>();
+        assert_eq!(of("id"), [1, 2, 3, 4], "{late:?}");
+        assert_eq!(of("ok"), [true, true, false, false], "{late:?}");
+        assert_eq!(late[0]["result"]["slow"], true);
+        assert_eq!(late[3]["error"], "the desk is locked");
+        // The refused one again, with its number.
+        send(&mut client, slow(4, json!({})));
+        let r = reply(&mut client);
+        assert_eq!((&r["ok"], r.get("skipped")), (&json!(true), None), "{r}");
+        drop(client);
+        run.join().unwrap();
+    }
+
     /// A push channel's looks over a quiet minute make no state for an engine that says what
     /// its caller sees; a moved version is sent at the next look, a changed role within a
     /// second. An engine that doesn't say is looked at each second.
     #[test]
     fn a_quiet_channel_makes_no_state() {
-        let e = Counted {
-            audit: audit::Audit::new(None),
-            seq: Mutex::default(),
-            version: 1.into(),
-            made: 0.into(),
-            role: Mutex::new(Some("admin".into())),
-            ran: 0.into(),
-            fails: false.into(),
-        };
+        let e = Counted::new(Some("admin"), false);
         let who = Who::host("");
         let mut sent = StateSent::default();
         let mut now = Instant::now();

@@ -13,6 +13,9 @@
 //! Before that, [`Numbers`] looks whether a block's number can be right: one alone that is
 //! far from where the track is costs that block, and numbers that stay elsewhere are
 //! followed there.
+//!
+//! And before all, [`Names`] looks whether the numbers are by the clock the pictures are
+//! stamped by at all, by its name and, for a while, by whether they go on.
 
 use idn_open_protocol::ptp::UTC_OFFSET_S;
 use idn_sound::convert::{Converter, Position, Settings};
@@ -28,10 +31,134 @@ const LEAST_RATE: u32 = 8_000;
 /// The rate [`To48k`] converts to.
 const OUT: u32 = 48_000;
 
-/// Whether sound at `rate` with the account `a` may be placed by its number beside pictures
-/// stamped by the clock `stamps` (`None`: the system's, which numbers nothing).
-pub(super) fn usable(a: &Account, rate: u32, stamps: Option<Clock>) -> bool {
-    rate >= LEAST_RATE && a.rate == rate && stamps.is_some_and(|c| c.same_as(&a.clock))
+/// Whether a block's numbers may place it beside the pictures ([`Names::look`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Named {
+    /// They are by the clock the pictures are stamped by.
+    Same,
+    /// The two clocks have different names since so long, but the numbers go on from those
+    /// before that, and beside the pictures as they did.
+    Carried(Duration),
+    /// They say nothing here.
+    Other,
+}
+
+impl Named {
+    /// Whether the block is placed by its numbers where they are carried for `most`.
+    pub(super) fn placed(self, most: Duration) -> bool {
+        match self {
+            Named::Same => true,
+            Named::Carried(since) => since < most,
+            Named::Other => false,
+        }
+    }
+}
+
+/// Whose numbers the sound comes with, and by which clock the pictures are stamped.
+///
+/// A site's clock gets another name when another machine leads it. The sound's sender and
+/// this machine learn of it up to seconds apart, and the time itself goes on. In between the
+/// names differ though the numbers are as good as before: they are used on while they go on,
+/// as a receiver's sound engine does. (The sound went by its frames' stamps meanwhile, each
+/// up to some milliseconds off, with a seam at both ends.)
+#[derive(Debug, Default)]
+pub(super) struct Names(Option<Known>);
+
+/// What is known from the last block whose numbers were right.
+#[derive(Debug, Clone, Copy)]
+struct Known {
+    /// The clock of the sound, and that of the stamps.
+    clocks: (Clock, Clock),
+    rate: u32,
+    /// The number after the block.
+    next: SampleNo,
+    /// A number less that of its block's stamp, of the last three blocks with one name.
+    offs: [i64; 3],
+    /// Since when the names differ.
+    since: Option<Instant>,
+    /// For how many samples running the numbers have lain elsewhere beside the stamps since
+    /// then ([`Limits::same`]): more than 0, further on; less, further back.
+    aside: i64,
+}
+
+impl Known {
+    /// Where the numbers lay beside the stamps with one name: one stamp may be off.
+    fn off(&self) -> i64 {
+        let [a, b, c] = self.offs;
+        a.max(b).min(a.min(b).max(c))
+    }
+}
+
+impl Names {
+    /// Looks at a block of `len` samples at `rate` with the account `a`, stamped `stamp` by
+    /// the clock `here` (`None`: the system's, which numbers nothing), that came at `now`.
+    pub(super) fn look(
+        &mut self,
+        a: &Account,
+        (rate, len): (u32, usize),
+        (stamp, here): (i64, Option<Clock>),
+        now: Instant,
+    ) -> Named {
+        let known = self.0.take();
+        let Some(here) = here.filter(|_| rate >= LEAST_RATE && a.rate == rate) else {
+            return Named::Other;
+        };
+        let len = i64::try_from(len).unwrap_or(i64::MAX);
+        let next = a.first.saturating_add(len);
+        let off = a.first.saturating_sub(number_at(stamp, rate));
+        let clocks = (a.clock, here);
+        if here.same_as(&a.clock) {
+            let before = known.filter(|k| k.rate == rate && k.since.is_none());
+            self.0 = Some(Known {
+                clocks,
+                rate,
+                next,
+                offs: before.map_or([off; 3], |k| [k.offs[1], k.offs[2], off]),
+                since: None,
+                aside: 0,
+            });
+            return Named::Same;
+        }
+        // (A count made here says nothing of a clock.)
+        let Some(k) =
+            known.filter(|k| k.rate == rate && !a.clock.is_counted() && !here.is_counted())
+        else {
+            return Named::Other;
+        };
+        let limits = Limits::default();
+        let apart = |a: i64, b: i64| a.saturating_sub(b).saturating_abs();
+        // Under a name just come the numbers have to go on where they were.
+        if clocks != k.clocks && apart(a.first, k.next) > samples(limits.near, rate).max(len) {
+            return Named::Other;
+        }
+        let by = off.saturating_sub(k.off());
+        if by.saturating_abs() > samples(limits.stamp, rate) {
+            // (One number may be wrong: the next may be right again.)
+            self.0 = Some(k);
+            return Named::Other;
+        }
+        // Not that much, but each time: the clock that took over shows another time, and the
+        // numbers' place beside the pictures is gone until both have one name again.
+        let aside = if by.saturating_abs() <= samples(limits.same, rate) {
+            0
+        } else if by.signum() == k.aside.signum() {
+            k.aside.saturating_add(by.signum().saturating_mul(len))
+        } else {
+            by.signum().saturating_mul(len)
+        };
+        if aside.saturating_abs() >= samples(limits.steady, rate) {
+            return Named::Other;
+        }
+        let since = k.since.unwrap_or(now);
+        self.0 = Some(Known {
+            clocks,
+            next,
+            since: Some(since),
+            aside,
+            ..k
+        });
+        Named::Carried(now.saturating_duration_since(since))
+    }
 }
 
 /// The number of the sample a stamp (100 ns since 1970, UTC) is of, at `rate`.
@@ -95,6 +222,12 @@ pub(super) struct Limits {
     /// A number and its block's stamp move together when they do so to within this (what
     /// stamps may jitter by).
     pub(super) stamp: Duration,
+    /// Numbers carried under another name ([`Names`]) that lie further than this from where
+    /// they lay beside the stamps,
+    pub(super) same: Duration,
+    /// and do so to one side for this much sound running, are by a clock that shows another
+    /// time.
+    pub(super) steady: Duration,
     /// A hole may be this much longer than the time that really passed.
     pub(super) ahead: Duration,
     /// Numbers that agree with each other for this long are followed.
@@ -106,6 +239,8 @@ impl Default for Limits {
         Limits {
             near: Duration::from_millis(20),
             stamp: Duration::from_millis(100),
+            same: Duration::from_millis(20),
+            steady: Duration::from_secs(1),
             ahead: Duration::from_millis(500),
             stay: Duration::from_millis(250),
         }
@@ -681,14 +816,148 @@ mod tests {
     /// Numbers count only beside stamps of the same clock, and at the sound's own rate.
     #[test]
     fn numbers_of_another_clock_are_not_used() {
-        let a = Account::taken(5, 48_000, Clock::Site(7));
-        assert!(usable(&a, 48_000, Some(Clock::Site(7))));
-        assert!(!usable(&a, 48_000, Some(Clock::Site(8))));
-        assert!(!usable(&a, 48_000, Some(Clock::Own(7))));
-        assert!(!usable(&a, 48_000, None));
-        assert!(!usable(&a, 44_100, Some(Clock::Site(7))));
-        let unknown = Account::taken(5, 48_000, Clock::Unlocked);
-        assert!(!usable(&unknown, 48_000, Some(Clock::Unlocked)));
+        let named = |a: Clock, rate, here| {
+            let a = Account::taken(5, 48_000, a);
+            Names::default().look(&a, (rate, 480), (0, here), Instant::now())
+        };
+        let site = Clock::Site(7);
+        assert_eq!(named(site, 48_000, Some(site)), Named::Same);
+        for here in [Some(Clock::Site(8)), Some(Clock::Own(7)), None] {
+            assert_eq!(named(site, 48_000, here), Named::Other, "{here:?}");
+        }
+        assert_eq!(named(site, 44_100, Some(site)), Named::Other);
+        let unknown = Clock::Unlocked;
+        assert_eq!(named(unknown, 48_000, Some(unknown)), Named::Other);
+    }
+
+    /// A sender and this machine in pretend time, blocks of 10 ms at 48 kHz.
+    struct Site {
+        names: Names,
+        zero: Instant,
+        /// How far the clock of the stamps is ahead of the numbers', in samples.
+        ahead: i64,
+    }
+
+    impl Site {
+        fn new() -> Site {
+            Site {
+                names: Names::default(),
+                zero: Instant::now(),
+                ahead: 0,
+            }
+        }
+
+        /// The block `ms` after the start, by the clock `of` and stamped by `here`, its number
+        /// `off` samples from where it should be.
+        fn at(&mut self, ms: i64, of: Clock, here: Clock, off: i64) -> Named {
+            let first = SECOND * 48_000 + ms * 48;
+            let a = Account::taken(first + off, 48_000, of);
+            let stamp = stamp_of(first + self.ahead, 48_000);
+            let now = self.zero + Duration::from_millis(ms as u64);
+            self.names.look(&a, (48_000, 480), (stamp, Some(here)), now)
+        }
+    }
+
+    const A: Clock = Clock::Site(1);
+    const B: Clock = Clock::Site(2);
+
+    /// The site's clock gets another leader. Whoever learns of it first, the sender or this
+    /// machine, the numbers are used on without one block by its stamp, and once both know
+    /// they are as before. A second change counts from its own beginning.
+    #[test]
+    fn numbers_go_on_while_a_clocks_name_changes() {
+        for sender_first in [true, false] {
+            let mut s = Site::new();
+            let half = |s: &mut Site, from: i64, was: Clock, is: Clock| {
+                assert_eq!(s.at(from, was, was, 0), Named::Same);
+                for ms in (10..3_000).step_by(10) {
+                    let (of, here) = if sender_first { (is, was) } else { (was, is) };
+                    let since = Duration::from_millis(ms as u64 - 10);
+                    assert_eq!(s.at(from + ms, of, here, 0), Named::Carried(since));
+                }
+                assert_eq!(s.at(from + 3_000, is, is, 0), Named::Same);
+            };
+            half(&mut s, 0, A, B);
+            half(&mut s, 3_010, B, A);
+        }
+    }
+
+    /// They are used on for as long as is set, not at all with 0.
+    #[test]
+    fn numbers_under_another_name_are_used_for_so_long() {
+        let long = Duration::from_secs(30);
+        let mut s = Site::new();
+        s.at(0, A, A, 0);
+        for ms in (10..40_000).step_by(10) {
+            let named = s.at(ms, B, A, 0);
+            assert_eq!(named.placed(long), ms < 30_010, "at {ms} ms");
+            assert!(!named.placed(Duration::ZERO));
+        }
+        let same = s.at(40_000, B, B, 0);
+        assert!(same.placed(Duration::ZERO), "the names agree again");
+    }
+
+    /// Another clock's numbers aren't taken for this one's: where they step as the name
+    /// changes, or their time isn't the stamps', however near; nor a count of samples made
+    /// where they came in.
+    #[test]
+    fn numbers_that_dont_go_on_are_not_carried() {
+        for off in [-48_000, -1_500, 1_500, 48_000] {
+            let mut s = Site::new();
+            s.at(0, A, A, 0);
+            for ms in (10..500).step_by(10) {
+                assert_eq!(s.at(ms, B, A, off), Named::Other, "{off} at {ms} ms");
+            }
+        }
+        let mut s = Site::new();
+        s.at(0, A, A, 0);
+        assert_eq!(s.at(10, Clock::Counted(1), A, 0), Named::Other);
+        // One wrong number later on costs its own block.
+        let mut s = Site::new();
+        s.at(0, A, A, 0);
+        assert!(matches!(s.at(10, B, A, 0), Named::Carried(_)));
+        assert_eq!(s.at(20, B, A, 48_000), Named::Other);
+        assert!(matches!(s.at(30, B, A, 0), Named::Carried(_)));
+    }
+
+    /// The clock that took over shows another time, by 50 ms: after a second of it the numbers
+    /// are let go of, until both have one name again. By 15 ms they are used on.
+    #[test]
+    fn numbers_of_a_clock_that_shows_another_time_are_let_go_of() {
+        for (ahead, until) in [(2_400, 1_090), (-2_400, 1_090), (720, 3_000), (-720, 3_000)] {
+            let mut s = Site::new();
+            for ms in (0..100).step_by(10) {
+                assert_eq!(s.at(ms, A, A, 0), Named::Same);
+            }
+            s.ahead = ahead;
+            for ms in (100..3_000).step_by(10) {
+                let carried = matches!(s.at(ms, A, B, 0), Named::Carried(_));
+                assert_eq!(carried, ms < until, "{ahead} samples, at {ms} ms");
+            }
+            assert_eq!(s.at(3_000, B, B, 0), Named::Same);
+            assert!(matches!(s.at(3_010, A, B, 0), Named::Carried(_)));
+        }
+    }
+
+    /// Single stamps that are 50 ms off, also the last one before the names differ, or that
+    /// jitter to both sides: the numbers are used on.
+    #[test]
+    fn stamps_that_jitter_let_go_of_no_numbers() {
+        let one_in_ten = |ms: i64| if ms % 100 == 90 { 2_400 } else { 0 };
+        let both_sides = |ms: i64| if ms % 1_000 < 500 { 1_440 } else { -1_440 };
+        for wide in [false, true] {
+            let mut s = Site::new();
+            for ms in (0..10_000).step_by(10) {
+                let before = ms < 100;
+                s.ahead = match wide && !before {
+                    true => both_sides(ms),
+                    false => one_in_ten(ms),
+                };
+                let named = s.at(ms, A, if before { A } else { B }, 0);
+                let carried = matches!(named, Named::Carried(_));
+                assert_eq!(carried, !before, "{wide}, at {ms} ms");
+            }
+        }
     }
 
     /// Sound made 48 kHz stays at its moment: pulses in blocks of uneven sizes come out at

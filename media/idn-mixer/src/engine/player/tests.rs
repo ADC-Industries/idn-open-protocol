@@ -3,13 +3,8 @@ use idn_common::pcm::Pcm;
 use idn_common::testing::TempDir;
 use idn_common::wav::WavWriter;
 
-/// The player on a desk (§M.32): stems on the channels the patch gives their roles, a
-/// role not patched listed, a channel for the ears only left out of a recording, and the
-/// player and a soundcheck refused to each other.
-#[test]
-fn the_player_plays_onto_the_patched_channels() {
-    let tracks = TempDir::new("mixer-tracks");
-    let recordings = TempDir::new("mixer-player-rec");
+/// The track "Song" in `tracks`: 3 s of drums, click and bass.
+fn song(tracks: &std::path::Path) {
     let dir = tracks.join("Song");
     std::fs::create_dir_all(&dir).unwrap();
     let tone: Vec<f32> = (0..48_000 * 3)
@@ -20,6 +15,16 @@ fn the_player_plays_onto_the_patched_channels() {
         w.write_planar(std::slice::from_ref(&tone)).unwrap();
         w.sync().unwrap();
     }
+}
+
+/// The player on a desk (§M.32): stems on the channels the patch gives their roles, a
+/// role not patched listed, a channel for the ears only left out of a recording, and the
+/// player and a soundcheck refused to each other.
+#[test]
+fn the_player_plays_onto_the_patched_channels() {
+    let tracks = TempDir::new("mixer-tracks");
+    let recordings = TempDir::new("mixer-player-rec");
+    song(tracks.path());
     let c = Console::start(ConsoleConfig {
         name: "Player test".into(),
         channels: 4,
@@ -82,4 +87,55 @@ fn the_player_plays_onto_the_patched_channels() {
     let e = c.player_load(&["Song".to_owned()]).unwrap_err();
     assert!(e.contains("soundcheck"), "{e}");
     c.soundcheck(None).unwrap();
+}
+
+/// Sent at once on one push channel while a recording's end hangs: a soundcheck ended, tracks
+/// loaded and played keep their order, though the end is waited for behind the channel. The
+/// load isn't refused for the soundcheck sent away before it; a mute after them doesn't wait.
+#[test]
+fn the_player_overtakes_no_soundcheck_that_waits() {
+    use crate::engine::iem_tests::{TestWs, events_client, events_server, next_of_type};
+    const LONG: Duration = Duration::from_secs(20);
+    let tracks = TempDir::new("mixer-order-tracks");
+    let recordings = TempDir::new("mixer-order-rec");
+    song(tracks.path());
+    let c = Console::start(ConsoleConfig {
+        name: "Player order test".into(),
+        channels: 4,
+        inputs: 4,
+        mdns: Some(false),
+        tracks: Some(tracks.path().to_owned()),
+        recordings: Some(recordings.path().to_owned()),
+        ..Default::default()
+    });
+    let c = Arc::new(c.unwrap());
+    c.record_start(Some(vec![1]), Some("Take")).unwrap();
+    idn_common::testing::wait_for("some sound", LONG, || {
+        c.state()["record"]["seconds"]
+            .as_f64()
+            .is_some_and(|s| s > 0.1)
+    });
+    c.record_stop().unwrap();
+    c.soundcheck(Some("Take")).unwrap();
+    let (port, stop) = events_server(&c, |_| idn_web::Who::host(""));
+    let mut ws = events_client(port, Duration::from_millis(20));
+    let send = |ws: &mut TestWs, id: u64, cmd: &str, body: Value| {
+        let m = json!({"id": id, "cmd": cmd, "body": body});
+        ws.send(tungstenite::Message::text(m.to_string())).unwrap();
+    };
+    let hangs = c.hold_recording_starts();
+    send(&mut ws, 1, "record_stop", json!({}));
+    send(&mut ws, 2, "soundcheck", json!({"name": null}));
+    send(&mut ws, 3, "player_load", json!({"tracks": ["Song"]}));
+    send(&mut ws, 4, "player_play", json!({}));
+    send(&mut ws, 5, "channel", json!({"n": 1, "mute": true}));
+    let first = next_of_type(&mut ws, "reply");
+    assert_eq!((&first["id"], &first["ok"]), (&json!(5), &json!(true)));
+    drop(hangs);
+    // (Nothing was being recorded: the end is refused, and the others go on.)
+    for (id, ok) in [(1, false), (2, true), (3, true), (4, true)] {
+        let r = next_of_type(&mut ws, "reply");
+        assert_eq!((&r["id"], &r["ok"]), (&json!(id), &json!(ok)), "{r}");
+    }
+    stop.store(true, Ordering::Relaxed);
 }

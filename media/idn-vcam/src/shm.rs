@@ -12,9 +12,18 @@ use idn_open_protocol::shq::Plane;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 
 /// The shared memory of Windows session `session` (the `Global\` namespace: across
-/// sessions; the media source makes it, the session's idn-display writes it).
+/// sessions; the media source makes it, the session's idn-display writes it). A camera with
+/// a class id of its own has a memory of its own.
 pub fn name(session: u32) -> String {
-    format!("Global\\IDNCamera-v2-S{session}")
+    name_for(crate::CLSID_U128, session)
+}
+
+fn name_for(clsid: u128, session: u32) -> String {
+    if clsid == crate::settings::DEFAULT_CLSID {
+        format!("Global\\IDNCamera-v2-S{session}")
+    } else {
+        format!("Global\\IDNCamera-v2-{clsid:032X}-S{session}")
+    }
 }
 pub const MAGIC: [u8; 4] = *b"IDNV";
 pub const VERSION: u32 = 1;
@@ -369,6 +378,19 @@ mod tests {
             pack_nv12(p, w, h, &mut out);
             assert_eq!(out, packed(p, w, h));
         }
+    }
+
+    #[test]
+    fn each_class_id_has_its_own_memory() {
+        let ours = crate::settings::DEFAULT_CLSID;
+        assert_eq!(name_for(ours, 3), "Global\\IDNCamera-v2-S3");
+        // Another's: its whole id in it, zeros in front kept.
+        assert_eq!(
+            name_for(0x00000001_0002_0003_0004_00000000000a, 3),
+            "Global\\IDNCamera-v2-0000000100020003000400000000000A-S3"
+        );
+        assert_ne!(name_for(1, 3), name_for(2, 3));
+        assert_ne!(name_for(1, 3), name_for(1, 4));
     }
 
     #[test]

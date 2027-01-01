@@ -273,7 +273,11 @@ fn a_new_site_manager_takes_the_place_of_a_lost_one() {
     // The lost site's backup is not among this one's until it is staged.
     let here = state.backups_folder().join(name);
     assert!(!here.exists());
+    let server = voice_server_on(&d.join("b"));
     let r = take("a-backup-passphrase", "").unwrap();
+    let first = r["stop_first"].as_str().unwrap_or_default();
+    assert!(first.contains("idn-voice-server"), "{r}");
+    drop(server);
     assert!(here.is_file() && !state.backups_folder().join("taking-over").exists());
     assert_eq!((&r["restart"], &r["file"]), (&true.into(), &name.into()));
     assert_eq!(

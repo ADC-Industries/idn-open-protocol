@@ -488,8 +488,8 @@ fn host_names_are_not_voices_own() {
     ] {
         assert!(host_name_error(bad).is_some(), "{bad:?}");
     }
-    assert!(host_name_error(&"x".repeat(MAX_HOST_NAME)).is_none());
-    assert!(host_name_error(&"x".repeat(MAX_HOST_NAME + 1)).is_some());
+    assert!(host_name_error(&"x".repeat(token::MAX_HOST_NAME)).is_none());
+    assert!(host_name_error(&"x".repeat(token::MAX_HOST_NAME + 1)).is_some());
 }
 
 /// With the built-in database the marks stay the folder's: no notes are read, and the

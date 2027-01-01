@@ -8,7 +8,7 @@
 use idn_sound::convert::Position;
 use idn_sound::play::{Edge, PlaySettings, Player};
 use idn_sound::ring::{Writer, ring};
-use idn_sound::time::samples_up;
+use idn_sound::time::{length_ns, samples_up};
 use std::f64::consts::TAU;
 
 const RATE: u32 = 48_000;
@@ -454,7 +454,8 @@ fn a_falling_delay_is_not_taken_for_drift() {
 }
 
 /// Sound that was never to come (the silence before a source's first sample) is not
-/// missing. What is due after it is, also while nothing at all was heard yet.
+/// missing. What is due after it is, once more has come: also while nothing at all was heard
+/// yet.
 #[test]
 fn only_sound_due_since_the_first_sample_is_missing() {
     for edge in [Edge::Site, Edge::Foreign] {
@@ -479,8 +480,13 @@ fn only_sound_due_since_the_first_sample_is_missing() {
         writer.write(first, &sound);
         play(&mut heard, 25, &mut player);
         assert_eq!(missing(&player), Default::default(), "{edge:?}");
-        // It ends, and nothing follows: that is missing.
+        // It ends, and nothing follows: a gap. That it was no pause is known with the sound
+        // after it.
         play(&mut heard, 100, &mut player);
+        let told = missing(&player);
+        assert_eq!((told.missing_samples, told.faded_out), (0, 1), "{edge:?}");
+        writer.write(heard + 10_000, &[0.5; 64]);
+        play(&mut heard, 1, &mut player);
         let told = missing(&player);
         let most = (heard - (first + 2_000)) as u64;
         assert!(
@@ -489,6 +495,138 @@ fn only_sound_due_since_the_first_sample_is_missing() {
         );
         assert_eq!(told.faded_out, 1);
     }
+}
+
+/// A moment after a sound began the player goes to a longer delay than all that has come of
+/// it, and so back to before its beginning: nothing is missing, and no gap is counted. Nor is
+/// it where the ring is begun again and the sound begins anew, by other numbers.
+#[test]
+fn a_beginning_counts_nothing_however_long_the_delay_becomes() {
+    for edge in [Edge::Site, Edge::Foreign] {
+        let (mut writer, reader) = ring(1 << 16);
+        let settings = PlaySettings::default();
+        let mut player = Player::new(edge, RATE, RATE, vec![reader], settings).expect("a player");
+        let play = |player: &mut Player, heard: &mut i64, blocks: i64, delay_ns: i64| {
+            let mut loudest = 0.0f32;
+            for _ in 0..blocks {
+                let mut out = [0.0f32; BLOCK];
+                player.play(Position::new(*heard, 0.0), delay_ns, &mut [&mut out[..]]);
+                *heard += BLOCK as i64;
+                loudest = out.iter().fold(loudest, |most, x| most.max(x.abs()));
+            }
+            loudest
+        };
+        for (time, first) in [(1u64, 1_000_000i64), (2, 9_000_000)] {
+            let sound: Vec<f32> = (0..40_000).map(|i| tone(first + i)).collect();
+            writer.write(first, &sound);
+            player.begin_anew();
+            let mut heard = first + 480;
+            let what = format!("{edge:?}, beginning {time}");
+            // 67 ms at 10 ms, then 300 ms.
+            assert!(
+                play(&mut player, &mut heard, 50, 10 * MS) > 0.4,
+                "{what}: heard"
+            );
+            assert!(
+                play(&mut player, &mut heard, 300, 300 * MS) > 0.4,
+                "{what}: heard again"
+            );
+            assert_eq!(player.stats().rises, time, "{what}");
+            let told = player.missing(0).expect("a channel");
+            assert_eq!(told, Default::default(), "{what}");
+            // (What is played while the ring is empty was never to come either.)
+            writer.begin_again();
+            play(&mut player, &mut heard, 2, 300 * MS);
+        }
+        assert_eq!(player.missing(0).expect("a channel").missing_samples, 0);
+    }
+}
+
+/// A source is played 40 ms later than is wanted by now, sends nothing for a while, and goes
+/// on by the time. After 0.3 s that was lost sound, and the delay is moved to as slowly as
+/// before. After 2 s it was a pause: nothing was missing, and the sound is at the delay wanted
+/// from its first sample on.
+#[test]
+fn after_a_pause_the_sound_begins_at_the_delay_wanted() {
+    for edge in [Edge::Site, Edge::Foreign] {
+        for (rest_ms, pauses) in [(300, false), (2_000, true)] {
+            let (writer, reader) = ring(1 << 16);
+            let settings = PlaySettings::default();
+            let player = Player::new(edge, RATE, RATE, vec![reader], settings).expect("a player");
+            let mut path = Path {
+                writer,
+                player,
+                ..Path::new(tone)
+            };
+            let blocks = |ms: usize| ms * RATE as usize / 1_000 / BLOCK;
+            for _ in 0..blocks(1_000) {
+                path.block_fed(10 * MS, 60 * MS, |_| false);
+            }
+            for _ in 0..blocks(rest_ms) {
+                path.block_fed(10 * MS, 20 * MS, |_| true);
+            }
+            for _ in 0..blocks(200) {
+                path.block_fed(10 * MS, 20 * MS, |_| false);
+            }
+            let what = format!("{edge:?}, {rest_ms} ms");
+            let off = path.player.delay_ns() - 20 * MS;
+            let gone = (blocks(rest_ms) * BLOCK) as u64;
+            if pauses {
+                assert!(off.abs() < 25_000, "{what}: off by {off} ns");
+                assert_eq!(path.missing(), 0, "{what}");
+            } else {
+                assert!(off > 38 * MS, "{what}: off by {off} ns");
+                assert!(
+                    path.missing().abs_diff(gone) < 64,
+                    "{what}: {}",
+                    path.missing()
+                );
+            }
+            assert_eq!(path.player.stats().far_jumps, 0, "{what}");
+            assert!(!path.player.paused(), "{what}");
+        }
+    }
+}
+
+/// An output on the site clock that leaves 60 ms out, three times: the sound of that time is
+/// over, and the delay is the one wanted at the next block. Nothing adds up.
+#[test]
+fn samples_the_output_left_out_are_not_played_later() {
+    let mut path = Path::new(tone);
+    path.run(1.0, 12 * MS);
+    for k in 1..=3 {
+        path.heard += 45 * BLOCK as i64;
+        path.block(12 * MS, |_| false);
+        assert_eq!(path.player.delay_ns(), 12 * MS, "time {k}");
+        path.run(1.0, 12 * MS);
+        assert_eq!(path.player.stats().far_jumps, k, "time {k}");
+    }
+    assert_eq!(path.missing(), 0);
+}
+
+/// The same for sound of another rate, which goes through the converter all the time.
+#[test]
+fn samples_the_output_left_out_are_not_played_later_at_another_rate() {
+    const IN: u32 = 44_100;
+    let (mut writer, reader) = ring(1 << 18);
+    writer.write(0, &vec![0.25; 5 * IN as usize]);
+    let mut player =
+        Player::new(Edge::Site, IN, RATE, vec![reader], PlaySettings::default()).expect("a player");
+    let block_ns = length_ns(BLOCK as i64, RATE);
+    let mut heard_ns = 1_000 * MS;
+    for k in 0..4 {
+        for b in 0..500 {
+            let mut out = [0.0f32; BLOCK];
+            let heard = Position::at_time(i128::from(heard_ns), IN);
+            player.play(heard, 12 * MS, &mut [&mut out[..]]);
+            let off = player.delay_ns() - 12 * MS;
+            assert!(off.abs() < 50_000, "time {k}, block {b}: {off} ns");
+            heard_ns += block_ns;
+        }
+        heard_ns += 60 * MS;
+    }
+    assert_eq!(player.stats().far_jumps, 3);
+    assert_eq!(player.missing(0).expect("a channel").missing_samples, 0);
 }
 
 /// A delay so short that no sample is ever there in time: nothing is heard, and all of

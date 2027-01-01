@@ -5,7 +5,7 @@
 
 # The programs in each zip and the Linux build (Windows: NAME.exe).
 PROGRAMS=(idn idn-node idn-session idn-codec idn-switcher idn-plugin-host idn-display
-  idn-aoip idn-site-manager idn-release)
+  idn-aoip idn-site-manager idn-voice-server idn-release)
 # The lab's handoff: those, and the fake machine (a test helper, never released).
 HANDOFF_PROGRAMS=("${PROGRAMS[@]}" idn-fake-machine)
 # Windows: the programs built against FFmpeg 8.1 (their own target folder); the others
@@ -32,7 +32,7 @@ OBS_CRATES=(idn-plugin-kit idn-obs idn-obs-loader)
 CARDLESS_CRATES=(idn-asio idn-audio-plugins)
 # The main Windows build's crates (hand-picked: the Linux build is the whole workspace
 # but the GPU, OBS and card-free crates).
-WINDOWS_CRATES=(idn-node idn-site-manager idn-open-protocol idn-ffmpeg
+WINDOWS_CRATES=(idn-node idn-site-manager idn-voice-server idn-open-protocol idn-ffmpeg
   idn-audio idn-mixer idn-plugin-host idn-cli idn-camera-source idn-aoip idn-release)
 
 # As cargo arguments: the GPU run (`-p` each, the features), the other crates' exclusions

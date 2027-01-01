@@ -67,7 +67,7 @@ pub fn main() {
             Ok(v) => found.extend(v.into_iter().map(|s| ("server", s))),
             Err(e) => {
                 eprintln!("idn-find: discovery server {sv}: {e}");
-                std::process::exit(1);
+                idn_common::log::exit(1);
             }
         }
     } else {
@@ -76,7 +76,7 @@ pub fn main() {
             Err(e) => {
                 eprintln!("idn-find: mDNS browse failed: {e}");
                 if hosts.is_empty() {
-                    std::process::exit(1);
+                    idn_common::log::exit(1);
                 }
             }
         }

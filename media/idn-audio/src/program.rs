@@ -142,7 +142,7 @@ pub fn main() {
     }
     // The library's messages (a sound card's errors among them) on standard error, which
     // the log file copies (dropped, an error count climbed with no reason given).
-    idn_open_protocol::log::set_logger(|m| eprintln!("{m}"));
+    idn_open_protocol::log::set_logger(idn_open_protocol::log::eprint_logger);
     // Its log file and crash reports (§N.16).
     idn_open_protocol::diag::init("idn-audio");
     let mut args = idn_open_protocol::cli::Args::new(USAGE);
@@ -164,8 +164,8 @@ pub fn main() {
 fn apps(mut args: idn_open_protocol::cli::Args) {
     let tsv = args.next().as_deref() == Some("--tsv");
     let list = crate::programs_with_sound().unwrap_or_else(|e| {
-        eprintln!("{e}");
-        std::process::exit(1)
+        idn_common::err_line!("{e}");
+        idn_common::log::exit(1)
     });
     for (exe, name, playing) in list {
         if tsv {
@@ -181,8 +181,8 @@ fn apps(mut args: idn_open_protocol::cli::Args) {
 
 fn devices() {
     let list = crate::devices().unwrap_or_else(|e| {
-        eprintln!("{e}");
-        std::process::exit(1)
+        idn_common::err_line!("{e}");
+        idn_common::log::exit(1)
     });
     if list.is_empty() {
         println!("no sound cards found");
@@ -237,7 +237,7 @@ where
     while !t.is_finished() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
-    std::process::exit(0);
+    idn_common::log::exit(0);
 }
 
 /// What a receiver says and shows (its lines, an identify request's), done in turn on a
@@ -263,7 +263,9 @@ impl Aside {
                 }
             });
         if let Err(e) = started {
-            eprintln!("idn-audio: no thread for the status lines ({e}): none are written");
+            idn_common::err_line!(
+                "idn-audio: no thread for the status lines ({e}): none are written"
+            );
         }
         Aside(tx)
     }

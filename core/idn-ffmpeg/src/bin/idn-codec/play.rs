@@ -91,19 +91,19 @@ pub(super) fn play(mut args: idn_open_protocol::cli::Args) {
     )
     .unwrap_or_else(|e| {
         // The file, not the command line: its error alone, not the usage after it.
-        eprintln!("idn-codec: {e}"); // (the error names the file)
-        std::process::exit(1)
+        idn_common::err_line!("idn-codec: {e}"); // (the error names the file)
+        idn_common::log::exit(1)
     });
     let gw = Arc::new(Gateway::new(ff));
     for d in dests {
         if let Err(e) = gw.add(d.clone()) {
-            eprintln!("idn-codec: {}: {e}", d.describe());
-            std::process::exit(1);
+            idn_common::err_line!("idn-codec: {}: {e}", d.describe());
+            idn_common::log::exit(1);
         }
     }
     let _tap = (!gw.status().is_empty()).then(|| gw.attach(player.output()));
     let st = player.status();
-    eprintln!(
+    idn_common::err_line!(
         "playing {file} as \"{name}\" on port {}: {}, pass-through: {:?}",
         player.output().port(),
         st.video.as_deref().unwrap_or("no video"),
@@ -114,7 +114,7 @@ pub(super) fn play(mut args: idn_open_protocol::cli::Args) {
         std::thread::sleep(Duration::from_secs(1));
         let st = player.status();
         let os = player.output().stats();
-        eprint!(
+        idn_common::err_part!(
             "\r{:?} {:.1} s, {} receiver(s), codec/1 pictures passed {} encoded {}, decoder {} {:.1} ms, shifted {:.0} ms, replaced {}   ",
             st.state,
             st.position.as_secs_f64(),
@@ -133,5 +133,5 @@ pub(super) fn play(mut args: idn_open_protocol::cli::Args) {
             break;
         }
     }
-    eprintln!();
+    idn_common::err_line!();
 }

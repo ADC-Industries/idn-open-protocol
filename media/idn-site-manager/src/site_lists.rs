@@ -184,9 +184,24 @@ fn devices_or_damaged(dir: &Path) -> io::Result<Vec<u8>> {
     })
 }
 
+/// Voice's store in the same folder, a Voice server's of its own too.
+const VOICE_FILE: &str = "voice/voice.redb";
+
+/// Whether Voice's store in the Site Manager's folder `dir` is in use: a Voice server runs
+/// there, or another program has it open. Then what to stop.
+pub(crate) fn voice_in_use(dir: &Path) -> Option<String> {
+    const STOP: &str = "Voice runs on that folder: stop the Voice server (idn-voice-server) first";
+    if idn_voice_server::runs_on(dir) {
+        return Some(STOP.to_owned());
+    }
+    let e = idn_store::snapshot::ensure_closed(&dir.join(VOICE_FILE)).err()?;
+    let open = e.to_string().contains("already open");
+    open.then(|| format!("{STOP} ({VOICE_FILE}: {e})"))
+}
+
 /// Refuses (`in_use`) while a Site Manager runs on `dir`, in this process or another: one
-/// that runs has its store or its broker's open. A database that can't be opened for another
-/// reason doesn't count.
+/// that runs has its store or its broker's open; and while a Voice server of its own does. A
+/// database that can't be opened for another reason doesn't count.
 fn refuse_running(dir: &Path) -> io::Result<()> {
     let refused = |why: std::fmt::Arguments<'_>| {
         Err(Code::InUse.io_as(
@@ -212,6 +227,15 @@ fn refuse_running(dir: &Path) -> io::Result<()> {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+    while let Some(why) = voice_in_use(dir) {
+        if Instant::now() >= until {
+            return Err(Code::InUse.io_as(
+                io::ErrorKind::Other,
+                format_args!("a restore is staged in {}: {why}", dir.display()),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
     Ok(())
 }
@@ -285,6 +309,25 @@ mod tests {
             std::fs::read(dir.join("ca.key")).unwrap(),
             b"the site's own"
         );
+    }
+
+    /// Nor under a Voice server of its own that runs on the folder, its store open: the error
+    /// says to stop that one.
+    #[test]
+    fn a_staged_restore_is_not_put_under_a_voice_server() {
+        let dir = idn_common::testing::TempDir::new("idn-sm-staged-voice");
+        std::fs::create_dir(dir.join("voice")).unwrap();
+        let voice = Store::open_redb(&dir.join(VOICE_FILE)).unwrap();
+        let files = [("ca.key".to_owned(), b"from a backup".to_vec())];
+        idn_open_protocol::backup::stage_with(&files, &dir, b"").unwrap();
+        let e = apply_staged(&dir).unwrap_err();
+        assert_eq!(idn_common::code::code_of(&e), Code::InUse);
+        assert!(e.to_string().contains("idn-voice-server"), "{e}");
+        assert!(dir.join(idn_open_protocol::backup::STAGED).is_dir());
+        assert!(!dir.join("ca.key").exists());
+        drop(voice);
+        assert!(apply_staged(&dir).unwrap());
+        assert_eq!(std::fs::read(dir.join("ca.key")).unwrap(), b"from a backup");
     }
 
     /// Whether the last try was cut off can't be read: the start fails, the restore stays.

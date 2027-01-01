@@ -251,6 +251,7 @@ pub(super) fn start_voice(
     let sm = link.map(|l| l.sm.downgrade());
     let state = api.map(|p| Arc::downgrade(&p.state));
     let (say, mut said) = (say.clone(), None);
+    let elsewhere = cfg.voice_elsewhere;
     let told: crate::voice::Told = Box::new(move |now| {
         let error = match now {
             Ok(v) => v.error(),
@@ -261,6 +262,9 @@ pub(super) fn start_voice(
                 say(format!("IDN Voice: {e}"));
             }
             said = error;
+        }
+        if now.is_ok() && elsewhere {
+            say("IDN Voice in a program of its own (idn-voice-server)".into());
         }
         if let Some(port) = now.ok().and_then(crate::voice::Running::port) {
             say(format!(
@@ -276,7 +280,7 @@ pub(super) fn start_voice(
             sm.voice_is(now);
         }
     });
-    crate::voice::Kept::start(parts, told)
+    crate::voice::Kept::start(parts, cfg.voice_elsewhere, told)
 }
 
 /// The link component's HTTP port served, Voice's routes at `/voice` there; the error

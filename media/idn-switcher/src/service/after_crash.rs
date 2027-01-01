@@ -132,8 +132,12 @@ impl Kept {
         let (what, returns) = match &last {
             Last::Crash(what) => (what, doc["returns"].as_u64().unwrap_or(0) + 1),
             Last::Restart(what) => (what, 0),
+            // (Not removed here: only the next save has it among what is offered. A run that
+            // ended between the two left nothing of it. That save writes the file anew, or
+            // removes it.)
             Last::Nothing | Last::TooOld(_) | Last::TooOften => {
-                self.remove(store);
+                kept.written = Some(Value::Null);
+                kept.at = at;
                 return last;
             }
         };
@@ -1366,7 +1370,15 @@ mod tests {
         for _ in 0..MOST_RETURNS {
             assert_eq!(take(&run(), 1100), Last::Crash(what.clone()));
         }
-        assert_eq!(take(&run(), 1100), Last::TooOften);
+        // That one's file stays as it was until the next save: a start that ends before it
+        // loses nothing. With nothing left to keep, that save removes it.
+        for _ in 0..2 {
+            assert_eq!(take(&run(), 1100), Last::TooOften);
+            assert_eq!(at(), Some(1030));
+        }
+        let next = run();
+        assert_eq!(take(&next, 1100), Last::TooOften);
+        next.save(&s, 1100, Duration::ZERO, || None);
         assert_eq!(at(), None);
 
         // A run that lasted begins the count again.
@@ -1377,8 +1389,12 @@ mod tests {
             next.save(&s, now + 100, SETTLED, some);
         }
         // Too long ago.
-        assert_eq!(take(&run(), 2501 + LONG.as_secs()), Last::TooOld(601));
-        assert_eq!(at(), None);
+        for _ in 0..2 {
+            let next = run();
+            assert_eq!(take(&next, 2501 + LONG.as_secs()), Last::TooOld(601));
+            assert_eq!(next.left(), Some((what.clone(), Some(2500))));
+        }
+        assert_eq!(at(), Some(2500));
 
         // Turned off.
         first.save(&s, 3000, Duration::ZERO, some);

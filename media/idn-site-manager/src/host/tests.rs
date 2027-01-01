@@ -73,6 +73,16 @@ fn with_link(name: &str) -> (idn_common::testing::TempDir, Handle) {
     (dir, site)
 }
 
+/// A Voice server in a program of its own runs on the Site Manager's folder `dir`, for all that
+/// others can see, until this is dropped.
+fn voice_server_on(dir: &std::path::Path) -> std::fs::File {
+    let voice = dir.join("voice");
+    std::fs::create_dir_all(&voice).unwrap();
+    let f = std::fs::File::create(voice.join(idn_voice_server::one::FILE)).unwrap();
+    f.lock().unwrap();
+    f
+}
+
 /// A Site Manager's settings on the folder `dir`, with its link component's store named by
 /// `at`.
 fn on_folder(dir: &std::path::Path, at: Option<idn_store::Backend>) -> Config {

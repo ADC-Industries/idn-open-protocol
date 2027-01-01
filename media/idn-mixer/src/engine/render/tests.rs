@@ -733,7 +733,7 @@ fn no_export_while_the_desk_records_nor_the_other_way() {
     let how = c.run_for(&who, "record_stop", &json!({})).unwrap();
     assert!(how["seconds"].is_number(), "{how}");
     let again = c.run_for(&who, "record_start", &json!({"name": "Again"}));
-    assert_eq!(again.unwrap(), json!({"recording": "Again (2)"}));
+    assert_eq!(again.unwrap()["recording"], "Again (2)");
     c.record_stop().unwrap();
     // One under way, as the state has it.
     c.shared.render.inner.lock_ok().running = Some(json!({"id": 0}));

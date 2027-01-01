@@ -59,7 +59,7 @@ mod wav;
 pub use failure::{Cause, Failure};
 pub use listed::recordings_by_time;
 use reader::*;
-pub use recorder::{Intake, Recorder, Setup, Track, made_here};
+pub use recorder::{Intake, Recorder, Setup, Track, Waits, made_here};
 pub use session::Session;
 use soundcheck::*;
 pub use soundcheck::{LOOK_EVERY, Section, Soundcheck, SoundcheckFeed, Transport};

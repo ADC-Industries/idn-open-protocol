@@ -15,7 +15,7 @@ software, verified against NDI 6.3 in a lab. NDI® is a registered trademark of 
 AB; this project is not affiliated with or endorsed by Vizrt.
 
 **Versioning — what to depend on.** Pin a tagged release, not `main`: the current one is
-**`v0.4.58-Beta93`** (a pre-release). 0.4 is the baseline of the one product (one IDN
+**`v0.4.59-Beta94`** (a pre-release). 0.4 is the baseline of the one product (one IDN
 Node, one IDN Site Manager; the Media and Industrial editions are retired). It breaks the
 0.3 API and the link, so start an integration here: [../CHANGELOG.md](../CHANGELOG.md)
 lists what changed from 0.3, and a 0.3 machine shows `too_old` at a 0.4 Site Manager.
@@ -72,6 +72,11 @@ are returned as values. For diagnostics, install a logger once:
 ```rust
 idn_open_protocol::log::set_logger(|m| tracing::debug!("{m}"));
 ```
+
+It is called on a thread of the log's own, one line at a time, so a slow one holds up nothing:
+up to 2000 lines wait (`IDN_LOG_QUEUE`), more are left out and counted. `log::line_ms()` in it is
+when the line was said. The last lines are written when `main` returns; before ending the process
+in another way call `log::before_exit()` (`log::exit(status)` does both).
 
 ## 2. Outputs
 
@@ -413,7 +418,10 @@ for s in gw.status() { /* target (key hidden), Live / Retrying(why) / …, bytes
   `sound_move_us` is what the sound is still to be moved by to meet its time stamps after
   they stepped, at 1 ms a second. `sound_left_out` counts blocks of sound left out because their
   sample number was far from the sound before them, `sound_moved` the times such numbers stayed
-  (`StreamSettings::sound_step`, 250 ms) and were followed.
+  (`StreamSettings::sound_step`, 250 ms) and were followed. Numbers count while their clock is
+  the one this machine stamps pictures by; when a site's clock gets another leader the two have
+  different names for a moment, and the numbers are used on for up to
+  `StreamSettings::sound_carry` (30 s; 0: not at all) while they go on.
   `gw.record(id, path, Container::Mp4)` records a stream exactly as its encoder makes it
   (every packet, also what the stream skipped; no second encode).
 - **Reconnects** are automatic per destination (after 1, 2, 3, then every 5 s);
@@ -873,6 +881,7 @@ site). An unset key leaves each program its own setting.
 | `gateway.file_buffer_mb` | device | number, from 1 | The most a recording holds in memory while its disk is slow |
 | `gateway.file_finish_s` | device | number, seconds | How long writing a recording's end may take |
 | `gateway.sound_step_ms` | device | number, ms | Streams and recordings: how long sound numbered far from the sound before it must stay there before it is followed (250) |
+| `gateway.sound_carry_s` | device | number, seconds, from 0 | Streams and recordings: how long the sound's numbers are used on when the site's clock got another name for the sender or this machine alone (30) |
 | `audio.rate` | device | `44100`, `48000`, `96000` | The sample rate of the Node's sound programs; a machine's own setting wins |
 | `update.track` | device | `stable`, `beta` | Which releases the machine is offered |
 | `join.mode` | site only | `approval`, `code_or_approval`, `code_and_approval` | How machines join the site |
@@ -963,6 +972,21 @@ your channel; play each transmitter at a delay of its own, by its blocks' sample
 (`idn_audio::Playback::receiver()` does that for a sound card, `idn_audio::timed_pull`
 for a host that takes blocks itself). Routes are kept by the Node.
 Name your outputs' channels with `OutputConfig::audio_labels` for the matrix.
+
+**Build the sound code optimised, in test builds too.** Sound is made in small blocks
+against a deadline of a few milliseconds, and unoptimised code takes many times longer:
+in a debug build one 5 ms block can use most of its 5 ms, and what you then hear or
+count (late blocks, missing samples, a longer delay) is the build, not the engine. Keep
+your own code at debug settings if you like and optimise the dependencies in your
+`Cargo.toml`:
+
+```toml
+[profile.dev.package."*"]
+opt-level = 3
+```
+
+(or name the crates: `idn-sound`, `idn-audio`, `idn-mixer`, `idn-iem`,
+`idn-open-protocol`). Judge sound figures on a release build.
 
 **The machine's video settings.** A program connected to the IDN Node also gets the
 machine's video settings (`idn_open_protocol::node::video::machine()`; set on the Node's

@@ -4,4 +4,6 @@
 //! nextest still runs every test in a process of its own.
 
 mod backups;
+#[cfg(target_os = "linux")]
+mod blocked_output;
 mod many_hosts;

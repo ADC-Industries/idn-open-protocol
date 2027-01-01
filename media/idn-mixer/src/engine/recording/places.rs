@@ -10,10 +10,12 @@
 use super::*;
 use crate::engine::offline::DESK_MAX;
 use crate::record::{self, peaks};
+use idn_common::sync::CondvarOk as _;
 use idn_library::recording::{DISKS_FILE, FolderSeen, NamedFiles, RecordingFolder, library_there};
 use idn_open_protocol::node::folders::OwnFolder;
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Condvar;
 
 /// The peaks' level when none is asked for (samples a pair).
 const PEAKS_LEVEL: u32 = peaks::LEVELS[1];
@@ -73,8 +75,19 @@ pub(in crate::engine) struct Places {
     /// Where the disks of the folders outside the library were when last looked at.
     seen: Arc<FolderSeen>,
     /// The place a recording was refused in, its disk not there, and why.
-    refused: Mutex<Option<(PathBuf, String)>>,
+    refused: Arc<(Mutex<Refused>, Condvar)>,
 }
+
+/// The place a recording was refused in, and the places whose disks are being looked at (one
+/// that hangs stays among them, and holds up no look at another).
+#[derive(Default)]
+struct Refused {
+    at: Option<(PathBuf, String)>,
+    looking: BTreeSet<PathBuf>,
+}
+
+/// The longest [`Places::away`] waits for the disk: one that hangs is away as it was.
+const AWAY_LOOK: Duration = Duration::from_millis(500);
 
 /// What tells whether a place's disk is there, for the background jobs too.
 #[derive(Clone)]
@@ -93,6 +106,25 @@ impl Disks {
         }
         .map_err(|e| e.to_string())
     }
+
+    /// [`Disks::there`], what it learned not saved yet ([`Disks::save_later`]).
+    fn look_at(&self, dir: &Path) -> Result<(), String> {
+        match self.library.as_deref().filter(|l| dir.starts_with(l)) {
+            Some(library) => library_there(library),
+            None => self.seen.look_at(dir),
+        }
+        .map_err(|e| e.to_string())
+    }
+
+    /// What the looks learned saved in the desk's state folder, whose disk may hang: by a
+    /// thread of its own.
+    fn save_later(self) {
+        if self.seen.is_unsaved() {
+            let save = std::thread::Builder::new().name("idn-mixer-disk-save".into());
+            // (No thread now: saved at a later look.)
+            let _ = save.spawn(move || self.seen.save_due());
+        }
+    }
 }
 
 impl Places {
@@ -105,7 +137,7 @@ impl Places {
             peaks_job: Arc::default(),
             moving: Arc::default(),
             seen: Arc::new(seen.unwrap_or_default()),
-            refused: Mutex::default(),
+            refused: Arc::default(),
         }
     }
 
@@ -119,23 +151,65 @@ impl Places {
     /// Refused while the disk of `root`, where a recording is about to go, isn't there;
     /// remembered for [`Places::away`].
     pub(super) fn ready(&self, root: &Path) -> Result<(), String> {
-        let r = self.disks().there(root);
-        *self.refused.lock_ok() = r.clone().err().map(|e| (root.to_owned(), e));
+        let disks = self.disks();
+        let r = disks.look_at(root);
+        disks.save_later();
+        self.refused.0.lock_ok().at = r.clone().err().map(|e| (root.to_owned(), e));
         r
     }
 
     /// The place a recording was refused in and why, until its disk is back (looked at
-    /// again now) or recordings go in another: `root` is where they go.
+    /// again now) or recordings go in another: `root` is where they go. The disk is asked on
+    /// a thread of its own, waited for [`AWAY_LOOK`] at most; what was known until then holds
+    /// while it doesn't answer.
     pub(in crate::engine) fn away(&self, root: &Path) -> Option<(PathBuf, String)> {
-        let dir = self.refused.lock_ok().as_ref().map(|(d, _)| d.clone())?;
-        // (The disk asked with nothing locked.)
-        let now = if dir == root {
-            self.disks().there(&dir).err().map(|e| (dir, e))
-        } else {
-            None
-        };
-        self.refused.lock_ok().clone_from(&now);
-        now
+        let disks = self.disks();
+        self.away_by(root, move |dir| {
+            let there = disks.look_at(dir);
+            disks.save_later();
+            there
+        })
+    }
+
+    /// [`Places::away`], a disk asked by `there`.
+    fn away_by(
+        &self,
+        root: &Path,
+        there: impl FnOnce(&Path) -> Result<(), String> + Send + 'static,
+    ) -> Option<(PathBuf, String)> {
+        let (refused, done) = &*self.refused;
+        let end = Instant::now() + AWAY_LOOK;
+        let left = || end.saturating_duration_since(Instant::now());
+        let mut now = refused.lock_ok();
+        now.at.take_if(|(dir, _)| dir != root);
+        let dir = now.at.as_ref().map(|(dir, _)| dir.clone())?;
+        // (Another's look may be from before what this one is to find.)
+        let (mut now, hangs) =
+            done.wait_timeout_while_ok(now, left(), |r| r.looking.contains(&dir));
+        if hangs {
+            return now.at.clone();
+        }
+        now.looking.insert(dir.clone());
+        drop(now);
+        let (at, shared) = (dir.clone(), self.refused.clone());
+        let look = std::thread::Builder::new().name("idn-mixer-disk-away".into());
+        let begun = look.spawn(move || {
+            let there = there(&at);
+            let (refused, done) = &*shared;
+            let mut now = refused.lock_ok();
+            now.looking.remove(&at);
+            // (Another place since, or none: that stands.)
+            if now.at.as_ref().is_some_and(|(d, _)| *d == at) {
+                now.at = there.err().map(|e| (at, e));
+            }
+            done.notify_all();
+        });
+        let mut now = refused.lock_ok();
+        if begun.is_err() {
+            now.looking.remove(&dir);
+        }
+        let (now, _) = done.wait_timeout_while_ok(now, left(), |r| r.looking.contains(&dir));
+        now.at.clone()
     }
 
     /// Whether the peaks of the recording in `dir` are being made.
@@ -890,5 +964,79 @@ mod tests {
             of(&c),
             [("recordings-desk".to_owned(), PathBuf::from("/mnt/takes"))]
         );
+    }
+
+    /// A look at one place's disk that hangs holds up none at another's: recordings go there
+    /// since, and that one is found back. The hanging one is away as it was, and its disk isn't
+    /// asked a second time meanwhile.
+    #[test]
+    fn a_disk_that_hangs_holds_up_no_look_at_another() {
+        let places = Places::new(None, None);
+        let refuse = |dir: &Path| {
+            places.refused.0.lock_ok().at = Some((dir.to_owned(), "not there".into()));
+        };
+        let (a, b) = (Path::new("/mnt/a"), Path::new("/mnt/b"));
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        refuse(a);
+        let known = Some((a.to_owned(), "not there".to_owned()));
+        let hangs = move |_: &Path| {
+            let _ = wait.recv();
+            Ok(())
+        };
+        assert_eq!(places.away_by(a, hangs), known);
+        let (asked, asks) = std::sync::mpsc::channel();
+        let again = move |_: &Path| {
+            let _ = asked.send(());
+            Ok(())
+        };
+        assert_eq!(places.away_by(a, again), known);
+        assert!(asks.try_recv().is_err(), "asked twice");
+        refuse(b);
+        assert_eq!(places.away_by(b, |_| Ok(())), None);
+        drop(go);
+    }
+
+    /// Two places on one disk that hangs: a look at either is answered with what was known,
+    /// however often it is asked; each has one thread waiting, no more; and each is found
+    /// back once the disk answers.
+    #[test]
+    fn two_places_on_a_disk_that_hangs() {
+        const LONG: Duration = Duration::from_secs(20);
+        let places = Places::new(None, None);
+        let refuse = |dir: &Path| {
+            places.refused.0.lock_ok().at = Some((dir.to_owned(), "not there".into()));
+        };
+        let known = |dir: &Path| Some((dir.to_owned(), "not there".to_owned()));
+        // The disk: it answers once it is let go, and counts who asks.
+        let disk = Arc::new((Mutex::new(()), std::sync::atomic::AtomicUsize::new(0)));
+        let asks = || {
+            let disk = disk.clone();
+            move |_: &Path| {
+                disk.1.fetch_add(1, Ordering::SeqCst);
+                drop(disk.0.lock_ok());
+                Ok(())
+            }
+        };
+        let (a, b) = (Path::new("/mnt/x/a"), Path::new("/mnt/x/b"));
+        let hangs = disk.0.lock_ok();
+        // (Recordings go in the one, the other, and the first again.)
+        for dir in [a, b, a, b] {
+            refuse(dir);
+            assert_eq!(places.away_by(dir, asks()), known(dir));
+        }
+        assert_eq!(
+            disk.1.load(Ordering::SeqCst),
+            2,
+            "one thread for each place"
+        );
+        assert_eq!(places.refused.0.lock_ok().looking.len(), 2);
+        drop(hangs);
+        idn_common::testing::wait_for("both looks over", LONG, || {
+            places.refused.0.lock_ok().looking.is_empty()
+        });
+        for dir in [a, b] {
+            refuse(dir);
+            assert_eq!(places.away_by(dir, asks()), None);
+        }
     }
 }

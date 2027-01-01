@@ -358,7 +358,7 @@ impl Y4mOut {
         if self.key != Some((w, h, cs, il)) {
             let path = self.dir.join(format!("{}-{}.y4m", self.stem, self.count));
             self.count += 1;
-            println!("   writing {} ({w}x{h} {cs})", path.display());
+            idn_common::tool_line!("   writing {} ({w}x{h} {cs})", path.display());
             let mut f = BufWriter::new(File::create(path)?);
             let (n, d) = if rate.0 == 0 || rate.1 == 0 {
                 (30, 1)
@@ -419,7 +419,7 @@ fn silence_before(expected: Option<i64>, timecode: i64, frames: u32, rate: u32) 
 
 impl WavOut {
     fn create(path: PathBuf, channels: u32, rate: u32) -> std::io::Result<Self> {
-        println!(
+        idn_common::tool_line!(
             "   writing {} ({channels} ch, {rate} Hz, float32)",
             path.display()
         );
@@ -513,7 +513,7 @@ pub fn main() -> std::io::Result<()> {
     while Instant::now() < deadline {
         timers.run(&args, &input);
         if let Some(node) = late_node.take(last_media.elapsed()) {
-            println!(
+            idn_common::tool_line!(
                 "IDN Node: it answers now; the source opened again with {}'s site identity",
                 node.device_name()
             );
@@ -532,7 +532,7 @@ pub fn main() -> std::io::Result<()> {
                 .min(Duration::from_millis(500)),
         ) else {
             if quiet_since.elapsed() > Duration::from_secs(5) && Instant::now() < deadline {
-                println!("(no data for 5 s)");
+                idn_common::tool_line!("(no data for 5 s)");
                 quiet_since = Instant::now();
             }
             continue;
@@ -601,24 +601,24 @@ fn advertise(
     let a = idn_open_protocol::discovery::ds::Advertiser::start(sv, &full_name_adv, "video")?;
     a.set("sdk-version", control::SDK_VERSION);
     a.set("connection-state", "disconnected");
-    println!(
+    idn_common::tool_line!(
         "advertised as \"{full_name_adv}\" (receiver id {}) on {sv}",
         a.receiver_id
     );
     if args.addr.is_empty() {
-        println!("waiting for a connect command...");
+        idn_common::tool_line!("waiting for a connect command...");
         match a
             .connect
             .lock_ok()
             .recv_timeout(Duration::from_secs(args.seconds))
         {
             Ok(src) => {
-                println!("connect command: \"{src}\"");
+                idn_common::tool_line!("connect command: \"{src}\"");
                 args.addr = src;
             }
             Err(_) => {
-                eprintln!("idn-recv: no connect command within {} s", args.seconds);
-                std::process::exit(1);
+                idn_common::err_line!("idn-recv: no connect command within {} s", args.seconds);
+                idn_common::log::exit(1);
             }
         }
     }
@@ -694,14 +694,14 @@ fn apply_site(args: &Args, cfg: &mut InputConfig) -> Option<SiteSeen> {
         return None;
     }
     let Some(e) = args.secure_cfg.as_ref().and_then(|c| c.site.clone()) else {
-        eprintln!(
+        idn_common::err_line!(
             "idn-recv: --site needs --trust-dir or the IDN Node (site options reach enrolled devices)"
         );
-        std::process::exit(2);
+        idn_common::log::exit(2);
     };
     let o = idn_open_protocol::cli::site_options(&e);
     let view = o.for_input(&e.fingerprint(), &args.name);
-    println!(
+    idn_common::tool_line!(
         "site options version {} for input {:?}: {}",
         o.version,
         args.name,
@@ -748,7 +748,7 @@ impl Timers {
         {
             let size = sizes[*idx % sizes.len()];
             input.set_max_size(size);
-            println!(
+            idn_common::tool_line!(
                 "max size -> {}",
                 size.map_or("full".into(), |(w, h)| format!("{w}x{h}"))
             );
@@ -759,7 +759,7 @@ impl Timers {
             && Instant::now() >= *at
         {
             input.set_low_bandwidth(*low);
-            println!("stream -> {}", if *low { "small" } else { "full" });
+            idn_common::tool_line!("stream -> {}", if *low { "small" } else { "full" });
             *at += *period;
             *low = !*low;
         }
@@ -770,7 +770,7 @@ impl Timers {
             let o = e.options();
             if o.version > *shown {
                 *shown = o.version;
-                println!(
+                idn_common::tool_line!(
                     "site options version {} now (applies at the next start): {}",
                     o.version,
                     idn_open_protocol::cli::site_summary(
@@ -785,7 +785,7 @@ impl Timers {
         if args.sync.is_some() && Instant::now() >= self.next_sync_print - Duration::from_secs(5) {
             let st = input.stats().sync;
             if let Some(s) = st.as_ref().filter(|_| st != self.last_sync) {
-                println!(
+                idn_common::tool_line!(
                     "sync: {} group {} delay {:.1} ms offset {} us (spread {}) need {} late {}",
                     s.mode,
                     s.group,
@@ -890,7 +890,7 @@ impl Run {
         match ev {
             InputEvent::State(ConnectionState::Connecting) => {}
             InputEvent::State(ConnectionState::Connected(a)) => {
-                println!(
+                idn_common::tool_line!(
                     "{} to {a}",
                     if self.connected_once {
                         "reconnected"
@@ -906,23 +906,23 @@ impl Run {
             InputEvent::State(ConnectionState::Lost(r)) => {
                 if !self.connected_once {
                     // Not reachable at all: report and stop, as before.
-                    eprintln!("idn-recv: {r}");
-                    std::process::exit(1);
+                    idn_common::err_line!("idn-recv: {r}");
+                    idn_common::log::exit(1);
                 }
-                println!("{r}");
+                idn_common::tool_line!("{r}");
                 report("connection-state", "disconnected".into());
                 if args.no_reconnect {
                     return Ok(false);
                 }
-                println!("   waiting for the source to come back");
+                idn_common::tool_line!("   waiting for the source to come back");
             }
             InputEvent::State(ConnectionState::Routed { name, addr }) => {
-                println!("   routed to \"{name}\" at {addr}");
+                idn_common::tool_line!("   routed to \"{name}\" at {addr}");
                 report("source-url", addr.to_string());
             }
-            InputEvent::Log(m) => println!("   {m}"),
-            InputEvent::Error(m) => println!("<- {m}"),
-            InputEvent::Metadata { kind, xml } => println!("<- kind {kind}: {xml}"),
+            InputEvent::Log(m) => idn_common::tool_line!("   {m}"),
+            InputEvent::Error(m) => idn_common::tool_line!("<- {m}"),
+            InputEvent::Metadata { kind, xml } => idn_common::tool_line!("<- kind {kind}: {xml}"),
             InputEvent::Compressed(c) => self.compressed(args, c)?,
             InputEvent::CompressedAudio(a) => self.compressed_audio(args, a)?,
             InputEvent::Video(v) => self.video(args, report, v)?,
@@ -957,7 +957,7 @@ impl Run {
             vh.frame_rate_d
         );
         if !self.formats.contains_key(&desc) {
-            println!(
+            idn_common::tool_line!(
                 "<- video: {desc}; first packet keyframe={} extra {} bytes",
                 c.keyframe,
                 c.extra.len()
@@ -975,7 +975,7 @@ impl Run {
                     "hevc"
                 };
                 let path = args.out.join(format!("video.{ext}"));
-                println!("   writing {}", path.display());
+                idn_common::tool_line!("   writing {}", path.display());
                 self.hx_video = Some(BufWriter::new(File::create(path)?));
             }
         }
@@ -1002,14 +1002,16 @@ impl Run {
         a: idn_open_protocol::input::CompressedAudio,
     ) -> std::io::Result<()> {
         let Some(h) = hx::adts_header(&a.config, a.data.len()) else {
-            println!("<- audio: AAC config not expressible as ADTS");
+            idn_common::tool_line!("<- audio: AAC config not expressible as ADTS");
             return Ok(());
         };
         self.audio_n += 1;
         if self.audio_n == 1 {
-            println!(
+            idn_common::tool_line!(
                 "<- audio: AAC {} ch {} Hz {} samples",
-                a.header.channels, a.header.sample_rate, a.header.samples
+                a.header.channels,
+                a.header.sample_rate,
+                a.header.samples
             );
         }
         if !args.write_files {
@@ -1017,7 +1019,7 @@ impl Run {
         }
         if self.hx_audio.is_none() {
             let path = args.out.join("audio.aac");
-            println!("   writing {}", path.display());
+            idn_common::tool_line!("   writing {}", path.display());
             self.hx_audio = Some(BufWriter::new(File::create(path)?));
         }
         let w = self.hx_audio.as_mut().unwrap();
@@ -1076,7 +1078,7 @@ impl Run {
             let path = args.out.join(format!("rgba-{:04}.pam", self.rgba_written));
             write_pam(&path, v.picture.width, v.picture.height, rgba)?;
             if self.rgba_written == 1 {
-                println!("   writing {} (matrix {})", path.display(), v.color.matrix);
+                idn_common::tool_line!("   writing {} (matrix {})", path.display(), v.color.matrix);
             }
         }
         Ok(())
@@ -1087,9 +1089,15 @@ impl Run {
     fn video_colour(&mut self, v: &VideoIn) {
         if self.colour.as_ref() != Some(&v.color) {
             let c = &v.color;
-            println!(
+            idn_common::tool_line!(
                 "colour: primaries {} transfer {} matrix {} range {} bits {} alpha {} siting {}",
-                c.primaries, c.transfer, c.matrix, c.range, c.bits, c.alpha, c.siting
+                c.primaries,
+                c.transfer,
+                c.matrix,
+                c.range,
+                c.bits,
+                c.alpha,
+                c.siting
             );
             self.colour = Some(v.color.clone());
         }
@@ -1123,7 +1131,7 @@ impl Run {
             vh.frame_rate_d
         );
         if !self.formats.contains_key(&desc) {
-            println!("<- video: {desc}; metadata {:?}", vh.metadata);
+            idn_common::tool_line!("<- video: {desc}; metadata {:?}", vh.metadata);
         }
         *self.formats.entry(desc).or_default() += 1;
     }
@@ -1237,7 +1245,7 @@ impl Run {
         report("audio-channels", ah.channels.to_string());
         report("audio-sample-rate", ah.sample_rate.to_string());
         if self.audio_n == 1 {
-            println!(
+            idn_common::tool_line!(
                 "<- audio: {} {} ch {} Hz {} samples",
                 String::from_utf8_lossy(&ah.fourcc),
                 ah.channels,
@@ -1258,9 +1266,10 @@ impl Run {
                 };
                 self.wav_files += 1;
                 if self.wav_files > 1 {
-                    println!(
+                    idn_common::tool_line!(
                         "   audio changed to {} ch {} Hz: writing {name}",
-                        ah.channels, ah.sample_rate
+                        ah.channels,
+                        ah.sample_rate
                     );
                 }
                 self.wav.insert(WavOut::create(
@@ -1317,6 +1326,8 @@ impl Run {
         let st = input.stats();
         drop(input); // stops the endpoints, which print their transport statistics
         let secs = start.elapsed().as_secs_f64();
+        // (An answer, written whole: after the lines said so far.)
+        idn_common::log::flush(idn_common::log::LAST_LINES);
         println!("\nsummary after {secs:.1} s:");
         // Rate between the first and last video arrival: connecting, a 2 s secure-QUIC attempt
         // or a quiet tail don't count.

@@ -44,7 +44,7 @@ pub fn main() -> io::Result<()> {
     let over = || seconds.is_some_and(|s| begun.elapsed().as_secs_f64() >= s);
     let node = if use_node {
         let said = |why: &str| {
-            eprintln!(
+            idn_common::err_line!(
                 "{}",
                 idn_open_protocol::cli::waiting_for_node("idn router", why)
             );
@@ -78,7 +78,7 @@ pub fn main() -> io::Result<()> {
     loop {
         while let Ok(line) = rx.try_recv() {
             if let Err(e) = want.set("route", &line) {
-                eprintln!("idn router: {e}");
+                idn_common::err_line!("idn router: {e}");
             }
         }
         routers.apply(&want.routers);

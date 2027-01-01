@@ -19,7 +19,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::Notify;
 
 /// Whose session it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,18 +75,26 @@ impl fmt::Debug for DataAnswer {
 
 /// Where the answer to one request goes, from any thread. Dropped unused: no answer, and
 /// the client gets `timeout` once `data_timeout_s` is over.
-pub struct DataReply(pub(crate) oneshot::Sender<Result<DataAnswer, Refusal>>);
+pub struct DataReply(Answered);
+
+/// What an answer, or a refusal, is given to.
+type Answered = Box<dyn FnOnce(Result<DataAnswer, Refusal>) + Send>;
 
 impl DataReply {
+    /// One whose answer goes to `f`: for a program that hands requests on to another.
+    pub fn to(f: impl FnOnce(Result<DataAnswer, Refusal>) + Send + 'static) -> DataReply {
+        DataReply(Box::new(f))
+    }
+
     /// Answers the request. Too late (the time over, the session ended): dropped.
     pub fn send(self, a: DataAnswer) {
-        let _ = self.0.send(Ok(a));
+        (self.0)(Ok(a));
     }
 
     /// Refuses the request: the client gets an `error` with `r`'s code and words. Too
     /// late: dropped.
     pub fn refuse(self, r: Refusal) {
-        let _ = self.0.send(Err(r));
+        (self.0)(Err(r));
     }
 }
 
@@ -357,7 +365,7 @@ mod tests {
             status: "ok".into(),
             payload: Some("secret-text".into()),
         };
-        let reply = DataReply(oneshot::channel().0);
+        let reply = DataReply::to(|_| {});
         let what = SessionEvent::Started;
         let all = format!("{from:?} {r:?} {a:?} {reply:?} {what:?}");
         assert!(!all.contains("secret"), "{all}");

@@ -101,8 +101,16 @@ impl FolderSeen {
 
     /// Looks at `dir`: refused (`busy`, [`FOLDER_AWAY`]) when nothing is mounted now where
     /// its disk was at the last look, and nothing is in it; or when not even its drive is
-    /// there.
+    /// there. What it learned is in the file then.
     pub fn check(&self, dir: &Path) -> io::Result<()> {
+        let seen = self.look_at(dir);
+        self.save_due();
+        seen
+    }
+
+    /// [`FolderSeen::check`], what it learned not saved yet ([`FolderSeen::save_due`]): the
+    /// disk of `dir` answered, the one the file is on may not.
+    pub fn look_at(&self, dir: &Path) -> io::Result<()> {
         let mut noted = self.noted(dir);
         // (Tried again while the file can't be read: it isn't saved until it is.)
         if (noted.is_none() || self.unread.load(Ordering::Relaxed)) && self.load() {
@@ -142,10 +150,18 @@ impl FolderSeen {
             }
             Told::Same => {}
         }
-        if self.unsaved.load(Ordering::Relaxed) {
-            self.save();
-        }
         Ok(())
+    }
+
+    /// Whether something learned isn't in the file yet.
+    pub fn is_unsaved(&self) -> bool {
+        self.file.is_some() && self.unsaved.load(Ordering::Relaxed)
+    }
+
+    /// Saves what the last looks learned, if they learned anything. Not waited for while
+    /// another thread saves: that one sees to it.
+    pub fn save_due(&self) {
+        while self.is_unsaved() && self.save() {}
     }
 
     fn noted(&self, dir: &Path) -> Option<PathBuf> {
@@ -180,15 +196,19 @@ impl FolderSeen {
         true
     }
 
-    /// The folders into the file; what can't be written now is tried again at the next look.
-    fn save(&self) {
+    /// The folders into the file: whether they are; what can't be written now is tried again
+    /// at the next look.
+    fn save(&self) -> bool {
         let Some(file) = &self.file else {
-            return;
+            return false;
         };
-        let _one = self.saving.lock_ok();
+        // (Its disk may hang: one thread waits for it, not every look at another disk.)
+        let Some(_one) = self.saving.try_lock_ok() else {
+            return false;
+        };
         // (The settings' folder is made by who keeps settings in it, not here.)
         if self.unread.load(Ordering::Relaxed) || !file.parent().is_some_and(Path::is_dir) {
-            return;
+            return false;
         }
         // (Before the folders are read: one changed meanwhile is saved at the next look.)
         self.unsaved.store(false, Ordering::Relaxed);
@@ -205,9 +225,11 @@ impl FolderSeen {
             self.unsaved.store(true, Ordering::Relaxed);
             format!("{}: {e}", file.display())
         });
+        let saved = failed.is_none();
         if file_trouble(file, failed.as_deref()) {
             log(&failed.unwrap_or_default());
         }
+        saved
     }
 }
 
@@ -356,6 +378,29 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         let all = serde_json::json!({"/b/takes": "/b", "/elsewhere/takes": "/elsewhere"});
         assert_eq!(v, all);
+    }
+
+    /// While one thread waits for the disk the file is on, a look at a folder is answered, and
+    /// what it learned is saved once the file can be written.
+    #[test]
+    fn a_file_that_hangs_holds_up_no_look() {
+        let dir = TempDir::new("folder-seen-hangs");
+        let (file, disk) = (dir.join(DISKS_FILE), dir.join("disk"));
+        let takes = disk.join("takes");
+        std::fs::create_dir_all(takes.join("one")).unwrap();
+        let kept = serde_json::json!({takes.to_str().unwrap(): disk.to_str().unwrap()});
+        std::fs::write(&file, kept.to_string()).unwrap();
+        let seen = FolderSeen::kept_in(file.clone());
+        let hangs = seen.saving.lock_ok();
+        // (Something in it without its disk: no longer noted as on that.)
+        seen.check(&takes).unwrap();
+        assert!(seen.is_unsaved());
+        assert_eq!(std::fs::read(&file).unwrap(), kept.to_string().as_bytes());
+        drop(hangs);
+        seen.check(&takes).unwrap();
+        assert!(!seen.is_unsaved());
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_ne!(v[takes.to_str().unwrap()], disk.to_str().unwrap());
     }
 
     /// On the real file system: a folder on no mount of its own is never away.

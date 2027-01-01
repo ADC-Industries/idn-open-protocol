@@ -28,7 +28,7 @@ it is). Nothing else is native.
 **Android:** IDN builds it: `idn-iem-VER-TAG.aar` (a release asset; crate
 `media/idn-iem-android`) holds it for arm64-v8a, armeabi-v7a and x86_64 with a Kotlin
 API and low-latency AAudio sound in and out. Its guide: `docs/ANDROID-IEM.md`. Android
-14 (API 34) or later.
+10 (API 29) or later.
 
 **iOS and other C hosts:** the C ABI below, built as a static library (the crate type is
 chosen at build time, so IDN's own builds stay plain Rust libraries):
@@ -218,14 +218,18 @@ hand the JSON to the UI thread.
 
 `idn_iem_status_json` reports `buffer_ms` and `target_ms` (the wait for the network, the
 mix, the converter, the last stage and the safety: as played, and as wanted), `net_ms` (what
-of that is waited for the network) and `net_learned_ms` (what would be by itself), `output_ms`
+of that is waited for the network) and `net_learned_ms` (what would be by itself), `brief_ms` (what is
+waited for a while only, since sound was held up a moment ago), `dead_moments`
+and `longest_dead_ms` (how often the network brought nothing for more than 200 ms and then all of it
+at once, and the longest time it did: that is covered, and no delay is made for it), `output_ms`
 (the output's block and its delay), `rtt_ms`, `loss_pct`, and `latency_ms`: the delay really
 played, with the desk's part and half the round trip. `clock` says how the desk's clock is
 taken (`"measured"`, `"estimated"` or `"not_believed"`: "Clocks" below); while it is not
 believed, `clock_off_ms` is how old its times are as a frame arrives (less than 0: ahead), and
 `way_or_clock_ms`, if not null, says that it may as well be the network that takes longer than
 that. Its `output_errors` are the errors of
-the sound output (`play`'s card, a buffer run empty among them).
+the sound output (`play`'s card, a buffer run empty among them). The Android library adds
+`playing` and `output`, what the phone gave for its sound (`docs/ANDROID-IEM.md`).
 
 ### The sound engine
 
@@ -237,6 +241,16 @@ look-ahead, counted in).
 - **The delay** is the sum of its known parts and what is allowed for the network, which is
   learned from how late packets are. `buffer_ms` (15, a frame of 5 ms counted in) is
   allowed in the first seconds.
+- **Sound that is held up for a while** (a desk short of processor sends in bursts, a radio link
+  hangs) is waited for from the first frame that is 10 ms or more too late, or from 20 ms in a
+  row of less, within what `net_wait` allows: it is heard late, not lost. Three seconds after
+  the last such frame the wait is let go of at once, with one cross-fade; when it is needed
+  again within a quarter of an hour it stays twice as long each time. `brief_ms` says how much
+  is waited so just now (0: nothing). A desk marks the frames it was late with itself
+  (`counters.desk_late`): those teach nothing about the network, and for five seconds before
+  and after one the others teach only what they are late by beyond 10 ms. What was needed for the
+  network before that is waited for all the same. Other late frames are learned
+  from as well, so two late seconds of the network still keep the delay.
 - **The wait for the network can be set** with `net_wait` and its figure `net_wait_ms` (0 to
   1000, no frame counted in): `"auto"` waits as long as was learned (1 s at the most);
   `"ceiling"`, the default with 95 ms, does the same but never longer than the figure;
@@ -261,6 +275,9 @@ look-ahead, counted in).
   are where the two machines aren't on one clock (`"estimated"`), and by the desk's times again
   once these have been right for 10 s. A desk's clock that is set by some milliseconds is
   followed without a gap in the sound.
+  When the site clock is lost altogether the frames go on from where they are: what was learned
+  of the network is kept, and so is the time measured on it (`"estimated"` then), and the same
+  when the clock is back.
 - **The output** says how long after its call a block is heard: for each block with
   `Receiver::render_timed` (the Android library's own does, and `play`), or once with
   `idn_iem_set_output_latency_ms` for `idn_iem_render`.

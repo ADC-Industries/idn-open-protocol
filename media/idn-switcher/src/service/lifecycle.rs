@@ -8,6 +8,8 @@ struct Makings {
     node: NodeCell,
     /// Told to do without the Node ([`ServiceConfig::no_node`]).
     no_node: bool,
+    /// How long a new input's files are waited for ([`ServiceConfig::open_wait`]).
+    open_wait: Duration,
     /// The folders local files may be in (§S.17a).
     roots: Vec<std::path::PathBuf>,
     /// The switcher's own files' folder ([`files_dir_in`]).
@@ -42,6 +44,7 @@ impl Service {
             clips_in_process,
             bad_clip,
             pictures,
+            open_wait,
         } = sc;
         #[cfg(not(feature = "ffmpeg"))]
         let _ = (clips_in_process, bad_clip, pictures);
@@ -73,6 +76,7 @@ impl Service {
         let mk = Makings {
             node: cell.clone(),
             no_node,
+            open_wait: open_wait.unwrap_or(OPEN_WAIT),
             roots,
             own_files: files_dir_in(&dir),
             recordings: recordings.clone(),
@@ -631,6 +635,7 @@ impl Media {
             #[cfg(feature = "ffmpeg")]
             lists: Mutex::default(),
             no_node: mk.no_node,
+            open_wait: mk.open_wait,
             streams_in: Mutex::default(),
             #[cfg(feature = "ffmpeg")]
             looping: Mutex::default(),

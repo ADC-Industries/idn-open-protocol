@@ -57,7 +57,7 @@ impl Card {
             let open = || -> io::Result<Playback> {
                 shared.lock_ok().open = false;
                 let p = Playback::start(&cfg)?;
-                let end = p.timed();
+                let end = p.timed().just_started().keeps_its_clock();
                 let mut now = shared.lock_ok();
                 now.open = true;
                 now.end = Some(end);
@@ -78,7 +78,7 @@ impl Card {
         });
         let worker = worker
             .inspect_err(|e| {
-                eprintln!("idn-display: no thread for the sound card: {e}");
+                idn_common::err_line!("idn-display: no thread for the sound card: {e}");
                 now.lock_ok().tried = true;
             })
             .ok();
@@ -169,7 +169,7 @@ impl<T> Kept<T> {
             None => format!("idn-display: sound card {device} opened again"),
         };
         if (error.is_some() || was != SoundCardState::Open) && self.again.say(&line) {
-            eprintln!("{line}");
+            idn_common::err_line!("{line}");
         }
         self.stats.state = state;
         self.stats.error = error;

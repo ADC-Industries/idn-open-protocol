@@ -198,7 +198,7 @@ impl Kept {
             Answer::Slides(Err(e)) | Answer::Picture(Err(e)) => {
                 // (Said once while it stays the same.)
                 if self.failed.as_ref().is_none_or(|(_, _, was)| *was != e) {
-                    eprintln!("idn-display: {e}");
+                    idn_common::err_line!("idn-display: {e}");
                 }
                 self.failed = Some((path, now, e));
             }

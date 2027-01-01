@@ -63,6 +63,7 @@ use idn_sound::delay::{Delay, Held, HoldSettings, LearnSettings, Learned, NetWai
 use idn_sound::fit::{Fit, FitSettings};
 use idn_sound::play::{Edge, PlaySettings, Player};
 use idn_sound::ring::{Reader, Writer, ring};
+use idn_sound::still::Still;
 use idn_sound::time::{Ns, length_ns, sample_at, samples_up};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -177,6 +178,9 @@ impl TalkSettings {
             },
             hold: HoldSettings {
                 fall_ns_per_s: 5 * MS,
+                // (Nor is any of it left out for a delay that turned out not to be needed: that
+                // is caught up on as well.)
+                leave_from_ns: i64::MAX,
                 ..HoldSettings::default()
             },
             safety_ns: 300_000,
@@ -201,6 +205,10 @@ impl TalkSettings {
             play: PlaySettings {
                 most_ease_ns: i64::from(DESK_HARD_EXCESS_MS) * MS / 2,
                 ..handset.play
+            },
+            hold: HoldSettings {
+                leave_from_ns: HoldSettings::default().leave_from_ns,
+                ..handset.hold
             },
             backlog: Backlog {
                 max_wait_ms: DESK_MAX_WAIT_MS,
@@ -274,6 +282,9 @@ struct Told {
     needs: Delay,
     /// How far what is written now lies behind live.
     behind_ns: i64,
+    /// How often what is allowed for the network was set anew, or the talker's beginning
+    /// turned out to have made it be waited for too long ([`Learned::start_over`]).
+    waits: u64,
 }
 
 impl Told {
@@ -328,6 +339,7 @@ pub fn talk<D: Decode>(
         fit: Fit::new(RATE, settings.fit),
         learned,
         need,
+        waits: 0,
         next: None,
         seen: 0,
         unit: i64::from(DEFAULT_UNIT),
@@ -342,6 +354,8 @@ pub fn talk<D: Decode>(
         missed: false,
         shifted: 0,
         recovered: 0,
+        stood: 0,
+        still: None,
         unsettled: None,
         ended: false,
         pcm: empty(),
@@ -356,6 +370,7 @@ pub fn talk<D: Decode>(
         held: Held::new(settings.hold),
         newest,
         told: None,
+        waits: 0,
         stated: Delay::none(),
         behind_ns: 0,
     };
@@ -388,6 +403,8 @@ pub struct TalkIn<D> {
     learned: Learned,
     /// What is allowed for the network, as last told.
     need: i64,
+    /// [`Told::waits`].
+    waits: u64,
     /// The packet number expected next, and which of the 64 before it came (the lowest
     /// bit: the last).
     next: Option<u64>,
@@ -418,6 +435,10 @@ pub struct TalkIn<D> {
     /// came early have taken back, samples.
     shifted: i64,
     recovered: i64,
+    /// For how much of that pause this program stood still, ns, and when it did
+    /// ([`TalkIn::excused_by`]).
+    stood: i64,
+    still: Option<Arc<Still>>,
     /// When the count was last moved.
     unsettled: Option<Ns>,
     /// A replay ended: the next packet may start the numbers again.
@@ -431,6 +452,22 @@ pub struct TalkIn<D> {
 }
 
 impl<D: Decode> TalkIn<D> {
+    /// `still` is told of each call of the card that plays this talker ([`out::Speaker::still`]):
+    /// what a packet is late by because this program stood still is not learned as the
+    /// network's.
+    pub fn excused_by(&mut self, still: Arc<Still>) {
+        self.still = Some(still);
+    }
+
+    /// For how much of the `late` ns by which something is late at `now` this program stood
+    /// still.
+    fn stood_still(&self, late: i64, now: Ns) -> i64 {
+        match &self.still {
+            Some(still) if late > 0 => still.within(now - Ns::from(late), now),
+            _ => 0,
+        }
+    }
+
     /// A packet came at `now`. It is decoded here, unless one before it is missing or it
     /// lies too far ahead ([`TalkIn::next_look`]). Not for a sound thread.
     pub fn arrived(&mut self, seq: u32, packet: Vec<u8>, now: Ns) {
@@ -572,7 +609,7 @@ impl<D: Decode> TalkIn<D> {
         {
             let late = (now - due).clamp(0, Ns::from(i64::MAX)) as i64;
             if late <= self.need + self.settings.miss_ns {
-                self.learned.note(late, now);
+                self.learned.note(late - self.stood_still(late, now), now);
             }
         }
         true
@@ -608,13 +645,14 @@ impl<D: Decode> TalkIn<D> {
             let by = nearest(Ns::from(late));
             self.end_wait(now);
             self.shifted = by;
+            self.stood = self.stood_still(late, now);
             self.unsettled = Some(now);
             self.missed = false;
             return first + by;
         }
         self.missed = missed;
         self.counters.stalls += u64::from(missed);
-        self.learned.note(late, now);
+        self.learned.note(late - self.stood_still(late, now), now);
         first
     }
 
@@ -820,9 +858,9 @@ impl<D: Decode> TalkIn<D> {
     }
 
     /// What packets that came early have shown to be a wait on the way is lateness, unless
-    /// the link was dead.
+    /// the link was dead, and but for the time in which this program stood still.
     fn learn_wait(&mut self, now: Ns) {
-        let wait = length_ns(self.recovered, RATE);
+        let wait = length_ns(self.recovered, RATE) - self.stood;
         if wait > 0 && wait <= self.settings.dead_ns {
             self.learned.note(wait, now);
         }
@@ -833,7 +871,7 @@ impl<D: Decode> TalkIn<D> {
     fn end_wait(&mut self, now: Ns) {
         self.learn_wait(now);
         self.counters.stalls += u64::from(self.recovered >= self.unit);
-        (self.shifted, self.recovered) = (0, 0);
+        (self.shifted, self.recovered, self.stood) = (0, 0, 0);
     }
 
     /// Whether packets come later, again and again, than the most that is allowed for the
@@ -849,6 +887,7 @@ impl<D: Decode> TalkIn<D> {
     /// Tells the playing side how things stand.
     fn tell(&mut self, now: Ns) {
         let need = self.learned.need(now);
+        self.waits += u64::from(self.learned.start_over());
         if need > self.need {
             // More is allowed for the network from here on: what waits is part of it, so
             // the sound played now goes on where it is.
@@ -877,6 +916,7 @@ impl<D: Decode> TalkIn<D> {
                 .with(Part::Network, need)
                 .with(Part::Safety, self.settings.safety_ns),
             behind_ns: self.behind_ns(),
+            waits: self.waits,
         };
         *self
             .shared
@@ -896,6 +936,7 @@ impl<D: Decode> TalkIn<D> {
         if self.settings.limits != limits {
             self.settings.limits = limits;
             self.learned.set(self.settings.learning(), now);
+            self.waits += 1;
             self.tell(now);
         }
     }
@@ -954,11 +995,25 @@ pub struct TalkOut {
     /// For how far sound has come.
     newest: Reader,
     told: Option<Told>,
+    /// [`Told::waits`] as last played by.
+    waits: u64,
     stated: Delay,
     behind_ns: i64,
 }
 
 impl TalkOut {
+    /// The next block is played at the delay wanted, also if that is much shorter than the one
+    /// played ([`Player::at_once`]).
+    pub fn at_once(&mut self) {
+        self.player.at_once();
+    }
+
+    /// Lets go of the delay that is held: the next block goes towards what is wanted then, and
+    /// the sound goes on. For when what was wanted before turned out to be wrong.
+    pub fn hold_anew(&mut self) {
+        self.held.begin_anew();
+    }
+
     /// Fills a block, `out[c]` for channel `c`. `false`: there is nothing to play (`out` is
     /// left as it is).
     pub fn play<O: AsMut<[f32]>>(&mut self, block: &Block, out: &mut [O]) -> bool {
@@ -978,6 +1033,13 @@ impl TalkOut {
             .with(Part::Output, block.output_ns);
         self.stated = wanted;
         self.behind_ns = told.behind_ns;
+        if std::mem::replace(&mut self.waits, told.waits) != told.waits {
+            self.held.not_needed();
+        }
+        if self.player.paused() {
+            // (Between two talks: what was held is let go of.)
+            self.held.begin_anew();
+        }
         let delay = self.held.follow(wanted.total_ns(), block.now);
         let heard = told.place_at(block.heard);
         let whole = heard.floor();
@@ -986,6 +1048,9 @@ impl TalkOut {
             // after it finds its place at once.)
             self.shared.over_ns.store(0, Ordering::Relaxed);
             return false;
+        }
+        if self.held.leaves(self.player.delay_ns(), delay, block.now) {
+            self.player.at_once();
         }
         self.player.set_drift(block.card_ppm - told.ppm);
         self.player

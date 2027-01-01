@@ -301,7 +301,10 @@ fn sources_json(sh: &Shared) -> Vec<Value> {
             "clock_looks_right": s.clock_looks_right,
             "late_least_ms": s.late_least_ms, "clock_left_out": s.clock_left_out,
             // (What the network is waited for, and what it would be by itself.)
-            "net_ms": s.net_ms, "net_learned_ms": s.net_learned_ms});
+            "net_ms": s.net_ms, "net_learned_ms": s.net_learned_ms,
+            // (How often it brought nothing for a while and then all at once, which no
+            // delay is made for.)
+            "dead_moments": s.dead_moments, "longest_dead_ms": s.longest_dead_ms});
         // (Set by hand to less than it needs: sound will be missing.)
         if let Some((set, needs)) = s.wait_too_short(wait) {
             v["wait_set_ms"] = json!(set);
@@ -350,6 +353,12 @@ fn latency_json(sh: &Shared, s: &Settings) -> Value {
     let out_delay_ms = f64::from(s.output_delay.iter().copied().fold(0.0f32, f32::max));
     // The outputs' last stage: every output alike.
     let last_ms = ms_of(sh.said.last_delay() as f64);
+    let round = |ms: f64| (ms * 100.0).round() / 100.0;
+    // The output card, as it really plays: from a block's own time on, so the block and the
+    // last stage are in it.
+    let card_out = sh.card_engine.output();
+    let to_card_ms =
+        card_out.map(|c| round(input_ms + plugin_ms + denoise_ms + out_delay_ms + c.delay_ms));
     json!({
         "input_ms": input_ms,
         "block_ms": block_ms,
@@ -360,8 +369,17 @@ fn latency_json(sh: &Shared, s: &Settings) -> Value {
         "outputs_late_ms": outputs_late_ms(sh),
         "output_delay_ms": out_delay_ms,
         "last_stage_ms": last_ms,
-        "total_ms": ((input_ms + block_ms + plugin_ms + denoise_ms + out_delay_ms + last_ms) * 100.0).round()
-            / 100.0,
+        "total_ms": round(input_ms + block_ms + plugin_ms + denoise_ms + out_delay_ms + last_ms),
+        "card_out": card_out.map(|c| json!({
+            "delay_ms": round(c.delay_ms),
+            "wanted_ms": round(c.wanted_ms),
+            "faults": c.faults,
+            "stalls": c.stalls,
+            "falls_at_once": c.falls,
+            "rises": c.rises,
+            "missing_samples": c.missing_samples,
+        })),
+        "to_card_ms": to_card_ms,
         "measured": *sh.round_trip_last.lock_ok(),
     })
 }

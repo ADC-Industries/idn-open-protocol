@@ -348,7 +348,47 @@ pub const STATE: &[Row] = &[
         SECRET.and(MACHINE_ONLY),
         "work files of the store Voice's recordings go to",
     ),
+    row(
+        Path("voice/host.addr"),
+        TEMPORARY,
+        "where the Site Manager listens for its Voice server now",
+    ),
+    row(
+        Path("voice/server.addr"),
+        TEMPORARY,
+        "where the Voice server listens for its Site Manager now",
+    ),
+    row(
+        Path("voice/server.lock"),
+        TEMPORARY,
+        "held locked by the Voice server that runs on the folder",
+    ),
     row(Path("voice"), SECRET, "Voice's state"),
+    row(
+        Path("voice-forget"),
+        KEPT,
+        "removed users Voice has still to forget",
+    ),
+    row(
+        Path("voice-host"),
+        SECRET,
+        "the certificate the Voice server's calls are answered with",
+    ),
+    row(
+        Path("voice-host.json"),
+        KEPT,
+        "the Voice server's key's SHA-256 and which of its records were taken",
+    ),
+    row(
+        Path("voice-host-begun"),
+        TEMPORARY,
+        "the Voice server's record taken now",
+    ),
+    row(
+        Path("voice-here.json"),
+        KEPT,
+        "where the Voice server last said it is",
+    ),
 ];
 
 /// Every mark of the rows that are about `rel` (its path under the state folder, with

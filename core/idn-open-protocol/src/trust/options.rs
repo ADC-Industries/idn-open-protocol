@@ -116,6 +116,7 @@ const KEYS: &[(&str, &str)] = &[
     ("gateway.file_buffer_mb", "number"),
     ("gateway.file_finish_s", "number"),
     ("gateway.sound_step_ms", "number"),
+    ("gateway.sound_carry_s", "number"),
     ("listing.enabled", "bool"),
     // The site's sample rate (node::rate; a machine's own setting wins).
     ("audio.rate", "44100|48000|96000"),

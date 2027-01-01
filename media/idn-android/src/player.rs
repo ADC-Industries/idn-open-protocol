@@ -385,7 +385,10 @@ impl Run {
             } else {
                 Duration::from_millis(100)
             };
-            match cmds.recv_timeout(wait) {
+            self.engine.sleeps(wait, &Now::read());
+            let came = cmds.recv_timeout(wait);
+            self.engine.awake(&Now::read());
+            match came {
                 Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(Cmd::Child(m)) => self.command(m),
                 Ok(Cmd::Surface(size)) => {
@@ -630,7 +633,7 @@ impl Run {
                     self.quiet();
                     self.screen.lost("reconnecting");
                 }
-                ConnectionState::Connected(_) | ConnectionState::Routed { .. } => {}
+                ConnectionState::Connected(_) => self.engine.connected(),
                 _ => {}
             },
             // A decoded picture never comes (nothing is decoded in the input); the rest

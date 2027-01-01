@@ -1285,6 +1285,93 @@ fn sound_counts_in_the_need_only_when_asked() {
     assert_eq!(p.needs(), (Some(50.0), Some(8.0), Some(0.0)));
 }
 
+/// Nothing comes for 60 ms, three times, and then all of it: a display whose program stood
+/// still needs no longer delay than before, and one whose network did needs it.
+#[test]
+fn a_display_that_stood_still_needs_no_longer_delay() {
+    let need = |program: bool| {
+        let mut p = Playing::new();
+        let mut k = 0u64;
+        for t in 0..9_000u64 {
+            let mut stands = [3_000, 5_000, 7_000].iter().map(|s| *s..*s + 60);
+            let stands = stands.any(|s| s.contains(&t));
+            let now = p.start + Duration::from_millis(t);
+            if !(stands && program) {
+                p.r.awake(now);
+                p.r.sleeps(now, Duration::from_millis(1));
+            }
+            // (One every 10 ms, 5 ms on its way.)
+            while !stands && k * 10 + 5 <= t {
+                let wall = |ms: u64| 1_700_000_000_000_000 + ms as i64 * 1000;
+                let picture = Timed {
+                    timestamp: wall(k * 10) * 10,
+                    metadata: None,
+                    frame_rate: Some((100, 1)),
+                    field_id: 0,
+                    received: now,
+                    lateness: Some(0.0),
+                    length_us: 0,
+                };
+                p.r.moment(&picture, now, wall(t));
+                k += 1;
+            }
+        }
+        p.needs().0.expect("known")
+    };
+    let own = need(true);
+    assert!((14.0..16.0).contains(&own), "its own stop: {own} ms");
+    // (The latest of a hundred pictures is not waited for. Of these 900 nine were 60, 50 and
+    // 40 ms late, so it is the 30 ms of the next ones, and a picture's length.)
+    let network = need(false);
+    assert!(
+        (39.0..41.0).contains(&network),
+        "the network's: {network} ms"
+    );
+}
+
+/// The same with stops of 40 ms, at 25 pictures a second, for a thread that looks only when
+/// a picture comes and when it has slept for as long as it may.
+#[test]
+fn a_short_stop_is_seen_by_looks_far_apart() {
+    let need = |program: bool| {
+        let mut p = Playing::new();
+        let (mut k, mut look) = (0u64, 0u64);
+        for t in 0..9_000u64 {
+            let mut stands = [3_000, 5_000, 7_000].iter().map(|s| *s..*s + 40);
+            let stands = stands.any(|s| s.contains(&t));
+            // (5 ms on its way.)
+            let comes = !stands && k * 40 + 5 <= t;
+            if (stands && program) || (t < look && !comes) {
+                continue;
+            }
+            let now = p.start + Duration::from_millis(t);
+            p.r.awake(now);
+            if comes {
+                let wall = |ms: u64| 1_700_000_000_000_000 + ms as i64 * 1000;
+                let picture = Timed {
+                    timestamp: wall(k * 40) * 10,
+                    metadata: None,
+                    frame_rate: Some((25, 1)),
+                    field_id: 0,
+                    received: now,
+                    lateness: Some(0.0),
+                    length_us: 0,
+                };
+                p.r.moment(&picture, now, wall(t));
+                k += 1;
+            }
+            p.r.sleeps(now, LOOK_SOON);
+            look = t + LOOK_SOON.as_millis() as u64;
+        }
+        p.needs().0.expect("known")
+    };
+    // (How late they are, and a picture's length.)
+    let own = need(true);
+    assert!((44.0..46.0).contains(&own), "its own stop: {own} ms");
+    let network = need(false);
+    assert!(network > 70.0, "the network's: {network} ms");
+}
+
 /// One odd second of the sound raises nothing, as of the pictures; a second one does.
 #[test]
 fn one_late_second_of_sound_raises_nothing() {

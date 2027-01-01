@@ -89,6 +89,13 @@ codes! {
     NoRoom = "no_room",
     /// The program or part asked isn't started, is starting or is stopping.
     NotRunning = "not_running",
+    /// The site's Site Manager doesn't answer the program that needs it for this (Voice as a
+    /// program of its own: a sign-in with a password, a key or cookie it hasn't seen before,
+    /// app data for the site's program). Tried again later.
+    SiteAway = "site_away",
+    /// The program this is asked of runs beside this one and doesn't answer now (Voice as a
+    /// program of its own, asked through its Site Manager). Tried again later.
+    NotReached = "not_reached",
     /// The site has switched this off: for all of it, for that channel, or for the caller.
     TurnedOff = "turned_off",
     /// This build, system or older machine can't do it.
@@ -524,7 +531,7 @@ mod tests {
         }
         words.sort_unstable();
         words.dedup();
-        assert_eq!(words.len(), 42);
+        assert_eq!(words.len(), 44);
         assert_eq!("denied".parse::<Code>(), Err(UnknownCode));
         assert!(serde_json::from_str::<Code>("\"Internal\"").is_err());
         assert_eq!(Code::FfmpegNotFound.as_str(), crate::ffmpeg::NOT_FOUND);

@@ -176,6 +176,51 @@ fn wire_time(stamp: i64, due: Option<i64>) -> (u64, u8) {
     (mono.max(0) as u64, 0)
 }
 
+/// From this on, ns, a frame is late by the desk itself, beyond what is usual: less a phone
+/// learns to wait for, as it does with a network.
+const LATE_FROM_NS: i64 = idn_sound::delay::SENT_LATE_FROM_NS;
+
+/// And it is until it is late by no more than this again, ns.
+const LATE_UNTIL_NS: i64 = 2_000_000;
+
+/// Whether the desk itself is late with its frames, for the packets' flag
+/// ([`wire::SENT_LATE`]): a machine short of processor sends in bursts, and a phone is to wait
+/// for that only while it lasts.
+#[derive(Default)]
+struct SentLate {
+    /// How long after a block is due its frames usually go, ns: the least of late. It grows by
+    /// a millisecond a second where all are later.
+    usual: Option<i64>,
+    /// When that was last looked at, ns.
+    at: i64,
+    late: bool,
+}
+
+impl SentLate {
+    /// A frame of a block that was due at `due` (`None`: it can't be told) goes at `now`, both
+    /// on this machine's steady clock. `true`: late.
+    fn note(&mut self, due: Option<i64>, now: i64) -> bool {
+        let Some(due) = due else {
+            return self.late;
+        };
+        let after = now.saturating_sub(due).max(0);
+        let passed = now.saturating_sub(self.at).max(0);
+        self.at = now;
+        let usual = match self.usual {
+            Some(usual) => after.min(usual.saturating_add(passed / 1_000)),
+            None => after,
+        };
+        self.usual = Some(usual);
+        let from = if self.late {
+            LATE_UNTIL_NS
+        } else {
+            LATE_FROM_NS
+        };
+        self.late = after - usual > from;
+        self.late
+    }
+}
+
 /// What the flow thread keeps.
 struct Flow {
     ids: Arc<Vec<usize>>,
@@ -189,6 +234,7 @@ struct Flow {
     /// The frames' length, samples at 48 kHz.
     frame: usize,
     numbers: Numbers,
+    sent_late: SentLate,
     looked: Instant,
     last_block: Instant,
 }
@@ -280,14 +326,6 @@ impl Flow {
     }
 }
 
-/// Blocks the flow thread's queue holds, and its pool of spare buffers for the clock
-/// thread: 20 ms or more of them at the desk's rate, whatever the block, as the output
-/// thread's queue. (It was 8: under 3 ms of 32 samples at 96 kHz, and a block past them is
-/// lost to the ears.)
-pub(super) fn flow_blocks(rate: u32, block: usize) -> usize {
-    (rate as usize / 50).div_ceil(block.max(1)).max(8)
-}
-
 /// The pool of spare buffers made ready for a new list of `chans` channels of `block`
 /// samples, here on the flow thread: those in it reshaped, then as many new ones as it
 /// holds (`depth`). (The clock thread made a buffer's channels as it tapped them, and the pool
@@ -352,6 +390,7 @@ pub(super) fn flow(sh: &Arc<Shared>, ends: FlowEnds) {
         conv: None,
         frame: sh.iem.frame_samples(),
         numbers: Numbers::new(rate),
+        sent_late: SentLate::default(),
         looked: Instant::now(),
         last_block: Instant::now(),
     };
@@ -474,6 +513,12 @@ pub(super) fn flow(sh: &Arc<Shared>, ends: FlowEnds) {
                     });
                 }
             }
+            // (Looked at as late as can be: it is the coding that takes this thread's time.)
+            let late = f.sent_late.note(due, idn_open_protocol::ptp::mono_ns());
+            if late {
+                sh.iem.late_frames.fetch_add(1, Ordering::Relaxed);
+            }
+            let flags = flags | if late { wire::SENT_LATE } else { 0 };
             let mut packets = wire::pack_frame(
                 sh.iem.flow,
                 f.layout,
@@ -634,26 +679,57 @@ mod number_tests {
 }
 
 #[cfg(test)]
-mod spare_tests {
-    use super::{flow_blocks, ready_spares};
-    use idn_common::sync::BoostMutex;
+mod late_tests {
+    use super::SentLate;
 
-    /// The flow's queue holds 20 ms or more whatever the block and the rate, and 8 blocks
-    /// at least.
-    #[test]
-    fn the_flows_queue_is_sized_by_time() {
-        for rate in [44_100, 48_000, 96_000] {
-            for block in [16, 32, 64, 128, 256, 1024] {
-                let n = flow_blocks(rate, block);
-                assert!(
-                    n >= 8 && n * block * 50 >= rate as usize,
-                    "{rate} {block}: {n}"
-                );
-            }
-        }
-        assert_eq!(flow_blocks(48_000, 128), 8);
-        assert_eq!(flow_blocks(96_000, 32), 60);
+    const MS: i64 = 1_000_000;
+
+    /// Frames of 5 ms, sent `after(k)` ms after they were due: which are late.
+    fn late(frames: i64, after: impl Fn(i64) -> i64) -> Vec<i64> {
+        let mut s = SentLate::default();
+        let frame = |k: i64| 5 * MS * k;
+        (0..frames)
+            .filter(|k| s.note(Some(frame(*k)), frame(*k) + after(*k) * MS))
+            .collect()
     }
+
+    /// A thread that stood still for 40 ms: all it then sends at once is late, down to the last
+    /// that is not in time again. A few milliseconds are not.
+    #[test]
+    fn what_is_sent_after_a_stop_is_late() {
+        let stop = |k: i64| match k {
+            100..108 => 3 + 40 - 5 * (k - 100),
+            200..202 => 3 + 9 - 5 * (k - 200),
+            _ => 3,
+        };
+        assert_eq!(late(400, stop), (100..108).collect::<Vec<_>>());
+    }
+
+    /// A desk that always takes long is not late, and one that takes longer from some time on
+    /// is so for a while only.
+    #[test]
+    fn what_is_usual_is_not_late() {
+        assert!(late(400, |_| 25).is_empty());
+        let slower = late(20_000, |k| if k < 1_000 { 3 } else { 23 });
+        assert_eq!(slower.first(), Some(&1_000));
+        assert!(slower.last().is_some_and(|k| (4_400..4_800).contains(k)));
+    }
+
+    /// A block whose time can't be told is as the one before it.
+    #[test]
+    fn a_time_that_is_not_known_changes_nothing() {
+        let mut s = SentLate::default();
+        assert!(!s.note(Some(0), 3 * MS));
+        assert!(!s.note(None, 60 * MS));
+        assert!(s.note(Some(5 * MS), 60 * MS));
+        assert!(s.note(None, 61 * MS));
+    }
+}
+
+#[cfg(test)]
+mod spare_tests {
+    use super::ready_spares;
+    use idn_common::sync::BoostMutex;
 
     /// A new list of channels: the pool of spare buffers made ready for it on the flow
     /// thread, full, each with its channels and room for a block, the old list's among

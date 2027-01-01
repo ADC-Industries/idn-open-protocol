@@ -23,6 +23,7 @@ use idn_open_protocol::node::routing::{DelayMode, Route, RoutePlayout, RoutedBlo
 use idn_sound::delay::{NetWait, too_short_ms};
 use idn_sound::ends::Grade;
 use idn_sound::ring::Reader;
+use idn_sound::still::Still;
 use idn_sound::time::{Clock as Counts, Ns, SampleNo, length_ns, sample_at, samples_up};
 use std::sync::atomic::AtomicI64;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -113,6 +114,8 @@ pub(super) struct Timed {
     ids: AtomicU64,
     /// How long a source's network is waited for: every source's, from its next block on.
     net_wait: Arc<Mutex<NetWait>>,
+    /// When the sound thread stood still: what came meanwhile was not late on its way.
+    still: Arc<Still>,
     /// The sound routed here, by its sender and the pair of the receiver it goes to (0: the
     /// program's, then the mix slots').
     routed: Mutex<BTreeMap<(String, usize), SourceIn>>,
@@ -160,6 +163,7 @@ impl Timed {
             side_ids: AtomicU64::new(PROGRAM + 1),
             ids: AtomicU64::new(1),
             net_wait: Arc::default(),
+            still: Arc::default(),
             routed: Mutex::default(),
             card: Mutex::new(None),
             figures: Mutex::new((Figures::default(), Vec::with_capacity(MOST_SIDES))),
@@ -171,7 +175,9 @@ impl Timed {
 
     /// The receiving side of one more source that comes over a network.
     pub(super) fn source(&self) -> SourceIn {
-        SourceIn::new(self.rate, self.settings).waiting(self.net_wait.clone())
+        SourceIn::new(self.rate, self.settings)
+            .waiting(self.net_wait.clone())
+            .excused_by(self.still.clone())
     }
 
     /// How long a source's network is waited for from here on.
@@ -200,6 +206,15 @@ impl Timed {
                 [&left, &right],
                 &at,
             );
+        }
+    }
+
+    /// The sender `tx` was connected to (again): it may be another program by now.
+    pub(super) fn routed_connected(&self, tx: &str) {
+        for ((from, _), source) in self.routed.lock_ok().iter_mut() {
+            if from == tx {
+                source.connected();
+            }
         }
     }
 
@@ -303,7 +318,8 @@ impl Timed {
     #[cfg(feature = "card")]
     pub(super) fn card_in(this: &Arc<Timed>) -> crate::card::Takes {
         // (No network has a part in it: always as long as its blocks have shown to need.)
-        let (timed, mut source) = (this.clone(), SourceIn::new(this.rate, this.settings));
+        let source = SourceIn::new(this.rate, this.settings);
+        let (timed, mut source) = (this.clone(), source.excused_by(this.still.clone()));
         Box::new(move |rate, sides| {
             let sides = [&sides[0][..], &sides[1][..]];
             if source.arrived(None, rate, None, sides, &timed.clock.now()) {
@@ -401,6 +417,9 @@ fn clock_json((mut v, label): (Value, String), trusted: &Trusted) -> Value {
     // What its network is waited for, and what it would be by itself.
     v["net_ms"] = json!(ms(trusted.net_ns));
     v["net_learned_ms"] = json!(ms(trusted.net_learned_ns));
+    // How often it brought nothing for a while and then all at once: no wait is made for that.
+    v["dead_moments"] = json!(trusted.dead.count);
+    v["longest_dead_ms"] = json!(trusted.dead.longest_ms());
     // (Set by hand to less than it needs: sound will be missing.)
     if let Some((set, needs)) = too_short_ms(trusted.net_ns, trusted.net_learned_ns) {
         v["wait_set_ms"] = json!(set);
@@ -463,6 +482,7 @@ pub(super) fn make_sound(sh: &Shared, t: &Timed) {
             mixes.ask(ask);
         }
         let now = follow.read(read_clock());
+        t.still.called(now, LOOKS_NS);
         let wait = mixes.step(now, INNER, |id, g| {
             if t.given.try_send((id, g)).is_err() {
                 t.unsent.fetch_add(1, Ordering::Relaxed);
@@ -1030,6 +1050,7 @@ fn placed_at(taps: Vec<Arc<Tap>>, delay: i64, level: f32) -> impl Iterator<Item 
 mod tests {
     use super::super::timed_clock::Moment;
     use super::*;
+    use idn_sound::dead::DeadMoments;
     use idn_sound::time::{Account, start_of};
 
     const RATE: u32 = 48_000;
@@ -1046,6 +1067,10 @@ mod tests {
                 left_out: 0,
                 net_ns,
                 net_learned_ns,
+                dead: DeadMoments {
+                    count: 2,
+                    longest_ns: 701_500_000,
+                },
                 carried: false,
                 looks_right: false,
                 not_heard: false,
@@ -1056,6 +1081,10 @@ mod tests {
         assert_eq!(
             (&short["wait_set_ms"], &short["wait_needs_ms"]),
             (&json!(5.0), &json!(18.0))
+        );
+        assert_eq!(
+            (&short["dead_moments"], &short["longest_dead_ms"]),
+            (&json!(2), &json!(701.5))
         );
         let enough = of(18_000_000, 18_000_000);
         assert!(enough.get("wait_set_ms").is_none() && enough.get("wait_needs_ms").is_none());

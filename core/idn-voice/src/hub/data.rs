@@ -149,7 +149,10 @@ impl Hub {
             }
         });
         // (Panicked, its reply is dropped: unanswered.)
-        self.program_call("app data: request", || host.request(request, DataReply(tx)));
+        let reply = DataReply::to(move |a| {
+            let _ = tx.send(a);
+        });
+        self.program_call("app data: request", || host.request(request, reply));
         Ok(())
     }
 

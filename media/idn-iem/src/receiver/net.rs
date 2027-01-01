@@ -1060,7 +1060,11 @@ pub(super) fn push_loop(core: Arc<Core>) {
             Err(tungstenite::Error::Io(e))
                 if matches!(
                     e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        // (A signal came while it waited, as when the program is stopped for a
+                        // moment and goes on: the read is made again.)
+                        | std::io::ErrorKind::Interrupted
                 ) => {}
             Err(e) => down = Some(e.to_string()),
         }

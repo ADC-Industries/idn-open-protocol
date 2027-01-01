@@ -131,6 +131,10 @@ fn user_of(v: &Voice, headers: &HeaderMap) -> Option<User> {
     }
     let own = cookie(headers, COOKIE).and_then(|t| {
         let (u, stamp) = v.logins.user(t)?;
+        // (The login is kept: it is good again once the site is there.)
+        if !v.hub.host.vouches() {
+            return None;
+        }
         // As the site has them now: a user removed is signed out, one whose roles changed
         // has the new ones (they were kept from signing in), and
         // one whose password changed since is signed out too (wide run 2026-12-03).
@@ -191,21 +195,22 @@ impl Credential {
 /// Who `credential` is, one rule for the WebSocket's Bearer and the link's `auth` (§V.13.3,
 /// §V.14): a handset's session; a site token's site user, checked again while the session
 /// lasts; else the site program or a person, as the host takes the Bearer. `Err`: why it
-/// is refused.
-pub(crate) fn identify(v: &Voice, credential: &str) -> Result<(Credential, Who), &'static str> {
+/// is refused; `not_signed_in` only when it is known to be nobody's.
+pub(crate) fn identify(v: &Voice, credential: &str) -> Result<(Credential, Who), Refusal> {
+    let nobody = |why: &str| Code::NotSignedIn.why(why);
     if credential.starts_with(crate::hub::PERSON_PREFIX) {
         return v
             .hub
             .person_by_credential(credential)
             .map(|p| (Credential::Person, v.hub.person_who(&p)))
-            .ok_or(people::NOT_A_PERSON);
+            .ok_or_else(|| nobody(people::NOT_A_PERSON));
     }
     if credential.starts_with(crate::hub::CREDENTIAL_PREFIX) {
         return v
             .hub
             .handset_by_credential(credential)
             .map(|h| (Credential::Handset, v.hub.handset_who(&h)))
-            .ok_or(NOT_ENROLLED);
+            .ok_or_else(|| nobody(NOT_ENROLLED));
     }
     // (The Site Manager's API key has a site token's form too: a Bearer, below.)
     if crate::is_site_token(credential)
@@ -220,10 +225,13 @@ pub(crate) fn identify(v: &Voice, credential: &str) -> Result<(Credential, Who),
     let bearer = HeaderValue::from_str(&format!("Bearer {credential}"))
         .ok()
         .filter(|_| !credential.is_empty())
-        .ok_or(NOT_OURS)?;
+        .ok_or_else(|| nobody(NOT_OURS))?;
     let mut h = HeaderMap::new();
     h.insert(header::AUTHORIZATION, bearer);
-    let u = v.hub.host.session_user(&h).ok_or(NOT_OURS)?;
+    let host = &v.hub.host;
+    let u = host
+        .session_user(&h)
+        .ok_or_else(|| host.unanswered(&h).unwrap_or_else(|| nobody(NOT_OURS)))?;
     Ok((Credential::Bearer, signed_in(v, &u, &h)))
 }
 
@@ -317,12 +325,26 @@ fn body_of<T: DeserializeOwned + Default>(b: &Bytes) -> Result<T, Response> {
     serde_json::from_slice(b).map_err(|e| bad(format!("the body: {e}")))
 }
 
+/// Why whom the request signs in can't be told now ([`crate::Host::unanswered`]), as the
+/// answer: never "sign in", which has a program throw its key away. `None`: nobody.
+fn unanswered(v: &Voice, h: &HeaderMap) -> Option<Response> {
+    // (Voice's own to know.)
+    let own = |t: &str| {
+        t.starts_with(crate::hub::CREDENTIAL_PREFIX) || t.starts_with(crate::hub::PERSON_PREFIX)
+    };
+    if idn_web::bearer(h).is_some_and(own) {
+        return None;
+    }
+    let r = v.hub.host.unanswered(h)?;
+    Some(refused(StatusCode::SERVICE_UNAVAILABLE, r.code, &r.text))
+}
+
 #[allow(clippy::result_large_err)] // (a response to hand back as it is)
 fn admin_now(v: &Voice, h: &HeaderMap) -> Result<User, Response> {
     match user_of(v, h) {
         Some(u) if u.admin => Ok(u),
         Some(_) => Err(denied("administrators only")),
-        None => Err(err(StatusCode::UNAUTHORIZED, "sign in")),
+        None => Err(unanswered(v, h).unwrap_or_else(|| err(StatusCode::UNAUTHORIZED, "sign in"))),
     }
 }
 
@@ -547,7 +569,7 @@ async fn ws(
             Some(
                 tokio::task::spawn_blocking(move || identify(&v, &t))
                     .await
-                    .unwrap_or(Err(NOT_OURS)),
+                    .unwrap_or_else(|_| Err(Code::Internal.why("the sign-in failed here"))),
             )
         }
         _ => None,
@@ -607,7 +629,8 @@ async fn ws(
             ..Default::default()
         }
     } else {
-        return err(StatusCode::UNAUTHORIZED, "sign in or give a name");
+        return unanswered(&v, &headers)
+            .unwrap_or_else(|| err(StatusCode::UNAUTHORIZED, "sign in or give a name"));
     };
     // Channel passwords are counted by the client's own address: behind the Site
     // Manager's tunnel every client is the tunnel's, and one wrong password then held
@@ -642,6 +665,11 @@ async fn login(
     // tunnel's: one wrong password then locked everyone out).
     let host = v.hub.host.clone();
     let ip = idn_web::client_ip(&headers, peer.ip(), |p| host.trusted_proxy(p));
+    // (Nothing to check it with: said at once, no try counted.)
+    let closed = |r: Refusal| refused(StatusCode::SERVICE_UNAVAILABLE, r.code, &r.text);
+    if let Some(r) = host.sign_in_closed() {
+        return closed(r);
+    }
     // Counted here per address, and by the host's own limits (per name too).
     let (name, pw) = (b.user.clone(), b.password.clone());
     let checked = v
@@ -660,6 +688,10 @@ async fn login(
             );
         }
         Err(crate::LoginRefused::Busy) => {
+            // (The site went away as it was asked.)
+            if let Some(r) = v.hub.host.sign_in_closed() {
+                return closed(r);
+            }
             let mut r = refused(
                 StatusCode::SERVICE_UNAVAILABLE,
                 Code::Busy,

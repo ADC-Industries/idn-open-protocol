@@ -37,7 +37,7 @@ struct App {
 
 impl Handler for App {
     fn on_message(&self, from: &Peer, kind: &str, payload: Vec<u8>) {
-        println!(
+        idn_common::tool_line!(
             "<- message from {} [{}]: {kind} {:?}",
             from.name,
             &from.fingerprint[..8.min(from.fingerprint.len())],
@@ -45,7 +45,7 @@ impl Handler for App {
         );
     }
     fn on_request(&self, from: &Peer, kind: &str, payload: Vec<u8>) -> Reply {
-        println!(
+        idn_common::tool_line!(
             "<- request from {}: {kind} {:?}",
             from.name,
             String::from_utf8_lossy(&payload)
@@ -66,7 +66,7 @@ impl Handler for App {
             .iter()
             .find(|(i, _)| i == id)
             .map(|(_, p)| p.clone());
-        println!(
+        idn_common::tool_line!(
             "<- {} asks for file {id}: {}",
             from.name,
             p.as_ref()
@@ -80,7 +80,7 @@ impl Handler for App {
             .file_name()
             .filter(|n| !n.is_empty())?;
         let path = self.inbox.join(name);
-        println!(
+        idn_common::tool_line!(
             "<- {} pushes {} ({} bytes) -> {}",
             from.name,
             offer.name,
@@ -92,8 +92,10 @@ impl Handler for App {
     }
     fn on_received(&self, from: &Peer, offer: &FileInfo, result: io::Result<()>) {
         match result {
-            Ok(()) => println!("<- received {} from {}", offer.name, from.name),
-            Err(e) => println!("<- receiving {} from {} failed: {e}", offer.name, from.name),
+            Ok(()) => idn_common::tool_line!("<- received {} from {}", offer.name, from.name),
+            Err(e) => {
+                idn_common::tool_line!("<- receiving {} from {} failed: {e}", offer.name, from.name)
+            }
         }
     }
 }
@@ -190,11 +192,11 @@ pub fn main() -> io::Result<()> {
             idn_open_protocol::trust::TrustState::Enrolled { .. }
         ) {
             if Instant::now() >= end {
-                eprintln!(
+                idn_common::err_line!(
                     "idn-channel: not enrolled after 60 s: {:?}",
                     enrollment.state()
                 );
-                std::process::exit(1);
+                idn_common::log::exit(1);
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -213,7 +215,7 @@ pub fn main() -> io::Result<()> {
     if site {
         let o = idn_open_protocol::cli::site_options(&enrollment);
         let view = o.for_device(&enrollment.fingerprint());
-        println!(
+        idn_common::tool_line!(
             "site options version {}: {}",
             o.version,
             idn_open_protocol::cli::site_summary(&view)
@@ -222,7 +224,7 @@ pub fn main() -> io::Result<()> {
         site_version = o.version;
     }
     let ch = Channel::start(cfg, app.clone())?;
-    println!(
+    idn_common::tool_line!(
         "channel on UDP port {}, device {} ({})",
         ch.port(),
         name,
@@ -246,12 +248,12 @@ pub fn main() -> io::Result<()> {
                 .into_iter()
                 .find(|d| d.fingerprint.starts_with(&t) || d.name == t)
             {
-                println!("target: {} ({}) at {}", d.name, d.fingerprint, d.address);
+                idn_common::tool_line!("target: {} ({}) at {}", d.name, d.fingerprint, d.address);
                 break d.fingerprint;
             }
             if Instant::now() >= end || start.elapsed() > Duration::from_secs(20) {
-                eprintln!("idn-channel: no device {t:?} in the directory after 20 s");
-                std::process::exit(1);
+                idn_common::err_line!("idn-channel: no device {t:?} in the directory after 20 s");
+                idn_common::log::exit(1);
             }
             std::thread::sleep(Duration::from_millis(200));
         }
@@ -259,9 +261,12 @@ pub fn main() -> io::Result<()> {
     if list {
         std::thread::sleep(Duration::from_secs(2));
         for d in ch.devices() {
-            println!(
+            idn_common::tool_line!(
                 "device: {} {} {} {}",
-                d.fingerprint, d.name, d.kind, d.address
+                d.fingerprint,
+                d.name,
+                d.kind,
+                d.address
             );
         }
     }
@@ -272,8 +277,10 @@ pub fn main() -> io::Result<()> {
         };
         match act {
             Action::Send(kind, text) => match ch.send(fp, kind, text.as_bytes()) {
-                Ok(()) => println!("-> sent {kind} {text:?}"),
-                Err(e) if keep_going => println!("-> send {kind} {text:?} failed: {e}"),
+                Ok(()) => idn_common::tool_line!("-> sent {kind} {text:?}"),
+                Err(e) if keep_going => {
+                    idn_common::tool_line!("-> send {kind} {text:?} failed: {e}")
+                }
                 Err(e) => return Err(e),
             },
             Action::Request(kind, text) => {
@@ -282,14 +289,14 @@ pub fn main() -> io::Result<()> {
                 let took = t0.elapsed().as_secs_f64() * 1e3;
                 let via = ch.transports(fp).join(",");
                 match r {
-                    Ok(r) => println!(
+                    Ok(r) => idn_common::tool_line!(
                         "-> request {kind} {text:?}: {} after {took:.1} ms [{via}]",
                         match &r {
                             Reply::Ok(b) => format!("ok {:?}", String::from_utf8_lossy(b)),
                             other => format!("{other:?}"),
                         },
                     ),
-                    Err(e) if keep_going => println!(
+                    Err(e) if keep_going => idn_common::tool_line!(
                         "-> request {kind} {text:?} failed after {took:.1} ms: {e} [{via}]"
                     ),
                     Err(e) => return Err(e),
@@ -305,7 +312,7 @@ pub fn main() -> io::Result<()> {
                     let base = *base.get_or_insert(held);
                     if last.elapsed() >= Duration::from_secs(1) {
                         last = Instant::now();
-                        println!(
+                        idn_common::tool_line!(
                             "   fetch {id}: {held} of {total} bytes ({:.1} MB/s{})",
                             (held - base) as f64 / 1e6 / t0.elapsed().as_secs_f64(),
                             if base > 0 { ", resumed" } else { "" }
@@ -313,7 +320,7 @@ pub fn main() -> io::Result<()> {
                     }
                 };
                 match ch.fetch(fp, id, &mut sink, &mut progress) {
-                    Ok(info) => println!(
+                    Ok(info) => idn_common::tool_line!(
                         "-> fetched {id} ({}, {} bytes, version {}) into {} in {:.1} s ({:.1} MB/s)",
                         info.name,
                         info.size,
@@ -323,7 +330,7 @@ pub fn main() -> io::Result<()> {
                         info.size as f64 / 1e6 / t0.elapsed().as_secs_f64().max(1e-9)
                     ),
                     Err(e) => {
-                        println!(
+                        idn_common::tool_line!(
                             "-> fetch {id} failed after {:.1} s: {e} (run again with the same OUT-PATH to resume)",
                             t0.elapsed().as_secs_f64()
                         );
@@ -335,8 +342,10 @@ pub fn main() -> io::Result<()> {
                 }
             }
             Action::Push(id, path) => match ch.push(fp, id, path, t) {
-                Ok(r) => println!("-> push {id} ({}): {r:?}", path.display()),
-                Err(e) if keep_going => println!("-> push {id} ({}) failed: {e}", path.display()),
+                Ok(r) => idn_common::tool_line!("-> push {id} ({}): {r:?}", path.display()),
+                Err(e) if keep_going => {
+                    idn_common::tool_line!("-> push {id} ({}) failed: {e}", path.display())
+                }
                 Err(e) => return Err(e),
             },
         }
@@ -349,7 +358,7 @@ pub fn main() -> io::Result<()> {
             if o.version > site_version {
                 site_version = o.version;
                 let view = o.for_device(&enrollment.fingerprint());
-                println!(
+                idn_common::tool_line!(
                     "site options version {} now: {}",
                     o.version,
                     idn_open_protocol::cli::site_summary(&view)
@@ -358,6 +367,6 @@ pub fn main() -> io::Result<()> {
             }
         }
     }
-    println!("done after {:.1} s", start.elapsed().as_secs_f64());
+    idn_common::tool_line!("done after {:.1} s", start.elapsed().as_secs_f64());
     Ok(())
 }

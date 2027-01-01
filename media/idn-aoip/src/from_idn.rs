@@ -124,6 +124,7 @@ pub fn receiver(
         },
         move |ev| match ev {
             RouterEvent::Block(b) => routed.arrived(&b, delay_mode(b.latency_ms)),
+            RouterEvent::Connected(tx) => routed.connected(tx),
             RouterEvent::Gone(tx) => routed.gone(tx),
             // Identify (not announced: this router leaves `identify` off) and later events.
             _ => {}

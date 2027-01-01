@@ -7,7 +7,7 @@ use crate::timing::{Queue, shifted};
 use idn_audio::timed;
 use idn_sound::convert::Converter;
 use idn_sound::counted::Counted;
-use idn_sound::delay::NetWait;
+use idn_sound::delay::{LearnSettings, NetWait};
 use idn_sound::moment::Moments;
 use idn_sound::time::{Account, Clock, Ns, length_ns, start_of};
 use idn_sound::together::{Apart, SoundEnd};
@@ -47,6 +47,8 @@ struct Run {
     sound_later: i64,
     /// Seconds in which everything comes 20 ms later.
     late: &'static [i64],
+    /// The source sends no sound between these two moments, in milliseconds from the start.
+    quiet: Option<(i64, i64)>,
     /// The source is on a clock of its own.
     foreign: bool,
     /// Part of a wall of screens that shows its pictures at `wall_ns` unless it waits for the
@@ -136,6 +138,7 @@ const PLAIN: Run = Run {
     sound: true,
     sound_later: 0,
     late: &[],
+    quiet: None,
     foreign: false,
     wall: None,
     wall_ns: 20 * MS,
@@ -168,6 +171,8 @@ struct Seen {
     /// What the wall was last told of the sound, and what the sound needed.
     told: Option<SyncSound>,
     need: Option<Delay>,
+    /// Samples of the sound that were missing.
+    missing: u64,
 }
 
 enum Event {
@@ -215,7 +220,9 @@ fn events(run: &Run) -> Vec<(Ns, Event)> {
     let blocks = run.seconds * i64::from(RATE) / BLOCK as i64;
     for b in 0..blocks {
         let at = START + Ns::from(b) * BLOCK_NS;
-        if run.sound && at >= joined {
+        let ms = b * 5;
+        let quiet = run.quiet.is_some_and(|(from, to)| (from..to).contains(&ms));
+        if run.sound && at >= joined && !quiet {
             // A block leaves once it is full, and is 1 to 3 ms on its way.
             let way = Ns::from(MS + run.sound_later + late(at)) + jitter(2 * MS);
             let came = (at + BLOCK_NS + way).max(joined + first_way);
@@ -405,6 +412,7 @@ fn go(run: Run) -> Seen {
     }
     // (A second without a click.)
     seen.clicks.retain(|_, c| c.1 != 0);
+    seen.missing = end.missing_samples();
     seen
 }
 
@@ -792,6 +800,44 @@ fn a_walls_sound_goes_with_every_step_of_its_delay() {
     }
 }
 
+/// A wall's delay rises by far more than it was a moment after its sound began, or a moment
+/// after the source paused for a second and a half: the sound goes back to where there was none
+/// yet. Nothing that was sent is missing, and the count says so. What is really cut out of the
+/// sound is counted there as ever: the source's blocks lost for 50 ms, a second after the start.
+#[test]
+fn a_walls_start_counts_nothing_as_missing() {
+    const START_RISES: &[(i64, i64)] = &[(0, 100 * MS), (200, 350 * MS)];
+    const RISES_AFTER_IT: &[(i64, i64)] = &[(0, 100 * MS), (5_700, 400 * MS)];
+    for (walls, quiet, wall) in [
+        (START_RISES, None, 350),
+        (RISES_AFTER_IT, Some((4_000, 5_500)), 400),
+    ] {
+        let run = Run {
+            seconds: 9,
+            pictures: false,
+            wall: Some(false),
+            walls,
+            quiet,
+            ..PLAIN
+        };
+        let seen = go(run);
+        for s in 6..8 {
+            let off = after_the_wall(&seen, s, wall * MS);
+            assert!(off.abs() < 6 * MS, "{quiet:?}, second {s}: {off} ns");
+        }
+        assert_eq!(seen.missing, 0, "{quiet:?}");
+    }
+    let cut = go(Run {
+        seconds: 4,
+        pictures: false,
+        wall: Some(false),
+        walls: START_RISES,
+        quiet: Some((1_200, 1_250)),
+        ..PLAIN
+    });
+    assert!((2_300..=2_500).contains(&cut.missing), "{}", cut.missing);
+}
+
 /// One screen by itself and one in a wall, the source's clock right: the sound has the same
 /// place against the pictures, with numbers and without.
 #[test]
@@ -872,11 +918,14 @@ struct End {
     need: i64,
     played: i64,
     settled: bool,
-    /// How often it was taken anew.
+    /// How often it was taken anew, and waited for less.
     anew: u64,
+    waits: u64,
     group: std::cell::Cell<i64>,
     /// How often it was to go to its group's delay at once.
     at_once: std::cell::Cell<u32>,
+    /// From when on its blocks were to say what it needs, each time.
+    only_since: Vec<Ns>,
 }
 
 impl End {
@@ -886,8 +935,10 @@ impl End {
             played,
             settled: true,
             anew: 0,
+            waits: 0,
             group: Default::default(),
             at_once: Default::default(),
+            only_since: Vec::new(),
         }
     }
 
@@ -899,6 +950,10 @@ impl End {
 impl SoundEnd for End {
     fn how_taken(&self) -> Option<(bool, u64)> {
         Some((true, self.anew))
+    }
+
+    fn waits_anew(&self) -> u64 {
+        self.waits
     }
 
     fn need(&mut self) -> Option<Delay> {
@@ -919,6 +974,68 @@ impl SoundEnd for End {
 
     fn group_anew(&self) {
         self.at_once.set(self.at_once.get() + 1);
+    }
+
+    fn only_since(&mut self, from: Ns) {
+        self.only_since.push(from);
+    }
+}
+
+/// A wall's sound that needs 120 ms longer than its pictures wait is asked after ten seconds
+/// whether it needed that all the time, and a minute later again. One that is only a little
+/// later is not.
+#[test]
+fn a_walls_sound_far_behind_is_asked_for_its_last_seconds() {
+    let asked = |need: i64| {
+        let mut t: Together<()> = Together::new(Settings::default());
+        let mut end = End::new(need * MS, 0);
+        for step in 0..1_000 {
+            end.played = end.group.get();
+            t.wall(40 * MS);
+            t.with_sound(&mut end, START + Ns::from(step * 100 * MS));
+        }
+        let ms = |at: &Ns| (at - START) / Ns::from(MS);
+        end.only_since.iter().map(ms).collect::<Vec<_>>()
+    };
+    assert_eq!(asked(160), [100, 60_100]);
+    assert!(asked(70).is_empty());
+}
+
+/// Nothing comes for 60 ms, or for 12, three times, and then all of it. If the program stood still, its
+/// pictures ask for no longer delay than before; if it was the network, they do.
+#[test]
+fn pictures_that_lay_here_while_the_program_stood_still_ask_for_nothing() {
+    use idn_sound::still::{Still, StillSettings};
+    let more = |program: bool, long: i64| {
+        let still = std::sync::Arc::new(Still::new(StillSettings::of_a_thread()));
+        let mut t: Together<()> = Together::new(Settings::default());
+        t.excused_by(still.clone());
+        let (mut k, mut usual) = (0i64, 0);
+        for ms in 0..18_000i64 {
+            let now = START + Ns::from(ms * MS);
+            let mut stands = [6_000, 10_000, 14_000].iter().map(|s| *s..*s + long);
+            let stands = stands.any(|s| s.contains(&ms));
+            if !(stands && program) {
+                still.called(now, MS);
+            }
+            // (One every 20 ms, 2 ms on its way.)
+            while !stands && k * 20 + 2 <= ms {
+                t.seen(START + Ns::from(k * 20 * MS), now, now);
+                k += 1;
+            }
+            let delay = t.follow(now);
+            if ms == 5_000 {
+                usual = delay;
+            }
+        }
+        t.follow(START + 18 * SECOND) - usual
+    };
+    for (long, least) in [(60, 50), (12, 8)] {
+        let own = more(true, long);
+        assert!(own.abs() < MS, "its own stop of {long} ms: {own} ns more");
+        let network = more(false, long);
+        let what = format!("the network's of {long} ms: {network} ns more");
+        assert!(network > least * MS, "{what}");
     }
 }
 
@@ -1045,6 +1162,44 @@ fn a_need_that_comes_back_is_held() {
         end.played = end.told().0;
     }
     assert_eq!(end.told(), (200 * MS, 2));
+}
+
+/// The network brings no picture for 0.7 s, twice, and then all of them, which take 5 ms each
+/// to be decoded: neither that they came late nor that they waited to be decoded makes the
+/// pictures wait longer from then on. Where dead moments are learned it does.
+#[test]
+fn a_dead_network_makes_no_picture_wait() {
+    for dead_ns in [LearnSettings::default().dead_ns, 0] {
+        let mut t: Together<()> = Together::new(Settings {
+            learn: LearnSettings {
+                dead_ns,
+                ..LearnSettings::default()
+            },
+            ..Settings::default()
+        });
+        let (mut done, mut usual) = (START, 0);
+        for k in 0..60 * 20i64 {
+            let stamp = START + Ns::from(k) * SECOND / 60;
+            let dead = [5, 10].map(|s| (START + s * SECOND, START + s * SECOND + 700_000_000));
+            let held = dead.iter().find(|(from, to)| (*from..*to).contains(&stamp));
+            let came = held.map_or(stamp + 10_000_000, |(_, to)| (*to).max(stamp + 10_000_000));
+            // (One after the other.)
+            done = done.max(came) + 5_000_000;
+            t.seen(stamp, came, done);
+            if k == 60 * 4 {
+                usual = t.pictures_ns();
+            }
+        }
+        let longer = t.pictures_ns() - usual;
+        let waits = t.waits().expect("pictures");
+        if dead_ns > 0 {
+            assert!(longer < MS, "{longer} ns longer");
+            assert_eq!(waits.dead.count, 2);
+        } else {
+            assert!(longer > 600 * MS, "{longer} ns longer");
+            assert_eq!(waits.dead.count, 0);
+        }
+    }
 }
 
 /// The clock goes back by an hour and keeps its name, while the sound waits for its card's
@@ -1371,6 +1526,117 @@ fn a_wrong_clock_leaves_no_delay_behind() {
             assert!(sound < 60 * MS, "{ahead}, {second}: sound {sound} ns");
         }
     }
+}
+
+/// A source whose clock is 300 ms ahead, on a machine that is told the site's clock only
+/// after three seconds. Right then, while its sound and its pictures are taken anew, both are
+/// late for one second. That is waited for while nothing else is known of the way. A few
+/// seconds later both are at their usual delay again, not half a minute later; and in a wall
+/// the sound is with the wall's pictures.
+#[test]
+fn a_late_second_while_the_clocks_are_told_leaves_no_delay_behind() {
+    const WALL: i64 = 28 * MS;
+    let run = |late: &'static [i64], wall: Option<bool>| {
+        go(Run {
+            seconds: 18,
+            pictures: wall.is_none(),
+            wrong: Some((300 * MS, 60)),
+            told: 3_000,
+            late,
+            wall,
+            wall_ns: WALL,
+            measures: wall.is_some(),
+            ..PLAIN
+        })
+    };
+    let usual = run(&[], None).delays.last().expect("a run").0;
+    for late in [&[3], &[4], &[5]] {
+        let seen = run(late, None);
+        at_the_same_moment(&seen, 10..17);
+        for (pictures, sound) in &seen.delays[9..] {
+            let sound = sound.expect("sound plays");
+            assert!(
+                (pictures - usual).abs() < 6 * MS && (sound - usual).abs() < 6 * MS,
+                "{late:?}: pictures {pictures} ns, sound {sound} ns, usually {usual}"
+            );
+        }
+        let wall = run(late, Some(false));
+        for second in 10..17 {
+            let off = after_the_wall(&wall, second, WALL);
+            assert!(
+                off.abs() < 4 * MS,
+                "{late:?}, second {second}: heard {off} ns after the wall's moment"
+            );
+        }
+    }
+}
+
+/// Sound that is taken as before but waited for less: the delay of both begins anew with what
+/// is needed now, and the sound goes there at once. Let go of again right after that, it goes
+/// there slowly until three seconds have passed, and then at once if it is still not there.
+#[test]
+fn sound_that_is_waited_for_less_takes_its_pictures_with_it() {
+    let mut t: Together<()> = Together::new(Settings::default());
+    let mut end = End::new(60 * MS, 60 * MS);
+    let mut step = |tenth: i64, need: i64, waits: u64| {
+        (end.need, end.waits) = (need * MS, waits);
+        if tenth == 3 {
+            // (The card has gone there.)
+            end.played = 30 * MS;
+        }
+        t.with_sound(&mut end, START + Ns::from(tenth * 100 * MS));
+        end.told()
+    };
+    assert_eq!(step(0, 60, 0), (60 * MS, 0));
+    assert_eq!(step(1, 30, 0), (60 * MS, 0), "held");
+    // (Nothing is known of what it needs until the card has played by it.)
+    assert_eq!(step(2, 60, 1), (0, 1));
+    assert_eq!(step(3, 30, 1), (0, 1));
+    assert_eq!(step(5, 30, 1), (30 * MS, 1));
+    assert_eq!(step(6, 25, 1), (30 * MS, 1), "held again");
+    assert_eq!(step(7, 25, 2), (0, 1), "so soon after: not at once");
+    assert_eq!(step(10, 25, 2), (25 * MS, 1));
+    assert_eq!(step(31, 25, 2), (25 * MS, 1));
+    assert_eq!(
+        step(33, 25, 2),
+        (25 * MS, 2),
+        "three seconds after the first"
+    );
+    assert_eq!(step(100, 29, 3), (0, 3));
+    assert_eq!(step(103, 29, 3), (29 * MS, 3));
+    assert_eq!(step(200, 29, 3), (29 * MS, 3), "once each time");
+}
+
+/// The sound lets go of its wait a moment before its pictures do, as after a program's start:
+/// both go down in one step, with the later of the two.
+#[test]
+fn sound_and_pictures_that_let_go_one_after_the_other_go_down_once() {
+    let mut t: Together<()> = Together::new(Settings {
+        learn: LearnSettings::default().just_started(),
+        ..Settings::default()
+    });
+    let mut end = End::new(48 * MS, 48 * MS);
+    let mut at_once = 0;
+    for k in 0..800i64 {
+        let now = START + Ns::from(k * 20 * MS);
+        // (Late in two of the first seconds after the pictures' own first one.)
+        let late = if [70, 150].contains(&k) { 40 } else { 0 };
+        t.seen(now - Ns::from((5 + late) * MS), now, now);
+        if k == 540 {
+            (end.need, end.waits) = (20 * MS, 1);
+        }
+        t.with_sound(&mut end, now);
+        let (group, times) = end.told();
+        end.played = if times > at_once {
+            group.max(end.need)
+        } else {
+            end.played.max(group)
+        };
+        at_once = times;
+        assert!(!(200..=540).contains(&k) || end.played >= 48 * MS, "{k}");
+    }
+    assert_eq!(at_once, 1);
+    assert!(end.played < 30 * MS, "{} ns", end.played);
 }
 
 /// Pictures alone, whose stamps are half a second off: held to the same limits as sound, and

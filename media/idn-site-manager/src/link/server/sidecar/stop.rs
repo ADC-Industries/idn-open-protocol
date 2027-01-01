@@ -502,6 +502,7 @@ mod tests {
                     endpoint: Some(SidecarOptions {
                         revocations_first: false,
                         voice: true,
+                        voice_elsewhere: false,
                         messaging: None,
                         voice_https: Some(None),
                     }),

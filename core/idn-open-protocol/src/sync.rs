@@ -54,6 +54,8 @@
 
 use crate::input::InputEvent;
 use idn_common::sync::LockOk as _;
+use idn_sound::still::{Still, StillSettings};
+use idn_sound::time::Ns;
 use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -837,7 +839,18 @@ pub(crate) struct Receiver {
     sound_out: Option<Instant>,
     /// What it was last said to need was no need: the sender is to hear so at once.
     withdrawn: bool,
+    /// When the thread that times the frames stood still, counted from `began`: what came
+    /// meanwhile was not late on its way ([`stood_ms`](Self::stood_ms)).
+    still: Still,
+    began: Instant,
 }
+
+/// What the thread that times the frames does with one thing that came is never taken for
+/// standing still up to this long: that is the time it needs.
+const AT_WORK: Duration = Duration::from_secs(1);
+/// While a source is connected it sleeps no longer than this: that it stood still is seen by
+/// a look that comes late.
+pub(crate) const LOOK_SOON: Duration = Duration::from_millis(20);
 
 /// What a display needs of its group's delay, in milliseconds.
 #[derive(Default)]
@@ -908,7 +921,34 @@ impl Receiver {
             sound: None,
             sound_out: None,
             withdrawn: false,
+            still: Still::new(StillSettings::of_a_thread()),
+            began: Instant::now(),
         }
+    }
+
+    /// The moment `now` as the time it stood still is counted.
+    fn since_began(&self, now: Instant) -> Ns {
+        now.saturating_duration_since(self.began).as_nanos() as Ns
+    }
+
+    /// The thread that calls this has nothing to do for `most` at the longest, and sleeps.
+    /// It says when it is [`awake`](Self::awake).
+    pub(crate) fn sleeps(&self, now: Instant, most: Duration) {
+        let most = most.min(AT_WORK).as_nanos() as i64;
+        self.still.called(self.since_began(now), most);
+    }
+
+    /// That thread is awake again, whatever for: what it does until it sleeps is its work.
+    pub(crate) fn awake(&self, now: Instant) {
+        self.sleeps(now, AT_WORK);
+    }
+
+    /// How much of the last `late_ms` before `now` this program stood still, in
+    /// milliseconds. It says nothing of the way here, and no delay helps against it.
+    fn stood_ms(&self, late_ms: f64, now: Instant) -> f64 {
+        let to = self.since_began(now);
+        let late = (late_ms.max(0.0) * 1e6) as Ns;
+        self.still.within(to - late, to) as f64 / 1e6
     }
 
     /// Another session: the source (and its clock) may have changed, and nothing measured
@@ -978,6 +1018,7 @@ impl Receiver {
         if first.is_some_and(|t| now.saturating_duration_since(t) >= self.settle) {
             let taken = (timestamp / 10).saturating_sub(offset);
             let age = now_wall.saturating_sub(taken) as f64 / 1000.0;
+            let age = age - self.stood_ms(age, now);
             let card = s.card.as_secs_f64() * 1000.0;
             self.peer.late(SOUND).push_back((now, age + card));
         }
@@ -1492,10 +1533,9 @@ impl Receiver {
                 }
             }
             if now.saturating_duration_since(first) >= self.settle && !self.in_question() {
-                self.peer.late(PICTURES).push_back((
-                    now,
-                    now_wall.saturating_sub(local_ts) as f64 / 1000.0 + more,
-                ));
+                let late = now_wall.saturating_sub(local_ts) as f64 / 1000.0;
+                let late = late - self.stood_ms(late, now);
+                self.peer.late(PICTURES).push_back((now, late + more));
             }
             drop_old(&mut self.peer.lateness, now);
             drop_old(&mut self.peer.sound, now);

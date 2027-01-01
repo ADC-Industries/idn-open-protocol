@@ -1200,7 +1200,7 @@ fn meter_rate_follows_racing_edits() {
 }
 
 /// The push channel serving `c` on this machine (as `who_of` makes the caller): its port.
-fn events_server(
+pub(super) fn events_server(
     c: &Arc<Console>,
     who_of: impl Fn(&idn_web::Request) -> idn_web::Who + Send + Sync + 'static,
 ) -> (u16, Arc<AtomicBool>) {
@@ -1219,10 +1219,11 @@ fn events_server(
     (port, stop)
 }
 
-type TestWs = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>;
+pub(super) type TestWs =
+    tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>;
 
 /// A push channel to `port`, its reads waiting `wait` at most.
-fn events_client(port: u16, wait: Duration) -> TestWs {
+pub(super) fn events_client(port: u16, wait: Duration) -> TestWs {
     let (ws, _) = tungstenite::connect(format!("ws://127.0.0.1:{port}/api/v1/events")).unwrap();
     if let tungstenite::stream::MaybeTlsStream::Plain(s) = ws.get_ref() {
         s.set_read_timeout(Some(wait)).unwrap();
@@ -1231,7 +1232,7 @@ fn events_client(port: u16, wait: Duration) -> TestWs {
 }
 
 /// The next message of type `kind` within 3 s.
-fn next_of_type(ws: &mut TestWs, kind: &str) -> Value {
+pub(super) fn next_of_type(ws: &mut TestWs, kind: &str) -> Value {
     let end = Instant::now() + Duration::from_secs(3);
     while Instant::now() < end {
         match ws.read() {

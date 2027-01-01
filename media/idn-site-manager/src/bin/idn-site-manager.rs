@@ -38,7 +38,8 @@
 //!   stream (`/api/stream`), no MQTT, and, unless set otherwise below, no Voice, JSON log
 //!   lines and machine links held until the application applies its revocations;
 //!   `IDN_QUIC` defaults to `[::]:29206` here.
-//! - `IDN_VOICE`: `off`: no IDN Voice at `/voice` (off with `IDN_SIDECAR`, else on).
+//! - `IDN_VOICE`: `off`: no IDN Voice at `/voice` (off with `IDN_SIDECAR`, else on);
+//!   `elsewhere`: in a program of its own, `idn-voice-server`, on the same folder.
 //! - `IDN_MESSAGING`: text messages in IDN Voice (unset: as `IDN_VOICE`); `on` with
 //!   `IDN_VOICE` off: Voice runs with messages alone.
 //! - `IDN_SITE_PASSWORD`: sets the site password at each start (8+ characters; the
@@ -340,9 +341,13 @@ fn say(msg: &str) {
     idn_open_protocol::log::log(&format!("{NAME}: {msg}"));
 }
 
-/// A line that ends the program: as an error.
+/// A line that ends the program: as an error. (In its turn, by the log's own thread: written
+/// here, a start that failed with its output not read never ended.)
 fn fatal(msg: &str) {
-    idn_open_protocol::log::line_at("error", &format!("{NAME}: {msg}"));
+    idn_common::log::hand(
+        |line| idn_open_protocol::log::line_at("error", line),
+        &format!("{NAME}: {msg}"),
+    );
 }
 
 fn main() -> ExitCode {
@@ -397,7 +402,7 @@ fn main() -> ExitCode {
             return match service() {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
-                    eprintln!("{NAME}: {e}");
+                    idn_common::err_line!("{NAME}: {e}");
                     ExitCode::FAILURE
                 }
             };
@@ -504,6 +509,7 @@ async fn link_only(stop: Option<tokio::sync::oneshot::Receiver<()>>) -> std::io:
     let sidecar_options = SidecarOptions {
         revocations_first: on_off("IDN_REVOCATIONS_FIRST", true),
         voice: config.voice.value,
+        voice_elsewhere: config.voice_elsewhere,
         messaging: config.messaging.value,
         voice_https: None,
     };
@@ -545,7 +551,11 @@ async fn link_only(stop: Option<tokio::sync::oneshot::Receiver<()>>) -> std::io:
         env!("CARGO_PKG_VERSION"),
         sm.ca_fingerprint(),
         quic.map_or("off".into(), |q| q.to_string()),
-        if voice { "on" } else { "off" },
+        match (voice, config.voice_elsewhere) {
+            (true, true) => "elsewhere",
+            (true, false) => "on",
+            (false, _) => "off",
+        },
         public_urls.join(", ")
     ));
     let listener = tokio::net::TcpListener::bind(http).await?;
@@ -1055,6 +1065,7 @@ mod tenants {
             endpoint: Some(SidecarOptions {
                 revocations_first: e.revocations_first,
                 voice: false,
+                voice_elsewhere: false,
                 messaging: None,
                 voice_https: None,
             }),

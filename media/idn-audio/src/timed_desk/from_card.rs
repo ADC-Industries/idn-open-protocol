@@ -9,7 +9,7 @@ use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::AudioBlock;
 use idn_sound::delay::{LearnSettings, Learned};
 use idn_sound::ring::{Reader, Writer, ring};
-use idn_sound::time::{Account, Clock, SampleNo};
+use idn_sound::time::{Account, Clock, Ns, SampleNo};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 
@@ -190,7 +190,10 @@ impl TakingEnd {
             self.learned.forget();
         }
         if at.clock == account.clock {
-            self.learned.arrived(account, at.now);
+            // (Not what it lay here for because the desk's thread stood still as well.)
+            let late = (at.now - account.earliest()).clamp(0, Ns::from(i64::MAX)) as i64;
+            let stood = inner.still.within(at.now - Ns::from(late), at.now);
+            self.learned.note(late - stood, at.now);
         }
         self.newest.put(&Latest {
             end: account.first + len as i64,

@@ -88,6 +88,43 @@ fn a_backup_and_a_restore_are_the_administrators_alone() {
     site.stop();
 }
 
+/// A backup staged while a Voice server of its own runs on the folder says to stop that one
+/// before the restart, in its answer and in the log; without one nothing is said of it.
+#[test]
+fn a_restore_staged_beside_a_voice_server_says_to_stop_it() {
+    let (dir, site) = with_link("idn-sm-restore-voice-server");
+    let backup = site.backup("a-backup-passphrase").unwrap();
+    let body = serde_json::json!({
+        "passphrase": "a-backup-passphrase",
+        "data": idn_common::text::base64(&backup),
+    })
+    .to_string();
+    let logged = || {
+        let log = site.api.as_ref().unwrap().state.log.lock_ok();
+        log.iter()
+            .filter(|l| l.contains("staged") && l.contains("stop it before the restart"))
+            .count()
+    };
+    // (By the program that hosts it and by the API.)
+    let stage = || {
+        let m = site
+            .stage_restore(&backup, "a-backup-passphrase", false, false)
+            .unwrap();
+        let (status, r) = lan_api(&site, "POST", "/api/v1/restore", "admin", &body);
+        assert_eq!((status, &r["ok"]), (200, &true.into()), "{r}");
+        assert_eq!(r["stop_first"], serde_json::json!(m.stop_first));
+        m.stop_first
+    };
+    assert_eq!((stage(), logged()), (None, 0));
+    let server = voice_server_on(&dir);
+    let first = stage().expect("what to stop first");
+    assert!(first.contains("idn-voice-server"), "{first}");
+    assert_eq!(logged(), 2);
+    drop(server);
+    assert_eq!((stage(), logged()), (None, 2));
+    site.stop();
+}
+
 /// A site's backup put in place on another machine brings the whole site: its users with
 /// their passwords and roles, its settings, its machines with their tags, and those
 /// revoked, which stay out.

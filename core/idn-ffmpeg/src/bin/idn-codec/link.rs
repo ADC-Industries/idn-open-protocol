@@ -75,8 +75,8 @@ pub(super) fn link(mut args: idn_open_protocol::cli::Args) {
         .filter(|c| c.site.is_some())
         .unwrap_or_else(|| {
             // A state, not a mistake in the arguments: the reason alone (the Node's log).
-            eprintln!("idn link: the site link needs this machine's site identity: enrol it with the site in the IDN Node (or --trust-dir DIR --discovery-server HOST)");
-            std::process::exit(4)
+            idn_common::err_line!("idn link: the site link needs this machine's site identity: enrol it with the site in the IDN Node (or --trust-dir DIR --discovery-server HOST)");
+            idn_common::log::exit(4)
         });
     // The machine's Discovery Server (the IDN Node's setting) unless one is given.
     let server = server.or_else(|| {
@@ -121,10 +121,10 @@ pub(super) fn link(mut args: idn_open_protocol::cli::Args) {
     let ff = Arc::new(Ffmpeg::probe());
     if !EncoderFactory::codecs(&*ff).contains(&s.codec) {
         match ff.cpu_h264().filter(|_| s.codec == Codec::H264) {
-            Some(b) => eprintln!(
+            Some(b) => idn_common::err_line!(
                 "idn link: no GPU H.264 encoder here: the CPU's ({b:?}) sends this side's sources"
             ),
-            None => eprintln!(
+            None => idn_common::err_line!(
                 "idn link: no {} encoder here: this side can receive the far side's sources but not send its own (NDI|HX sources still cross)",
                 s.codec.name()
             ),
@@ -145,7 +145,7 @@ pub(super) fn link(mut args: idn_open_protocol::cli::Args) {
     };
     let show = |st: &[LinkStatus]| {
         for l in st {
-            eprintln!(
+            idn_common::err_line!(
                 "{}: {} | {:.0} ms | out {:.1} / in {:.1} of {:.0} Mbit/s | sending {:?} | offered {} | receiving {:?}",
                 l.peer,
                 if l.connected {
@@ -162,7 +162,7 @@ pub(super) fn link(mut args: idn_open_protocol::cli::Args) {
                 l.receiving
             );
             for (source, why) in &l.refused {
-                eprintln!("{}: {source}: {why}", l.peer);
+                idn_common::err_line!("{}: {source}: {why}", l.peer);
             }
         }
     };
@@ -181,16 +181,16 @@ pub(super) fn link(mut args: idn_open_protocol::cli::Args) {
         .filter(|a: &std::net::SocketAddr| a.ip().is_loopback())
         .unwrap_or_else(|| args.fail("--local|--via: a loopback ADDRESS:PORT"));
     if token.is_empty() {
-        eprintln!(
+        idn_common::err_line!(
             "idn link: started by the Site Manager or the IDN Node only (IDN_SITE_LINK_TOKEN)"
         );
-        std::process::exit(2)
+        idn_common::log::exit(2)
     }
     let start = Instant::now();
     if serve {
         let g = Arc::new(Gateway::serve_local(at, token, s, ff).unwrap_or_else(|e| {
-            eprintln!("idn link: {at}: {e}");
-            std::process::exit(4)
+            idn_common::err_line!("idn link: {at}: {e}");
+            idn_common::log::exit(4)
         }));
         // Stopped: the remote sites hear so at once (and reconnect when it is back).
         let _closing = {
@@ -200,12 +200,12 @@ pub(super) fn link(mut args: idn_open_protocol::cli::Args) {
                 std::thread::sleep(Duration::from_millis(100));
             })
         };
-        eprintln!("site gateway: hand-offs on 127.0.0.1:{}", g.port());
+        idn_common::err_line!("site gateway: hand-offs on 127.0.0.1:{}", g.port());
         while start.elapsed() < Duration::from_secs(secs) {
             std::thread::sleep(Duration::from_secs(5));
             let st = g.status();
             if st.is_empty() {
-                eprintln!("no remote links connected");
+                idn_common::err_line!("no remote links connected");
             }
             show(&st);
             report("gateway", &st, "no remote links connected");
@@ -219,7 +219,7 @@ pub(super) fn link(mut args: idn_open_protocol::cli::Args) {
                 std::thread::sleep(Duration::from_millis(100));
             })
         };
-        eprintln!("remote link through the IDN Node ({at})");
+        idn_common::err_line!("remote link through the IDN Node ({at})");
         while start.elapsed() < Duration::from_secs(secs) {
             std::thread::sleep(Duration::from_secs(5));
             let st = r.status();

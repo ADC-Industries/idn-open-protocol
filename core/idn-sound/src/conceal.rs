@@ -174,7 +174,8 @@ impl Sizes {
 enum State {
     /// The sound passes as it is.
     Whole,
-    /// Samples are missing: this many so far, and whether the gap was counted as silent.
+    /// Samples are missing: this many so far, without those that lie before the sound's
+    /// beginning, and whether the gap was counted as silent.
     Missing { length: u64, silent: bool },
     /// Sound is back since this many samples, and is not yet at its full height.
     Returning { done: usize },
@@ -237,6 +238,11 @@ impl Conceal {
         self.stats
     }
 
+    /// Whether any sound has arrived yet.
+    pub(crate) fn heard(&self) -> bool {
+        self.heard
+    }
+
     /// Back to the start: the past and the counts are forgotten.
     pub fn reset(&mut self) {
         self.kept.fill(0.0);
@@ -292,8 +298,9 @@ impl Conceal {
     }
 
     /// [`Conceal::process`] for a block of which the samples before the place `due` were
-    /// never to come: they lie before the sound's beginning. Until any sound was heard
-    /// they are silence and are not counted as missing.
+    /// never to come: they lie before the sound's beginning, and are not counted as missing.
+    /// Until any sound was heard they are silence. After that (whoever plays it has gone back,
+    /// to a longer delay) they are covered as a gap is.
     pub fn process_due(&mut self, block: &mut [f32], missing: &[Range<usize>], due: usize) {
         let whole = missing.is_empty() && matches!(self.state, State::Whole);
         if whole && block.iter().all(|x| x.is_finite()) {
@@ -313,7 +320,7 @@ impl Conceal {
                 self.state = State::Returning { done: 0 };
                 0.0
             } else if gone {
-                self.absent()
+                self.absent(i >= due)
             } else {
                 self.present(*x)
             };
@@ -355,10 +362,10 @@ impl Conceal {
         self.spent = self.spent.saturating_sub(1);
         let done = match self.state {
             State::Whole => return x,
-            State::Missing { silent, .. } => {
-                self.stats.returns += 1;
-                if !silent {
-                    self.stats.concealed += 1;
+            State::Missing { length, silent } => {
+                if length > 0 {
+                    self.stats.returns += 1;
+                    self.stats.concealed += u64::from(!silent);
                 }
                 1
             }
@@ -374,8 +381,8 @@ impl Conceal {
         cover * (1.0 - back) + x * back
     }
 
-    /// What is played for a sample that is missing.
-    fn absent(&mut self) -> f32 {
+    /// What is played for a sample that is missing. `counts`: it was to come.
+    fn absent(&mut self, counts: bool) -> f32 {
         let (before, was_silent) = match self.state {
             State::Missing { length, silent } => (length, silent),
             State::Whole => {
@@ -389,12 +396,12 @@ impl Conceal {
         };
         self.spent = (self.spent + 2).min(2 * self.sizes.conceal);
         let y = self.tail.next(true);
-        let silent = self.tail.is_over();
+        let silent = was_silent || (counts && self.tail.is_over());
         if silent && !was_silent {
             self.stats.faded_out += 1;
         }
-        let length = before + 1;
-        self.stats.missing_samples += 1;
+        let length = before + u64::from(counts);
+        self.stats.missing_samples += u64::from(counts);
         self.stats.longest_missing_samples = self.stats.longest_missing_samples.max(length);
         self.state = State::Missing { length, silent };
         y
@@ -935,8 +942,10 @@ mod tests {
         let stats = c.stats();
         assert_eq!((stats.missing_samples, stats.faded_out), (20, 1));
         assert_eq!(stats.longest_missing_samples, 20);
-        // Once sound was heard, all that is missing counts.
+        // Nor does it count once sound was heard: it is covered. What is missing after it does.
         c.process_due(&mut [0.0; 10], std::slice::from_ref(&(0..10)), 10);
+        assert_eq!(c.stats(), stats);
+        c.process(&mut [0.0; 10], std::slice::from_ref(&(0..10)));
         assert_eq!(c.stats().missing_samples, 30);
     }
 

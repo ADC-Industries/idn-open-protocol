@@ -9,7 +9,9 @@
 //! What counts is the **share** of its sound that is lost that way, over the last
 //! [`TrustSettings::late_for_ns`] of it. Not whether any of it came in time: one block a
 //! second does, and is no sound. And not what is late either way: a stall of the network, or
-//! jitter that is wider than is waited, is no better by the arrivals.
+//! jitter that is wider than is waited, is no better by the arrivals. Nor what was late only
+//! because this program stood still ([`crate::still`]): that is neither the source's clock nor
+//! its way here.
 
 use crate::ends::TrustSettings;
 
@@ -37,9 +39,16 @@ pub(crate) struct Missed {
 }
 
 impl Missed {
-    /// A block that was `off_ns` late by its numbers and counts for `share_ns`, where
-    /// `waited_ns` is waited at the most.
-    pub(crate) fn note(&mut self, s: &TrustSettings, off_ns: i64, share_ns: i64, waited_ns: i64) {
+    /// A block that was `late` by its numbers (in nanoseconds, and for how much of that it lay
+    /// here while the program stood still) and counts for `share_ns`, where `waited_ns` is
+    /// waited at the most.
+    pub(crate) fn note(
+        &mut self,
+        s: &TrustSettings,
+        (off_ns, here_ns): (i64, i64),
+        share_ns: i64,
+        waited_ns: i64,
+    ) {
         const LAST: usize = PARTS - 1;
         self.blocks = self.blocks.saturating_add(1);
         let length = (s.late_for_ns / PARTS as i64).max(1);
@@ -53,7 +62,8 @@ impl Missed {
         part.least_ns = Some(part.least_ns.map_or(off_ns, |least| least.min(off_ns)));
         let least = self.parts.iter().filter_map(|part| part.least_ns).min();
         let by_arrivals = off_ns.saturating_sub(least.unwrap_or(0).max(0));
-        if off_ns > waited_ns && by_arrivals <= waited_ns {
+        let late_by_itself = off_ns.saturating_sub(here_ns) > waited_ns;
+        if late_by_itself && by_arrivals <= waited_ns {
             let part = &mut self.parts[LAST];
             part.lost_ns = part.lost_ns.saturating_add(share_ns);
         }
@@ -106,7 +116,7 @@ mod tests {
         let s = TrustSettings::default();
         let mut missed = Missed::default();
         (0..1_000).find(|i| {
-            missed.note(&s, late(*i) * MS, 5 * MS, 10 * MS);
+            missed.note(&s, (late(*i) * MS, 0), 5 * MS, 10 * MS);
             missed.too_much(&s, used)
         })
     }
@@ -146,7 +156,7 @@ mod tests {
         let after = |late: &dyn Fn(i64) -> i64| {
             let mut missed = Missed::default();
             (0..1_000).find(|i| {
-                missed.note(&s, late(*i) * MS, 5 * MS, 10 * MS);
+                missed.note(&s, (late(*i) * MS, 0), 5 * MS, 10 * MS);
                 late(*i) <= 10 && missed.may_begin(&s)
             })
         };
@@ -165,7 +175,7 @@ mod tests {
         };
         let mut missed = Missed::default();
         for _ in 0..1_000 {
-            missed.note(&s, 12 * MS, 5 * MS, 10 * MS);
+            missed.note(&s, (12 * MS, 0), 5 * MS, 10 * MS);
             assert!(!missed.too_much(&s, true));
         }
     }

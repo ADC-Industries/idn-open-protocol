@@ -39,6 +39,7 @@ use crate::kept_delays::KeptDelay;
 use idn_common::sync::LockOk as _;
 pub use idn_open_protocol::node::routing::{DelayMode, RoutePlayout};
 use idn_sound::convert::Position;
+use idn_sound::dead::DeadTold;
 use idn_sound::delay::{Delay, Held, HoldSettings, LearnSettings, Learned, NetWait, PARTS, Part};
 use idn_sound::ends::NetIn;
 use idn_sound::fit::{Fit, FitSettings};
@@ -46,6 +47,7 @@ use idn_sound::moment::{Moment, Moments};
 use idn_sound::needs::Needs;
 use idn_sound::play::{Edge, PlaySettings, Player};
 use idn_sound::ring::{Reader, ring};
+use idn_sound::still::Still;
 use idn_sound::take::TakeSettings;
 use idn_sound::time::{Account, Clock, Ns, Trip, length_ns};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
@@ -88,6 +90,10 @@ pub struct ReceiveSettings {
     /// How long the network is waited for, in the two modes that follow what the path
     /// needs: as learned, no longer than a ceiling, or a fixed time.
     pub net_wait: NetWait,
+    /// A network that brings nothing for longer than this, in nanoseconds, and then all of it
+    /// at once, was dead for a moment, and no delay is learned from it
+    /// ([`LearnSettings::dead_ns`]); 0: all is learned.
+    pub dead_ns: i64,
 }
 
 impl Default for ReceiveSettings {
@@ -99,6 +105,7 @@ impl Default for ReceiveSettings {
             away_ns: 200_000_000,
             set_off_ns: 1_000_000,
             net_wait: NetWait::Auto,
+            dead_ns: LearnSettings::default().dead_ns,
         }
     }
 }
@@ -132,10 +139,14 @@ struct Source {
     gone: AtomicBool,
     /// What its path up to the rings needs, part by part, the safety included.
     needs: Needs,
+    /// `NetIn::waits_anew`: with another count what was held for the network is let go of.
+    waits_anew: AtomicU64,
     /// What is allowed for the network, and what would be if nothing were set
     /// ([`ReceiveSettings::net_wait`]), in nanoseconds.
     net_ns: AtomicI64,
     net_learned_ns: AtomicI64,
+    /// Its network's dead moments.
+    dead: DeadTold,
     /// When its last block arrived, on the timeline.
     heard_ns: AtomicI64,
     blocks: AtomicU64,
@@ -189,8 +200,10 @@ impl Source {
             rx: Mutex::default(),
             gone: AtomicBool::new(false),
             needs: Needs::default(),
+            waits_anew: AtomicU64::new(0),
             net_ns: AtomicI64::new(0),
             net_learned_ns: AtomicI64::new(0),
+            dead: DeadTold::default(),
             heard_ns: AtomicI64::new(0),
             blocks: AtomicU64::new(0),
             channels: AtomicU32::new(0),
@@ -253,6 +266,8 @@ struct Inner {
     floor_ns: AtomicI64,
     /// Faults the card told of.
     faults: AtomicU64,
+    /// When the card's thread stood still: what arrived meanwhile was not late on its way.
+    still: Arc<Still>,
     /// How late the card's calls came, in nanoseconds; less than 0: not known yet.
     late_ns: AtomicI64,
     card_ppm: AtomicU64,
@@ -284,6 +299,7 @@ pub fn ends(
         grave: Mutex::new(Vec::with_capacity(MOST_VOICES)),
         floor_ns: AtomicI64::new(0),
         faults: AtomicU64::new(0),
+        still: Arc::default(),
         late_ns: AtomicI64::new(-1),
         card_ppm: AtomicU64::new(0),
         fits: AtomicU64::new(0),
@@ -296,6 +312,8 @@ pub fn ends(
         voices: Vec::with_capacity(MOST_VOICES),
         done: Vec::with_capacity(MOST_VOICES),
         calls: Calls::new(inner.card_rate),
+        steps: 0,
+        sooner: 0,
         inner: inner.clone(),
     };
     (Receiver(inner), out)
@@ -344,7 +362,10 @@ impl Receiver {
             let mut net = NetIn::new(
                 a.account.rate,
                 writers,
-                LearnSettings::default(),
+                LearnSettings {
+                    dead_ns: inner.settings.dead_ns,
+                    ..LearnSettings::default()
+                },
                 FitSettings::default(),
                 TakeSettings::default(),
             );
@@ -358,6 +379,7 @@ impl Receiver {
             if let Some(kept) = kept {
                 net.remember(kept, now, clock);
             }
+            net.excused_by(inner.still.clone());
             rx.net = Some(net);
             rx.rate = a.account.rate;
             rx.numbers = Numbers::of(channels);
@@ -384,7 +406,10 @@ impl Receiver {
         let needs = net.needs(now).with(Part::Safety, inner.settings.safety_ns);
         (source.net_ns).store(needs.part(Part::Network), Ordering::Relaxed);
         (source.net_learned_ns).store(net.own_need(now), Ordering::Relaxed);
+        source.dead.tell(net.dead_moments());
         source.needs.tell(&needs, net.taken_anew());
+        // (After the need: whoever sees the count finds the need that goes with it.)
+        source.waits_anew.store(net.waits_anew(), Ordering::Release);
         if net.taken_anew() != rx.taken_anew {
             // Its numbers are taken another way from here on: its sound begins anew, at
             // what it needs now and not at the delay held for the old numbers.
@@ -528,11 +553,12 @@ impl Inner {
             (_, NetWait::Fixed(_)) => " (fixed)",
         };
         let top_ns = s.top_ns.swap(0, Ordering::Relaxed);
+        let dead = s.dead.now();
         format!(
             "sound engine: {} blocks in ({} ch {} Hz), delay {:.2} ms (wanted {:.2}: {}; most since the last \
              look {:.2}: {}), card {:+.1} ppm ({:+.1} found, fitted {} times), missing {} samples, rises {}; \
              delay {mode}, the path needs {:.2} ms, {} gaps covered ({:.1} ms, {} to silence), \
-             the network is waited for {:.2} ms{wait} and asks for {:.2}{}",
+             the network is waited for {:.2} ms{wait} and asks for {:.2}, dead moments {} (the longest {:.0} ms){}",
             s.blocks.load(Ordering::Relaxed),
             s.channels.load(Ordering::Relaxed),
             s.rate.load(Ordering::Relaxed),
@@ -552,6 +578,8 @@ impl Inner {
             p.faded_out,
             s.net_ns.load(Ordering::Relaxed) as f64 / 1e6,
             s.net_learned_ns.load(Ordering::Relaxed) as f64 / 1e6,
+            dead.count,
+            dead.longest_ms(),
             if s.away.load(Ordering::Relaxed) {
                 ", nothing arrives now"
             } else {
@@ -616,8 +644,9 @@ struct Voice {
     map: Vec<Way>,
     mode: DelayMode,
     margin_ns: i64,
-    /// What the path needs, as in force.
+    /// What the path needs, as in force, and [`Source::waits_anew`] as last seen.
     held: Held,
+    waits_anew: u64,
     /// Whether a whole block has been there yet: the delay it holds is one that works.
     began: bool,
     seen: Seen,
@@ -705,6 +734,7 @@ impl Voice {
                 DelayMode::Lowest | DelayMode::Set(_) => 0,
             },
             held: Held::new(HoldSettings::default()),
+            waits_anew: source.waits_anew.load(Ordering::Acquire),
             began: false,
             seen: Seen::default(),
             leaving: None,
@@ -719,6 +749,7 @@ impl Voice {
             return false;
         }
         self.held = old.held.clone();
+        self.waits_anew = old.waits_anew;
         self.began = old.began;
         // (What was counted so far has been told.)
         self.seen = Seen::of(&self.player);
@@ -748,12 +779,22 @@ impl Voice {
             row.resize(call.frames, 0.0);
         }
         let s = &*self.source;
+        // (Before the need is read: that was told first.)
+        let waits = s.waits_anew.load(Ordering::Acquire);
+        if std::mem::replace(&mut self.waits_anew, waits) != waits {
+            // (The sound goes on, and goes to its new place at once.)
+            self.held.not_needed();
+        }
         let own = s
             .needs
             .now()
             .with(Part::Converter, self.player.look_ahead_ns())
             .with(Part::Block, length_ns(call.frames as i64, call.rate))
             .with(Part::Output, call.output_ns);
+        if self.player.paused() {
+            // (Nothing of it is heard: what was held is let go of.)
+            self.held.begin_anew();
+        }
         let needed = self.held.follow(own.total_ns(), call.now);
         let (delay, wanted) = match self.mode {
             DelayMode::Set(ms) => (i64::from(ms) * 1_000_000, own),
@@ -766,6 +807,9 @@ impl Voice {
                 (by_itself + waits, wanted)
             }
         };
+        if self.held.leaves(self.player.delay_ns(), delay, call.now) {
+            self.player.at_once();
+        }
         self.player.set_drift(call.ppm);
         self.player.play(
             Position::at_time(call.heard, self.rate),
@@ -937,15 +981,19 @@ pub struct ReceiverOut {
     /// Voices that have faded out, until they can be handed back.
     done: Vec<Voice>,
     calls: Calls,
+    /// How often the fit had moved its line at once, and found it too late, as last seen here.
+    steps: u64,
+    sooner: u64,
 }
 
 impl ReceiverOut {
     /// The card told of `n` faults (frames lost): what its calls told before no longer
-    /// holds, and is let go of as its next calls tell the time. (For a caller that knows it
-    /// left blocks out, [`ReceiverOut::begin_anew`] too: at once.)
+    /// holds. Its frames are set against the timeline anew at the next call, and each source
+    /// goes to its delay there with one cross-fade. (For a caller that knows it left blocks
+    /// out, [`ReceiverOut::begin_anew`] too.)
     pub fn card_fault(&mut self, n: u64) {
         self.inner.faults.fetch_add(n, Ordering::Relaxed);
-        self.fit.forget();
+        self.fit.lost_frames();
         self.calls.fault(self.frames);
     }
 
@@ -991,8 +1039,27 @@ impl ReceiverOut {
             }
         }
         let latency = i128::from(latency_ns.max(0));
+        let holds_ns = length_ns(frames as i64, card_rate).saturating_add(latency_ns.max(0));
+        self.inner.still.called(now, holds_ns);
         let first = self.frames;
         self.fit.note(first, now + latency);
+        let steps = self.fit.steps();
+        if std::mem::replace(&mut self.steps, steps) != steps {
+            // (The card's frames are heard at another time than was thought: the sound goes
+            // back to its delay at once, or the next loss would come on top.)
+            for voice in &mut self.voices {
+                voice.player.at_once();
+            }
+        }
+        let sooner = self.fit.sooner();
+        if std::mem::replace(&mut self.sooner, sooner) != sooner {
+            // The clock was set back, and until this was found the card seemed to hold its
+            // sound for longer than it does: that is not held, nor are its calls late by it.
+            for voice in &mut self.voices {
+                voice.held.begin_anew();
+            }
+            self.calls.fault(first);
+        }
         self.frames += frames as i64;
         let heard = self.fit.time_of(first as f64).unwrap_or(now);
         let output_ns = (heard - now).clamp(0, latency + 1_000_000_000) as i64;

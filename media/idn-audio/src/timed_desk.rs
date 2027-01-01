@@ -6,7 +6,7 @@
 
 use crate::channels::{Channels, FADE_NS, Numbers as Following};
 use crate::kept_delays::KeptDelay;
-use crate::timed::TimedIn;
+use crate::timed::{CardPlays, Shared as Figures, TimedIn};
 use crate::timed_recv::smooth;
 use idn_common::fine_wait::{FineWait, Timer, Waker};
 use idn_common::sync::LockOk as _;
@@ -14,11 +14,13 @@ use idn_open_protocol::api::AudioBlock;
 use idn_open_protocol::node::routing::{DelayMode, RoutePlayout};
 use idn_sound::convert::Position;
 use idn_sound::counted::{CountSettings, Counted};
+use idn_sound::dead::DeadTold;
 use idn_sound::delay::{Held, HoldSettings, LearnSettings, NetWait, Part, too_short_ms};
 use idn_sound::ends::{Grade, NetIn};
 use idn_sound::fit::FitSettings;
 use idn_sound::play::{Edge, PlaySettings, Player};
 use idn_sound::ring::ring;
+use idn_sound::still::{Still, StillSettings};
 use idn_sound::take::TakeSettings;
 use idn_sound::time::{Account, Clock, Ns, SampleNo, Trip, length_ns, sample_at, start_of};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -52,6 +54,9 @@ const SAFETY_NS: i64 = 300_000;
 pub const FIRST_S: u32 = 2;
 /// A network source that has sent nothing for this long counts as away.
 const AWAY_NS: i64 = 200_000_000;
+/// The desk's thread is held up by up to this now and then, in nanoseconds: its output card
+/// waits for that once it was twice, as for a network. What is longer is a stop of the program.
+const HICCUP_NS: i64 = 20_000_000;
 /// For how long a network source must have been heard, taken the same way all along,
 /// before the sources it is tied to are played as late as it is, in nanoseconds
 /// ([`DeskCards::set_tie_after`]).
@@ -230,6 +235,8 @@ struct Inner {
     /// The output card's receiving side, when it changed: for the desk's thread to take.
     out: Mutex<Option<Option<(TimedIn, usize)>>>,
     out_changed: AtomicBool,
+    /// What that card says of how it plays, for the state.
+    out_figures: Mutex<Option<Arc<Figures>>>,
     /// How many outputs the desk has (0: not known before its first block).
     outs: AtomicUsize,
     /// Samples of the input card that were not there when their block ran, and blocks
@@ -261,6 +268,13 @@ struct Inner {
     pairs_turn: AtomicU64,
     /// How long a network source's sound is waited for beyond what its account says.
     net_wait: Mutex<NetWait>,
+    /// How long nothing may come from one before that was a dead moment, in nanoseconds.
+    dead_ns: AtomicI64,
+    /// When the desk's thread stood still: what arrived meanwhile was not late on its way.
+    still: Arc<Still>,
+    /// The same for the way to the output card, without what is only a hiccup of up to
+    /// [`HICCUP_NS`]. The card went on meanwhile, so against that a longer delay does help.
+    stops: Arc<Still>,
     /// For how long a source must have been taken the same way before those it is tied
     /// to wait for it, in nanoseconds.
     tie_after_ns: AtomicI64,
@@ -323,6 +337,8 @@ struct NetSource {
     net_ns: AtomicI64,
     net_learned_ns: AtomicI64,
     waits_anew: AtomicU64,
+    /// Its network's dead moments.
+    dead: DeadTold,
     /// That least is the site's latency for the desk's receiver, not its floor.
     latency_set: AtomicBool,
     /// For the state: blocks that arrived, the delay played (ns), samples that were
@@ -404,6 +420,12 @@ struct Playing {
     /// For the first of those tied to one another: the longest delay in force the others
     /// wait for, this block ([`Member::count`]).
     longest: i64,
+    /// This block's: the delay it is played at. And for the first of those that are played at
+    /// one delay: whether one of them leaves a longer one that turned out not to be needed
+    /// ([`Held::leaves`]), and whether one did so too short a time ago.
+    delay: i64,
+    leaves: bool,
+    rests: bool,
     /// How many samples of its first moments ([`FIRST_S`]) are still to be played, and how
     /// many were missing in them.
     first_left: i64,
@@ -467,6 +489,9 @@ impl Playing {
             in_force: 0,
             stands: Stands::Apart,
             longest: 0,
+            delay: 0,
+            leaves: false,
+            rests: false,
             first_left: i64::from(FIRST_S) * i64::from(rate),
             first_missing: 0,
             source,
@@ -556,6 +581,11 @@ impl Playing {
         self.leaving = self.leaving.map(|done| done.saturating_add(len));
     }
 
+    /// The delay it was played at in the last block, in nanoseconds (0: it was not played).
+    fn played_ns(&self) -> i64 {
+        self.end.as_ref().map_or(0, |(player, _)| player.delay_ns())
+    }
+
     fn member(&self) -> Member {
         Member {
             tied: self.tied,
@@ -623,7 +653,8 @@ impl Member {
 /// clock is set, or it goes, the others are at once back at their own delay, and nothing
 /// of its is left in theirs. Their players go there by themselves: through a quiet
 /// moment or a little faster, and with one cross-fade when it is very far
-/// ([`PlaySettings::most_ease_ns`]).
+/// ([`PlaySettings::most_ease_ns`]) or when a delay turned out not to be needed
+/// ([`Held::leaves`]).
 fn delay_of(one: Member, longest: i64) -> i64 {
     match one.stands {
         Stands::Apart => one.in_force,
@@ -708,8 +739,14 @@ pub struct NetState {
     /// Its path began with a lateness remembered from before
     /// ([`DeskCards::set_kept`]), this much, in ms. `None`: with nothing.
     pub learned_from_kept_ms: Option<f64>,
-    /// Nothing has arrived from it for a while: what is counted as missing meanwhile
-    /// is a source that is silent or gone, not sound lost on the way.
+    /// How often its network brought nothing for a while and then all of it at once, and for
+    /// how long at the most, in ms: what that held up is missing, and not waited for from
+    /// then on ([`DeskCards::set_dead_after`]).
+    pub dead_moments: u64,
+    pub longest_dead_ms: f64,
+    /// Nothing has arrived from it for a while: it is silent or gone. (What isn't there
+    /// meanwhile is not counted as missing once it is a pause,
+    /// [`PlaySettings::pause_ns`].)
     pub away: bool,
 }
 
@@ -735,6 +772,7 @@ impl DeskCards {
             left: Mutex::new(None),
             out: Mutex::new(None),
             out_changed: AtomicBool::new(false),
+            out_figures: Mutex::new(None),
             outs: AtomicUsize::new(0),
             missing: AtomicU64::new(0),
             unwaited: AtomicU64::new(0),
@@ -749,6 +787,13 @@ impl DeskCards {
             pairs: Mutex::new(Handed::of(&[])),
             pairs_turn: AtomicU64::new(0),
             net_wait: Mutex::default(),
+            dead_ns: AtomicI64::new(LearnSettings::default().dead_ns),
+            still: Arc::default(),
+            // (It says how long a block is, not when it looks again.)
+            stops: Arc::new(Still::new(StillSettings {
+                least_ns: HICCUP_NS,
+                ..StillSettings::default()
+            })),
             tie_after_ns: AtomicI64::new(TIE_AFTER_NS),
             grave: Mutex::new(Gone::new()),
         }))
@@ -794,8 +839,10 @@ impl DeskCards {
                 0 => *channels,
                 outs => outs,
             };
+            card.excused_by(inner.stops.clone());
             card.make_ready(inner.rate, outs.min(*channels));
         }
+        *inner.out_figures.lock_ok() = out.as_ref().map(|(card, _)| card.figures());
         // (One the desk never took is freed here, with the lock let go.)
         let _unused = {
             let mut slot = inner.out.lock_ok();
@@ -916,11 +963,13 @@ impl DeskCards {
                     writers,
                     LearnSettings {
                         wait,
+                        dead_ns: inner.dead_ns.load(Ordering::Relaxed),
                         ..LearnSettings::default()
                     },
                     FitSettings::default(),
                     TakeSettings::default(),
                 );
+                net.excused_by(inner.still.clone());
                 let Some(end) = inner.end_for(&net, rows.len()) else {
                     return false;
                 };
@@ -951,6 +1000,7 @@ impl DeskCards {
                     net_ns: AtomicI64::new(0),
                     net_learned_ns: AtomicI64::new(0),
                     waits_anew: AtomicU64::new(0),
+                    dead: DeadTold::default(),
                     latency_set: AtomicBool::new(false),
                     blocks: AtomicU64::new(0),
                     played_ns: AtomicI64::new(0),
@@ -1056,6 +1106,7 @@ impl DeskCards {
         let needs = rx.net.needs(now).with(Part::Safety, SAFETY_NS);
         (entry.net_ns).store(needs.part(Part::Network), Ordering::Relaxed);
         (entry.net_learned_ns).store(rx.net.own_need(now), Ordering::Relaxed);
+        entry.dead.tell(rx.net.dead_moments());
         // (The latency the site set for the desk wins over its floor.)
         let least = least_ms.map_or_else(
             || inner.floor_ns.load(Ordering::Relaxed),
@@ -1109,6 +1160,19 @@ impl DeskCards {
             .collect()
     }
 
+    /// `source` was connected to again: it may be another program by now, whose sound lies
+    /// otherwise against its stamps. If it gives no numbers its count begins anew, unless its
+    /// sound goes on without a gap ([`Counted::another_connection`]).
+    pub fn net_connected(&self, source: &str) {
+        let known = {
+            let list = self.0.net.lock_ok();
+            list.iter().find(|s| s.key == source).cloned()
+        };
+        if let Some(entry) = known {
+            entry.rx.lock_ok().counted.another_connection();
+        }
+    }
+
     /// `source` is no longer routed to the desk.
     pub fn net_gone(&self, source: &str) {
         let inner = &*self.0;
@@ -1138,10 +1202,21 @@ impl DeskCards {
     /// packet sent again on a link that loses some) is missing where it would have played.
     ///
     /// Changed while a source plays, its delay goes there from its next block on: a longer
-    /// one at once with a cross-fade, a shorter one a little faster or in a quiet moment.
+    /// one at once with a cross-fade, and so a shorter one, but no more than once in a few
+    /// seconds ([`HoldSettings::leave_rest_ns`]).
     /// Not on a sound thread.
     pub fn set_net_wait(&self, wait: NetWait) {
         *self.0.net_wait.lock_ok() = wait;
+    }
+
+    /// From when on a network that brings nothing, and then all of it at once, was dead for a
+    /// moment, in ms (200 until set; 0: never): what it held up is missing, and no delay is
+    /// learned from it ([`LearnSettings::dead_ns`]). For sources heard for the first time from
+    /// here on.
+    pub fn set_dead_after(&self, ms: u32) {
+        self.0
+            .dead_ns
+            .store(i64::from(ms) * 1_000_000, Ordering::Relaxed);
     }
 
     /// For how long a source must have been heard, taken the same way all along, before
@@ -1188,7 +1263,7 @@ impl DeskCards {
 
     /// How network source `source` is played and what went wrong, for the routing matrix.
     /// `None` until it has played. (Its delay is always what its path needs, the site's
-    /// figure being the least of it. While it is away, silence counts as missing.)
+    /// figure being the least of it. What it doesn't send as it pauses is not missing.)
     pub fn playout(&self, source: &str) -> Option<RoutePlayout> {
         let list = self.0.net.lock_ok();
         let s = list.iter().find(|s| s.key == source)?;
@@ -1242,6 +1317,8 @@ impl DeskCards {
                     .map(|ns| ns as f64 / 1e6),
                 clock_left_out: s.left_out.load(Ordering::Relaxed),
                 learned_from_kept_ms: s.from_kept_ns.map(|ns| ns as f64 / 1e6),
+                dead_moments: s.dead.now().count,
+                longest_dead_ms: s.dead.now().longest_ms(),
                 away: s.away(mono),
             })
             .collect()
@@ -1297,6 +1374,7 @@ impl DeskCards {
             inner.desks.lock_ok(),
             inner.left.lock_ok(),
             inner.out.lock_ok(),
+            inner.out_figures.lock_ok(),
         );
         let _others = (
             inner.pairs.lock_ok(),
@@ -1319,6 +1397,13 @@ impl DeskCards {
         let card = self.0.newest.lock_ok().clone();
         card.and_then(|c| c.get())
             .map_or(0, |l| l.added_ns + l.need_ns + ALLOW_NS)
+    }
+
+    /// How the output card plays the desk's sound: the delay from a block's own time to when
+    /// it is heard, played and wanted, and what went wrong. `None` while none plays.
+    pub fn output(&self) -> Option<CardPlays> {
+        let figures = self.0.out_figures.lock_ok().clone();
+        figures.and_then(|f| f.plays())
     }
 
     /// Samples of the input card that were not there when their block ran, and blocks
@@ -1426,6 +1511,9 @@ impl DeskSide {
         self.follow_cards();
         let (rate, bs) = (self.inner.rate, self.inner.block as i64);
         let Moment { mono, now, clock } = at;
+        for still in [&self.inner.still, &self.inner.stops] {
+            still.called(now, length_ns(bs, rate));
+        }
         let sounding = sample_at(now, rate);
         let first = match self.base {
             Some((c, k0, n0)) if c == clock && k >= k0 => {
@@ -1532,6 +1620,13 @@ impl DeskSide {
             if !s.live.load(Ordering::Acquire) {
                 continue;
             }
+            let waits = s.waits_anew.load(Ordering::Acquire);
+            if waits != p.waits_anew {
+                // The network is waited for as it is set now, or for no longer than turned out
+                // to be needed: the sound goes on, and is there at once.
+                p.waits_anew = waits;
+                p.held.not_needed();
+            }
             let anew = s.taken_anew.load(Ordering::Acquire);
             if anew != p.taken_anew {
                 // Taken another way from here on (its clock is no longer believed, or
@@ -1542,13 +1637,6 @@ impl DeskSide {
                 if let Some((player, _)) = &mut p.end {
                     player.begin_anew();
                 }
-            }
-            let waits = s.waits_anew.load(Ordering::Acquire);
-            if waits != p.waits_anew {
-                // The network is waited for as it is set now: the delay goes there from
-                // where it is, without the time one is held for.
-                p.waits_anew = waits;
-                p.held.begin_anew();
             }
             // (Not before the last change is over: what goes with it still fades out.)
             if s.way_turn.load(Ordering::Acquire) != p.way_turn
@@ -1572,6 +1660,10 @@ impl DeskSide {
             if plays {
                 // (After the looks at the two counts above: the need is no older.)
                 let needs = s.needs_ns.load(Ordering::Acquire);
+                if p.end.as_ref().is_some_and(|(player, _)| player.paused()) {
+                    // (Nothing of it is heard: what was held is let go of.)
+                    p.held.begin_anew();
+                }
                 p.in_force = p.held.follow(needs, now).max(1);
                 let grade = s.grade.load(Ordering::Acquire);
                 let same_ns = due.due_mono - s.same_since.load(Ordering::Relaxed);
@@ -1606,7 +1698,7 @@ impl DeskSide {
         // it needs what the first found of all of them. The longest of each group is noted
         // at the first of it.)
         for p in &mut self.net {
-            p.longest = 0;
+            (p.longest, p.leaves, p.rests) = (0, false, false);
         }
         for i in 0..self.net.len() {
             let one = self.net[i].member();
@@ -1620,9 +1712,41 @@ impl DeskSide {
             }
             let one = self.net[i].member();
             let longest = self.net.get(one.tied).map_or(0, |first| first.longest);
-            let delay = delay_of(one, longest);
             let p = &mut self.net[i];
-            p.add(due.first, delay, inner.fade, planar);
+            p.delay = delay_of(one, longest);
+            if one.stands == Stands::Apart {
+                continue;
+            }
+            let leaves = p.held.is_to_leave(p.played_ns(), p.delay);
+            let rests = !p.held.may_leave(now);
+            if let Some(first) = self.net.get_mut(one.tied) {
+                first.leaves |= leaves;
+                first.rests |= rests;
+            }
+        }
+        for i in 0..self.net.len() {
+            if self.net[i].in_force == 0 {
+                continue;
+            }
+            // (Those played at one delay leave a longer one together.)
+            let one = self.net[i].member();
+            let together =
+                (self.net.get(one.tied)).is_some_and(|first| first.leaves && !first.rests);
+            let p = &mut self.net[i];
+            let at_once = if one.stands == Stands::Apart {
+                p.held.leaves(p.played_ns(), p.delay, now)
+            } else {
+                if together {
+                    p.held.left(now);
+                }
+                together
+            };
+            if at_once {
+                for (player, _) in p.end.iter_mut().chain(&mut p.last) {
+                    player.at_once();
+                }
+            }
+            p.add(due.first, p.delay, inner.fade, planar);
             if p.turned >= inner.fade
                 && has_room(&self.gone.ends)
                 && let Some(last) = p.last.take()
@@ -2150,41 +2274,25 @@ mod tests {
         assert!(p.needs_ms > 0.0 && p.needs_ms < 40.0, "{p:?}");
     }
 
-    /// A source whose sound takes 30 ms on its way is waited for that long; with a
-    /// ceiling on the wait, no longer than the ceiling.
+    /// A source whose sound takes 30 ms on its way is waited for that long, also while the
+    /// desk has not asked for a block yet; with a ceiling on the wait, no longer than the
+    /// ceiling.
     #[test]
     fn a_ceiling_on_the_wait_keeps_a_late_sources_delay_under_it() {
+        const MS: i64 = 1_000_000;
         let needs = |wait: NetWait| {
             let cards = DeskCards::new(RATE, BLOCK, 0);
             cards.set_net_wait(wait);
-            let (_, clock) = crate::timed::now();
-            let (now, _) = crate::timed::now();
-            let begin = sample_at(now, RATE).div_euclid(BLOCK as i64) * BLOCK as i64;
-            for b in 0..30i64 {
-                let first = begin + b * BLOCK as i64;
-                // Each block 30 ms after its last sample was taken, but the first (if none
-                // came within the ceiling, the source would be played by its arrivals).
-                let late = if b == 0 { 0 } else { 30_000_000 };
-                let due = start_of(first + BLOCK as i64, RATE) + late;
-                let (now, _) = crate::timed::now();
-                if due > now {
-                    std::thread::sleep(Duration::from_nanos((due - now) as u64));
-                }
-                let account = Account::taken(first, RATE, clock).after(1_333_333);
-                cards.net_arrived(
-                    "HOST (far)",
-                    (&account, None),
-                    &[vec![0.5; BLOCK]],
-                    &[(0, 0)],
-                    None,
-                );
-            }
+            // (But the first block: if none came within the ceiling, or too many later than
+            // it, the source would be played by its arrivals. All in one second: in the first
+            // two of a path the less late one counts.)
+            feed(&cards, 1_000, 15, |b| if b == 0 { 0 } else { 30 * MS });
             cards.0.net.lock_ok()[0].needs_ns.load(Ordering::Relaxed) as f64 / 1e6
         };
-        let (open, held) = (needs(NetWait::Auto), needs(NetWait::Ceiling(10_000_000)));
-        assert!(open >= 30.0, "{open} ms");
-        // (The ceiling, the source's own block and the safety.)
-        assert!((10.0..12.0).contains(&held), "{held} ms");
+        let (open, held) = (needs(NetWait::Auto), needs(NetWait::Ceiling(10 * MS)));
+        // (The way, or the ceiling, with the source's own block of 5 ms and the safety.)
+        assert!((35.0..36.0).contains(&open), "{open} ms");
+        assert!((15.0..16.0).contains(&held), "{held} ms");
     }
 
     /// Feeds `cards` a source in pretend time from second `from_s` on: `blocks` blocks of
@@ -2214,6 +2322,265 @@ mod tests {
             cards.net_arrived_at("HOST (far)", (&account, None), &row, &[(0, 0)], None, at);
         }
         (end, now as i64)
+    }
+
+    /// Nothing comes in for 60 ms, three times, and then all of it. If the whole program stood
+    /// still, the desk's thread too, the source's path needs no more than before; if it was the
+    /// network, that is learned.
+    #[test]
+    fn a_program_that_stands_still_is_no_slow_network() {
+        const LEN: i64 = 240;
+        for (program, learned_ms) in [(true, 1.0), (false, 60.0)] {
+            let cards = DeskCards::new(RATE, BLOCK, 0);
+            let mut desk = cards.desk_side();
+            let (mut k, mut b) = (0u64, 0i64);
+            for ms in 0..20_000i64 {
+                let stands = [6_000, 10_000, 14_000]
+                    .iter()
+                    .any(|s| (*s..*s + 60).contains(&ms));
+                let now = at(Ns::from(100_000 + ms) * 1_000_000);
+                while !(stands && program) && desk.look(k, now).is_ok() {
+                    k += 1;
+                }
+                // (Each block of 5 ms comes 1 ms after its end.)
+                while !stands && (b + 1) * 5 < ms {
+                    let first = 100 * i64::from(RATE) + b * LEN;
+                    let account = Account::taken(first, RATE, now.clock).after(5_000_000);
+                    let row = [vec![0.5; LEN as usize]];
+                    let map = [(0, 0)];
+                    cards.net_arrived_at("HOST (mic)", (&account, None), &row, &map, None, now);
+                    b += 1;
+                }
+            }
+            let learned = cards.net_state()[0].net_learned_ms;
+            assert!((learned - learned_ms).abs() < 0.01, "{program}: {learned}");
+        }
+    }
+
+    /// Nothing comes from a source for 0.7 s, twice. Where its numbers have jumped it had
+    /// paused: nothing is missing, and nothing learned. Where they go on, the network had
+    /// stopped: what was due is missing each time, and the state counts the dead moments. The
+    /// delay is as short as before; only where that is turned off is the way taken to be so
+    /// long after the second time.
+    #[test]
+    fn a_dead_network_is_told_from_a_pause_by_the_numbers() {
+        const LEN: i64 = 240;
+        for (pauses, learns) in [(true, false), (false, false), (false, true)] {
+            let cards = DeskCards::new(RATE, BLOCK, 0);
+            if learns {
+                cards.set_dead_after(0);
+            }
+            let mut desk = cards.desk_side();
+            let (mut k, mut b, mut first_time) = (0u64, 0i64, 0);
+            for ms in 0..12_000i64 {
+                let quiet = (4_000..4_700).contains(&ms) || (8_000..8_700).contains(&ms);
+                let now = at(Ns::from(100_000 + ms) * 1_000_000);
+                while let Ok(due) = desk.look(k, now) {
+                    desk.read_net(&due, &mut [vec![0f32; BLOCK]]);
+                    k += 1;
+                }
+                // (Each block of 5 ms comes 1 ms after its end.)
+                while (pauses || !quiet) && (b + 1) * 5 < ms {
+                    let first = 100 * i64::from(RATE) + b * LEN;
+                    let account = Account::taken(first, RATE, now.clock).after(5_000_000);
+                    let row = [vec![0.5; LEN as usize]];
+                    let map = [(0, 0)];
+                    if !quiet {
+                        let from = (&account, None);
+                        cards.net_arrived_at("HOST (mic)", from, &row, &map, None, now);
+                    }
+                    b += 1;
+                }
+                if ms == 7_900 {
+                    let state = cards.net_state().remove(0);
+                    assert!(state.delay_ms < 20.0, "after one time: {state:?}");
+                    first_time = state.missing_samples;
+                }
+            }
+            let state = cards.net_state().remove(0);
+            if !learns {
+                assert!((state.net_learned_ms - 1.0).abs() < 0.01, "{state:?}");
+                assert!(state.delay_ms < 20.0, "{state:?}");
+            }
+            let (moments, longest_ms) = (state.dead_moments, state.longest_dead_ms);
+            if pauses || learns {
+                assert_eq!((moments, longest_ms), (0, 0.0));
+            } else {
+                assert_eq!(moments, 2);
+                assert!((700.0..=710.0).contains(&longest_ms), "{longest_ms} ms");
+            }
+            if pauses {
+                assert_eq!(state.missing_samples, 0);
+            } else {
+                // (Without what was still to be played as the network stopped.)
+                assert!((31_000..=33_600).contains(&first_time), "{first_time}");
+                let second_time = state.missing_samples - first_time;
+                assert!((31_000..=33_600).contains(&second_time), "{state:?}");
+            }
+            if learns {
+                assert!((690.0..720.0).contains(&state.delay_ms), "{state:?}");
+                let learned = state.net_learned_ms;
+                assert!((690.0..710.0).contains(&learned), "{learned} ms");
+            }
+        }
+    }
+
+    /// The input card's sound comes 60 ms late, three times. Where the whole program stood
+    /// still, the desk waits for the card no longer than before; where the card alone did, it
+    /// does.
+    #[test]
+    fn a_program_that_stands_still_is_no_slow_input_card() {
+        const LEN: i64 = 240;
+        const MS: i64 = 1_000_000;
+        for program in [true, false] {
+            let cards = DeskCards::new(RATE, LEN as usize, 1);
+            let mut card = cards.capture_end();
+            let mut desk = cards.desk_side();
+            let base = 100 * i64::from(RATE);
+            let (mut k, mut b, mut usual) = (0u64, 0i64, 0);
+            for t in 0..20_000i64 {
+                let mut stands = [6_000, 10_000, 14_000].iter().map(|s| *s..*s + 60);
+                let stands = stands.any(|s| s.contains(&t));
+                let now = at(start_of(base, RATE) + Ns::from(t * MS));
+                while !(stands && program) && desk.look(k, now).is_ok() {
+                    k += 1;
+                }
+                // (Each block of 5 ms comes 1 ms after its end.)
+                while !stands && (b + 1) * 5 < t {
+                    let account =
+                        Account::taken(base + b * LEN, RATE, now.clock).after(5 * MS as u32);
+                    let block = AudioBlock::new(RATE, vec![vec![0.5; LEN as usize]]);
+                    card.block_at(&block, &account, now);
+                    b += 1;
+                }
+                if t == 5_990 {
+                    usual = cards.waits_ns();
+                }
+            }
+            let more = cards.waits_ns() - usual;
+            if program {
+                assert!(more.abs() < MS / 10, "its own stop: {more} ns more");
+            } else {
+                assert!(
+                    (50 * MS..65 * MS).contains(&more),
+                    "the card's: {more} ns more"
+                );
+            }
+        }
+    }
+
+    /// Whom a stop holds up in [`held_up`].
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Stops {
+        /// The whole program: the desk's thread, the source's and the card's, whose buffer
+        /// runs empty.
+        Program,
+        /// The desk's thread alone.
+        Desk,
+    }
+
+    /// A desk with a network source and an output card, held up three times for `long` ms.
+    /// The sound's level says when it was taken: from half a second after each time on it is
+    /// heard as long after that as before the first (within 2 ms), the state says so of both
+    /// halves of the way, and nothing is learned from it.
+    fn held_up(who: Stops, long: i64) {
+        const LEN: i64 = 240;
+        const MS: i128 = 1_000_000;
+        const BASE: i64 = 48_000_000;
+        // (40 s of sound rise to full height.)
+        const RISE: f64 = 1.0 / (40.0 * 48_000.0);
+        let what = format!("{who:?}, {long} ms");
+        let stands = [6_000, 10_000, 14_000];
+        let cards = DeskCards::new(RATE, LEN as usize, 0);
+        let (end, mut card) = crate::timed::ends(RATE, 1);
+        cards.set_output(Some((end, 1)));
+        let mut desk = cards.desk_side();
+        let (mut k, mut b) = (0u64, 0i64);
+        // When the card's next block is heard, ms.
+        let mut heard = 10i64;
+        let mut usual: Option<(f64, NetState, CardPlays)> = None;
+        for t in 0..20_000i64 {
+            let stands_still = stands.iter().any(|s| (*s..*s + long).contains(&t));
+            if stands_still && who == Stops::Program {
+                continue;
+            }
+            let now = at(start_of(BASE, RATE) + i128::from(t) * MS);
+            // (A buffer of two blocks, that says it holds less once it has run empty.)
+            let ran_empty = who == Stops::Program && stands.iter().any(|s| *s + long == t);
+            let says: &[i64] = if ran_empty {
+                card.card_fault();
+                heard = t + 5;
+                &[0, 5]
+            } else if heard - 10 == t {
+                &[10]
+            } else {
+                &[]
+            };
+            let since = stands.iter().map(|s| t - s - long).filter(|s| *s >= 0);
+            let settled = since.min().map_or(t >= 5_000, |since| since >= 500);
+            for held in says {
+                let mut mix = vec![0f32; LEN as usize];
+                card.add_at(&mut mix, 1, held * 1_000_000, now.now, now.clock);
+                let taken = f64::from(mix[0]) / RISE / 48.0;
+                let age = heard as f64 - taken;
+                heard += 5;
+                if !settled || stands_still {
+                    continue;
+                }
+                let lane = cards.net_state().remove(0);
+                let plays = cards.output().expect("the card plays");
+                let (first, first_lane, first_plays) =
+                    usual.get_or_insert_with(|| (age, lane.clone(), plays));
+                let off = [
+                    age - *first,
+                    lane.delay_ms - first_lane.delay_ms,
+                    plays.delay_ms - first_plays.delay_ms,
+                    plays.delay_ms - plays.wanted_ms,
+                ];
+                assert!(
+                    off.iter().all(|x| x.abs() < 2.0),
+                    "{what}, at {t} ms: {off:?}"
+                );
+            }
+            // As the desk's clock does: far behind, it leaves blocks out.
+            while !stands_still && let Ok(due) = desk.look(k, now) {
+                let behind = now.mono - due.due_mono;
+                if behind > 50_000_000 {
+                    k += (behind / 5_000_000) as u64;
+                    continue;
+                }
+                let mut planar = vec![vec![0f32; LEN as usize]];
+                desk.read_net(&due, &mut planar);
+                desk.play_at(&due, &planar, 0, now);
+                k += 1;
+            }
+            // (Each block of 5 ms comes 1 ms after its end.)
+            while (b + 1) * 5 < t {
+                let first = BASE + b * LEN;
+                let account = Account::taken(first, RATE, now.clock).after(5_000_000);
+                let level = |i: i64| ((b * LEN + i) as f64 * RISE) as f32;
+                let row = [(0..LEN).map(level).collect::<Vec<f32>>()];
+                cards.net_arrived_at("HOST (mic)", (&account, None), &row, &[(0, 0)], None, now);
+                b += 1;
+            }
+        }
+        let learned = cards.net_state()[0].net_learned_ms;
+        assert!((learned - 1.0).abs() < 0.01, "{what}: {learned} ms");
+        let plays = cards.output().expect("the card plays");
+        let faults = if who == Stops::Program { 3 } else { 0 };
+        assert_eq!((plays.faults, plays.stalls), (faults, 0), "{what}");
+    }
+
+    /// A desk that is held up again and again adds nothing to its delay: not in its network
+    /// sources, which go on where they would be, and not at its output card. As long as it
+    /// catches up its blocks, and longer.
+    #[test]
+    fn a_desk_that_is_held_up_adds_nothing_to_its_delay() {
+        for who in [Stops::Program, Stops::Desk] {
+            for long in [40, 60] {
+                held_up(who, long);
+            }
+        }
     }
 
     /// The time of a desk's block that follows the sample `end` of [`feed`].
@@ -2282,6 +2649,101 @@ mod tests {
             assert_eq!(desk.net[0].in_force, whole(network_ms), "{wait:?}");
             assert_eq!(cards.net_state()[0].net_learned_ms, 30.0, "{wait:?}");
             from_s += 4;
+        }
+    }
+
+    /// The delays, every 100 ms, that two sources tied to one another are played at on pretend
+    /// time: block `b` of the first comes `late(b)` too late, and the network is waited for as
+    /// `wait` says for each millisecond.
+    fn a_pair(
+        ms: i64,
+        late: impl Fn(i64) -> i64,
+        wait: impl Fn(i64) -> NetWait,
+    ) -> Vec<(f64, f64)> {
+        const BASE: i64 = 48_000_000;
+        const LEN: i64 = 240;
+        let cards = DeskCards::new(RATE, BLOCK, 0);
+        cards.set_pairs(&[(0, 1)]);
+        cards.set_tie_after(0);
+        let mut desk = cards.desk_side();
+        // (Each with its next block, and when the last one came.)
+        let mut sources: [(&str, i64, Ns); 2] = [("HOST (first)", 0, 0), ("HOST (other)", 0, 0)];
+        let mut told = Vec::new();
+        for k in 0..ms * 48 / BLOCK as i64 {
+            let now = start_of(BASE + (k + 1) * BLOCK as i64, RATE);
+            cards.set_net_wait(wait((k + 1) * BLOCK as i64 / 48));
+            for (to, (name, b, before)) in (0u16..).zip(&mut sources) {
+                loop {
+                    let first = BASE + *b * LEN;
+                    let more = 1_000_000 + if to == 0 { late(*b) } else { 0 };
+                    let comes = (start_of(first + LEN, RATE) + Ns::from(more)).max(*before);
+                    if comes > now {
+                        break;
+                    }
+                    let account = Account::taken(first, RATE, Clock::Site(7)).after(5_000_000);
+                    let row = [vec![0.5f32; LEN as usize]];
+                    let map = [(0, to)];
+                    cards.net_arrived_at(name, (&account, None), &row, &map, None, at(comes));
+                    (*b, *before) = (*b + 1, comes);
+                }
+            }
+            let due = desk.look(k as u64, at(now)).expect("its time has come");
+            desk.read_net(&due, &mut [vec![0f32; BLOCK], vec![0f32; BLOCK]]);
+            if (k + 1) * BLOCK as i64 % 4_800 == 0 {
+                let state = cards.net_state();
+                let of = |name: &str| {
+                    let s = state.iter().find(|s| s.source == name);
+                    s.expect("the source").delay_ms
+                };
+                told.push((of("HOST (first)"), of("HOST (other)")));
+            }
+        }
+        told
+    }
+
+    /// A shorter wait set while two tied sources play is gone to at once, by both; one set right
+    /// after that slowly, until 3 s after the last time.
+    #[test]
+    fn a_shorter_wait_is_gone_to_at_once_by_all_that_are_tied() {
+        const MS: i64 = 1_000_000;
+        let told = a_pair(
+            9_000,
+            |_| 0,
+            |ms| match ms {
+                ..4_000 => NetWait::Auto,
+                4_000..5_000 | 5_200..5_400 => NetWait::Fixed(30 * MS),
+                _ => NetWait::Fixed(4 * MS),
+            },
+        );
+        // (At the end of the 10th of a second that ends then.)
+        let at = |ms: usize| told[ms / 100 - 1];
+        for (first, other) in &told[2..] {
+            assert!((first - other).abs() < 0.1, "{first} and {other} ms");
+        }
+        let (longer, shorter) = (at(4_900).0, at(5_100).0);
+        assert!((longer - shorter - 26.0).abs() < 0.5, "{longer}, {shorter}");
+        assert!((at(5_300).0 - longer).abs() < 0.5, "{} ms", at(5_300).0);
+        assert!(longer - at(7_800).0 < 4.0, "slowly: {} ms", at(7_800).0);
+        // (It was on its way there through the converter: what that looks ahead is left until
+        // a quiet moment, and this sound has none.)
+        let left = at(8_300).0 - shorter;
+        assert!((-0.1..2.0).contains(&left), "{left} ms too long");
+    }
+
+    /// One late moment in the first second of one of two tied sources: both wait for it, and in
+    /// the third second both are at once where they would be without it.
+    #[test]
+    fn what_was_late_at_the_start_only_is_let_go_of_by_all_that_are_tied() {
+        let late = |b: i64| if b == 60 { 30_000_000 } else { 0 };
+        let told = a_pair(3_000, late, |_| NetWait::Auto);
+        let usual = a_pair(3_000, |_| 0, |_| NetWait::Auto);
+        for (first, other) in &told[9..] {
+            assert!((first - other).abs() < 0.1, "{first} and {other} ms");
+        }
+        assert!(told[9].0 - usual[9].0 > 20.0, "{told:?}");
+        for ms in [2_500, 3_000] {
+            let (late, never) = (told[ms / 100 - 1].0, usual[ms / 100 - 1].0);
+            assert!((late - never).abs() < 0.5, "{late}, usually {never}");
         }
     }
 
@@ -2750,8 +3212,44 @@ mod tests {
         }
     }
 
+    /// A sender without numbers is started again within a second, and its sound comes 25 ms
+    /// later against its stamps than that of the program before. Told that it was connected
+    /// to again, the desk waits no longer for it than for one that has just begun; not told,
+    /// it takes all of it for late. Another source being connected to says nothing of it.
+    #[test]
+    fn a_sender_started_again_is_not_late_against_the_one_before() {
+        let learned_ms = |connected: &str| {
+            let cards = DeskCards::new(RATE, BLOCK, 0);
+            let clock = Clock::Site(7);
+            for (began_ms, way_ms) in [(0, 12), (2_700, 37)] {
+                if began_ms > 0 {
+                    cards.net_connected(connected);
+                }
+                for b in 0..200i64 {
+                    let taken_ms = began_ms + b * 10;
+                    let now = Ns::from(1_000_000 + taken_ms + way_ms) * 1_000_000;
+                    let block = Unnumbered {
+                        rate: RATE,
+                        stamp: Some(Ns::from(1_700_000_000_000 + taken_ms) * 1_000_000),
+                    };
+                    let at = Moment {
+                        mono: now as i64,
+                        now,
+                        clock,
+                    };
+                    let row = [vec![0.5f32; 480]];
+                    cards.unnumbered_arrived_at("CAM (other)", block, &row, &[(0, 0)], None, at);
+                }
+            }
+            cards.net_state().remove(0).net_learned_ms
+        };
+        let (told, not_told) = (learned_ms("CAM (other)"), learned_ms("CAM (another)"));
+        assert!(told <= 10.0, "{told} ms");
+        assert!(not_told > 20.0, "{not_told} ms");
+    }
+
     /// Sound that comes too late while a source's path is still being learned is not counted
-    /// as missing; the same once it is heard is.
+    /// as missing, nor is any when the delay it made is let go of; the same later on is.
     #[test]
     fn what_is_missing_in_a_sources_first_moments_is_not_counted() {
         const LEN: i64 = 240;
@@ -2766,7 +3264,7 @@ mod tests {
         let cards = DeskCards::new(RATE, BLOCK, 0);
         let mut desk = cards.desk_side();
         let (mut b, mut arrived) = (0, 0);
-        let mut early = None;
+        let (mut first, mut early) = (None, None);
         for k in 0..6 * i64::from(RATE) / BLOCK as i64 {
             let now = start_of(BASE + (k + 1) * BLOCK as i64, RATE);
             loop {
@@ -2796,13 +3294,18 @@ mod tests {
             }
             let due = desk.look(k as u64, moment(now)).expect("its time has come");
             desk.read_net(&due, &mut [vec![0f32; BLOCK]]);
-            if k == 4 * i64::from(RATE) / BLOCK as i64 {
+            let second = i64::from(RATE) / BLOCK as i64;
+            if k == 3 * second / 2 {
+                first = Some(cards.net_state().remove(0));
+            } else if k == 4 * second {
                 early = Some(cards.net_state().remove(0));
             }
         }
+        let first = first.expect("a second and a half has passed");
+        assert!(first.delay_ms > 40.0, "it was too late: {first:?}");
         let early = early.expect("four seconds have passed");
-        assert!(early.delay_ms > 40.0, "it was too late: {early:?}");
-        assert_eq!(early.missing_samples, 0);
+        assert!(early.delay_ms < 20.0, "it was so once only: {early:?}");
+        assert_eq!((first.missing_samples, early.missing_samples), (0, 0));
         let state = cards.net_state().remove(0);
         assert!(
             (1_500..4_500).contains(&state.missing_samples),
@@ -2993,11 +3496,12 @@ mod tests {
     /// numbers. The others fade in and out, and so does all of it when the source goes.
     #[test]
     fn routes_added_and_removed_are_not_heard_in_the_channel_that_stays() {
+        // (Late in three seconds running: two of them lie apart, so it stays learned.)
         for (late, numbered) in [
             (&[][..], true),
-            (&[100, 300][..], true),
+            (&[100, 300, 500][..], true),
             (&[][..], false),
-            (&[100, 300][..], false),
+            (&[100, 300, 500][..], false),
         ] {
             let what = format!("late {late:?}, numbered {numbered}");
             let (heard, [before, after]) = routed(&CHANGES, late, numbered);
@@ -3044,6 +3548,8 @@ mod tests {
             late_least_ms: off,
             clock_left_out: 0,
             learned_from_kept_ms: None,
+            dead_moments: 0,
+            longest_dead_ms: 0.0,
             away,
         };
         let off = |ms: f64| of("not_believed", Some(ms), false);

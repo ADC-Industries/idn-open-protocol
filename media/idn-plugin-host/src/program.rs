@@ -428,7 +428,7 @@ pub fn main_with(args: impl IntoIterator<Item = String>) -> ExitCode {
     std::thread::spawn(move || {
         priority::audio_this_thread();
         if Outgoing::new(BufWriter::new(pipe)).run(&out_rx).is_err() {
-            std::process::exit(0);
+            idn_common::log::exit(0);
         }
     });
     let (done_tx, done_rx) = channel::<(u64, ChainAudio)>();

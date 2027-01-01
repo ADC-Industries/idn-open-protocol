@@ -67,13 +67,13 @@ pub(super) fn mic(mut args: idn_open_protocol::cli::Args) {
             Ok(d) => {
                 let d = Arc::new(d);
                 device = Some(d.alsa_device.to_owned());
-                println!("{name:?}: programs pick it as their microphone");
+                idn_common::tool_line!("{name:?}: programs pick it as their microphone");
                 let r = remove_on_stop(&d);
                 (Some(d), Some(r))
             }
             Err(e) => {
-                eprintln!("idn-audio: can't make the microphone: {e}");
-                std::process::exit(1)
+                idn_common::err_line!("idn-audio: can't make the microphone: {e}");
+                idn_common::log::exit(1)
             }
         }
     } else {
@@ -90,15 +90,15 @@ pub(super) fn mic(mut args: idn_open_protocol::cli::Args) {
         None => match cables.first() {
             Some((c, r)) => (c.id.clone(), r.clone()),
             None => {
-                eprintln!(
+                idn_common::err_line!(
                     "idn-audio: no virtual cable found, so no virtual microphone is available. On Windows 11 install IDN's virtual sound card \
                      (idn node driver install audio) and run this again (Windows 10 has none); or name a playback device with --device."
                 );
-                std::process::exit(1)
+                idn_common::log::exit(1)
             }
         },
     };
-    println!(
+    idn_common::tool_line!(
         "{name:?}: what is routed to it plays into {dev:?}; programs record it from {record:?}"
     );
     let cfg = PlaybackConfig {

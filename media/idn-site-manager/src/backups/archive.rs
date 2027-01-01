@@ -52,9 +52,59 @@ pub(crate) fn make(dir: &Path, skip: &[&str], passphrase: &str) -> io::Result<Ve
             crate::link::server::sidecar::backup_copy(&store, dir)?,
         ));
     }
-    voice_copy(dir, &mut extra)?;
+    voice_copy(dir, &mut skip, &mut extra)?;
     idn_open_protocol::backup::make_with(dir, "site-manager", &skip, &extra, passphrase)
 }
+
+/// Voice's store in a backup of `dir`: its copy among `extra`, or its file as it lies there; or
+/// neither, which the log says.
+fn voice_copy(
+    dir: &Path,
+    skip: &mut Vec<&str>,
+    extra: &mut Vec<(String, Vec<u8>)>,
+) -> io::Result<()> {
+    match voice_store(&dir.join("voice"))? {
+        VoiceStore::AsItIs => {}
+        VoiceStore::Copy(b) => extra.push((VOICE_STORE_FILE.to_owned(), b)),
+        VoiceStore::LeftOut => {
+            skip.push(VOICE_STORE_FILE);
+            idn_open_protocol::log::log(&format!("site manager: backup: {VOICE_LEFT_OUT}"));
+        }
+    }
+    Ok(())
+}
+
+/// A site's backup staged to take the Site Manager's place at its next start
+/// ([`Handle::stage_restore`](crate::host::Handle::stage_restore)). Read as its manifest too.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct Staged {
+    /// What the backup holds.
+    pub backup: idn_open_protocol::backup::Manifest,
+    /// What to stop before that start, in words: a Voice server in a program of its own runs on
+    /// the folder, and while it does the start is refused (`in_use`). `None`: nothing.
+    pub stop_first: Option<String>,
+}
+
+impl std::ops::Deref for Staged {
+    type Target = idn_open_protocol::backup::Manifest;
+
+    fn deref(&self) -> &Self::Target {
+        &self.backup
+    }
+}
+
+impl Staged {
+    /// [`stop_first`](Self::stop_first) as the end of a log line that says to restart.
+    pub(crate) fn but_first(&self) -> String {
+        let first = self.stop_first.as_ref();
+        first.map_or(String::new(), |why| format!("; {why}"))
+    }
+}
+
+/// Said of a backup staged while a Voice server of its own runs on the folder.
+const STOP_VOICE_FIRST: &str = "the Voice server (idn-voice-server) runs on this folder: stop it before the restart, which is \
+     refused (in_use) while it runs, and start it again after";
 
 /// A site's backup `data` staged in the Site Manager's folder `dir` to take its place at
 /// the next start (§SM.8), with the site's machine list as it is now where the Site
@@ -65,7 +115,7 @@ pub(crate) fn stage(
     passphrase: &str,
     keep_api_keys: bool,
     keep_login_tokens: bool,
-) -> io::Result<idn_open_protocol::backup::Manifest> {
+) -> io::Result<Staged> {
     let (m, files) = idn_open_protocol::backup::open(data, passphrase)?;
     if m.kind != "site-manager" {
         return Err(io::Error::other(format!(
@@ -85,7 +135,13 @@ pub(crate) fn stage(
         let _ = idn_open_protocol::backup::unstage(dir);
         return Err(e);
     }
-    Ok(m)
+    // (The program's own lock says it: Voice's store is open in this process too, where Voice
+    // runs here, and then the stop closes it.)
+    let stop_first = idn_voice_server::runs_on(dir).then(|| STOP_VOICE_FIRST.to_owned());
+    Ok(Staged {
+        backup: m,
+        stop_first,
+    })
 }
 
 /// The storage locations of the Site Manager in `dir` put into the list of the restore
@@ -131,7 +187,8 @@ pub(crate) fn keep_locations(dir: &Path) -> io::Result<()> {
 }
 
 /// A stopped Site Manager's backup of `dir` (the command line's `backup`): as [`make`],
-/// its closed `site.redb` copied table by table so the audit is left out (§SM.3.3).
+/// its closed `site.redb` copied table by table so the audit is left out (§SM.3.3). (Its Voice
+/// server may run on.)
 pub(crate) fn make_stopped(dir: &Path, skip: &[&str], passphrase: &str) -> io::Result<Vec<u8>> {
     only_on_redb(dir, "backup")?;
     let mut skip = skip.to_vec();
@@ -145,41 +202,63 @@ pub(crate) fn make_stopped(dir: &Path, skip: &[&str], passphrase: &str) -> io::R
             crate::link::server::sidecar::backup_copy(&store, dir)?,
         ));
     }
+    voice_copy(dir, &mut skip, &mut extra)?;
     idn_open_protocol::backup::make_with(dir, "site-manager", &skip, &extra, passphrase)
 }
 
-/// Voice's open store (redb) as a consistent copy, in place of its file as it is written.
-/// Nothing while Voice doesn't run (its file is then closed and copied as it is).
-fn voice_copy(dir: &Path, extra: &mut Vec<(String, Vec<u8>)>) -> io::Result<()> {
-    if let Some(b) = voice_store_copy(&dir.join("voice"))? {
-        extra.push((VOICE_STORE_FILE.to_owned(), b));
-    }
-    Ok(())
+/// What a copy of the site has of Voice's store (its redb file in Voice's folder).
+pub(crate) enum VoiceStore {
+    /// The file as it lies there: nobody has it open, or there is none.
+    AsItIs,
+    /// These bytes in its place: a consistent copy of the open store.
+    Copy(Vec<u8>),
+    /// Nothing: a Voice server has it open and gives no copy of it now, and the file as it is
+    /// written is none.
+    LeftOut,
 }
 
-/// The bytes of a consistent copy of Voice's open redb store in Voice's folder `vdir`
-/// (one read transaction), or `None` while Voice doesn't run there or keeps its store in
-/// Postgres. Made through a file of its own in `vdir` (`.part`: never in a backup or a
-/// snapshot), removed after.
-pub(crate) fn voice_store_copy(vdir: &Path) -> io::Result<Option<Vec<u8>>> {
-    let Some(v) = crate::files::voice_store_of(vdir).filter(|s| !s.is_postgres()) else {
-        return Ok(None);
-    };
-    let path = vdir.join(format!(
-        "voice-backup-{}.redb.part",
-        idn_open_protocol::random::token_hex(8)
-    ));
-    let made = v
-        .read(|r| {
-            let copy = idn_store::Store::open_redb(&path)?;
-            // One commit (a commit per table synced the file each time).
-            idn_store::snapshot::copy_tables_in_one(r, &copy, idn_voice::store::TABLES, &[])
-                .map(drop)
-        })
-        .and_then(|()| std::fs::read(&path));
-    let _ = std::fs::remove_file(&path);
-    made.map(Some)
+/// The longest a Voice server is waited for with a copy of its store.
+const VOICE_SERVER_WITHIN: std::time::Duration = std::time::Duration::from_secs(55);
+
+/// Voice's store in Voice's folder `vdir` for a backup or a snapshot: copied here while Voice
+/// runs in this process, by its server while one runs there. Copies are made through a file
+/// of their own in `vdir` (`.part`: never in a backup or a snapshot), removed after.
+pub(crate) fn voice_store(vdir: &Path) -> io::Result<VoiceStore> {
+    use idn_voice_server::{asks, wire};
+    if let Some(v) = crate::files::voice_store_of(vdir) {
+        return if v.is_postgres() {
+            Ok(VoiceStore::AsItIs)
+        } else {
+            copied(&v, vdir)
+        };
+    }
+    let file = vdir.join("voice.redb");
+    if !vdir.join(wire::SERVER_FILE).exists() || !file.exists() {
+        return Ok(VoiceStore::AsItIs);
+    }
+    let way = wire::Loopback::to_server(vdir);
+    match asks::Server::new(&way, VOICE_SERVER_WITHIN).store(vdir) {
+        Ok(Some(bytes)) => Ok(VoiceStore::Copy(bytes)),
+        Ok(None) => Ok(VoiceStore::AsItIs),
+        // (It was killed, or its Voice doesn't run: the file is nobody's then, and can be
+        // opened here.)
+        Err(_) => match idn_store::Store::open_redb(&file) {
+            Ok(v) => copied(&v, vdir),
+            Err(_) => Ok(VoiceStore::LeftOut),
+        },
+    }
 }
+
+fn copied(v: &idn_store::Store, vdir: &Path) -> io::Result<VoiceStore> {
+    let path = idn_voice_server::asks::copy_store(v, vdir)?;
+    let bytes = std::fs::read(&path);
+    let _ = std::fs::remove_file(&path);
+    bytes.map(VoiceStore::Copy)
+}
+
+/// What is said of a copy of the site without Voice's store.
+pub(crate) const VOICE_LEFT_OUT: &str = "Voice's messages, settings and recordings' entries are not in it: the Voice server didn't \
+     give a copy of its store (is it running?)";
 
 /// Removes the copies of the stores and the backups that a stop or a crash left half made in
 /// the Site Manager's folder `dir` (a store's copy there isn't sealed). At the start, with
@@ -329,6 +408,16 @@ mod tests {
         assert_eq!(texts, ["m0", "m1", "m2"]);
         // (Voice stopped: nothing to copy from.)
         drop(kept);
-        assert!(voice_store_copy(&vdir).unwrap().is_none());
+        assert!(matches!(voice_store(&vdir), Ok(VoiceStore::AsItIs)));
+        // A Voice server has it open and doesn't answer: left out, not copied as it is
+        // written; killed, its file is read here.
+        std::fs::write(vdir.join(idn_voice_server::wire::SERVER_FILE), b"{}").unwrap();
+        assert!(matches!(voice_store(&vdir), Ok(VoiceStore::LeftOut)));
+        let closed = kv.probe();
+        drop((voice, kv));
+        idn_common::testing::wait_for("closed", std::time::Duration::from_secs(20), || {
+            closed.is_closed()
+        });
+        assert!(matches!(voice_store(&vdir), Ok(VoiceStore::Copy(_))));
     }
 }

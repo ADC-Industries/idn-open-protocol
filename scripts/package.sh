@@ -336,7 +336,7 @@ handoff_linux() {
   for x in decode_bench compose_bench gateway_feed avsync lab_avsync stream_log beep_offset gpu_recv desk_bench; do
     if [ -f "$LB/examples/$x" ]; then cp "$LB/examples/$x" "$H/"; else echo "package.sh: $x didn't build (left out)" >&2; fi
   done
-  for x in mqtt va_gpu_check mqtt_watch modbus_sim hosted_link hosted_site site_viewer helper_host handset library_lab sm_library; do
+  for x in mqtt va_gpu_check mqtt_watch modbus_sim hosted_link hosted_site site_viewer helper_host handset app_data library_lab sm_library; do
     [ -f "$LB/examples/$x" ] && cp "$LB/examples/$x" "$H/"
   done
   # (A Node with the library's transcripts, for the lab alone.)

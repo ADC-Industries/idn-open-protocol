@@ -13,8 +13,10 @@ use idn_open_protocol::audio::site_time;
 use idn_open_protocol::input::{AudioIn, Input};
 use idn_sound::counted::{Counted, stamp_of};
 use idn_sound::moment::Moments;
+use idn_sound::still::{Still, StillSettings};
 use idn_sound::time::{Clock, Ns};
 use idn_sound::unheard::Unheard;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How early a wall's sound is handed over: at once. It waits for its moment in the
@@ -23,6 +25,13 @@ pub(super) const SOUND_EARLY: Duration = Duration::from_secs(10);
 
 /// The receiving thread looks at its other work at least this often.
 const LOOK_EVERY: Duration = Duration::from_millis(200);
+/// And this often while pictures come: that it stood still is seen by a look that comes late.
+const LOOK_SOON: Duration = Duration::from_millis(20);
+/// Without a picture for this long, none come.
+const NO_PICTURES: Duration = Duration::from_secs(1);
+/// What the receiving thread does with one thing that came is never taken for standing still
+/// up to this long, in nanoseconds: that is the time it needs.
+const AT_WORK_NS: i64 = 1_000_000_000;
 
 /// The time as the engine reads it.
 struct Now {
@@ -38,6 +47,10 @@ struct Now {
 /// A source's picture and sound on their way to the screen and the card.
 pub(super) struct Engine {
     together: Together<Picture>,
+    /// When the receiving thread stood still: what came meanwhile was not late on its way.
+    still: Arc<Still>,
+    /// When the last picture was ready.
+    last_picture: Option<Instant>,
     stamps: Stamps,
     /// Numbers for sound that comes without.
     counted: Counted,
@@ -67,6 +80,7 @@ pub(super) struct Engine {
 impl Engine {
     pub(super) fn new(cfg: &Config) -> Engine {
         let mut settings = Settings::default();
+        settings.learn = settings.learn.just_started();
         if let Some(refresh) = cfg.lead.and_then(|l| l.checked_sub(LEAD_SLACK)) {
             settings.refresh_ns = refresh.as_nanos() as i64;
         }
@@ -92,8 +106,13 @@ impl Engine {
         if let Some(s) = number("IDN_DISPLAY_APART_S") {
             settings.apart_for_ns = i64::from(s) * 1_000_000_000;
         }
+        let still = Arc::new(Still::new(StillSettings::of_a_thread()));
+        let mut together = Together::new(settings);
+        together.excused_by(still.clone());
         Engine {
-            together: Together::new(settings),
+            together,
+            still,
+            last_picture: None,
             stamps: Stamps::default(),
             counted: Counted::default(),
             unheard: Unheard::default(),
@@ -115,7 +134,11 @@ impl Engine {
     /// The time now, by the engine's clock and by this machine's.
     fn now(&mut self) -> Now {
         let mono = idn_open_protocol::ptp::mono_ns();
-        let read = timed::at(mono);
+        // (While sound plays, by the clock that goes by.)
+        let read = match &mut self.end {
+            Some(end) => end.read_at(mono),
+            None => timed::at(mono),
+        };
         let instant = Instant::now();
         let moment = self.moments.take(read.0, read.1, mono);
         if moment.anew {
@@ -144,6 +167,7 @@ impl Engine {
         picture: Picture,
     ) {
         let Now { now, instant, .. } = self.now();
+        self.last_picture = Some(instant);
         let came = now - ns_between(received, instant).max(0);
         let end = &self.end;
         let (at, changed) = self.stamps.place(
@@ -160,8 +184,16 @@ impl Engine {
         self.together.picture(at, came, now, picture, bytes);
     }
 
+    /// The receiving thread is awake again, whatever for: what it does until the next
+    /// [`Engine::hand_over`] is its work.
+    pub(super) fn awake(&mut self) {
+        let now = self.now().now;
+        self.still.called(now, AT_WORK_NS);
+    }
+
     /// Hands over the pictures whose moment has come, `woken` called for them. Gives how
-    /// long nothing needs handing over.
+    /// long nothing needs handing over: the thread sleeps no longer than that, and says when
+    /// it is [`awake`](Engine::awake).
     pub(super) fn hand_over(&mut self, latest: &Latest, woken: &impl Fn()) -> Duration {
         let Now { now, instant, .. } = self.now();
         self.together.follow(now);
@@ -178,10 +210,16 @@ impl Engine {
         if any {
             woken();
         }
-        let most = LOOK_EVERY.as_nanos() as Ns;
-        self.together.next(self.lead_ns).map_or(LOOK_EVERY, |at| {
-            Duration::from_nanos((at - now).clamp(0, most) as u64)
-        })
+        let come = |t: Instant| instant.saturating_duration_since(t) < NO_PICTURES;
+        let every = match self.last_picture.is_some_and(come) {
+            true => LOOK_SOON,
+            false => LOOK_EVERY,
+        };
+        let most = every.as_nanos() as Ns;
+        let wait =
+            (self.together.next(self.lead_ns)).map_or(most, |at| (at - now).clamp(0, most)) as i64;
+        self.still.called(now, wait);
+        Duration::from_nanos(wait as u64)
     }
 
     /// A block of sound for the card's playing end, and once a second what is said of it.
@@ -210,10 +248,14 @@ impl Engine {
             chosen.as_ref(),
             &mut self.level,
         );
+        if let Some(end) = &self.end {
+            end.numbered_by(a.account.map(|account| account.clock));
+        }
         let Now { now, read, instant } = self.now();
         let Some(end) = &mut self.end else {
             return false;
         };
+        end.lay_here(ns_between(a.read, instant).clamp(0, Ns::from(i64::MAX)) as i64);
         let stamped = stamp_of(a.header.timestamp);
         let account = a.account.unwrap_or_else(|| {
             self.counted
@@ -261,7 +303,14 @@ impl Engine {
             end.missing_samples(),
         );
         let apart = self.together.apart().map(|a| (a.off_ns, a.too_far));
-        let sound = sound.beside_pictures(apart).unheard(self.unheard.told());
+        let dead = end.dead_moments();
+        let mut sound = (sound.beside_pictures(apart))
+            .unheard(self.unheard.told())
+            .dead_for(dead.count, dead.longest_ms());
+        if let Some(card) = end.plays() {
+            sound = (sound.at_the_card(card.faults, card.stalls, card.falls))
+                .silent_for(card.silent_ms);
+        }
         link.seen.lock_ok().sound = Some(sound);
         if a.present_at.is_some()
             && let Some(need) = end.need()
@@ -298,7 +347,7 @@ impl Engine {
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
         {
             self.said = Some(Instant::now());
-            eprintln!("idn-display: {source}: {}", self.together.line());
+            idn_common::err_line!("idn-display: {source}: {}", self.together.line());
         }
     }
 
@@ -311,6 +360,9 @@ impl Engine {
     pub(super) fn sound_gone(&mut self) {
         self.together.sound_gone();
         self.stamps.sound_gone();
+        if let Some(end) = &self.end {
+            end.go_over();
+        }
         self.unheard = Unheard::default();
     }
 }

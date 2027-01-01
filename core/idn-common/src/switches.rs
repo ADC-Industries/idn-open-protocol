@@ -103,6 +103,16 @@ pub const ALL: &[Switch] = &[
         "scripts/dev (common.sh): the build kit's folder (default the one beside the repository)",
     ),
     s(
+        "IDN_CAMERA_CLSID",
+        Build,
+        "IDN Camera (Windows): the class id of idn_camera.dll, {XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}, for a product's own camera (default IDN's own, {6EB55C36-2402-46E0-89C1-D28956A21F23})",
+    ),
+    s(
+        "IDN_CAMERA_NAME",
+        Build,
+        "IDN Camera (Windows): the name programs list the camera by, 1 to 64 characters (default IDN Camera)",
+    ),
+    s(
         "IDN_CAP",
         Script,
         "package.sh, build-android.sh: what builds run through (default scripts/dev/capped.sh, a memory cap; none: plain cargo)",
@@ -314,6 +324,11 @@ pub const ALL: &[Switch] = &[
         "IDN_DISPLAY_GPU_TONEMAP",
         Default,
         "idn-display: HDR pictures tone-mapped on its GPU, decoded there or on the CPU (§D.1)",
+    ),
+    s(
+        "IDN_DISPLAY_MADE_WITHIN_MS",
+        Value,
+        "idn-display: once a picture is made ready to draw later than this after it came, only the newest waits for its turn (ms, default 50)",
     ),
     s(
         "IDN_DISPLAY_SCREEN_MS",
@@ -761,6 +776,11 @@ pub const ALL: &[Switch] = &[
         "IDN_LOG_JSON",
         Value,
         "Site Manager: logs as JSON lines with a level on stdout (on/off; on by default in the sidecar)",
+    ),
+    s(
+        "IDN_LOG_QUEUE",
+        Value,
+        "every program: log lines that may wait to be written, and as many for standard output (default 2000; 1 to 100000); more are left out, and counted",
     ),
     s(
         "IDN_MACHINE",
@@ -1430,7 +1450,7 @@ pub const ALL: &[Switch] = &[
     s(
         "IDN_VOICE",
         Value,
-        "Site Manager: IDN Voice at /voice and its ports (on/off; off by default in the sidecar)",
+        "Site Manager: IDN Voice at /voice and its ports (on/off; off by default in the sidecar; elsewhere: Voice runs in the idn-voice-server program, which takes this and IDN_MESSAGING from the Site Manager)",
     ),
     s(
         "IDN_VOICE_CERT_SHA256",
@@ -1445,7 +1465,22 @@ pub const ALL: &[Switch] = &[
     s(
         "IDN_VOICE_HTTPS",
         Value,
-        "IDN Voice at the Site Manager: its HTTPS listener, and IDN's link on the same UDP address (ADDR:PORT, PORT, or off; default 0.0.0.0:29203)",
+        "IDN Voice at the Site Manager (IDN's link on the same UDP address) or in idn-voice-server: its HTTPS listener (ADDR:PORT, PORT, or off; default [::]:29203, every address, IPv4 too; at a Site Manager whose API has a port of its own that one plus one)",
+    ),
+    s(
+        "IDN_VOICE_LINK",
+        Value,
+        "idn-voice-server: the UDP address of IDN's link for handsets, Voice's own (ADDR:PORT, PORT, or off; default: the HTTPS port's number on every address)",
+    ),
+    s(
+        "IDN_VOICE_LINK_PUBLIC",
+        Value,
+        "idn-voice-server: where that link is reached from outside (comma-separated HOST:PORT), told to handsets beside the server's own addresses",
+    ),
+    s(
+        "IDN_VOICE_LOCAL_PORT",
+        Value,
+        "idn-voice-server: the port on 127.0.0.1 where programs on this machine reach Voice over plain HTTP (its feeds, the administrators' API with the program key; default 29205, or a free one while that is another program's; 0: a free one; the Site Manager's GET /api/v1/voice names it as local)",
     ),
     s(
         "IDN_VOICE_ORIGINS",
@@ -1496,6 +1531,31 @@ pub const ALL: &[Switch] = &[
         "IDN_VOICE_REC_UPLOADS",
         Value,
         "IDN Voice at the Site Manager: recordings sent to their location at once (default 2)",
+    ),
+    s(
+        "IDN_VOICE_SERVER_AWAY_S",
+        Value,
+        "Site Manager with Voice elsewhere: seconds its Voice server isn't heard before the health calls it a problem (voice_away; default 30)",
+    ),
+    s(
+        "IDN_VOICE_SITE_AWAY_S",
+        Value,
+        "idn-voice-server: seconds what the Site Manager last said of the site's users is believed while it doesn't answer; their sessions end after that (default 600; 0: for ever)",
+    ),
+    s(
+        "IDN_VOICE_SITE_RECORD_TRIES",
+        Value,
+        "idn-voice-server: how often the Site Manager may fail to take one audit record or publication, a look each time, before the one after it is tried in its place; that one taken, the first is left out and logged (default 10)",
+    ),
+    s(
+        "IDN_VOICE_SITE_REFRESH_S",
+        Value,
+        "idn-voice-server: seconds between two looks at the Site Manager for what changed: users, passwords, withdrawn tokens (default 5)",
+    ),
+    s(
+        "IDN_VOICE_START_TOLD_S",
+        Value,
+        "idn-voice-server: seconds Voice may take to start, tried again meanwhile, before the event voice_failed says that it couldn't (default 30; 0: at once)",
     ),
     s(
         "IDN_VOICE_TRANSCRIPT_IN_PROCESS",

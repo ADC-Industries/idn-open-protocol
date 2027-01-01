@@ -105,7 +105,7 @@ int32_t idn_iem_set_master(const IdnIemReceiver *h, float db);
 char *idn_iem_mix_json(const IdnIemReceiver *h);      /* {"id","name","master_db","channels":{...}} or null */
 char *idn_iem_mixes_json(const IdnIemReceiver *h);    /* [{"id","name"}]: the mixes it may play */
 char *idn_iem_channels_json(const IdnIemReceiver *h); /* [{"id","name","color","pair","side"}] */
-char *idn_iem_status_json(const IdnIemReceiver *h);   /* {"connected","transport","buffer_ms","net_ms","net_learned_ms","loss_pct","latency_ms",
+char *idn_iem_status_json(const IdnIemReceiver *h);   /* {"connected","transport","buffer_ms","net_ms","net_learned_ms","brief_ms","dead_moments","longest_dead_ms","loss_pct","latency_ms",
                                                          "clock":"measured"|"estimated"|"not_believed"|"","clock_off_ms","way_or_clock_ms",...} */
 
 /* Meters: the desk's level of each flow channel (after its processing, before its fader),

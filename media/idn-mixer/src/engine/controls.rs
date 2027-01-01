@@ -389,6 +389,15 @@ pub fn controls() -> Value {
         "s",
         "lin",
     );
+    // The memory that may take at most.
+    v["desk"]["record_buffer_mb"] = ctl(
+        crate::desk::RECORD_BUFFER_MIN_MB as f64,
+        crate::desk::RECORD_BUFFER_MAX_MB as f64,
+        1.0,
+        crate::desk::RECORD_BUFFER_MB as f64,
+        "MB",
+        "lin",
+    );
     // How far a recording may be behind before that is a problem, and how long its disk must
     // keep up before it is over.
     v["desk"]["record_late_s"] = ctl(

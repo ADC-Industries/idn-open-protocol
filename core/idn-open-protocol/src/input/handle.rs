@@ -90,13 +90,17 @@ impl Input {
         })
     }
 
-    /// The next event, waiting up to `timeout`; `None` if nothing arrived.
+    /// The next event, waiting up to `timeout`; `None` if nothing arrived, or when it was
+    /// [woken](Input::wake).
     pub fn recv(&self, timeout: Duration) -> Option<InputEvent> {
         let mut q = self.queue.q.lock_ok();
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(e) = q.pop_front() {
                 return Some(e);
+            }
+            if std::mem::take(&mut q.woken) {
+                return None;
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -109,6 +113,14 @@ impl Input {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .0;
         }
+    }
+
+    /// Whoever waits in [`recv`](Input::recv) returns at once, without an event if there is
+    /// none; if nobody does, the next one to wait. From another thread that has something for
+    /// it.
+    pub fn wake(&self) {
+        self.queue.q.lock_ok().woken = true;
+        self.queue.ready.notify_all();
     }
 
     /// The next event if one is waiting, without waiting.

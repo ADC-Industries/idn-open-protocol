@@ -9,7 +9,7 @@ use crate::timed_recv::{Arrival, DelayMode, ReceiveSettings, Receiver};
 use crate::{Playback, PlaybackConfig};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::discovery;
-use idn_open_protocol::input::{Input, InputConfig, InputEvent};
+use idn_open_protocol::input::{ConnectionState, Input, InputConfig, InputEvent};
 use idn_sound::delay::NetWait;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -151,11 +151,11 @@ pub(super) fn recv_routable(
 ) {
     use idn_open_protocol::node::routing::{AudioReceiver, Router, RouterConfig, RouterEvent};
     let fail = |m: String| -> ! {
-        eprintln!("idn-audio: {m}");
+        idn_common::err_line!("idn-audio: {m}");
         // The stop hooks first: a virtual device made for it (mic's microphone) is taken
         // out of the sound server, not left there recording silence.
         idn_open_protocol::shutdown::run_hooks();
-        std::process::exit(1)
+        idn_common::log::exit(1)
     };
     let node = Arc::new(
         idn_open_protocol::node::Node::connect("idn-audio")
@@ -170,7 +170,7 @@ pub(super) fn recv_routable(
             .unwrap_or_else(|e| fail(e.to_string())),
     );
     let st = first.stats();
-    println!(
+    idn_common::tool_line!(
         "receiver {name:?}: {n} of {:?}'s {} channels ({} Hz), {}; routes: {}",
         st.device,
         dev_ch,
@@ -248,6 +248,7 @@ pub(super) fn recv_routable(
                         receiver.arrived_at(&arrival, now, clock);
                     }
                 }
+                RouterEvent::Connected(tx) => places.lock_ok().connected(tx),
                 RouterEvent::Gone(tx) => {
                     if let Some(receiver) = &*timed.lock_ok() {
                         receiver.gone(tx);
@@ -305,7 +306,7 @@ pub(super) fn recv_routable(
             };
             again.opened();
             if again.say(&line) {
-                println!("{line}");
+                idn_common::tool_line!("{line}");
             }
         }
         let done = seconds > 0 && start.elapsed() >= Duration::from_secs(seconds);
@@ -320,7 +321,7 @@ pub(super) fn recv_routable(
         }
         if Instant::now() >= next || done {
             let routes = rx.routes();
-            println!(
+            idn_common::tool_line!(
                 "{:4.0} s: {} route(s){}",
                 start.elapsed().as_secs_f64(),
                 routes.len(),
@@ -333,7 +334,7 @@ pub(super) fn recv_routable(
             let receiver = timed.lock_ok().clone();
             if let Some(receiver) = receiver {
                 for (tx, line) in receiver.lines() {
-                    println!("      {tx}: {line}");
+                    idn_common::tool_line!("      {tx}: {line}");
                 }
                 keep(&cards, receiver.calls_late_ns());
             }
@@ -444,8 +445,8 @@ pub(super) fn recv(mut args: idn_open_protocol::cli::Args) {
         idn_open_protocol::trust::DeviceRole::Input,
     );
     let mut playback = Some(Playback::start(&cfg).unwrap_or_else(|e| {
-        eprintln!("{e}");
-        std::process::exit(1)
+        idn_common::err_line!("{e}");
+        idn_common::log::exit(1)
     }));
     let input = Input::open(InputConfig {
         discovery_server: server,
@@ -461,7 +462,7 @@ pub(super) fn recv(mut args: idn_open_protocol::cli::Args) {
     })
     .unwrap_or_else(|e| args.fail(&format!("input: {e}")));
     let st = playback.as_ref().expect("just opened").stats();
-    println!(
+    idn_common::tool_line!(
         "playing {source:?} on {:?} ({} ch {} Hz), {}",
         st.device,
         st.device_channels,
@@ -545,6 +546,9 @@ pub(super) fn recv(mut args: idn_open_protocol::cli::Args) {
                 }
             }
             Some(InputEvent::State(s)) => {
+                if matches!(s, ConnectionState::Connected(_)) {
+                    places.connected(&source);
+                }
                 let st = input.stats();
                 aside.say(format!(
                     "{s:?}; encrypted: {}",
@@ -602,7 +606,7 @@ mod tests {
     use crate::timed_recv::ends;
     use idn_open_protocol::input::AudioIn;
     use idn_open_protocol::media::AudioHeader;
-    use idn_sound::time::{Account, Clock, start_of};
+    use idn_sound::time::{Account, Clock, Ns, start_of};
 
     const RATE: u32 = 48_000;
     /// A source's block: 10 ms.
@@ -741,6 +745,14 @@ mod tests {
         assert_ne!(other.clock, first.clock);
         places.gone("A");
         assert_eq!(places.of("A", &a, 0).first, 0);
+        // Connected to again it goes on, unless some of its sound is missing then.
+        for (missing_ms, goes_on) in [(0, true), (100, false)] {
+            let mut places = Places::default();
+            let first = places.of("A", &a, 0);
+            places.connected("A");
+            let next = places.of("A", &a, Ns::from(10 + missing_ms) * 1_000_000);
+            assert_eq!(next.clock == first.clock, goes_on, "{missing_ms} ms");
+        }
         let own = Account::taken(96, RATE, Clock::Site(3));
         a.account = Some(own);
         assert_eq!(places.of("B", &a, 0), own);

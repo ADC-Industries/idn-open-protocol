@@ -413,9 +413,12 @@ pub struct Counters {
     /// Packets not played because their frame was covered by then: they came after its time, or
     /// after the frame behind it.
     pub late: u64,
+    /// Frames that the desk says it sent late itself: it was short of processor.
+    pub desk_late: u64,
     /// Frames that never came, by the numbers of later ones.
     pub lost: u64,
-    /// Frames the codec covered (lost, late, or not to be decoded).
+    /// Frames the codec covered (lost, late, or not to be decoded). Also those that were heard
+    /// after their cover, since more was waited from then on.
     pub concealed: u64,
     /// Times sound was missing where the codec had not covered it: the engine's own cover,
     /// which fades to silence, took over.
@@ -447,6 +450,14 @@ pub struct Status {
     /// ([`Config::net_wait`] set to learn, with no ceiling), ms.
     pub net_ms: f32,
     pub net_learned_ms: f32,
+    /// What is waited at least just now because sound was held up a moment ago (a desk short of
+    /// processor, a radio link that hangs), ms: it is let go of some seconds after the last
+    /// time. 0: nothing.
+    pub brief_ms: f32,
+    /// How often the network brought nothing for longer than a fifth of a second and then all
+    /// of it at once, and for how long at the most, ms: no delay is made for that.
+    pub dead_moments: u64,
+    pub longest_dead_ms: f64,
     /// Packets lost lately (%, about the last second).
     pub loss_pct: f32,
     /// The session's round trip (KEEPALIVE to REPLY), ms.
@@ -494,6 +505,8 @@ impl Status {
             "transport": self.transport.name(), "asked": self.asked.name(),
             "buffer_ms": r1(self.buffer_ms), "target_ms": r1(self.target_ms),
             "net_ms": r1(self.net_ms), "net_learned_ms": r1(self.net_learned_ms),
+            "brief_ms": r1(self.brief_ms),
+            "dead_moments": self.dead_moments, "longest_dead_ms": self.longest_dead_ms,
             "loss_pct": r1(self.loss_pct), "rtt_ms": self.rtt_ms.map(r1),
             "clock": self.clock, "clock_off_ms": self.clock_off_ms.map(r1),
             "way_or_clock_ms": self.way_or_clock_ms.map(r1),
@@ -501,6 +514,7 @@ impl Status {
             "latency_ms": r1(self.latency_ms),
             "channels": self.channels,
             "counters": {"packets": c.packets, "duplicates": c.duplicates, "late": c.late,
+                         "desk_late": c.desk_late,
                          "lost": c.lost, "concealed": c.concealed, "underruns": c.underruns,
                          "skips": c.skips, "restarts": c.restarts},
             "subscribes": self.subscribes, "output_errors": self.output_errors,

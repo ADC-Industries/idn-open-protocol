@@ -174,6 +174,7 @@ impl Builder {
             host: None,
             node: None,
             voice: false,
+            voice_elsewhere: false,
             voice_https: None,
             messaging: None,
             programs_dir: None,

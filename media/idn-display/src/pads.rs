@@ -32,7 +32,7 @@ pub fn start(link: Arc<Link>) {
             // Whether the source takes control now (Windows asks the pads slowly while not).
             let active = || link.controllable.load(Ordering::Relaxed);
             if let Err(e) = run(send, active) {
-                eprintln!("idn-display: gamepads: {e}");
+                idn_common::err_line!("idn-display: gamepads: {e}");
             }
         });
 }
@@ -146,7 +146,7 @@ fn run(
                     break;
                 };
                 if let Some(pad) = open(&path) {
-                    eprintln!("idn-display: gamepad {} ({})", slot + 1, path.display());
+                    idn_common::err_line!("idn-display: gamepad {} ({})", slot + 1, path.display());
                     pads[slot] = Some(pad);
                 }
             }
@@ -181,7 +181,7 @@ fn run(
                     if pad.sent.is_some() {
                         send(n, 0, [0; 6]);
                     }
-                    eprintln!("idn-display: gamepad {} gone", n + 1);
+                    idn_common::err_line!("idn-display: gamepad {} gone", n + 1);
                     *slot = None;
                     continue;
                 }
@@ -294,13 +294,13 @@ fn run(
                     if pad.sent.is_some() {
                         send(n, 0, [0; 6]);
                     }
-                    eprintln!("idn-display: gamepad {} gone", n + 1);
+                    idn_common::err_line!("idn-display: gamepad {} gone", n + 1);
                     *pad = Slot::default();
                 }
                 continue;
             }
             if !pad.on {
-                eprintln!("idn-display: gamepad {}", n + 1);
+                idn_common::err_line!("idn-display: gamepad {}", n + 1);
                 pad.on = true;
             }
             if pad.sent.is_some() && st.dwPacketNumber == pad.packet {

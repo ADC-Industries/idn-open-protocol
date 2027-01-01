@@ -85,9 +85,9 @@ pub(super) fn hosts_server(s: &Settings) -> bool {
             == Some(&idn_open_protocol::discovery::hostname().to_ascii_lowercase())
 }
 
-/// Now as `YYYY-MM-DD hh:mm:ss` UTC.
-pub(super) fn utc_now() -> String {
-    let t = idn_common::epoch::secs() as i64;
+/// `at_s` (seconds since 1970) as `YYYY-MM-DD hh:mm:ss` UTC.
+pub(super) fn utc_text(at_s: u64) -> String {
+    let t = at_s as i64;
     let (days, secs) = (t.div_euclid(86_400), t.rem_euclid(86_400));
     let (y, m, d) = idn_common::epoch::civil_from_days(days);
     format!(

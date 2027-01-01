@@ -326,6 +326,7 @@ pub fn pipe_client(pipe: usize) -> Option<PipeClient> {
         let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut tok) != 0;
         if RevertToSelf() == 0 {
             // Never go on as the client.
+            idn_common::log::before_exit();
             std::process::abort();
         }
         if !opened {

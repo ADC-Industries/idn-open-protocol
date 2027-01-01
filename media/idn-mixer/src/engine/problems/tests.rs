@@ -248,7 +248,7 @@ fn plugins_recorder_x32_cards_and_load() {
         free: Some((50_000_000_000, 100_000_000_000)),
         dropped: 0,
         lag_s: 0.0,
-        buffer_s: 4,
+        buffer_s: 4.0,
     });
     assert!(w.round(&l, at(3)).is_empty());
     l.record.as_mut().unwrap().free = Some((3_000_000_000, 100_000_000_000));
@@ -1179,7 +1179,7 @@ fn recording(folder: &str, dropped: u64, lag_s: f64) -> Look {
             path: format!("/rec/{folder}"),
             dropped,
             lag_s,
-            buffer_s: 4,
+            buffer_s: 4.0,
             ..Default::default()
         }),
         record_late_s: 2.0,
@@ -1291,6 +1291,143 @@ fn a_recordings_end_ends_its_late_problem() {
     assert_eq!((e[1].1, &e[1].3["dropped_blocks"]), ("ok", &json!(9)));
     assert_eq!(w.problems().len(), 1);
     assert!(w.round(&l, now).is_empty());
+}
+
+/// The event of a recording's end has its numbers at that end, not those of the last look at
+/// it, whether nothing or another recording is there by then. One that ended before is not
+/// taken for it.
+#[test]
+fn a_late_recordings_end_has_its_last_numbers() {
+    let now = Instant::now();
+    let with_ended = |mut l: Look, of: &[(&str, u64)]| {
+        let ended = |(folder, dropped): &(&str, u64)| recording(folder, *dropped, 0.0).record;
+        l.ended = of.iter().filter_map(ended).collect();
+        l
+    };
+    for after in [Look::default(), recording("Monday", 0, 0.0)] {
+        let mut w = Watcher::default();
+        w.round(&recording("Sunday", 40, 0.0), now);
+        w.round(&recording("Sunday", 3_455, 5.0), now);
+        let l = with_ended(after, &[("Friday", 3), ("Sunday", 7_900)]);
+        let e = w.round(&l, now);
+        assert_eq!((names(&e), e[0].1), (vec!["recorder_late"], "ok"));
+        assert_eq!(e[0].3["dropped_blocks"], 7_900);
+        assert!(e[0].2.contains("7900 blocks were lost"), "{}", e[0].2);
+        assert!(w.problems().is_empty());
+    }
+}
+
+/// A recording stopped leaves the watch its own count, which it still has once the recorder is
+/// gone.
+#[test]
+fn a_stopped_recording_leaves_its_numbers() {
+    let folder = idn_common::testing::TempDir::new("mixer-ended-numbers");
+    let c = console("Ended numbers test", |cfg| {
+        cfg.recordings = Some(folder.to_path_buf());
+    });
+    for (k, name) in ["One", "Two"].into_iter().enumerate() {
+        c.record_start(Some(vec![1]), Some(name)).unwrap();
+        // (Lost, as the clock counts it.)
+        let count = c
+            .shared
+            .recorder
+            .lock_ok()
+            .as_ref()
+            .map(|r| r.dropped_count());
+        count.expect("recording").fetch_add(7, Ordering::Relaxed);
+        match k {
+            0 => c.record_stop().unwrap(),
+            _ => c.record_stop_later().unwrap(),
+        };
+        let l = look(&c.shared);
+        assert!(l.record.is_none());
+        let last = l.ended.last().expect("nothing left");
+        assert_eq!((last.folder.as_str(), l.ended.len()), (name, k + 1));
+        assert!(last.dropped >= 7, "{last:?}");
+    }
+}
+
+/// A desk told to keep little of a recording in memory keeps fewer seconds than asked for,
+/// and the answer of `record_start`, the state and the watch say how many.
+#[test]
+fn a_recordings_memory_is_bounded_and_said() {
+    let folder = idn_common::testing::TempDir::new("mixer-buffer-mb");
+    let c = console("Buffer memory test", |cfg| {
+        cfg.recordings = Some(folder.to_path_buf());
+        cfg.rate = Some(96_000);
+    });
+    c.desk(&json!({"record_buffer_s": 30, "record_buffer_mb": 16}))
+        .unwrap();
+    // 4 channels at 96 kHz are 1.46 MB a second: 10.9 s in 16 MB.
+    let started = c
+        .command_answer_as(
+            &idn_web::Who::host("test"),
+            "record_start",
+            &json!({"channels": [1, 2, 3, 4]}),
+        )
+        .unwrap();
+    let s = started["buffer_s"].as_f64().expect("not said");
+    assert!((10.7..11.0).contains(&s), "{started}");
+    let mb = started["buffer_mb"].as_f64().expect("not said");
+    assert!((15.8..=16.0).contains(&mb), "{started}");
+    let record = &c.state()["record"];
+    assert_eq!(
+        (&record["buffer_s"], &record["buffer_mb"]),
+        (&started["buffer_s"], &started["buffer_mb"])
+    );
+    assert_eq!(look(&c.shared).record.expect("recording").buffer_s, s);
+    c.record_stop().unwrap();
+}
+
+/// The watch waits for no disk: with the desk's files held up, as by a disk that hangs, what
+/// goes wrong and what is over is told all the same.
+#[test]
+fn the_watch_goes_on_while_the_desks_files_hang() {
+    use idn_common::testing::{TempDir, wait_for};
+    let state = TempDir::new("mixer-watch-hangs");
+    let c = console("Hanging disk test", |cfg| {
+        cfg.state_dir = Some(state.to_path_buf());
+    });
+    c.command(
+        "channel",
+        &json!({"n": 1, "input_b": 2, "failover": true, "shown": true}),
+    )
+    .unwrap();
+    let held = c.shared.saving.desk.lock_ok();
+    // (More than one change: a watch on the saving's own thread told the first.)
+    for (k, (live, level)) in [(false, "warning"), (true, "ok"), (false, "warning")]
+        .into_iter()
+        .enumerate()
+    {
+        c.shared
+            .desk
+            .lock_ok()
+            .set_live(vec![live, true, true, true]);
+        wait_for("the watch's event", Duration::from_secs(30), || {
+            let (all, _) = c.failure_events().since(0);
+            let mut told = all.iter().filter(|e| e["event"] == "failover");
+            told.nth(k).is_some_and(|e| e["level"] == level)
+        });
+    }
+    drop(held);
+}
+
+/// The desk's problems are told while a file that couldn't be read is being read again, its
+/// disk hanging: with what was known before.
+#[test]
+fn the_problems_are_told_while_a_file_is_read() {
+    let c = crate::engine::pretend::desk("Unread file test", 4, 128);
+    let file = SNAPSHOTS_FILE;
+    c.shared.unread.lock_ok().insert(file, "no disk".into());
+    let told = || {
+        let all = c.problems();
+        all.iter()
+            .any(|p| p["file"] == file && p["error"] == "no disk")
+    };
+    assert!(told());
+    let held = c.shared.unread.lock_ok();
+    assert!(told());
+    drop(held);
 }
 
 fn playing(recording: &str, underruns: u64) -> Look {
@@ -1406,6 +1543,8 @@ fn by_time(source: &str, off_ms: Option<f64>) -> NetState {
         late_least_ms: off_ms,
         clock_left_out: 0,
         learned_from_kept_ms: None,
+        dead_moments: 0,
+        longest_dead_ms: 0.0,
         away: false,
     }
 }

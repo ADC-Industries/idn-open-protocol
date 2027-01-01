@@ -182,7 +182,7 @@ impl App {
         w.set_cursor_visible(!lock || !ok);
         self.locked = lock && ok;
         if self.locked {
-            eprintln!("idn-display: the mouse is the game's (Ctrl+Alt lets it go)");
+            idn_common::err_line!("idn-display: the mouse is the game's (Ctrl+Alt lets it go)");
         }
     }
 
@@ -224,7 +224,7 @@ static PROBING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 /// first's end the second's probes).
 fn probe(link: Arc<receive::Link>) -> bool {
     if PROBING.swap(true, Ordering::AcqRel) {
-        eprintln!("idn-display: latency probes are already running");
+        idn_common::err_line!("idn-display: latency probes are already running");
         return false;
     }
     let spawned = std::thread::Builder::new()
@@ -253,11 +253,11 @@ fn probe(link: Arc<receive::Link>) -> bool {
             link.probes.lock_ok().clear();
             let mut ms = link.probe_ms.lock_ok().clone();
             if ms.is_empty() {
-                eprintln!("idn-display: no probe answered (the source takes no control, or doesn't answer probes)");
+                idn_common::err_line!("idn-display: no probe answered (the source takes no control, or doesn't answer probes)");
                 return;
             }
             ms.sort_by(f64::total_cmp);
-            eprintln!(
+            idn_common::err_line!(
                 "idn-display: round trip to the source's next picture: median {:.1} ms, worst {:.1} ms ({} of 10)",
                 ms[ms.len() / 2],
                 ms[ms.len() - 1],

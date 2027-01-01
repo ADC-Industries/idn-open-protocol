@@ -70,16 +70,16 @@ pub fn main_with(args: impl IntoIterator<Item = String>) -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(e) => {
-            eprintln!("idn-aoip: {e}\n\n{USAGE}");
+            idn_common::err_line!("idn-aoip: {e}\n\n{USAGE}");
             return ExitCode::from(2);
         }
     };
-    println!("{NOTICE}");
+    idn_common::tool_line!("{NOTICE}");
     idn_open_protocol::shutdown::install();
     match run(args, host) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("idn-aoip: {e}");
+            idn_common::err_line!("idn-aoip: {e}");
             ExitCode::FAILURE
         }
     }
@@ -222,7 +222,7 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
     // Under the Node: started again at once; by hand: said, and ended with a failure.
     if again {
         if idn_common::switches::on("IDN_SUPERVISED") {
-            std::process::exit(idn_common::supervisor::AGAIN_NOW);
+            idn_common::log::exit(idn_common::supervisor::AGAIN_NOW);
         }
         return Err("this machine's network card or its address changed: start it again".into());
     }
@@ -238,8 +238,8 @@ fn site_clock() -> Result<FollowedClock, String> {
     let clock = Arc::new(SiteClock::default());
     clock.wait_usable()?;
     match idn_open_protocol::node::clock::ptp_grandmaster() {
-        Some(gm) => println!("site clock: PTP, leader {gm}"),
-        None => println!(
+        Some(gm) => idn_common::tool_line!("site clock: PTP, leader {gm}"),
+        None => idn_common::tool_line!(
             "site clock: this machine's own (no PTP leader): the other network's equipment won't line up with it; set the Node's clock-protocol to v1 or v2 as that network's leader speaks"
         ),
     }
@@ -290,14 +290,14 @@ fn make_device(
     if let Some(old) = renamed_from {
         // The name it is given now, over the one it kept.
         device.identity.name = args.device_name.clone();
-        eprintln!(
+        idn_common::err_line!(
             "idn-aoip: {old:?} renamed {:?}: its setup kept",
             args.device_name
         );
     }
     let cleaned = state::clean(&mut device);
     if cleaned > 0 {
-        eprintln!(
+        idn_common::err_line!(
             "idn-aoip: {cleaned} saved name(s) or subscription(s) outside the rules: set back"
         );
     }
@@ -305,7 +305,7 @@ fn make_device(
     device.active_latency_ns = device.rx_latency_ns;
     // Kept from its first start (its device ID with it).
     if let Err(e) = state::save(state_file, &device) {
-        eprintln!("idn-aoip: {e}");
+        idn_common::err_line!("idn-aoip: {e}");
     }
     if let Some(from) = &args.subscribe_from {
         for (i, c) in device.rx.iter_mut().enumerate() {
@@ -315,7 +315,7 @@ fn make_device(
             });
             c.status = status::UNRESOLVED;
         }
-        println!("subscribed {} channels from {from:?}", args.rx);
+        idn_common::tool_line!("subscribed {} channels from {from:?}", args.rx);
     }
     Ok(device)
 }
@@ -342,7 +342,7 @@ fn make_rings(
     ));
     let rings_file = state_dir.join("rings");
     if let Err(e) = idn_common::fsutil::write_private(&rings_file, rings.descriptor().as_bytes()) {
-        eprintln!(
+        idn_common::err_line!(
             "idn-aoip: {}: {e} (a desk on this machine can't use the device directly)",
             rings_file.display()
         );
@@ -407,7 +407,7 @@ fn unclash_name(ip: Ipv4Addr, ports: Option<u16>, device: &mut Device) {
     {
         let base: String = device.identity.name.chars().take(29).collect();
         let next = format!("{base}-2");
-        eprintln!(
+        idn_common::err_line!(
             "idn-aoip: the name {:?} is another device's on this network: {next:?} instead",
             device.identity.name
         );
@@ -464,7 +464,7 @@ fn register_goodbyes(
 
 /// The start line: the name, channels, latency and rate on the network.
 fn say_on_network(name_in_use: &str, args: &args::Args, latency_in_use_ms: f64) {
-    println!(
+    idn_common::tool_line!(
         "on the network as {:?}: {} channels in, {} out, {} ms latency, {} Hz",
         name_in_use,
         args.rx,
@@ -578,7 +578,7 @@ fn start_idn_source(
             )
             .map_err(|e| e.to_string())?,
         );
-        println!("into IDN as the source \"{host} ({})\"", args.name);
+        idn_common::tool_line!("into IDN as the source \"{host} ({})\"", args.name);
     }
     Ok(idn_out)
 }
@@ -626,7 +626,7 @@ fn start_idn_receiver(
             )
             .map_err(|e| e.to_string())?,
         );
-        println!(
+        idn_common::tool_line!(
             "from IDN: the receiver {:?} in the routing matrix",
             args.name
         );
@@ -715,17 +715,17 @@ fn watch(
             break;
         }
         if let Some(name) = server.dead() {
-            eprintln!("idn-aoip: the thread {name:?} ended; stopping");
+            idn_common::err_line!("idn-aoip: the thread {name:?} ended; stopping");
             break;
         }
         if let Some(name) = engine.dead() {
-            eprintln!("idn-aoip: the thread {name:?} ended; stopping");
+            idn_common::err_line!("idn-aoip: the thread {name:?} ended; stopping");
             break;
         }
         if let Some(t) = threads.iter().chain(workers).find(|t| t.is_finished())
             && !stop.load(Ordering::Relaxed)
         {
-            eprintln!(
+            idn_common::err_line!(
                 "idn-aoip: the thread {:?} ended; stopping",
                 t.thread().name().unwrap_or("?")
             );
@@ -744,10 +744,10 @@ fn watch(
                 // At two looks in a row (10–20 s): not a moment's flap.
                 if address_gone >= 2 {
                     match change {
-                        Some(address::Change::Replugged) => eprintln!(
+                        Some(address::Change::Replugged) => idn_common::err_line!(
                             "idn-aoip: the network card with {ip} was away and is back; starting again on it"
                         ),
-                        _ => eprintln!(
+                        _ => idn_common::err_line!(
                             "idn-aoip: this machine's address {ip} is gone; starting again on its new one"
                         ),
                     }
@@ -789,7 +789,7 @@ fn on_event(
                 Change::Subscription(_) => {
                     let _ = wake_tx.send(());
                 }
-                Change::Latency(ns) => println!(
+                Change::Latency(ns) => idn_common::tool_line!(
                     "receive latency set to {:.1} ms: kept, used from the next start",
                     f64::from(ns) / 1e6
                 ),
@@ -810,7 +810,7 @@ fn expire_flows(engine: &Engine, server: &Server) {
             continue;
         }
         if server.device.lock_ok().tx_flows.expired(n, to) {
-            println!("flow {n} to {to}: no keepalives for 4 s; stopped");
+            idn_common::tool_line!("flow {n} to {to}: no keepalives for 4 s; stopped");
         }
     }
 }
@@ -831,7 +831,7 @@ fn say_routes(
                     Some(was) => *was != now,
                 };
                 if changed {
-                    println!("{}", from_idn::routes_taken_line(&now));
+                    idn_common::tool_line!("{}", from_idn::routes_taken_line(&now));
                 }
                 *routes_said = Some(now);
             }
@@ -856,11 +856,11 @@ fn save_with_origin(
     let again = failed.is_some();
     if failed != *said {
         match &failed {
-            Some(e) => eprintln!(
+            Some(e) => idn_common::err_line!(
                 "idn-aoip: {e}; tried again every {} s",
                 SAVE_AGAIN.as_secs()
             ),
-            None => println!("the device's settings are saved again"),
+            None => idn_common::tool_line!("the device's settings are saved again"),
         }
         *said = failed;
     }
@@ -894,7 +894,7 @@ fn say_status(sh: Shared, started: Instant) {
     // `println!` both were held until it was out, and a blocked output stopped the sound.)
     let flows_in = engine.rx.lock_ok().len();
     let flows_out = engine.tx.lock_ok().len();
-    println!(
+    idn_common::tool_line!(
         "{:5.0} s: in {} blocks ({} skips, peak {}), out {} blocks ({} skips, {} late, peak {}), packets {} sent {} received {} dropped, {} flows in {} out, clock {}{}",
         started.elapsed().as_secs_f64(),
         in_counts.blocks.load(Ordering::Relaxed),
@@ -942,7 +942,7 @@ fn finish(
         // A copy saved: the device isn't held while the disk writes.
         let copy = server.device.lock_ok().clone();
         if let Err(e) = state::save(state_file, &copy) {
-            eprintln!("idn-aoip: {e}");
+            idn_common::err_line!("idn-aoip: {e}");
         }
     }
     server.shutdown();

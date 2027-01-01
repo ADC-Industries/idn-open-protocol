@@ -50,7 +50,7 @@ pub(super) fn listen(mut args: idn_open_protocol::cli::Args) {
     let names: Vec<String> = cfg.listen.iter().map(|c| c.name.clone()).collect();
     let v = Viewer::start(port, cfg, Arc::new(Ffmpeg::probe()))
         .unwrap_or_else(|e| args.fail(&format!("TCP port {port}: {e}")));
-    eprintln!(
+    idn_common::err_line!(
         "listening on phones: WHEP at http://{}:{}/whep/CHANNEL ({}); the page is the host program's",
         idn_open_protocol::discovery::hostname(),
         v.port(),

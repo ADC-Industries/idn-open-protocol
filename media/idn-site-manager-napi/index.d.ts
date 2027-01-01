@@ -79,8 +79,17 @@ export interface EndpointOptions {
    * setFeatures() (or `POST /voice/api/settings`) changes them while it runs. At a later
    * start an option counts only where it differs from the one Voice last started with, so a
    * change made meanwhile outlives a restart with the same options.
+   *
+   * `'elsewhere'`: voice and messaging on (`messaging: false`: voice only), run by the program
+   * `idn-voice-server` on the same `dataDir`, so that talks, calls and phones stay while this
+   * endpoint restarts. That program takes the two from this endpoint when either starts, as the
+   * table says. `/voice` on this endpoint's port goes on working: what comes there is
+   * passed on, and so are setFeatures(), setVoiceOrigins(), voiceSessions() and app data; each
+   * is refused with `not_reached` (503) while the Voice server doesn't answer. `GET /api/voice`
+   * says where Voice is once its program has told it: `urls`, `link`, and `local`, the address on
+   * this machine whose `/api/…` takes the endpoint's API key.
    */
-  voice?: boolean;
+  voice?: boolean | 'elsewhere';
   /**
    * Text messages in IDN Voice (default: as `voice`). True without `voice`: Voice runs with
    * messages alone: no talk, call, recording or feed; sign-in, presence and SOS as always.
@@ -491,6 +500,19 @@ export interface VoiceInfo {
   latency?: 'standard' | 'low' | 'datagram';
   /** The channels with `talkback` on. */
   talkback?: string[];
+  /**
+   * With `voice: 'elsewhere'`: true, and all of the above is what the Voice server last said
+   * of itself (`enabled` false: it never did). `urls`: this endpoint's public ones too, where
+   * `/voice` is passed on.
+   */
+  elsewhere?: boolean;
+  /**
+   * With `voice: 'elsewhere'`: where programs on this machine reach Voice over plain HTTP
+   * (`http://127.0.0.1:PORT/voice`): its administrators' API under `/api/…`, with the
+   * endpoint's API key as `Authorization: Bearer`. Port 29205 unless the Voice server's
+   * `IDN_VOICE_LOCAL_PORT` sets another, or another program has it (a free one then).
+   */
+  local?: string;
 }
 
 /** What is switched on for the site in IDN Voice (its settings `voice_on`, `messaging_on` and `data_on`). */
@@ -848,7 +870,8 @@ export type RefusalCode =
   | 'bad_request' | 'machine_offline' | 'machine_refused' | 'timeout' | 'code_wrong'
   | 'code_used' | 'code_expired' | 'code_revoked' | 'no_link' | 'no_site' | 'in_site'
   | 'in_use' | 'conflict' | 'busy' | 'too_many' | 'too_large' | 'no_room' | 'not_running'
-  | 'turned_off' | 'unsupported' | 'outside_failed' | 'archived' | 'cloud'
+  | 'site_away' | 'not_reached' | 'turned_off' | 'unsupported' | 'outside_failed' | 'archived'
+  | 'cloud'
   | 'no_such_item' | 'pinned' | 'sign_in_refused' | 'store_full' | 'store_unreachable'
   | 'copy_missing' | 'copy_differs' | 'copy_unverified' | 'cancelled' | 'refused_by_store'
   | 'failed' | 'ffmpeg_not_found' | 'no_media_worker' | 'internal';
@@ -1049,6 +1072,11 @@ export interface Snapshot {
   files: number;
   bytes: number;
   voice_recordings: boolean;
+  /**
+   * Voice's store (its messages, settings and recordings' entries) isn't in it: Voice runs in a
+   * program of its own that gave no copy of it. Take another once that one is back.
+   */
+  voice_left_out: boolean;
 }
 
 /** A machine revoked (`revocations()`). */
@@ -1351,10 +1379,14 @@ export interface Health {
   voice_recordings: VoiceRecordingsHealth | null;
   /** How Voice keeps its messages, entries and settings, and what is wrong with them; null while Voice isn't running. */
   voice: VoiceHealth | null;
+  /** With `voice: 'elsewhere'`: whether the Voice server is heard; null: Voice runs here, or wasn't asked for. */
+  voice_elsewhere: VoiceElsewhere | null;
   /**
    * What is wrong with the Voice asked for: `not_started`, `https_off` (it runs without the
    * HTTPS port asked for) or `link_off` (without IDN's link on the site's door), each
-   * tried again until it is there; null: nothing, or it wasn't asked for. The log says why.
+   * tried again until it is there; `voice_away`: with `voice: 'elsewhere'`, the Voice server was
+   * there once and isn't heard for `IDN_VOICE_SERVER_AWAY_S` (30 s); null: nothing, or it wasn't
+   * asked for. The log says why.
    */
   voice_error: string | null;
   /**
@@ -1366,6 +1398,14 @@ export interface Health {
   door: DoorHealth | null;
   /** Connections refused for want of room before anyone had vouched for them. */
   refused: RefusedHealth;
+}
+
+/** Voice in a program of its own, in the health (`Health.voice_elsewhere`). */
+export interface VoiceElsewhere {
+  /** It is heard now (it asks every few seconds). */
+  reached: boolean;
+  /** When it was last heard since this start, ms since 1970; null: not yet. */
+  heard_ms: number | null;
 }
 
 /** What was refused for want of room (`Health.refused`): counted, not logged one by one. */
@@ -1789,8 +1829,8 @@ export declare class Endpoint {
    * once: talks and calls end when voice goes off, clients are told, texts stay kept. Voice
    * and messaging off: Voice runs on with sign-in, presence, SOS and app data only. Kept over a restart with the same options.
    * Audited as `voice.settings`. Refused: `bad_request` for anything but an object of these
-   * three, `not_running` when Voice doesn't run on this
-   * endpoint, `conflict` while the site's Voice settings can't be read.
+   * three, `not_running` when Voice doesn't run, `not_reached` when it runs elsewhere and its
+   * server doesn't answer now, `conflict` while the site's Voice settings can't be read.
    */
   setFeatures(change: FeaturesChange): Promise<VoiceFeatures>;
   /**
@@ -1798,8 +1838,10 @@ export declare class Endpoint {
    * may use Voice from now on, in place of those listed until now (`[]`: Voice's own pages
    * alone): for an application whose addresses change while it runs. Not kept: Voice's next
    * start takes the environment's `IDN_VOICE_ORIGINS` again, so call it after each start.
+   * (With Voice elsewhere a Voice server started again has them from this endpoint.)
    * Audited as `voice.origins`. Refused: `bad_request` when one of them isn't an origin
-   * (nothing changed), `not_running` when Voice doesn't run on this endpoint.
+   * (nothing changed), `not_running` when Voice doesn't run, `not_reached` when its server
+   * doesn't answer now.
    */
   setVoiceOrigins(origins: string[]): Promise<void>;
   /**
@@ -1807,7 +1849,7 @@ export declare class Endpoint {
    * word (1 to 32 of a-z, 0-9, _); `payload` at most `data_max_bytes` (16384 bytes of UTF-8).
    * Resolved: handed on, not that it arrived. Refused: `not_found` when it isn't waiting any
    * more (answered, or too late), `bad_request` or `too_large` (it still waits after these
-   * two), `not_running` when Voice doesn't run on this endpoint.
+   * two), `not_running` when Voice doesn't run, `not_reached` when its server doesn't answer now.
    */
   answerData(request: number, status: string, payload?: string): Promise<void>;
   /**
@@ -1815,13 +1857,14 @@ export declare class Endpoint {
    * session of the people `keys` that is connected now; `sessions`: how many it was handed to.
    * At most once: nothing is stored for people who aren't there, and 0 is no error. For more,
    * send again with an id of the application's own in the payload. Refused: `turned_off`,
-   * `too_large`, `bad_request`, `not_running` when Voice doesn't run on this endpoint.
+   * `too_large`, `bad_request`, `not_running` when Voice doesn't run, `not_reached` when its
+   * server doesn't answer now.
    */
   sendData(keys: string[], topic: string, payload: string): Promise<{ sessions: number }>;
   /**
    * Voice's sessions now, for an application that starts: read after its stream's hello
-   * (`voice.session` tells the changes from then on). `not_running` when Voice doesn't run on
-   * this endpoint.
+   * (`voice.session` tells the changes from then on). `not_running` when Voice doesn't run,
+   * `not_reached` when its server doesn't answer now.
    */
   voiceSessions(): Promise<VoiceSession[]>;
 

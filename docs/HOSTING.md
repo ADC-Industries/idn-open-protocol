@@ -57,6 +57,7 @@ rest. A field added in a later version then needs no change in your program.
 | `host` | `Option<(String, String)>` | This machine for that certificate: its device key's SPKI (hex) and its name. `None`: read from `IDN_SITE_HOST_SPKI` / `IDN_SITE_HOST_NAME`. |
 | `node` | `Option<String>` | The endpoint of this machine's Node, when it isn't where programs look by themselves (a Node in the same program): the `IDN_NODE` of the programs the Site Manager runs. `None`: as the environment says. |
 | `voice` | `bool` | IDN Voice (§SM.12): its HTTPS on `IDN_VOICE_HTTPS` (default: the API's port + 1, so 29203 beside the default 29202, and 29203 without the API; `off`: none), and at `/voice` on the link's HTTP port when the link runs. |
+| `voice_elsewhere` | `bool` | With `voice` or `messaging` on: Voice runs in the program `idn-voice-server` on the same folder ("Voice in a program of its own" below). |
 | `voice_https` | `Option<Option<SocketAddr>>` | Voice's HTTPS address in place of `IDN_VOICE_HTTPS`: `Some(None)` none, `Some(Some(addr))` that one, `None` as `voice` says. |
 | `messaging` | `Option<bool>` | Text messages in IDN Voice. `None`: as `voice`. `Some(true)` with `voice` off: Voice runs with messages alone ("Voice and messaging" below). |
 | `programs_dir` | `Option<PathBuf>` | IDN's programs folder (`idn-codec`, `rclone`) when it isn't your program's own; one a process, set before Voice looks. The same as a hosted Node's. Another than is set already, or one that isn't there, fails the start (one that wasn't there isn't kept: start again with the right one). |
@@ -135,10 +136,37 @@ start without Voice doesn't count as one. To change them while it runs, both off
 `Handle::set_voice_features(voice, messaging, data, by)`, an endpoint's
 `SiteManager::set_voice_features`, the binding's `setFeatures({ voice, messaging, data })`, or
 `POST /voice/api/settings`. What isn't given stays; the answer is all as they are now.
+With Voice in a program of its own the options are still the Site Manager's: that program takes
+them from it when either starts, by the same rule.
 `data` is app data's switch (`data_on`, on by default; below): it has no option at the start.
 Audited as `voice.settings`; refused with `not_running` while Voice isn't running, and with
 `conflict` while the site's Voice settings can't be read. From async Rust, call it on a
 blocking thread. `voice_info()`, `GET /api/v1/voice` and the health say them as `features`.
+
+**Voice in a program of its own.** With `voice_elsewhere: true` beside `voice: true`
+(`host::Config`, `SidecarOptions`; the binding's `voice: 'elsewhere'`; `IDN_VOICE=elsewhere` for
+the program), the Site Manager doesn't run Voice: the program `idn-voice-server` does, started on
+the same folder by the same account, or your own program with `idn_voice_server::run`. Talks,
+calls and phones then stay while the Site Manager restarts. It answers what that program asks of
+the site (on a loopback port of its own, with a key it writes to `voice/host.key`), passes on what
+comes under its own `/voice` (the API and WebSockets, the credential unchanged), and tells phones
+where Voice is: `GET /api/v1/voice` and `voice_info()` have `elsewhere: true`, and `local`, the
+address on this machine whose `/api/…` takes the site's API key. `{"enabled": false, "elsewhere":
+true}` until that program has said where it is; after that the last it said, over restarts.
+`set_voice_features`, `set_voice_origins`, `voice_sessions` and app data work as with Voice in the
+same process. While the Voice server doesn't answer, these and `/voice` are refused with
+`not_reached` (503). `voice_https`, `voice_recordings` and the door aren't Voice's then: its
+settings are `idn-voice-server`'s
+([core/idn-voice-server/README.md](../core/idn-voice-server/README.md), with what goes on while
+the Site Manager is away, backups, and what isn't there yet). One Voice server runs on a folder: a
+second one there ends with an error and changes nothing.
+
+A Voice server that is stopped says of each session that it ended. One that was killed, or whose
+machine lost its power, can't: your program hears no `ended` for the sessions of before, and the
+new one's session numbers begin at 1 again, so a number may name somebody else. When Voice is back
+(`voice_elsewhere.reached` is true again, or the event `voice_failed` with `part: "away"` comes with
+`over`), read `voice_sessions` (`voiceSessions()`) again and take that for all there are. The site's
+retained `presence` on MQTT stays as it was before until the new one has written its own.
 
 **App data on Voice's connection.** The host's program and a signed-in person's app can
 exchange small texts of their own on the connection the app has to Voice. The engine doesn't
@@ -223,7 +251,11 @@ again, 2 s to a minute apart, until they are there. A Voice that couldn't start 
 5 s to 5 minutes apart: `voice_retry_at_ms` says when next (ms since 1970; null while a try is under
 way). It stays null when trying again can't help: a setting is wrong, or Voice's database is damaged;
 put that right and start the Site Manager again. Meanwhile `/voice` and the calls that need Voice
-answer `not_running`. It has `voice` (null while Voice isn't running),
+answer `not_running`. With Voice in a program of its own these are what that program says of itself,
+and there is one more, `voice_away`: it was there once and isn't heard for
+`IDN_VOICE_SERVER_AWAY_S` seconds (30). `voice_elsewhere` is `{reached, heard_ms}` then (null
+otherwise): whether it is heard now, and when it last was. It has `voice` (null while Voice isn't
+running, or isn't heard),
 whatever the recordings' store: `features` (`voice`, `messaging`, `data`: what is on for the site), `store` (`waiting`: messages, recordings' entries and SOS
 records not written yet; `failing_since_ms`: since when writing fails, or the recordings' disk
 doesn't answer, null while both work;
@@ -587,6 +619,12 @@ least 8 characters, 512 MB at most (§SM.8).
   the link's file store) and a consistent copy of the open database (and of Voice's).
 - **Stopped:** `idn_site_manager::backup_stopped(dir, passphrase)`, the same contents from
   a stopped Site Manager's folder.
+- With Voice in a program of its own that program is asked for the copy of Voice's store; when it
+  gives none the backup is made without it, and the log says so (a snapshot's answer too, as
+  `voice_left_out`). Stop `idn-voice-server` before a restore, and start it again once the Site
+  Manager runs on what was restored: while it runs, a Site Manager started with a restore staged,
+  and `restore-snapshot`, are refused with `in_use` and change nothing. A backup staged while it runs
+  says so already then: `stop_first` in the answer, and the log's line.
 - After putting a database backup back, mark each restored schema before the start, so
   the Site Manager renews what a restore must renew (a new stream id, unused tokens
   voided, the backup's named API keys and login tokens switched off: people sign in again,
@@ -615,12 +653,15 @@ is set aside at the next start.
 
 ```rust
 pub fn stage_restore(&self, backup: &[u8], passphrase: &str,
-    keep_api_keys: bool, keep_login_tokens: bool) -> io::Result<idn_open_protocol::backup::Manifest>
+    keep_api_keys: bool, keep_login_tokens: bool) -> io::Result<idn_site_manager::host::Staged>
 ```
 
 - It checks the passphrase and that the backup is a Site Manager's, then stages it to take
   the folder's place at the next start. Stop the Site Manager and start it again to
-  finish. It returns the backup's `Manifest` (`kind`, `created`, `build`, `files`).
+  finish. It returns `Staged`: `backup`, the backup's `Manifest` (`kind`, `created`, `build`,
+  `files`; read from `Staged` itself too), and `stop_first`, what else to stop before that start, in
+  words: `Some` while `idn-voice-server` runs on the folder, else `None`. `POST /api/v1/restore` and
+  `restore/take_place` have `stop_first` too (`null` without one).
 - It is refused once machines other than this one have joined the site. This machine's
   own members don't count: the machine named by `Config::host` (else
   `IDN_SITE_HOST_SPKI`), and the services you joined with `join_own_site`. After the
@@ -805,7 +846,10 @@ let a = SiteManager::start(Config {
 inputs from the routing matrix, `state_dir` to keep the desk and its snapshots (`None`:
 in memory only), and `mdns: Some(false)` for a headless test. The plugin host is
 `plugin_host`, else the one `IDN_PLUGIN_HOST` names, else the helper `idn-plugin-host` (§6). It
-must be of the same build as the desk.
+must be of the same build as the desk. `keep_up` (`KeepUpConfig`) says how the desk keeps up on a
+machine short of processor: `catch_up`, how late a block may start and still be made (50 ms;
+later, the desk goes on from now), and `breathe`, how often its clock pauses for a moment while it
+has blocks to make all the time (50 ms).
 
 One running desk a `state_dir`: starting another on the same folder is refused (`in_use`)
 until the first is dropped, in another program of the machine too (the running desk holds the
@@ -835,7 +879,7 @@ reaches the limit ends the program; the `idn mixer` program does.
 | `command(cmd, &json)` | Runs `POST /api/v1/<cmd>`'s body. Does **not** check the lock or a scope; not audited. Answers nothing but whether it was done. |
 | `run(Command)` | The same, typed: `idn_mixer::Command` serializes to `{"cmd", "body"}`. |
 | `command_as(&idn_web::Who, cmd, &json)` | Checks the caller's scope and the lock (a locked desk takes only `lock`; a musician's own IEM mix: `iem_mix`, `iem_playing`; `identify_input`, `identify_receiver` (without a tone), `latency_test`, `osc_clients`; the markers: `record_marker`, `marker_add`, `marker_set`, `marker_delete`; the track player: `player_load`, `player_play`, `player_pause`, `player_stop`, `player_next`, `player_jump`, `player_loop`, `player_count_in`, not `player_patch`; and `recording_desk`, `peaks_make`, `moves`, `edit_get`, `edit_history`), and writes the audit. |
-| `command_answer_as(…)` | As `command_as`, with the answer HTTP gives: the new one's `id` (`iem_mix_add`, `endpoint_add`, `render`), the recording's name (`record_start`) and how it went (`record_stop`), the marker, the moves or the edit list, the measurement (`latency_test`); `{}` for a command without one. |
+| `command_answer_as(…)` | As `command_as`, with the answer HTTP gives: the new one's `id` (`iem_mix_add`, `endpoint_add`, `render`), the recording's name and how much of it can wait for its disk (`record_start`) and how it went (`record_stop`), the marker, the moves or the edit list, the measurement (`latency_test`); `{}` for a command without one. |
 
 Commands with many keys take a struct you build with `..Default::default()`, so a key added
 later doesn't break your program: `Command::Desk(DeskPatch { block: Some(64),
@@ -1227,6 +1271,10 @@ product".
 cargo run -p idn-node --example hosted_site -- STATE_DIR [--restart N] [--help]
 ```
 
+With `--voice-elsewhere` it runs with Voice in a program of its own: start `idn-voice-server --data
+STATE_DIR/site-manager` beside it. `token NAME` and `withdraw NAME` on its standard input show
+`issue_token` for `app:voice` and `withdraw_tokens`, for a name that is no site user's too.
+
 What it does, in order:
 
 1. `idn_common::memory::tune()` and the process's one logger, before any thread (the first
@@ -1336,7 +1384,10 @@ them before you start the part that reads them. The ones a host most likely meet
 | `IDN_DATA_DOWNLOAD_MAX_GB`, `IDN_DATA_DOWNLOAD_KEEP_FREE_GB` | IDN Data: the biggest download, in GB (default 64; 0: no limit), and the room every download leaves on the media disk (default 2). |
 | `IDN_TOKENS_PER_USER` | The Site Manager; out of range (10 to 10000) fails `start`. |
 | `IDN_SITE_HOST_SPKI`, `IDN_SITE_HOST_NAME` | This machine for a restore, when `Config::host` is `None`. |
-| `IDN_VOICE`, `IDN_MESSAGING` | The program's `voice` and `messaging` (a host gives them in `Config`). |
+| `IDN_VOICE`, `IDN_MESSAGING` | The program's `voice` and `messaging` (a host gives them in `Config`). `IDN_VOICE=elsewhere`: `voice_elsewhere` too. |
+| `IDN_VOICE_SERVER_AWAY_S` | With `voice_elsewhere`: after how many seconds without a word from the Voice server the health and an event say so (default 30). |
+| `IDN_VOICE_LINK`, `IDN_VOICE_LINK_PUBLIC`, `IDN_VOICE_LOCAL_PORT`, `IDN_VOICE_SITE_AWAY_S`, `IDN_VOICE_SITE_REFRESH_S`, `IDN_VOICE_SITE_RECORD_TRIES`, `IDN_VOICE_START_TOLD_S` | `idn-voice-server`'s ([its README](../core/idn-voice-server/README.md)). |
+| `IDN_LOG_QUEUE` | How many log lines may wait for the process's logger, in every program, and as many for its standard output (default 2000; 1 to 100000). More are left out, and the log says how many. The logger runs on a thread of its own: before ending the process other than by returning from `main`, call `log::before_exit()`. |
 | `IDN_LOGIN_HOURS` | How long a login lasts, in hours, in every program and on Voice's page (default 12; 1 to 720). |
 | `IDN_VOICE_HTTPS` | IDN Voice's HTTPS listener. |
 | `IDN_DISCOVERY_PUBLIC` | The program's `discovery_public` (a host gives it in `Config`): `address[:port]` in numbers, comma separated, at most 8 (no port: 5959). Anything else stops the start. |

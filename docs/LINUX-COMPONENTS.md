@@ -382,7 +382,9 @@ not part of IDN; nothing else needs it.
   modprobe v4l2loopback exclusive_caps=1 card_label="IDN Camera"
   ```
 
-  `exclusive_caps=1`: browsers list the device as a camera only with it. `card_label`: the name they show.
+  `exclusive_caps=1`: browsers list the device as a camera only with it. `card_label`: the name they show; put your
+  product's own there. (`idn-display --camera-name` and the build settings `IDN_CAMERA_NAME` and
+  `IDN_CAMERA_CLSID` are for Windows: on Linux the option is refused, the settings do nothing.)
 - **Loading it at each start.** Two files:
 
   ```sh

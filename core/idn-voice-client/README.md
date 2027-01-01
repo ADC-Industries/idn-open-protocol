@@ -55,6 +55,8 @@ lookups. Nothing runs on the app's threads but the calls themselves.
   fades out and then goes on where it would be by now; `stats` counts it (`speaker_held`).
   An app that knows how long its output holds the sound says so with each pull
   (`pull_speaker_i16_at`): it is part of the delay in `stats` (`target_ms`, `buffered_ms`).
+  An app whose output tells of underruns says so (`speaker_fault`): the talkers are back at
+  their delays at the next pull, not a second or two later.
   `stats` also says how many talkers' packets come later than the most their channel allows
   for (`at_most`).
 - `push_mic` is for the recording thread: it codes there (about 1 ms of a small core per
@@ -86,7 +88,7 @@ client.close();
 
 Commands: `join`, `leave`, `talk_start`/`talk_stop`, `message`, `sos`, `call`, `answer`,
 `hangup`, `request_data`, `send_json` (anything else in VOICE-CLIENT.md §4.3), `set_channel_volume`,
-`network_changed`. State: `transport`, `resume_state`, `stats` (with `latency`,
+`network_changed`, `awake`. State: `transport`, `resume_state`, `stats` (with `latency`,
 `frame_ms`, `datagrams_out`, `datagrams_in`), `channels`, `channel_id`, `data_on`.
 
 Channels the app joined (`join`, or a `join` through `send_json`) are remembered once
@@ -120,6 +122,17 @@ client.request_data("orders/accept", r#"{"order": 12}"#, Some("accept-12"),
   within the time given, or the program gave none in the site's: `timeout`. After either the
   program may have handled it: try again with the same `id` (told to the program), by which
   it knows the request. Without an `id` the library makes one, a number.
+- **When the link goes.** Requests that wait are told first, each once (`machine_offline`,
+  "link lost before the answer"), then `Event::Reconnecting` comes. From `Event::Connected` on
+  a request goes again (one made in between ends `machine_offline`, "not connected", at once).
+  At a move from the WebSocket to QUIC there is no `Reconnecting`: the requests end, then
+  `Connected` comes. The server may still give the lost request's answer on the new
+  connection: it ends the app's new try if that has the same `id`, and is passed over
+  otherwise. So the program sees an `id` twice at times, and must know it.
+- **After the phone slept** call `awake` (below) before the first request: on a link that died
+  meanwhile the request would wait for the link to be given up. (A request is no reason to ping
+  sooner: a link that dies without a word is noticed at the next `ping_s`, 10 s, and
+  `link_connect_ms`, 3 s, more; the request's own `timeout` may come first.)
 - **Refused at once**: `turned_off` (off at the site: `data_on`), `too_large` (over the site's
   `data_max_bytes`, 16 KiB unless it says otherwise; or, on QUIC, a message that coded as JSON
   is longer than a frame, 64 KiB), `too_many` (32 waiting to be sent), `bad_request` (a topic
@@ -200,7 +213,9 @@ int32_t idn_voice_pull_speaker_i16(const IdnVoiceClient *client, int16_t *out,
                                    size_t samples);
 int32_t idn_voice_pull_speaker_i16_at(const IdnVoiceClient *client, int16_t *out,
                                       size_t samples, float output_ms);
+int32_t idn_voice_speaker_fault(const IdnVoiceClient *client);
 int32_t idn_voice_network_changed(const IdnVoiceClient *client);
+int32_t idn_voice_awake(const IdnVoiceClient *client);
 int64_t idn_voice_channel_id(const IdnVoiceClient *client, const char *name);
 char *idn_voice_stats_json(const IdnVoiceClient *client);
 char *idn_voice_resume_state(const IdnVoiceClient *client);
@@ -236,6 +251,7 @@ object Voice {
     external fun pushMic(h: Long, pcm: ShortArray, n: Int, rate: Int): Int
     external fun pullSpeaker(h: Long, out: ShortArray, n: Int): Int
     external fun networkChanged(h: Long): Int
+    external fun awake(h: Long): Int
     external fun close(h: Long)
     interface Listener { fun onEvent(json: ByteArray) }   // String(json, Charsets.UTF_8)
 }
@@ -301,6 +317,12 @@ JNIEXPORT jlong JNICALL Java_..._connect(JNIEnv *env, jobject self, jbyteArray c
   `AudioTrack` at 48000 Hz mono, pulling 10–20 ms a callback.
 - Call `networkChanged` from `ConnectivityManager.NetworkCallback` (`onAvailable`,
   `onLost`, `onCapabilitiesChanged` of the default network).
+- Call `awake` when the app runs again after it was stopped (the screen on again, back from the
+  background, out of Doze). The library's clocks may stand still while the phone sleeps, so by
+  itself it notices a link that died meanwhile only some seconds after waking. The server is
+  asked at once: with an answer nothing changes and no event comes; with none in `awake_ms`
+  (1.5 s) the session is resumed on a new connection (`reconnecting`, `connected`, `hello`).
+  While not connected it tries again at once. It costs one small message: call it freely.
 - Save `idn_voice_resume_state` when the app goes to the background; give it as
   `resume`/`have` in the next configuration so a restart within `resume_s` (120 s) keeps
   the session.
@@ -349,6 +371,7 @@ uses nothing Linux-only (no desktop audio, no `/proc`, no Linux socket options).
  "app": "Fleet Driver", "version": "2.4.0",
  "transport": "auto", "link_connect_ms": 3000, "link_retry_s": 60,
  "link_keepalive_ms": 5000, "ws_connect_ms": 10000, "retry_overlap_ms": 3000,
+ "awake_ms": 1500,
  "hold_mic_s": 30, "hold_cmd_s": 30, "hold_message_s": 600, "hold_sos_s": 3600,
  "hold_cmds": 100, "fec_loss_pct": 10, "listen": true, "allow_plain": false,
  "link_busy_first_ms": [1000, 5000], "link_busy_then_ms": [2000, 10000],
@@ -357,6 +380,7 @@ uses nothing Linux-only (no desktop audio, no `/proc`, no Linux socket options).
 
 `transport`: `auto` (QUIC first, then the WebSocket), `quic` or `websocket`.
 `ws_connect_ms`: 1000–120000. `retry_overlap_ms`: 500–60000, or 0 for no overlap.
+`awake_ms`: 200–30000, how long the server may take to answer after `awake`.
 
 The enrolment or provisioning answer's fields keep their names: pass it with the
 credential. `urls` may be base addresses (`https://…/voice`) or WebSocket ones
@@ -483,8 +507,9 @@ A truck drives into a dead zone while its driver talks. Nothing of the talk is l
 - **Fallback and moving over**: QUIC that doesn't connect in `link_connect_ms` (3 s) →
   the WebSocket; on the WebSocket QUIC is tried every `link_retry_s` (60 s) and the
   session moves over (resumed) when it connects. `network_changed` moves QUIC to a new
-  socket (connection migration: no resume) and gives a WebSocket on the old network up at
-  once.
+  socket (connection migration: no resume), asks the server at once whether it moved (no
+  answer in `link_connect_ms`, at least 2 s: resumed on a new connection), and gives a
+  WebSocket on the old network up at once.
 - A credential refused (401, or `bye` with a revoked handset) ends the client: `closed`,
   no more tries. A 403 (e.g. "handsets only over HTTPS") tries the next address.
 
@@ -524,6 +549,37 @@ thread; `--out` writes what is heard (16-bit mono 48 kHz, written every second, 
 killed run leaves a valid file). It prints each event on one line with the time (UTC),
 the loudness heard each second, and `stats()` every 5 s. `q` and Enter signs off
 (`close`); so does `--for`.
+
+## Example: app data by hand
+
+`examples/app_data.rs` sends requests of app data as they are typed and prints what becomes of
+them and of the link, for lab checks (a phone's sleep, a change of network, a server restarted):
+
+```sh
+cargo run -p idn-voice-client --example app_data -- handset.json \
+    [--topic TOPIC] [--timeout SECONDS] [--for SECONDS]
+```
+
+`handset.json` is the same configuration. The commands, one a line: `send ID SIZE`, `again ID`
+(the same id and payload once more), `burst N SIZE`, `awake`, `network`, `state`, `quit`. Every
+line it prints begins with the ms since the start:
+
+```text
+0 connecting: 1 link address(es), 1 WebSocket address(es), transport Auto, awake_ms 1500
+61 link up transport=quic before=none away_ms=0
+5210 sent id=a1 size=16384 time=1 transport=quic
+5243 answer id=a1 rtt_ms=32.8 status=ok size=16384 payload=as_sent
+20007 sent id=a2 size=100 time=1 transport=quic
+20410 told the library: awake
+21950 failed id=a2 after_ms=1942.6 code=machine_offline: link lost before the answer
+21950 link lost transport=quic try=0: no answer in 1500 ms after waking
+22012 link back transport=quic before=quic away_ms=61
+```
+
+A payload is `ID|SIZE|` and the alphabet over and over, so both ends can check it: an answer is
+`payload=as_sent` when the program gives the payload back, `payload=echo_as_sent` when it puts
+`echo ` before it; a push made so says `pattern=ok` or `pattern=echo_ok`.
+The site's program answers the topic (`lab/echo` unless `--topic` says another).
 
 ## Tests
 

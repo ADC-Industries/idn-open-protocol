@@ -142,7 +142,7 @@ fn send_with(mut args: idn_open_protocol::cli::Args, speaker: bool) {
     let say_tap = || {
         #[cfg(target_os = "linux")]
         if let Some(t) = &_tap {
-            println!("{}", t.status());
+            idn_common::tool_line!("{}", t.status());
         }
     };
     let (capture, _identifier) =
@@ -249,7 +249,7 @@ fn make_speaker(
         );
         cfg.device = Some(d.alsa_device.to_owned());
         cfg.channels = Some(cfg.channels.unwrap_or(2));
-        println!(
+        idn_common::tool_line!(
             "{name:?}: programs play into it; what they play is sent as the IDN source {name:?}"
         );
         let r = remove_on_stop(&d);
@@ -274,10 +274,10 @@ fn tap_app(
     if let (Some(app), false, Some(own)) = (cfg.app.take(), speaker, made) {
         use crate::virtual_dev::{VirtualDevice, VirtualKind};
         let unable = |e: String| -> ! {
-            eprintln!("idn-audio: one program's sound: {e}");
+            idn_common::err_line!("idn-audio: one program's sound: {e}");
             // (The stop hooks first: the capture sink made is taken out again.)
             idn_open_protocol::shutdown::run_hooks();
-            std::process::exit(5)
+            idn_common::log::exit(5)
         };
         let d = Arc::new(
             VirtualDevice::create(VirtualKind::Speaker, own, 2)
@@ -286,8 +286,10 @@ fn tap_app(
         let r = remove_on_stop(&d);
         cfg.device = Some(d.alsa_device.to_owned());
         cfg.channels = Some(2);
-        let tap = crate::app_linux::AppTap::start(&app, &d.node, d.pipewire(), |s| println!("{s}"))
-            .unwrap_or_else(|e| unable(e.to_string()));
+        let tap = crate::app_linux::AppTap::start(&app, &d.node, d.pipewire(), |s| {
+            idn_common::tool_line!("{s}")
+        })
+        .unwrap_or_else(|e| unable(e.to_string()));
         (Some(tap), Some(d), Some(r))
     } else {
         (None, None, None)
@@ -351,7 +353,7 @@ fn say_capture(capture: &Capture, out: &Output, origin_kind: &str) {
             })
             .collect(),
     });
-    println!(
+    idn_common::tool_line!(
         "capturing {:?} ({} ch {} Hz) -> \"{}\" {} ch {} Hz on port {}{}",
         st.device,
         st.device_channels,
@@ -428,7 +430,7 @@ fn capture_and_send(
     // (it used to exit for the supervisor to start it again every 5 s, the restarts
     // climbing in the panel).
     let waiting = |why: &dyn std::fmt::Display| {
-        println!(
+        idn_common::tool_line!(
             "waiting for {} to play sound ({why})",
             cfg.app.as_deref().unwrap_or("?")
         )
@@ -440,9 +442,9 @@ fn capture_and_send(
             None
         }
         Err(e) => {
-            eprintln!("{e}");
+            idn_common::err_line!("{e}");
             idn_open_protocol::shutdown::run_hooks();
-            std::process::exit(1)
+            idn_common::log::exit(1)
         }
     };
     if let Some(c) = &capture {
@@ -497,7 +499,9 @@ fn capture_and_send(
         }
         if again.due(lost, moved) {
             if !away {
-                println!("the sound card gives no sound any more: opened again when it is back");
+                idn_common::tool_line!(
+                    "the sound card gives no sound any more: opened again when it is back"
+                );
             }
             away = true;
             // The old one closed first (a driver may take one at a time).
@@ -507,7 +511,7 @@ fn capture_and_send(
                 Err(e) => {
                     let line = format!("the sound card: {e} (tried again later)");
                     if again.say(&line) {
-                        println!("{line}");
+                        idn_common::tool_line!("{line}");
                     }
                 }
             }
@@ -524,7 +528,7 @@ fn capture_and_send(
         if Instant::now() >= next || done {
             match &capture {
                 Some(capture) => say_status(capture, out, start),
-                None if away => println!(
+                None if away => idn_common::tool_line!(
                     "{:4.0} s: the sound card away (opened again when it is back)",
                     start.elapsed().as_secs_f64()
                 ),
@@ -556,7 +560,7 @@ fn capture_and_send(
 fn say_status(capture: &Capture, out: &Output, start: Instant) {
     let st = capture.stats();
     // (A standing problem at the end: a device faster than its rate, paced here.)
-    println!(
+    idn_common::tool_line!(
         "{:4.0} s: {} frames in, {} blocks out, receivers {}, correction {:+.1} ppm, lead {:+.1} ms, errors {}, resyncs {}{}",
         start.elapsed().as_secs_f64(),
         st.frames_in,

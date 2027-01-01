@@ -150,6 +150,10 @@ impl Kind {
 /// AUDIO's flag: `time` is site time (the site's PTP clock, TAI ns since the PTP epoch);
 /// else the desk's own monotonic clock (ns, only differences mean anything).
 pub const TIME_SITE: u8 = 1;
+/// AUDIO's flag: the desk itself was late with this frame (it was short of processor), by more
+/// than 10 ms beyond what is usual there, or has not caught up since such a one. What it is late
+/// by says nothing of the network.
+pub const SENT_LATE: u8 = 2;
 
 /// One channel's frame in an AUDIO packet.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -80,7 +80,7 @@ pub fn main_with(args: impl IntoIterator<Item = String>) -> ExitCode {
         if let Some(part) = made {
             let _ = std::fs::remove_file(part);
         }
-        std::process::exit(INPUT_CLOSED);
+        idn_common::log::exit(INPUT_CLOSED);
     };
     match serve(job, input, &mut std::io::stdout(), gone) {
         Ok(()) => ExitCode::SUCCESS,

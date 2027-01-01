@@ -6,7 +6,7 @@ use crate::aes67::{
     receiver_socket,
 };
 use idn_open_protocol::api::{AudioOptions, Output, OutputConfig, Publisher, PublisherConfig};
-use idn_open_protocol::input::{Input, InputConfig, InputEvent};
+use idn_open_protocol::input::{ConnectionState, Input, InputConfig, InputEvent};
 use idn_open_protocol::secure::SecureConfig;
 use idn_sound::counted::stamp_of;
 use idn_sound::time::Account;
@@ -128,8 +128,8 @@ fn options(args: &mut idn_open_protocol::cli::Args) -> Options {
 
 /// Says why the command can't go on, and ends with a failure.
 fn fail(m: String) -> ! {
-    eprintln!("idn-audio aes67: {m}");
-    std::process::exit(1)
+    idn_common::err_line!("idn-audio aes67: {m}");
+    idn_common::log::exit(1)
 }
 
 /// The machine's IDN Node (returned to be held while the command runs) and what it
@@ -252,7 +252,7 @@ fn recv(
         let changed = watch_receiver(&rx, &mut heard, &sdp, &out, start, iface, &|| done(seconds));
         match changed {
             Some(n) => {
-                println!(
+                idn_common::tool_line!(
                     "{:?} is announced again with other media: receiving that",
                     sdp.name
                 );
@@ -279,7 +279,7 @@ fn find_stream(what: &str, iface: Ipv4Addr) -> (Sdp, Option<Heard>) {
             // A name: from the announcements (they come every 30 s).
             let l = SapListener::start(iface)
                 .unwrap_or_else(|e| fail(format!("listening for SAP: {e}")));
-            println!("looking for {what:?} in the announcements (up to 35 s) ...");
+            idn_common::tool_line!("looking for {what:?} in the announcements (up to 35 s) ...");
             let until = Instant::now() + Duration::from_secs(35);
             loop {
                 if let Some(a) = l.newest(what) {
@@ -335,7 +335,7 @@ fn start_receiver(
         let _ = o.send_audio(r.block, stamped(r.timestamp, r.on_site_clock, account));
     })
     .unwrap_or_else(|e| fail(format!("receiving {}:{}: {e}", sdp.group, sdp.port)));
-    println!(
+    idn_common::tool_line!(
         "receiving {:?} ({}:{} {} ch {} {} Hz, {} ms packets) as \"{}\"",
         sdp.name,
         sdp.group,
@@ -389,9 +389,11 @@ fn may_move(
     match open() {
         Ok(()) => true,
         Err(e) => {
-            println!(
+            idn_common::tool_line!(
                 "{:?} is announced again with {}:{}, which can't be received ({e}): receiving it as before",
-                new.name, new.group, new.port
+                new.name,
+                new.group,
+                new.port
             );
             *refused = Some((media, now));
             false
@@ -447,7 +449,7 @@ fn watch_receiver(
             if let Some(a) = &last
                 && a.sdp.ptp != clock
             {
-                println!(
+                idn_common::tool_line!(
                     "{:?} is announced with another clock: {}",
                     sdp.name,
                     clock_text(&a.sdp.ptp)
@@ -458,7 +460,7 @@ fn watch_receiver(
         }
         if Instant::now() >= next || done() {
             let st = rx.stats();
-            println!(
+            idn_common::tool_line!(
                 "{:4.0} s: {} packets, {} lost, {} late, {} foreign, {} jumps, {} gaps passed over, {} blocks out, receivers {}, timestamps {}",
                 start.elapsed().as_secs_f64(),
                 st.packets,
@@ -536,7 +538,7 @@ fn send(
     if let Some(f) = &sdp_file {
         std::fs::write(f, &text).unwrap_or_else(|e| fail(format!("{f}: {e}")));
     }
-    println!(
+    idn_common::tool_line!(
         "sending {source:?} as the AES67 stream {name:?}{}:\n{}",
         if sap { " (announced)" } else { "" },
         text.trim_end()
@@ -553,8 +555,13 @@ fn send(
                 tx.push_numbered(&block, a.account.as_ref(), stamp, a.trip);
             }
             // Said, so a source that refuses this machine isn't silence unexplained.
-            Some(InputEvent::State(st)) => println!("{source:?}: {st:?}"),
-            Some(InputEvent::Error(e)) => println!("{source:?}: {e}"),
+            Some(InputEvent::State(st)) => {
+                if matches!(st, ConnectionState::Connected(_)) {
+                    tx.another_connection();
+                }
+                idn_common::tool_line!("{source:?}: {st:?}");
+            }
+            Some(InputEvent::Error(e)) => idn_common::tool_line!("{source:?}: {e}"),
             _ => {}
         }
         // The site clock's grandmaster, once a second: changed, announced again.
@@ -583,7 +590,7 @@ fn wait_for_site_clock() {
         matches!(c.state.as_str(), "listening" | "slave") && !c.usable()
     };
     if idn_open_protocol::node::clock::status().is_some_and(|c| settling(&c)) {
-        println!("waiting for the site clock to settle (up to 15 s) ...");
+        idn_common::tool_line!("waiting for the site clock to settle (up to 15 s) ...");
         let until = Instant::now() + Duration::from_secs(15);
         while Instant::now() < until
             && idn_open_protocol::node::clock::status().is_some_and(|c| settling(&c))
@@ -599,20 +606,22 @@ fn wait_for_site_clock() {
 fn follow_site_clock(tx: &mut Aes67Sender, sdp_file: &Option<String>) {
     let version = tx.sdp().version;
     if let Some(gm) = tx.follow_clock() {
-        println!("the site clock's grandmaster is now {gm}: the stream is announced with it");
+        idn_common::tool_line!(
+            "the site clock's grandmaster is now {gm}: the stream is announced with it"
+        );
     }
     // Its description changed (a new grandmaster, or none: local): the SDP
     // file too, for receivers that read it rather than SAP.
     if tx.sdp().version != version {
         if tx.sdp().ptp.is_none() {
-            println!(
+            idn_common::tool_line!(
                 "no PTP clock for 10 s: the stream is announced as timed by this machine (ts-refclk:local)"
             );
         }
         if let Some(f) = sdp_file
             && let Err(e) = std::fs::write(f, tx.sdp().to_text())
         {
-            println!("{f}: {e}");
+            idn_common::tool_line!("{f}: {e}");
         }
     }
 }
@@ -623,7 +632,7 @@ fn follow_site_clock(tx: &mut Aes67Sender, sdp_file: &Option<String>) {
 fn say_send_status(tx: &Aes67Sender, start: Instant) {
     let st = tx.stats();
     let sound = tx.sound_line();
-    println!(
+    idn_common::tool_line!(
         "{:4.0} s: {} packets, {} skips, {} late (worst {:.1} ms), {} send errors, timed by {}; {sound}",
         start.elapsed().as_secs_f64(),
         st.packets,

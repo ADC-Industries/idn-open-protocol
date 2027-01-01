@@ -120,7 +120,7 @@ pub fn main_with(args: impl IntoIterator<Item = String>) -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(Stop::Missing(msg)) => {
-            eprintln!("{msg}\n{USAGE}");
+            idn_common::err_line!("{msg}\n{USAGE}");
             return ExitCode::from(2);
         }
     };
@@ -150,11 +150,11 @@ fn agent(a: &Args) -> ExitCode {
     // that file): off Windows the desktop worker runs here, and its lines (remote
     // support's notice among them) went nowhere without a logger.
     idn_open_protocol::diag::init("idn-session");
-    idn_open_protocol::log::set_logger(|m| eprintln!("{m}"));
+    idn_open_protocol::log::set_logger(idn_open_protocol::log::eprint_logger);
     let agent = match idn_node_support::session::Agent::start(idn_node_support::session::Config {
         app: "IDN session".into(),
         notice: std::sync::Arc::new(|(title, text): (String, String)| {
-            eprintln!("{title}: {text}");
+            idn_common::err_line!("{title}: {text}");
             // Windows: no console (a windows-subsystem program), so a message box, on
             // a thread of its own (the agent goes on).
             #[cfg(windows)]
@@ -172,7 +172,7 @@ fn agent(a: &Args) -> ExitCode {
     }) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("idn-session: {e}");
+            idn_common::err_line!("idn-session: {e}");
             return ExitCode::FAILURE;
         }
     };
@@ -219,7 +219,7 @@ fn desktop_worker(a: &Args) {
     // Its log file and crash reports (§N.16).
     idn_open_protocol::diag::init("idn-session-desktop");
     // The library's own lines to stderr, beside this program's.
-    idn_open_protocol::log::set_logger(|m| eprintln!("{m}"));
+    idn_open_protocol::log::set_logger(idn_open_protocol::log::eprint_logger);
     // What proves this is the worker (loopback only; it opens the worker's endpoint and
     // nothing else): the one-time secret the service launched it with, else (off Windows,
     // or by hand) the worker's token, else the API token (the service's and
@@ -231,7 +231,7 @@ fn desktop_worker(a: &Args) {
         .unwrap_or_else(|| crate::link::local_api::worker_token(&a.state))
         .or_else(|_| crate::link::local_api::token(&a.state))
         .unwrap_or_default();
-    eprintln!(
+    idn_common::err_line!(
         "idn-session: desktop worker for {} (state {})",
         a.node,
         a.state.display()
@@ -241,7 +241,7 @@ fn desktop_worker(a: &Args) {
     // switch).
     #[cfg(windows)]
     if let Err(e) = crate::link::session::attach_to_input_desktop() {
-        eprintln!("idn-session: attach to desktop: {e}");
+        idn_common::err_line!("idn-session: attach to desktop: {e}");
     }
     let stop = Arc::new(AtomicBool::new(false));
     {
@@ -270,7 +270,7 @@ fn desktop_worker(a: &Args) {
                         } else {
                             crate::link::session::EXIT_TO_DEFAULT
                         };
-                        std::process::exit(code as i32);
+                        idn_common::log::exit(code as i32);
                     }
                 }
             });

@@ -20,8 +20,8 @@ mod meters;
 mod out;
 mod serve;
 mod sessions;
+use flow::flow;
 pub(super) use flow::frame_samples;
-use flow::{flow, flow_blocks};
 use meters::Meters;
 use serve::serve;
 
@@ -38,7 +38,7 @@ pub(super) struct Block {
 pub(super) struct FlowEnds {
     blocks: Receiver<Block>,
     spare: SyncSender<Vec<Vec<f32>>>,
-    /// Blocks each of the two holds ([`flow_blocks`]).
+    /// Blocks each of the two holds.
     depth: usize,
 }
 
@@ -146,6 +146,8 @@ pub(super) struct Hub {
     frames: AtomicU64,
     packets: AtomicU64,
     send_errors: AtomicU64,
+    /// Of the frames, those sent late: this machine was short of processor.
+    late_frames: AtomicU64,
     /// The flow's channels' levels for the phones' meters (idn-iem.md §I.7.1).
     meters: Mutex<Meters>,
     /// The meters' message as last built, and the [`Meters::version`] it was built from:
@@ -168,14 +170,16 @@ fn send_now(sock: &UdpSocket, b: &[u8], to: SocketAddr) -> io::Result<usize> {
 impl Hub {
     /// Binds the UDP port (`cfg.port`; taken, another free one), picks the flow's id and
     /// multicast group, and sends the multicast copy by `interface` (the LAN's; see
-    /// [`crate::iem::multicast_interface`]). `rate` and `block`: the desk's.
+    /// [`crate::iem::multicast_interface`]). `depth`: how many blocks of
+    /// the desk's wait for the flow thread at most, as many as its clock makes at once when it
+    /// catches up. A block past them is lost to the ears, and one that comes late is not: a
+    /// phone waits for up to 95 ms.
     pub fn new(
         cfg: IemConfig,
         interface: Option<Ipv4Addr>,
         tokens: Option<Arc<TokenCheck>>,
         publisher: Publisher,
-        rate: u32,
-        block: usize,
+        depth: usize,
     ) -> (Hub, FlowEnds) {
         let socket = cfg.port.and_then(|p| {
             let s = UdpSocket::bind(("0.0.0.0", p)).or_else(|e| {
@@ -220,7 +224,6 @@ impl Hub {
                 idn_common::ports::MCAST_IEM,
             )
         });
-        let depth = flow_blocks(rate, block);
         let (to_flow, blocks) = std::sync::mpsc::sync_channel(depth);
         let (spare_tx, spare) = std::sync::mpsc::sync_channel(depth);
         for _ in 0..4 {
@@ -246,6 +249,7 @@ impl Hub {
             frames: AtomicU64::new(0),
             packets: AtomicU64::new(0),
             send_errors: AtomicU64::new(0),
+            late_frames: AtomicU64::new(0),
             meters: Mutex::default(),
             meters_json: Mutex::default(),
         };
@@ -325,6 +329,7 @@ impl Hub {
             "frames": self.frames.load(Ordering::Relaxed),
             "packets": self.packets.load(Ordering::Relaxed),
             "send_errors": self.send_errors.load(Ordering::Relaxed),
+            "late_frames": self.late_frames.load(Ordering::Relaxed),
             "dropped_blocks": self.dropped.load(Ordering::Relaxed),
         })
     }

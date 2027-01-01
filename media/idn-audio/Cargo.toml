@@ -24,9 +24,11 @@ idn-asio-abi = { path = "../../core/idn-asio-abi", optional = true }
 # `pw-dump` prints it.
 serde_json = "1"
 
-# Android's own sound output (AAudio; MIT OR Apache-2.0).
+# Android's own sound output (AAudio; MIT OR Apache-2.0). Nothing newer than the oldest
+# Android a library with it runs on (the in-ear one's, API 29): a library that needs more
+# asks for it itself.
 [target.'cfg(target_os = "android")'.dependencies]
-ndk = { version = "0.9", default-features = false, features = ["audio", "api-level-33"] }
+ndk = { version = "0.9", default-features = false, features = ["audio", "api-level-29"] }
 
 # One program's sound (WASAPI process loopback), which cpal doesn't offer. The version cpal
 # and wgpu already bring.

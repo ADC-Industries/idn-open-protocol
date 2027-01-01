@@ -32,7 +32,7 @@ pub(super) fn ingest(mut args: idn_open_protocol::cli::Args) {
                     let mut buf = [0u8; 64];
                     let mut stdin = std::io::stdin();
                     while std::io::Read::read(&mut stdin, &mut buf).is_ok_and(|n| n > 0) {}
-                    std::process::exit(0);
+                    idn_common::log::exit(0);
                 });
             }
             // (Not repeated in the message: it may hold a key.)
@@ -62,13 +62,13 @@ pub(super) fn ingest(mut args: idn_open_protocol::cli::Args) {
         .then(|| {
             // (For the program that started it, as its other states.)
             let said = |why: &str| {
-                eprintln!(
+                idn_common::err_line!(
                     "{}",
                     idn_open_protocol::cli::waiting_for_node("idn ingest", why)
                 );
                 if status {
                     let state = format!("waiting: the IDN Node doesn't answer ({why})");
-                    eprintln!("status {}", serde_json::json!({ "state": state }));
+                    idn_common::err_line!("status {}", serde_json::json!({ "state": state }));
                 }
             };
             idn_open_protocol::cli::node_to_send_with("idn ingest", said, || false)
@@ -92,7 +92,7 @@ pub(super) fn ingest(mut args: idn_open_protocol::cli::Args) {
         cfg,
     )
     .unwrap_or_else(|e| args.fail(&e.to_string()));
-    eprintln!(
+    idn_common::err_line!(
         "taking in {shown} as \"{}\" on port {}",
         i.output().name(),
         i.output().port()
@@ -103,7 +103,7 @@ pub(super) fn ingest(mut args: idn_open_protocol::cli::Args) {
         std::thread::sleep(Duration::from_secs(1));
         let st = i.status();
         if status {
-            eprintln!(
+            idn_common::err_line!(
                 "status {}",
                 serde_json::json!({
                     "state": st.state, "video": st.video, "pictures": st.pictures,
@@ -138,6 +138,6 @@ pub(super) fn ingest(mut args: idn_open_protocol::cli::Args) {
             i.output().receivers(),
             st.reconnects
         );
-        eprintln!("{line}");
+        idn_common::err_line!("{line}");
     }
 }

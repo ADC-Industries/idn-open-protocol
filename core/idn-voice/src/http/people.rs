@@ -144,8 +144,7 @@ pub(crate) async fn sign_in(v: &Voice, auth: &Value, https: bool) -> Result<Sign
     let v2 = v.clone();
     let (kind, who) = tokio::task::spawn_blocking(move || identify(&v2, &credential))
         .await
-        .unwrap_or(Err(super::NOT_OURS))
-        .map_err(|why| Code::NotSignedIn.why(why))?;
+        .unwrap_or_else(|_| Err(Code::Internal.why("the sign-in failed here")))?;
     if kind.needs_https() && !https {
         return Err(Code::NotAllowed.why(https_only(v)));
     }

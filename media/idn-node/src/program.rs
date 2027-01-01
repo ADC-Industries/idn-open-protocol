@@ -244,7 +244,7 @@ pub fn main_at(before: usize) -> ExitCode {
     match std::env::args().nth(before).as_deref() {
         // The SQL module's worker (§N.47.6), started as a connection's identity: jobs on
         // stdin, answers on stdout, its log lines on stderr (to the Node's log).
-        Some("sql-worker") => std::process::exit(crate::link::sql::worker::serve_stdio()),
+        Some("sql-worker") => idn_common::log::exit(crate::link::sql::worker::serve_stdio()),
         // The polkit rule's question (Linux service, §N.47.4).
         Some("polkit-check") => {
             setup::polkit_check(&std::env::args().skip(before + 1).collect::<Vec<_>>())
@@ -391,7 +391,7 @@ pub fn main_at(before: usize) -> ExitCode {
     match code {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("idn-node: {e}");
+            idn_common::err_line!("idn-node: {e}");
             ExitCode::FAILURE
         }
     }

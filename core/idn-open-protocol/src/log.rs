@@ -4,7 +4,10 @@
 //! is `idn_common::log`'s one logger, so the shared pieces below the library log to the
 //! same place.
 
-pub use idn_common::log::{log, log_as, named_line, set_logger, to_stderr};
+pub use idn_common::log::{
+    before_exit, exit, flush, line_ms, log, log_as, named_line, set_logger, to_stderr,
+};
+use std::borrow::Cow;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -99,26 +102,46 @@ fn write_later(lines: &Receiver<Later>, log: impl Fn(&str)) {
     }
 }
 
+/// From how long after it was said a line is written with its time (ms).
+const LATE_MS: u64 = 1_000;
+
+/// `msg`, with the time it was said (`2026-10-29 14:05:09 `) when it is written late: who
+/// stamps the lines as they come (this program's log file, a service manager's journal)
+/// would give it the time the log took lines again.
+fn with_time(msg: &str) -> Cow<'_, str> {
+    timed(msg, line_ms(), idn_common::epoch::millis())
+}
+
+fn timed(msg: &str, said_ms: u64, now_ms: u64) -> Cow<'_, str> {
+    if now_ms.saturating_sub(said_ms) < LATE_MS {
+        return Cow::Borrowed(msg);
+    }
+    let at = crate::localtime::text_at((said_ms / 1000) as i64);
+    Cow::Owned(format!("{at} {msg}"))
+}
+
 /// A logger that prints to stdout (used by the command-line tools).
 /// A line that can't be written is lost.
 pub fn print_logger(msg: &str) {
     use std::io::Write as _;
-    let _ = writeln!(std::io::stdout().lock(), "{msg}");
+    let _ = writeln!(std::io::stdout().lock(), "{}", with_time(msg));
 }
 
-/// A logger that prints to stderr (a tool whose stdout is data, such as `idn doctor
-/// --json`). A line that can't be written is lost.
+/// A logger that prints to stderr: the programs', and a tool's whose stdout is data (`idn
+/// doctor --json`). A line that can't be written is lost; one written over a second after
+/// it was said begins with its time.
 pub fn eprint_logger(msg: &str) {
-    to_stderr(msg);
+    to_stderr(&with_time(msg));
 }
 
 /// How [`format_logger`] writes a line ([`set_format`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Format {
-    /// The line as it is, on stderr.
+    /// The line as it is, on stderr ([`eprint_logger`]).
     Plain,
     /// One JSON object per line on stdout, `{"level", "msg", "name", "time"}`: pino's
-    /// shape, which an application's log collector reads. `time` is ms since 1970,
+    /// shape, which an application's log collector reads. `time` is ms since 1970, as
+    /// the line was said,
     /// `level` a word ([`level_of`]), `name` the program's.
     Json {
         /// The program's name, in each line's `name`.
@@ -157,14 +180,14 @@ pub fn line_at(level: &str, msg: &str) {
         Format::Off => return,
         Format::Plain => None,
         Format::Json { name } => Some(serde_json::json!({
-            "time": idn_common::epoch::millis(),
+            "time": line_ms(),
             "level": level,
             "name": name,
             "msg": msg,
         })),
     };
     match line {
-        None => to_stderr(msg),
+        None => eprint_logger(msg),
         Some(line) => {
             let mut out = std::io::stdout().lock();
             let _ = writeln!(out, "{line}");
@@ -276,6 +299,17 @@ mod tests {
         let got = got.into_inner();
         assert!(got[0].ends_with("the log didn't keep up"), "{got:?}");
         assert_eq!(got[1..], ["line 0", "line 1"]);
+    }
+
+    /// A line written late carries the time it was said; one written at once is as it is.
+    #[test]
+    fn a_late_line_has_its_own_time() {
+        assert_eq!(timed("hello", 5_000, 5_999), "hello");
+        // (The clock set back meanwhile.)
+        assert_eq!(timed("hello", 5_000, 4_000), "hello");
+        let late = timed("hello", 1_798_000_000_000, 1_798_000_001_000);
+        let at = crate::localtime::text_at(1_798_000_000);
+        assert_eq!(late, format!("{at} hello"));
     }
 
     /// A clock's records in words.

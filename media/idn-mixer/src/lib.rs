@@ -31,4 +31,4 @@ pub mod x32;
 pub use desk::{Desk, Settings};
 pub use engine::typed::Command;
 pub use engine::typed::views::{MetersView, RoutingView};
-pub use engine::{Console, ConsoleConfig, saved_channel_count};
+pub use engine::{Console, ConsoleConfig, KeepUpConfig, saved_channel_count};

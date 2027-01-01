@@ -28,6 +28,14 @@ impl Places {
         counted.account(stamp, a.header.sample_rate, len, now)
     }
 
+    /// `source` was connected to again: it may be another program by now, whose sound lies
+    /// otherwise against its stamps ([`Counted::another_connection`]).
+    pub fn connected(&mut self, source: &str) {
+        if let Some(counted) = self.0.get_mut(source) {
+            counted.another_connection();
+        }
+    }
+
     /// `source` is no longer received: heard again, its count begins anew.
     pub fn gone(&mut self, source: &str) {
         self.0.remove(source);

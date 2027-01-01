@@ -18,6 +18,11 @@
 //! to what is needed at once then, the sound with one cross-fade. Each time that is done the
 //! next one waits twice as long, so a need that does come back is held after all.
 //!
+//! So do they, without that wait and however little it is, where it is known that a delay was
+//! not needed: a source's first moments were not like the rest, a card's clock was set back,
+//! another wait for the network was set ([`SoundEnd::waits_anew`], [`Learned::start_over`]).
+//! That is done no more than once in a few seconds ([`Settings::let_go_rest_ns`]).
+//!
 //! A picture is always shown. The room for pictures that wait is limited, in time and in
 //! memory: one whose moment lies further ahead than there is room for is shown as late as
 //! the room allows, before its moment, and counted.
@@ -43,12 +48,15 @@
 //! [`Stamps`] gives what a source stamps by its own clock its place on this machine's
 //! timeline. (Sound that comes without numbers is counted: [`crate::counted`].)
 
-use crate::delay::{Delay, HoldSettings, LearnSettings, Learned, NetWait, Part};
+use crate::dead::DeadMoments;
+use crate::delay::{Delay, HoldSettings, LearnSettings, Learned, NetWait, Part, Rest};
 use crate::ends::Judge;
 use crate::fit::{Fit, FitSettings};
 use crate::group::{Group, Kind, MemberId};
+use crate::still::Still;
 use crate::time::Ns;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 /// Where a source's sound goes in to be played: what the pictures shown with it have to
 /// know of it, and where it is told the delay of both.
@@ -57,6 +65,10 @@ pub trait SoundEnd {
     /// arrives; and how often that has changed, or the source was taken anew. `None`
     /// before the first block.
     fn how_taken(&self) -> Option<(bool, u64)>;
+    /// How often the sound let go of what it was waited for on the network's account, though
+    /// it is taken as before ([`NetIn::waits_anew`](crate::ends::NetIn::waits_anew)), or on its
+    /// card's ([`CardOut::overstated`](crate::ends::CardOut::overstated)).
+    fn waits_anew(&self) -> u64;
     /// What the sound needs by itself, without the wait for its group: the most since this
     /// was last asked. `None` until some has played, also after the source was taken anew.
     fn need(&mut self) -> Option<Delay>;
@@ -70,6 +82,13 @@ pub trait SoundEnd {
     /// The group's delay last told begins anew: the sound goes to it at once, with one
     /// cross-fade, instead of slowly from the delay it was played at.
     fn group_anew(&self);
+    /// The sound is heard much later than what it belongs to: only the blocks that came from
+    /// `from` on are to say how long the network is waited for, where less would do for them
+    /// ([`NetIn::only_since`](crate::ends::NetIn::only_since)). [`SoundEnd::waits_anew`] tells
+    /// if it does. Without this, all of them go on saying it.
+    fn only_since(&mut self, from: Ns) {
+        let _ = from;
+    }
 }
 
 /// How picture and sound are kept together. Times in nanoseconds.
@@ -111,12 +130,26 @@ pub struct Settings {
     /// delay fell, the card's first second is over, or it is not played at the delay it was
     /// told) goes back at once. What is less is gone back slowly.
     pub wall_off_ns: i64,
+    /// In a wall of screens, whose pictures don't wait for the sound: sound that needs so much
+    /// longer than they are shown after that it is this far behind them, for so long without a
+    /// break, is asked whether it needed that in all that time, too. Where it did not, it goes
+    /// back at once, and what it needed before is forgotten. After it that is asked again no
+    /// sooner than this, and twice as long after each further time, up to
+    /// [`HoldSettings::most_hold_ns`].
+    pub wall_apart_ns: i64,
+    pub wall_apart_for_ns: i64,
+    pub wall_apart_rest_ns: i64,
     /// Not in a wall: a delay longer than what is needed by more than this, for so long
     /// without a break, is let go of at once, by pictures and sound. What is less is held for
     /// a while and then gone back slowly ([`Settings::hold`]). After it the next one comes no
     /// sooner than [`HoldSettings::hold_ns`], and twice as long after each further one.
     pub far_off_ns: i64,
     pub far_for_ns: i64,
+    /// A delay that turned out not to be needed is let go of at once, where the sound is
+    /// played later than it need be by more than [`Settings::near_ns`]. After it the next
+    /// time comes no sooner than this, and twice as long after each further one, up to
+    /// [`HoldSettings::most_hold_ns`]; meanwhile the sound goes there slowly.
+    pub let_go_rest_ns: i64,
     /// Sound further than this from its pictures, for so long without a break, is told as
     /// apart from them ([`Together::apart`]).
     pub apart_ns: i64,
@@ -139,8 +172,12 @@ impl Default for Settings {
             learn: LearnSettings::default(),
             hold: HoldSettings::default(),
             wall_off_ns: 5_000_000,
+            wall_apart_ns: 40_000_000,
+            wall_apart_for_ns: 10_000_000_000,
+            wall_apart_rest_ns: 60_000_000_000,
             far_off_ns: 100_000_000,
             far_for_ns: 3_000_000_000,
+            let_go_rest_ns: 3_000_000_000,
             apart_ns: 80_000_000,
             apart_for_ns: 5_000_000_000,
         }
@@ -170,6 +207,8 @@ pub struct Waits {
     pub possible_ns: i64,
     /// Pictures shown before their moment, for want of room.
     pub early: u64,
+    /// The network's dead moments ([`LearnSettings::dead_ns`]), as the pictures came.
+    pub dead: DeadMoments,
 }
 
 /// How far a source's sound is from its pictures, for the state.
@@ -184,6 +223,8 @@ pub struct Apart {
 /// A source's pictures (`T`) and sound, seen and heard together.
 pub struct Together<T> {
     settings: Settings,
+    /// When the thread that takes the pictures stood still ([`Together::excused_by`]).
+    still: Option<Arc<Still>>,
     group: Group,
     pictures: Option<MemberId>,
     sound: Option<MemberId>,
@@ -199,11 +240,14 @@ pub struct Together<T> {
     first_over: Option<Ns>,
     /// Since when a wall's sound is played later than it was told to.
     behind_since: Option<Ns>,
-    /// Since when the delay has been far above what is needed, when it was last let go of for
-    /// that, and how long after that it may be again.
+    /// Since when it is far behind the wall's pictures ([`Settings::wall_apart_ns`]), and when
+    /// it was last asked for that.
+    wall_apart_since: Option<Ns>,
+    wall_apart_rest: Rest,
+    /// Since when the delay has been far above what is needed, and when it was last let go of
+    /// for that.
     far_since: Option<Ns>,
-    far_last: Option<Ns>,
-    far_rest_ns: i64,
+    far_rest: Rest,
     /// The delay of the wall of screens this one is part of.
     wall: Option<i64>,
     /// The longest the wall's delay was since the sound was last where it is wanted.
@@ -227,6 +271,13 @@ pub struct Together<T> {
     /// sound's need counts again.
     taken_anew: Option<u64>,
     anew: Option<Ns>,
+    /// [`SoundEnd::waits_anew`]'s count as last seen.
+    waits_anew: Option<u64>,
+    /// What it was waited for turned out not to be needed, by the sound or by its pictures
+    /// ([`Learned::start_over`]): the sound is still to go to its new delay at once. And when
+    /// it last did.
+    let_go: bool,
+    let_go_rest: Rest,
 }
 
 impl<T> Together<T> {
@@ -234,6 +285,7 @@ impl<T> Together<T> {
     pub fn new(settings: Settings) -> Self {
         Together {
             settings,
+            still: None,
             group: Group::new(settings.hold),
             pictures: None,
             sound: None,
@@ -248,9 +300,10 @@ impl<T> Together<T> {
             settled: false,
             first_over: None,
             behind_since: None,
+            wall_apart_since: None,
+            wall_apart_rest: Rest::new(settings.wall_apart_rest_ns),
             far_since: None,
-            far_last: None,
-            far_rest_ns: settings.hold.hold_ns.max(0),
+            far_rest: Rest::new(settings.hold.hold_ns),
             wall: None,
             wall_most: 0,
             off: None,
@@ -263,17 +316,33 @@ impl<T> Together<T> {
             early: 0,
             taken_anew: None,
             anew: None,
+            waits_anew: None,
+            let_go: false,
+            let_go_rest: Rest::new(settings.let_go_rest_ns),
         }
+    }
+
+    /// `still` is told of each turn of the thread that takes the pictures and hands them on,
+    /// and of how long it means to sleep: what a picture is late by because that stood still
+    /// (the program was stopped, the machine was busy) is not learned. No wait helps against
+    /// it: nothing was shown meanwhile.
+    pub fn excused_by(&mut self, still: Arc<Still>) {
+        self.still = Some(still);
     }
 
     /// The clock the time is read from is another one, or the source's was set: nothing
     /// timed by the old one means anything. The pictures waiting are due now.
     pub fn begin_again(&mut self) {
-        let waiting = std::mem::take(&mut self.waiting);
-        let (bytes, early) = (self.bytes, self.early);
-        *self = Together::new(self.settings);
-        (self.bytes, self.early) = (bytes, early);
-        self.waiting = waiting;
+        let settings = self.settings;
+        let old = std::mem::replace(self, Together::new(settings));
+        self.still = old.still;
+        (self.bytes, self.early) = (old.bytes, old.early);
+        // (Forgotten, and not made anew: the program doesn't start with it once more,
+        // [`LearnSettings::trial_s`].)
+        (self.came, self.ready) = (old.came, old.ready);
+        self.came.forget();
+        self.ready.forget();
+        self.waiting = old.waiting;
         for w in &mut self.waiting {
             // (Before every moment there is.)
             w.stamp = Ns::from(i64::MIN);
@@ -339,14 +408,46 @@ impl<T> Together<T> {
     /// The same for a picture that waits for its moment elsewhere (in a decoder that shows
     /// it at a time it is given): only what it says of the pictures' need is taken.
     pub fn seen(&mut self, stamp: Ns, came: Ns, ready: Ns) {
-        let late = |at: Ns| (at - stamp).clamp(0, Ns::from(i64::MAX)) as i64;
+        self.seen_held(stamp, came, ready, 0);
+    }
+
+    /// The same for one that was kept from being decoded for `held_ns` after it came, because
+    /// its time hadn't come: `ready` is when it would have been without that.
+    pub fn seen_held(&mut self, stamp: Ns, came: Ns, ready: Ns, held_ns: i64) {
+        let still = |from: Ns, to: Ns| match &self.still {
+            Some(still) if to > from => still.within(from, to),
+            _ => 0,
+        };
+        // (Without the time in which this program stood still, until then.)
+        let late = |at: Ns, stood: i64| {
+            let late = (at - stamp).clamp(0, Ns::from(i64::MAX)) as i64;
+            (late - stood).max(0)
+        };
+        let held = Ns::from(held_ns.max(0));
         // (A first one still to come: the clock was set back since.)
         let first = self.first.filter(|first| *first <= ready).unwrap_or(came);
         self.first = Some(first);
         self.last = Some(ready);
+        // (What it stood still while the picture was kept made it no later.)
+        let kept = still(stamp.max(came), came + held);
+        let is_ready = late(ready, still(stamp, ready + held) - kept);
+        let came_late = late(came, still(stamp, came));
+        // (What a network that was dead for a moment held up teaches nothing, nor what
+        // waited to be decoded behind it.)
+        let dead = self.came.of_a_dead_moment(came_late, came);
+        let behind = self.ready.of_a_dead_moment(is_ready, ready) && self.came.empties(ready);
         if ready - first >= Ns::from(self.settings.settle_ns) {
-            self.came.note(late(came), ready);
-            self.ready.note(late(ready), ready);
+            if !dead {
+                self.came.note(came_late, ready);
+            }
+            if !dead && !behind {
+                self.ready.note(is_ready, ready);
+            }
+        }
+        let over = [self.came.start_over(), self.ready.start_over()];
+        if over.contains(&true) && self.wall.is_none() {
+            self.group.begin_anew();
+            self.let_go = true;
         }
         let need = self.need_at(ready);
         self.pictures_need(need);
@@ -407,6 +508,7 @@ impl<T> Together<T> {
             asked_ns: asked as i64,
             possible_ns: self.room_ns(),
             early: self.early,
+            dead: self.came.dead_moments(),
         })
     }
 
@@ -430,15 +532,20 @@ impl<T> Together<T> {
         }
         self.settings.learn.wait = wait;
         self.came.set(self.settings.learn, now);
-        if let Some(id) = self.sound.take() {
-            self.group.leave(id);
-            self.anew = Some(now);
-        }
+        self.sound_anew(now);
         if self.wall.is_none() && self.pictures.is_some() {
             let need = self.need_at(now);
             self.pictures_need(need);
         }
         self.group.begin_anew();
+    }
+
+    /// What the sound needed counts no more, until the card has played by what it needs now.
+    fn sound_anew(&mut self, now: Ns) {
+        if let Some(id) = self.sound.take() {
+            self.group.leave(id);
+            self.anew = Some(now);
+        }
     }
 
     /// The wall of screens this one is part of shows its pictures `delay_ns` after their
@@ -462,8 +569,11 @@ impl<T> Together<T> {
             &mut self.last,
             &mut self.first_over,
             &mut self.behind_since,
+            &mut self.wall_apart_since,
+            &mut self.wall_apart_rest.last,
             &mut self.far_since,
-            &mut self.far_last,
+            &mut self.far_rest.last,
+            &mut self.let_go_rest.last,
             &mut self.apart_since,
             &mut self.anew,
         ] {
@@ -485,6 +595,19 @@ impl<T> Together<T> {
                 self.group.leave(id);
             }
             self.anew = Some(now);
+            self.let_go = false;
+        }
+        let waits = end.waits_anew();
+        if self
+            .waits_anew
+            .replace(waits)
+            .is_some_and(|was| was != waits)
+        {
+            // It is taken as before and waited for less: the delay goes there at once, and
+            // the pictures with it.
+            self.sound_anew(now);
+            self.group.begin_anew();
+            self.let_go = true;
         }
         let need = end.need();
         let least = Ns::from(self.settings.anew_ns);
@@ -514,6 +637,7 @@ impl<T> Together<T> {
         let held = self.played.filter(|played| *played <= most);
         let far = self.is_far_above(held.map_or(delay, |played| played.max(delay)), now);
         let fell = far || self.wall_fell(delay, now);
+        let fell = self.lets_go(delay, fell, now) || fell;
         if fell {
             self.group.begin_anew();
             delay = self.follow(now);
@@ -524,6 +648,28 @@ impl<T> Together<T> {
             end.group_anew();
         }
         self.look_apart(now);
+        if let Some(from) = self.far_behind_the_wall(now) {
+            end.only_since(from);
+        }
+    }
+
+    /// Since when the sound has been far behind the pictures of its wall, once that has lasted
+    /// ([`Settings::wall_apart_ns`]).
+    fn far_behind_the_wall(&mut self, now: Ns) -> Option<Ns> {
+        let most = self.settings.wall_apart_ns.max(0);
+        let far = self.wall.is_some() && self.off.is_some_and(|off| off.off_ns > most);
+        if !far {
+            self.wall_apart_since = None;
+            return None;
+        }
+        let since = *self.wall_apart_since.get_or_insert(now);
+        let long = now - since >= Ns::from(self.settings.wall_apart_for_ns);
+        if !long || !self.wall_apart_rest.is_over(now) {
+            return None;
+        }
+        self.wall_apart_since = None;
+        (self.wall_apart_rest).begin(now, self.settings.hold.most_hold_ns);
+        Some(now - Ns::from(self.settings.wall_apart_for_ns))
     }
 
     /// Whether a delay of `held`, off a wall, has been far above what is needed for long
@@ -538,17 +684,35 @@ impl<T> Together<T> {
             return false;
         }
         let since = *self.far_since.get_or_insert(now);
-        let rest = Ns::from(self.far_rest_ns);
-        if now - since < Ns::from(self.settings.far_for_ns)
-            || self.far_last.is_some_and(|last| now - last < rest)
-        {
+        if now - since < Ns::from(self.settings.far_for_ns) || !self.far_rest.is_over(now) {
             return false;
         }
-        if self.far_last.replace(now).is_some() {
-            let most = self.settings.hold.most_hold_ns.max(self.far_rest_ns);
-            self.far_rest_ns = self.far_rest_ns.saturating_mul(2).min(most);
-        }
+        self.far_rest.begin(now, self.settings.hold.most_hold_ns);
         self.far_since = None;
+        true
+    }
+
+    /// Whether the sound is to go to the `delay` in force at once, because a longer one turned
+    /// out not to be needed. `fell`: it goes there at once as it is. (What the sound needs by
+    /// itself beyond that delay is kept by whoever plays it.)
+    fn lets_go(&mut self, delay: i64, fell: bool, now: Ns) -> bool {
+        if fell {
+            self.let_go = false;
+        }
+        let Some(played) = self.played.filter(|_| self.let_go) else {
+            return false;
+        };
+        if played.saturating_sub(delay) <= self.settings.near_ns.max(0) {
+            // (Not over while the sound's own need isn't known yet, or while its pictures
+            // still ask for as much: they let go of it at about the same time.)
+            self.let_go = self.anew.is_some();
+            return false;
+        }
+        if !self.let_go_rest.is_over(now) {
+            return false;
+        }
+        self.let_go_rest.begin(now, self.settings.hold.most_hold_ns);
+        self.let_go = false;
         true
     }
 
@@ -626,9 +790,11 @@ impl<T> Together<T> {
         self.played = None;
         (self.off, self.apart_since) = (None, None);
         (self.first_over, self.behind_since) = (None, None);
+        self.wall_apart_since = None;
         self.settled = false;
-        self.taken_anew = None;
+        (self.taken_anew, self.waits_anew) = (None, None);
         self.anew = None;
+        self.let_go = false;
     }
 
     /// The group's delay in force at `now`, in nanoseconds.
@@ -804,7 +970,14 @@ impl Default for Stamps {
     fn default() -> Self {
         Stamps {
             sound: None,
-            arrivals: Fit::new(1_000_000, FitSettings::default().over_network()),
+            // (How long a picture takes to come goes with its size: no step of a clock.)
+            arrivals: Fit::new(
+                1_000_000,
+                FitSettings {
+                    step_windows: 0,
+                    ..FitSettings::default().over_network()
+                },
+            ),
             placed: None,
             told: false,
             off: None,

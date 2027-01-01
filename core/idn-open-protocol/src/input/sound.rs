@@ -49,6 +49,7 @@ impl Worker {
                                 received,
                             );
                             block.trip = self.session.trip;
+                            block.read = self.read_at(received);
                             let ev = InputEvent::Audio(block);
                             self.present(ev, false, ts, None, 0, received);
                         }
@@ -89,6 +90,7 @@ impl Worker {
                 let ts = ah.timestamp;
                 let mut block = AudioIn::pooled(ah, channels, via, received, &self.sound.pool);
                 block.trip = self.session.trip;
+                block.read = self.read_at(received);
                 let ev = InputEvent::Audio(block);
                 self.present(ev, false, ts, None, 0, received);
             }
@@ -100,6 +102,12 @@ impl Worker {
                 )));
             }
         }
+    }
+
+    /// When the message being handled was read from the network ([`AudioIn::read`]), if that
+    /// is known: once for each. `received`: when it is handled.
+    pub(super) fn read_at(&mut self, received: Instant) -> Instant {
+        self.read.take().map_or(received, |at| at.min(received))
     }
 
     /// Decodes an AAC frame with the input's decoder.

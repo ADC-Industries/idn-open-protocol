@@ -186,8 +186,7 @@ pub(super) fn watch_plugins(sh: &Arc<Shared>, st: &mut Watched) {
             sync_plugins(sh, false);
         }
         if tick.is_multiple_of(4) {
-            // The failure watch (§M.27), each second.
-            super::problems::watch(sh);
+            super::problems::tell_outputs(sh);
             store_states(sh, false, None);
             late_settings::look(sh, unread);
             save_desk(sh, saved);
@@ -211,7 +210,7 @@ pub(super) fn watch_plugins(sh: &Arc<Shared>, st: &mut Watched) {
                     store_states(sh, true, None);
                     save_desk(sh, saved);
                     kept_delays::keep(sh, true);
-                    std::process::exit(idn_common::supervisor::AGAIN_NOW);
+                    idn_common::log::exit(idn_common::supervisor::AGAIN_NOW);
                 }
             }
         }
@@ -267,7 +266,7 @@ fn rate_moved(sh: &Shared, saved: &mut SavedDesk, said: &mut u32) {
         store_states(sh, true, None);
         save_desk(sh, saved);
         kept_delays::keep(sh, true);
-        std::process::exit(idn_common::supervisor::AGAIN_NOW);
+        idn_common::log::exit(idn_common::supervisor::AGAIN_NOW);
     }
     *said = want;
     idn_open_protocol::log::log(&format!(
@@ -372,12 +371,12 @@ pub(super) fn save_desk(sh: &Shared, last: &mut SavedDesk) {
 /// (`state_not_saved`) until it is, said in the log once and once more when it is saved.
 pub(super) fn note_saved(sh: &Shared, file: &'static str, done: io::Result<()>) {
     let mut unsaved = sh.unsaved.lock_ok();
-    match done {
+    let line = match done {
         Ok(()) => {
             if unsaved.remove(file).is_none() {
                 return;
             }
-            idn_open_protocol::log::log(&format!("mixer: {file} is saved again"));
+            Some(format!("mixer: {file} is saved again"))
         }
         Err(e) => {
             let e = e.to_string();
@@ -385,14 +384,16 @@ pub(super) fn note_saved(sh: &Shared, file: &'static str, done: io::Result<()>) 
             if was.as_ref() == Some(&e) {
                 return;
             }
-            if was.is_none() {
-                idn_open_protocol::log::log(&format!(
-                    "mixer: {file} couldn't be saved: {e} (what is kept there is out of date)"
-                ));
-            }
+            was.is_none().then(|| {
+                format!("mixer: {file} couldn't be saved: {e} (what is kept there is out of date)")
+            })
         }
-    }
+    };
+    // (Said with the list let go: the log may be on that disk too, and the watch reads it.)
     drop(unsaved);
+    if let Some(line) = line {
+        idn_open_protocol::log::log(&line);
+    }
     sh.version.bump();
 }
 

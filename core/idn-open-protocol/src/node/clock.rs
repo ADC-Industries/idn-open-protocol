@@ -129,6 +129,8 @@ struct Heard {
     /// As the Node says it; `None` once the Node in this process has stopped.
     info: Option<ClockInfo>,
     used: Option<Used>,
+    /// [`Numbers::turned`].
+    turned: i64,
 }
 
 /// The clock programs go by: the last usable one the Node said. It is held, and runs on by
@@ -165,6 +167,7 @@ fn over(until: i64, now: impl FnOnce() -> i64) -> bool {
 impl Heard {
     /// `info`, heard at `at`, after what went before.
     fn after(before: Option<&mut Heard>, info: ClockInfo, at: i64) -> Heard {
+        let was = (before.as_deref()).map_or_else(Numbers::default, Numbers::of);
         let used = match info.mapping.filter(|_| info.usable()) {
             Some(mapping) => Some(Used {
                 mapping,
@@ -184,10 +187,13 @@ impl Heard {
             // None to look for (switched off): nothing holds.
             None => None,
         };
-        Heard {
+        let mut heard = Heard {
             info: Some(info),
             used,
-        }
+            turned: 0,
+        };
+        heard.turned = Numbers::of(&heard).turned_from(&was.in_force(|| at), at);
+        heard
     }
 
     /// The Node stopped at `at`: it says nothing any more, and its last usable clock is in
@@ -242,7 +248,7 @@ struct Copied {
     words: [AtomicU64; WORDS],
 }
 
-const WORDS: usize = 8;
+const WORDS: usize = 9;
 
 /// What [`Quick`] holds.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -257,25 +263,54 @@ struct Numbers {
     gm: u64,
     /// [`Used::until`].
     until: i64,
+    /// What the time read here jumped back by, in nanoseconds, all the times another clock
+    /// took the place of the one before (or of none: this machine's steady clock): with it
+    /// added, the time goes on as if there had been no other ([`turned_ns`]).
+    turned: i64,
 }
 
 impl Numbers {
     fn of(h: &Heard) -> Numbers {
-        h.used.as_ref().map_or_else(Numbers::default, |u| Numbers {
+        let none = Numbers {
+            turned: h.turned,
+            ..Numbers::default()
+        };
+        h.used.as_ref().map_or(none, |u| Numbers {
             mapping: Some(u.mapping),
             at: u.at,
             ptp: u.ptp,
             gm: gm_mark(&u.grandmaster),
             until: u.until,
+            turned: h.turned,
         })
     }
 
     /// These, or none once they are over.
     fn in_force(self, now: impl FnOnce() -> i64) -> Numbers {
         match self.mapping.is_some() && over(self.until, now) {
-            true => Numbers::default(),
+            true => {
+                let none = Numbers::default();
+                let turned = none.turned_from(&self, self.until);
+                Numbers { turned, ..none }
+            }
             false => self,
         }
+    }
+
+    /// The time these show at `mono`: without a mapping, this machine's steady clock's.
+    fn time(&self, mono: i64) -> Ns {
+        self.mapping.map_or(Ns::from(mono), |m| m.site(mono))
+    }
+
+    /// [`Numbers::turned`] for these, which take the place of `was` at `mono`: as it was
+    /// where they are the same clock's.
+    fn turned_from(&self, was: &Numbers, mono: i64) -> i64 {
+        let name = |n: &Numbers| n.sound_clock().map(|c| c.clock);
+        if name(self) == name(was) {
+            return was.turned;
+        }
+        let turned = Ns::from(was.turned) + was.time(mono) - self.time(mono);
+        turned.clamp(Ns::from(i64::MIN), Ns::from(i64::MAX)) as i64
     }
 
     /// The mapping and whose clock it is, both from this one copy.
@@ -311,6 +346,7 @@ impl Numbers {
             self.at as u64,
             self.gm,
             self.until as u64,
+            self.turned as u64,
         ]
     }
 
@@ -325,6 +361,7 @@ impl Numbers {
             ptp: w[0] & 2 != 0,
             gm: w[6],
             until: w[7] as i64,
+            turned: w[8] as i64,
         }
     }
 }
@@ -567,6 +604,21 @@ pub struct SoundClock {
 /// age, and held as that one is. No allocation and no lock: for sound threads, every block.
 pub fn sound_clock() -> Option<SoundClock> {
     numbers().sound_clock()
+}
+
+/// [`sound_clock`] and, from the same look, [`turned_ns`].
+pub fn sound_clock_turned() -> (Option<SoundClock>, i64) {
+    let n = numbers();
+    (n.sound_clock(), n.turned)
+}
+
+/// By how much the time that [`sound_clock`] gives (without one: this machine's steady
+/// clock) has jumped back in this program so far, in nanoseconds, because another clock took
+/// the place of the one before. Whoever adds what has come to this since some moment reads a
+/// time that goes on from then without a jump, whatever clock is heard: for sound that plays
+/// and belongs to none of them. The same for all threads, and as cheap as [`sound_clock`].
+pub fn turned_ns() -> i64 {
+    numbers().turned
 }
 
 /// [`heard_mapping`] of any age: once the Node is gone, its last mapping is kept (sound and
@@ -990,6 +1042,53 @@ mod tests {
         assert_eq!(clock(&is), Some(Clock::Site(gm_mark(one))), "still held");
     }
 
+    /// Another clock takes the place of none, of the one before and of one that is over: with
+    /// what is said to have turned added, the time read goes on all the while.
+    #[test]
+    fn what_the_time_jumped_back_by_is_known() {
+        const S: i64 = 1_000_000_000;
+        const SITE: Ns = 1_761_400_000_000_000_000;
+        let said = |state: &str, gm: &str, at: i64, by: Ns| ClockInfo {
+            state: state.into(),
+            locked: state == "slave",
+            grandmaster: gm.into(),
+            offset_ns: 0.0,
+            delay_ns: 0.0,
+            mapping: Some(Mapping {
+                mono_ns: at,
+                site_ns: SITE + Ns::from(at) + by,
+                rate: 1.0,
+            }),
+        };
+        let (one, two) = ("00-1d-00-00-00-00-00-07", "00-1d-00-00-00-00-00-08");
+        let goes_on = |h: &Heard, now: i64| {
+            let n = Numbers::of(h).in_force(|| now);
+            assert_eq!(n.time(now) + Ns::from(n.turned), Ns::from(now), "{now}");
+        };
+        let mut h = Heard::after(None, said("listening", two, 0, 0), 0);
+        goes_on(&h, S);
+        for (at, state, gm, by) in [
+            (2, "slave", one, 0),
+            (3, "listening", two, 7_000_000),
+            (4, "slave", two, -3_600 * Ns::from(S)),
+            (5, "slave", one, 0),
+        ] {
+            h = Heard::after(Some(&mut h), said(state, gm, at * S, by), at * S);
+            goes_on(&h, at * S);
+            goes_on(&h, at * S + S / 2);
+        }
+        // The Node stops, and is over after ten minutes; and another is started then.
+        h.stopped(6 * S);
+        goes_on(&h, 605 * S);
+        goes_on(&h, 700 * S);
+        h = Heard::after(Some(&mut h), said("slave", two, 701 * S, 5), 701 * S);
+        goes_on(&h, 702 * S);
+        // The same clock set right by a little is no other clock.
+        let turned = h.turned;
+        h = Heard::after(Some(&mut h), said("slave", two, 703 * S, 1_000), 703 * S);
+        assert_eq!(h.turned, turned);
+    }
+
     /// The state names the clock that is gone by, not the one the Node says: the site's,
     /// the site's as last heard and for how long (also of a Node that is gone, for as long
     /// as it is), this machine's own, or none.
@@ -1037,6 +1136,7 @@ mod tests {
             ptp: k % 2 == 0,
             gm: k as u64,
             until: k.wrapping_mul(-7),
+            turned: k.wrapping_mul(-11),
         };
         let q = Quick::new();
         assert_eq!(q.get().mapping, None);

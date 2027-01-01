@@ -33,12 +33,15 @@ use idn_common::sync::LockOk as _;
 use idn_dsp::denoise::{RateDenoiser, latency};
 use idn_sound::conceal::{Conceal, ConcealSettings};
 use idn_sound::counted::{CountSettings, Counted, stamp_of};
+use idn_sound::dead::DeadMoments;
 use idn_sound::delay::{Delay, Held, HoldSettings, LearnSettings, Learned, NetWait, Part as Adds};
 use idn_sound::ends::{Grade, NetIn};
 use idn_sound::fit::FitSettings;
 use idn_sound::last::{Last, LastStats};
 use idn_sound::needs::Needs;
+use idn_sound::pause::{PAUSE_NS, Pause};
 use idn_sound::ring::{Reader, Writer, ring};
+use idn_sound::still::Still;
 use idn_sound::take::TakeSettings;
 use idn_sound::time::{
     Account, Clock, Ns, SampleNo, Trip, length_ns, sample_at, samples_up, start_of,
@@ -86,6 +89,9 @@ pub(super) struct TimedSettings {
     /// For a source that gives no numbers: a hole in its own stamps longer than this is
     /// sound that was lost, unless it comes after all. Under it, stamps may jitter.
     pub(super) gap_ns: i64,
+    /// A source of which nothing has come for this long has paused: what isn't there is not
+    /// missing then.
+    pub(super) pause_ns: i64,
     /// A stretch of sound that is handed on later than this after it was due is counted.
     pub(super) send_late_ns: i64,
     pub(super) follow: FollowSettings,
@@ -108,6 +114,7 @@ impl Default for TimedSettings {
             near_ns: 5_000_000,
             behind_ns: 1_000_000_000,
             gap_ns: 20_000_000,
+            pause_ns: PAUSE_NS,
             send_late_ns: 10_000_000,
             follow: FollowSettings::default(),
             learn: LearnSettings::default(),
@@ -164,6 +171,8 @@ pub(super) struct Trusted {
     /// ([`SourceIn::waiting`]), in nanoseconds.
     pub(super) net_ns: i64,
     pub(super) net_learned_ns: i64,
+    /// Its network's dead moments ([`NetIn::dead_moments`]).
+    pub(super) dead: DeadMoments,
     /// Its sound arrives, and nothing of it is heard ([`Unheard`]).
     pub(super) not_heard: bool,
     /// It names a clock that isn't known here since a moment ago: placed by its count of
@@ -238,15 +247,22 @@ pub(super) struct SourceIn {
     wait: Arc<Mutex<NetWait>>,
     /// The round trip of the connection its blocks come over.
     trip: Option<Trip>,
+    /// When the thread that makes the sound stood still: what came meanwhile was not late on
+    /// its way.
+    still: Arc<Still>,
 }
 
 /// A source's rings, and what fills them.
 struct Way {
     net: NetIn,
+    still: Arc<Still>,
     /// How long blocks wait here before they are taken up: the loop that takes them may have
     /// a picture to see to first. That is no lateness of the network's, but the mixes have to
     /// wait for it all the same.
     held: Learned,
+    /// How often that turned out to have been so at the source's beginning only
+    /// ([`Learned::start_over`]).
+    held_anew: u64,
     /// What is allowed for the network as of the last block, and what would be if nothing
     /// were set, in nanoseconds.
     net_ns: i64,
@@ -389,7 +405,8 @@ fn age_ns(account: &Account, now: Ns) -> i64 {
 }
 
 impl Way {
-    fn new(rate: u32, settings: &TimedSettings) -> Way {
+    /// `still`: [`SourceIn::excused_by`].
+    fn new(rate: u32, settings: &TimedSettings, still: &Arc<Still>) -> Way {
         let room = samples_up(settings.kept_ns, rate).max(64) as usize;
         let ((left, l), (right, r)) = (ring(room), ring(room));
         let held = LearnSettings {
@@ -397,15 +414,19 @@ impl Way {
             wait: NetWait::Auto,
             ..settings.learn
         };
+        let mut net = NetIn::new(
+            rate,
+            vec![left, right],
+            settings.learn,
+            settings.fit,
+            settings.take,
+        );
+        net.excused_by(still.clone());
         Way {
-            net: NetIn::new(
-                rate,
-                vec![left, right],
-                settings.learn,
-                settings.fit,
-                settings.take,
-            ),
+            net,
+            still: still.clone(),
             held: Learned::new(held),
+            held_anew: 0,
             net_ns: 0,
             net_learned_ns: 0,
             unheard: Unheard::default(),
@@ -426,7 +447,10 @@ impl Way {
         let (now, len) = (at.now, sides[0].len().min(sides[1].len()));
         let left_out = self.net.left_out();
         let late = self.net.arrived(account, &sides[..], now, INNER);
-        self.held.note(at.held_ns, now);
+        // (Not for the time in which the mixes stood still as well.)
+        let stood = self.still.within(now, now + Ns::from(at.held_ns));
+        self.held.note((at.held_ns - stood).max(0), now);
+        self.held_anew += u64::from(self.held.start_over());
         let missing = self.tap.faults.missing.load(Ordering::Relaxed);
         self.unheard.note(missing, rate, now);
         // (A block that was left out tells nothing of the time.)
@@ -454,9 +478,10 @@ impl Way {
             .with(Adds::Safety, safety_ns);
         self.net_ns = needs.part(Adds::Network);
         self.net_learned_ns = self.net.own_need(now);
-        // (Another wait for the network is as good as a source taken anew here: the mixes
-        // let go of the wait it made, and no sample is touched for it.)
-        let anew = self.net.taken_anew() + self.net.waits_anew();
+        // (Another wait for the network, and one that turned out not to be needed, is as good
+        // as a source taken anew here: the mixes let go of the wait it made at once, and no
+        // sample is touched for it.)
+        let anew = self.net.taken_anew() + self.net.waits_anew() + self.held_anew;
         self.tap.needs.tell(&needs, anew);
         self.tap.live.store(self.net.wrote(), Ordering::Release);
     }
@@ -473,6 +498,7 @@ impl Way {
                 left_out: self.net.left_out(),
                 net_ns: self.net_ns,
                 net_learned_ns: self.net_learned_ns,
+                dead: self.net.dead_moments(),
                 not_heard: self.unheard.told(),
                 carried,
             });
@@ -483,10 +509,12 @@ impl Way {
 impl SourceIn {
     /// For a program at `rate`.
     pub(super) fn new(rate: u32, settings: TimedSettings) -> Self {
+        let still = Arc::default();
         SourceIn {
             rate,
             settings,
-            way: Way::new(rate, &settings),
+            way: Way::new(rate, &settings, &still),
+            still,
             going: None,
             beside: None,
             leaving: None,
@@ -504,6 +532,16 @@ impl SourceIn {
     /// for as long as was learned.)
     pub(super) fn waiting(mut self, wait: Arc<Mutex<NetWait>>) -> Self {
         self.wait = wait;
+        self
+    }
+
+    /// The same, `still` being told of each look of the thread that makes the sound: what a
+    /// block is late by because the program stood still is not learned as the network's.
+    /// Before its first block.
+    pub(super) fn excused_by(mut self, still: Arc<Still>) -> Self {
+        self.way.net.excused_by(still.clone());
+        self.way.still = still.clone();
+        self.still = still;
         self
     }
 
@@ -605,7 +643,7 @@ impl SourceIn {
         if !due {
             self.beside = None;
         } else if self.beside.as_ref().is_none_or(|b| b.1 != anew) {
-            let way = Way::new(self.rate, &self.settings);
+            let way = Way::new(self.rate, &self.settings, &self.still);
             self.beside = Some(Box::new((way, anew, at.now)));
         }
     }
@@ -686,6 +724,8 @@ pub(super) struct Voice {
     /// The sound at place `p` is the source's sample `p - delay`.
     delay: i64,
     sides: [Conceal; 2],
+    /// Whether what isn't there was ever sent (the two sides come together).
+    pause: Pause,
     level: Ramp,
     /// No longer wanted: let go once it is silent.
     going: bool,
@@ -708,6 +748,7 @@ impl Voice {
             tap,
             delay,
             sides: [side(), side()],
+            pause: Pause::new(samples_up(settings.pause_ns, rate)),
             level: Ramp::at(0.0),
             going: false,
         }
@@ -1101,8 +1142,9 @@ impl TimedMix {
     }
 
     /// Whether the source the wait in force is for is taken anew: another way, or its
-    /// clock was set; or how long its network is waited for was set anew. What it needed
-    /// before counts no more, so the wait begins anew.
+    /// clock was set; or how long its network is waited for was set anew, or what was late at
+    /// its beginning turned out not to be needed. What it needed before counts no more, so
+    /// the wait begins anew.
     /// What is due by a shorter one is made at once, each sample of it: the numbers have
     /// no hole.
     fn source_taken_anew(&mut self) -> bool {
@@ -1249,6 +1291,7 @@ impl TimedMix {
             let mut level = v.level;
             let mut missing = 0;
             let before = v.sides[0].stats();
+            let came = v.tap.readers[0].came();
             let sides = v.tap.readers.iter().zip(&mut v.sides);
             for ((reader, conceal), mix) in sides.zip(&mut self.block) {
                 let sound = &mut self.scratch[at.clone()];
@@ -1261,11 +1304,12 @@ impl TimedMix {
                 }
             }
             v.level = level;
+            let missing = v.pause.note(came, place - v.delay, at.len(), missing);
             if heard {
-                self.figures.missing += missing as u64;
+                self.figures.missing += missing;
                 let (now, faults) = (v.sides[0].stats(), &v.tap.faults);
                 for (count, more) in [
-                    (&faults.missing, missing as u64),
+                    (&faults.missing, missing),
                     (&faults.concealed, now.concealed - before.concealed),
                     (&faults.faded_out, now.faded_out - before.faded_out),
                 ] {
@@ -1401,6 +1445,10 @@ pub(super) mod tests {
         next: SampleNo,
         block: i64,
         late: Ns,
+        /// How long a block that came waits before it is taken up.
+        waits: Ns,
+        /// When the last block came, and when it was taken up: the next is no sooner.
+        last: (Ns, Ns),
         sound: fn(SampleNo) -> f32,
     }
 
@@ -1411,6 +1459,8 @@ pub(super) mod tests {
                 next: N0,
                 block,
                 late,
+                waits: 0,
+                last: (0, 0),
                 sound,
             }
         }
@@ -1418,16 +1468,20 @@ pub(super) mod tests {
         pub(in crate::engine) fn until(&mut self, now: Ns) {
             loop {
                 let arrives = start_of(self.next + self.block, RATE) + self.late;
-                if arrives > now {
+                let arrives = arrives.max(self.last.0);
+                let taken = (arrives + self.waits).max(self.last.1);
+                if taken > now {
                     return;
                 }
+                self.last = (arrives, taken);
                 let x: Vec<f32> = (self.next..self.next + self.block)
                     .map(self.sound)
                     .collect();
                 let account =
                     Account::taken(self.next, RATE, HERE).after(length_ns(self.block, RATE) as u32);
                 let sides = [&x[..], &x[..]];
-                let at = Moment::plain(arrives, HERE);
+                let mut at = Moment::plain(arrives, HERE);
+                at.held_ns = (taken - arrives) as i64;
                 self.rx.arrived(Some(&account), RATE, None, sides, &at);
                 self.next += self.block;
             }
@@ -1586,6 +1640,27 @@ pub(super) mod tests {
         b.run(1_200, &mut [&mut a, &mut c]);
         let p = end + 2_000;
         assert_eq!(b.at(p), -saw(p));
+    }
+
+    /// A source that sends nothing for two seconds and goes on by the time has lost nothing.
+    /// After a fifth of a second it has, and all of that is counted.
+    #[test]
+    fn a_pause_of_a_source_is_not_missing_sound() {
+        for (rest_ms, gone) in [(2_000, 0), (200, 9_600)] {
+            let mut a = Source::new(480, 1_000_000, saw);
+            let mut b = Bench::new();
+            b.run(100, &mut [&mut a]);
+            b.voice(1, &a, 0);
+            b.mix.order(plan(N0 + 4_800, 480, &[(1, 1.0)]));
+            b.run(1_000, &mut [&mut a]);
+            assert_eq!(b.mix.figures().missing, 0);
+            b.run(1_000 + rest_ms, &mut []);
+            a.next += rest_ms * i64::from(RATE) / 1_000;
+            b.run(2_000 + rest_ms, &mut [&mut a]);
+            assert_eq!(b.mix.figures().missing, gone, "{rest_ms} ms");
+            let last = b.end() - 1;
+            assert_eq!(b.at(last), saw(last), "{rest_ms} ms");
+        }
     }
 
     /// A cut and a slow fade from one source to another begin at the very sample asked for
@@ -1903,6 +1978,40 @@ pub(super) mod tests {
         }
     }
 
+    /// A source's sound is 40 ms late once in its first second, on the network or for waiting
+    /// here to be taken up. As soon as that is known to have been the only time the mix waits
+    /// for it no longer, at once: no sample is left out, repeated or missing for it.
+    #[test]
+    fn what_was_late_at_the_start_only_is_not_waited_for() {
+        for here in [false, true] {
+            let mut a = Source::new(256, 1_000_000, saw);
+            let mut b = Bench::new();
+            b.run(100, &mut [&mut a]);
+            b.voice(1, &a, 0);
+            b.mix.order(plan(N0 + 4_800, 480, &[(1, 1.0)]));
+            b.run(300, &mut [&mut a]);
+            let later = if here { &mut a.waits } else { &mut a.late };
+            *later += 40_000_000;
+            b.run(350, &mut [&mut a]);
+            let later = if here { &mut a.waits } else { &mut a.late };
+            *later -= 40_000_000;
+            b.run(1_900, &mut [&mut a]);
+            let before = b.mix.figures();
+            assert!(before.wait_ns > 40_000_000, "{} ns", before.wait_ns);
+            b.run(2_100, &mut [&mut a]);
+            let f = b.mix.figures();
+            assert!(f.wait_ns < 15_000_000, "{} ns, here: {here}", f.wait_ns);
+            assert_eq!((f.missing, f.skipped), (before.missing, 0));
+            // (Whoever hears this mix as a voice is told.)
+            assert_eq!(b.mix.tap().needs.anew(), 2, "the start, and once");
+            let end = b.end();
+            assert!(end > N0 + 2_050 * 48, "up to now");
+            for place in N0 + 48_000..end {
+                assert_eq!(b.at(place), saw(place), "{}", place - N0);
+            }
+        }
+    }
+
     /// Noise suppression coming on holds the sound back by what it takes and leaves no hole
     /// and no repeat in the numbers; before it is heard, the sound is as without it.
     #[test]
@@ -2166,5 +2275,44 @@ pub(super) mod tests {
         assert_eq!(needs.part(Adds::Processing), 30_000_000);
         let told = rx.tap().trusted().expect("told");
         assert_eq!(told.late_least_ns, Some(1_000_000));
+    }
+
+    /// What the path needs for its network, and for the wait before its blocks are taken up,
+    /// after 20 s in which three times for 60 ms nothing came and then all of it: blocks of
+    /// 5 ms, each 1 ms on its way. `program`: the thread that makes the sound stood still as
+    /// well. `here`: the blocks had come by then, and only waited to be taken up.
+    fn needs_after(program: bool, here: bool) -> (i64, i64) {
+        let ms = |ms: i64| Ns::from(ms) * 1_000_000;
+        let still = Arc::new(Still::default());
+        let mut rx = SourceIn::new(RATE, TimedSettings::default()).excused_by(still.clone());
+        let (x, mut k) = ([0.25f32; 240], 0i64);
+        for t in 0..20_000i64 {
+            let mut stands = [6_000, 10_000, 14_000].iter().map(|s| *s..*s + 60);
+            let stands = stands.any(|s| s.contains(&t));
+            if !(stands && program) {
+                still.called(T0 + ms(t), 0);
+            }
+            while !stands && (k + 1) * 5 < t {
+                let account = Account::taken(N0 + k * 240, RATE, HERE).after(5_000_000);
+                let came = if here { (k + 1) * 5 + 1 } else { t };
+                let mut at = Moment::plain(T0 + ms(came), HERE);
+                at.held_ns = (t - came) * 1_000_000;
+                rx.arrived(Some(&account), RATE, None, [&x, &x], &at);
+                k += 1;
+            }
+        }
+        let needs = rx.tap().needs();
+        (needs.part(Adds::Network), needs.part(Adds::Processing))
+    }
+
+    /// A program that stood still is no slow network, and no input that is slow to take its
+    /// sound up. A network that did, or an input, is learned as ever.
+    #[test]
+    fn a_program_that_stands_still_makes_no_mix_wait() {
+        const MS: i64 = 1_000_000;
+        assert_eq!(needs_after(true, false), (MS, 0));
+        assert_eq!(needs_after(true, true), (MS, 0));
+        assert_eq!(needs_after(false, false), (60 * MS, 0));
+        assert_eq!(needs_after(false, true), (MS, 59 * MS));
     }
 }

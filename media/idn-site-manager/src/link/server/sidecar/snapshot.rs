@@ -7,6 +7,7 @@
 //! left out, the manifest, the tables listed, and what a restore renews.
 
 use super::*;
+use crate::backups::{VOICE_LEFT_OUT, VoiceStore};
 use idn_store::snapshot as snap;
 use std::path::Path;
 
@@ -180,9 +181,17 @@ impl SiteManager {
         })?;
         // Voice's open database as one read transaction sees it, not its file while
         // Voice writes it (a torn copy).
-        let voice = crate::backups::voice_store_copy(&self.data_dir().join(VOICE_DIR))?;
-        let voice_open = voice.is_some();
         let log_name = self.log_name();
+        let (voice, voice_open) =
+            match crate::backups::voice_store(&self.data_dir().join(VOICE_DIR))? {
+                VoiceStore::AsItIs => (None, false),
+                VoiceStore::Copy(b) => (Some(b), true),
+                VoiceStore::LeftOut => {
+                    self.log(&format!("site manager: snapshot: {VOICE_LEFT_OUT}"));
+                    (None, true)
+                }
+            };
+        let voice_left_out = voice_open && voice.is_none();
         let (mut files, mut bytes) = snap::copy_dir_in_use(
             data,
             out,
@@ -215,6 +224,7 @@ impl SiteManager {
             "files": files + 1,
             "bytes": bytes,
             "voice_recordings": with.voice_recordings,
+            "voice_left_out": voice_left_out,
         });
         idn_common::fsutil::write(
             out.join(MANIFEST),
@@ -408,6 +418,10 @@ pub fn put_snapshot(
                 format_args!("stop the Site Manager first ({file}: {e})"),
             )
         })?;
+    }
+    // Voice's store is set aside with the rest: not from under a Voice server of its own.
+    if let Some(why) = crate::site_lists::voice_in_use(data) {
+        return Err(idn_common::code::Code::InUse.io_as(io::ErrorKind::Other, why));
     }
     // A folder whose database was moved into Postgres isn't the state: the snapshot's
     // database would never reach the store, and the folder's files come back from the

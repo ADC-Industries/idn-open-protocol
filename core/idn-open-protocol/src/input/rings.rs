@@ -222,6 +222,7 @@ impl Worker {
         let ts = ah.timestamp;
         let mut block = AudioIn::pooled(ah, channels, "machine", received, &self.sound.pool);
         block.trip = Some(Trip::HERE);
+        block.read = self.read_at(received);
         let ev = InputEvent::Audio(block);
         self.present(ev, false, ts, None, 0, received);
     }

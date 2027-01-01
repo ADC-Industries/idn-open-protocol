@@ -79,8 +79,8 @@ impl Args {
 
     /// Prints `msg` and the usage, then exits with status 2.
     pub fn fail(&self, msg: &str) -> ! {
-        eprintln!("{msg}\n{}", self.usage);
-        std::process::exit(2)
+        idn_common::err_line!("{msg}\n{}", self.usage);
+        idn_common::log::exit(2)
     }
 
     /// Prints the usage and exits with status 0 (for `--help`).
@@ -140,9 +140,9 @@ pub struct SecureArgs {
 /// A status line, on stdout or (`stderr`) stderr.
 fn say(stderr: bool, msg: &str) {
     if stderr {
-        eprintln!("{msg}");
+        idn_common::log::stderr_later(msg);
     } else {
-        println!("{msg}");
+        idn_common::log::stdout_while_read(msg);
     }
 }
 
@@ -152,7 +152,7 @@ fn say(stderr: bool, msg: &str) {
 /// (`IDN_NODE=off`); with `--no-node` a program doesn't ask. (One started before the Node
 /// sent unencrypted for as long as it ran.)
 pub fn node_to_send(app: &str) -> Option<crate::node::Node> {
-    let said = |why: &str| eprintln!("{}", waiting_for_node(app, why));
+    let said = |why: &str| idn_common::err_line!("{}", waiting_for_node(app, why));
     node_to_send_with(app, said, || false)
 }
 
@@ -199,7 +199,7 @@ pub fn node_later(app: &str) -> Option<std::sync::mpsc::Receiver<crate::node::No
             }
         });
     if let Err(e) = looks {
-        eprintln!("{app}: the IDN Node isn't looked for ({e})");
+        idn_common::err_line!("{app}: the IDN Node isn't looked for ({e})");
         return None;
     }
     Some(rx)

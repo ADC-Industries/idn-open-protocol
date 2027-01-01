@@ -643,8 +643,8 @@ mod tests {
 
     /// A sender that is started again within a second, and whose sound comes 25 ms later
     /// against its stamps than that of the program before. Counted on it is late from there on,
-    /// and waited for; known to have been connected to again it begins anew, and needs what a
-    /// source that has just begun does.
+    /// and waited for until that is found to be no lateness; known to have been connected to
+    /// again it begins anew, and needs what a source that has just begun does.
     #[test]
     fn a_sender_started_again_is_not_late_against_the_one_before() {
         let need = |told: bool| {
@@ -658,11 +658,11 @@ mod tests {
             );
             let mut counted = Counted::default();
             let mut now = HERE;
-            for (began, way) in [(0, 12), (10_700, 37)] {
+            for (began, way, blocks) in [(0, 12, 1_000), (10_700, 37, 200)] {
                 if told && began > 0 {
                     counted.another_connection();
                 }
-                for b in 0..1_000 {
+                for b in 0..blocks {
                     let at = (began + b * 10) * MS;
                     now = HERE + at + way * MS;
                     let account = counted.account(Some(STAMPS + at), RATE, LEN, now);

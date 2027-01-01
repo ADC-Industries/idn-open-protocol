@@ -96,8 +96,9 @@ struct Bench<D> {
     talks: Vec<(u32, TalkIn<D>)>,
     speaker: Speaker<u32>,
     sent: std::iter::Peekable<std::vec::IntoIter<Sent>>,
-    /// How far time has come.
+    /// How far time has come, and for how much of it nothing ran.
     at: Ns,
+    stood: Ns,
     /// All that was heard: sample `i` at `i / 48000` seconds.
     heard: Vec<f32>,
 }
@@ -108,7 +109,8 @@ impl<D: Decode> Bench<D> {
         let mut speaker = Speaker::new(1, 48_000, SpeakerSettings::default());
         let mut talks = Vec::new();
         for (key, decoder) in talkers {
-            let (into, out) = talk(decoder, 1, 48_000, settings).expect("a talker");
+            let (mut into, out) = talk(decoder, 1, 48_000, settings).expect("a talker");
+            into.excused_by(speaker.still());
             assert!(speaker.add(key, out, 1.0).is_none());
             talks.push((key, into));
         }
@@ -117,14 +119,23 @@ impl<D: Decode> Bench<D> {
             speaker,
             sent: sent.into_iter().peekable(),
             at: T0,
+            stood: 0,
             heard: Vec::new(),
         }
     }
 
-    /// On to `seconds` from the start.
+    /// The program stands still for `ms`: the card, which held nothing, plays nothing
+    /// meanwhile, and says so.
+    fn stand_still(&mut self, ms: i64) {
+        self.stood += Ns::from(ms * MS);
+        self.at = T0 + self.stood + Ns::from(length_ns(self.heard.len() as i64, 48_000));
+        self.speaker.card_fault();
+    }
+
+    /// On to `seconds` of sound from the start.
     fn run(&mut self, seconds: f64) {
         while (self.heard.len() as f64) < seconds * 48_000.0 {
-            let now = T0 + Ns::from(length_ns(self.heard.len() as i64, 48_000));
+            let now = T0 + self.stood + Ns::from(length_ns(self.heard.len() as i64, 48_000));
             // Packets as they come, and each talker looked at when it asks for it.
             loop {
                 let packet = self.sent.peek().map(|s| s.at);
@@ -537,6 +548,48 @@ fn a_link_held_for_longer_than_is_allowed_says_so() {
     assert!(talk.counters().stalls > 10, "{:?}", talk.counters());
 }
 
+/// How late a packet is that is spoken by `ms` after the start and comes at the end of one of
+/// the `stands`, if it is spoken in one: they begin at 2, 4 and 6 s and last for `long` ms.
+fn at_the_end(ms: i64, long: i64) -> i64 {
+    let ends = [2_000, 4_000, 6_000].map(|from| (from, from + long));
+    let inside = ends.iter().find(|(from, to)| (*from..*to).contains(&ms));
+    inside.map_or(0, |(_, to)| (to - ms) * MS)
+}
+
+/// The app stands still three times, the card with it, a little or so long that the card is
+/// fitted afresh. Half a second after each the talker is played at the delay wanted, and
+/// nothing is learned of its network.
+#[test]
+fn an_app_that_stands_still_does_not_add_to_the_delay() {
+    for long in [60, 300] {
+        let late = |seq: u32| at_the_end(i64::from(seq + 1) * 20, long);
+        let sent = talk_of(1, 0..450, 0.0, 0.0, late);
+        let mut b = Bench::new(plain(&[1]), nothing_ahead(), sent);
+        for k in 0..3 {
+            // (In seconds of sound: the card's, which gets none while all stands still.)
+            let sound = (2_000 * (k + 1) - long * k) as f64 / 1e3;
+            b.run(sound);
+            b.stand_still(long);
+            b.run(sound + 0.5);
+            let (said, played) = b.delay(1);
+            let off = played - said.total_ns();
+            assert!(off.abs() < 2 * MS, "{long} ms: off by {off} ns, {said:?}");
+            assert!(said.part(Part::Network) < 2 * MS, "{long} ms: {said:?}");
+        }
+    }
+}
+
+/// The same packets on a link that stood still while the app did not: learned as ever.
+#[test]
+fn a_link_that_stands_still_is_learned_with_a_card_that_goes_on() {
+    let late = |seq: u32| at_the_end(i64::from(seq + 1) * 20, 60);
+    let sent = talk_of(1, 0..450, 0.0, 0.0, late);
+    let mut b = Bench::new(plain(&[1]), nothing_ahead(), sent);
+    b.run(7.0);
+    let network = b.delay(1).0.part(Part::Network);
+    assert!(network > 30 * MS, "{network}");
+}
+
 /// The talker stops for three seconds and goes on, the packets numbered as if nothing had
 /// been: a new talk at the same delay, not three seconds of lateness.
 #[test]
@@ -659,6 +712,56 @@ fn a_burst_after_a_drop_comes_back_down() {
     assert_eq!(b.talks[0].1.counters().lost, 0);
     let level = b.quietest(3.0, 4.9);
     assert!(level > 0.2, "a hole: {level}");
+}
+
+/// One packet comes 30 ms late in the talker's first second and none after it: once that is
+/// known not to be needed, a desk's input is played at once at the delay wanted, and a handset
+/// catches up on it by a hundredth, for nothing said is left out there. Neither has a hole.
+#[test]
+fn what_was_late_at_the_start_only_is_let_go_of() {
+    let desk = TalkSettings::desk((0, 2_000));
+    for (s, at_once) in [(desk, true), (nothing_ahead(), false)] {
+        let late = |seq: u32| if seq == 25 { 30 * MS } else { 0 };
+        let mut b = Bench::new(plain(&[1]), s, talk_of(1, 0..400, 0.0, 0.0, late));
+        let over = |b: &Bench<Plain>| {
+            let (said, played) = b.delay(1);
+            played - said.total_ns()
+        };
+        b.run(1.9);
+        let (missing, before) = (b.missing(1), over(&b));
+        assert!((25 * MS..35 * MS).contains(&before), "{before} ns too long");
+        b.run(2.4);
+        let after = over(&b);
+        if at_once {
+            assert!(after.abs() < MS, "{after} ns too long");
+        } else {
+            assert!((15 * MS..before - MS).contains(&after), "{after} ns");
+        }
+        b.run(7.0);
+        let after = over(&b);
+        assert!(after.abs() < MS, "{after} ns too long");
+        assert_eq!(b.missing(1), missing);
+        let level = b.quietest(1.9, 7.0);
+        assert!(level > 0.2, "a hole: {level}");
+    }
+}
+
+/// Less allowed for the network while a talker is heard: a desk's input is there at once.
+#[test]
+fn lower_limits_are_gone_to_at_once_on_a_desk() {
+    let sent = talk_of(1, 0..150, 0.0, 0.0, |_| 0);
+    let mut b = Bench::new(plain(&[1]), TalkSettings::desk((60, 2_000)), sent);
+    b.run(1.0);
+    let (missing, longer) = (b.missing(1), b.delay(1).1);
+    let now = b.at;
+    b.talks[0].1.set_limits((10, 2_000), now);
+    b.run(1.2);
+    let (said, played) = b.delay(1);
+    assert_eq!(said.part(Part::Network), 10 * MS);
+    assert!((played - said.total_ns()).abs() < MS, "{played} ns");
+    assert!((longer - played - 50 * MS).abs() < MS, "{longer}, {played}");
+    b.run(2.9);
+    assert_eq!(b.missing(1), missing);
 }
 
 /// Real Opus packets, one lost: heard at their level all along.

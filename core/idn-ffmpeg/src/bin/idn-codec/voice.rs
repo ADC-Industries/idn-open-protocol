@@ -17,8 +17,8 @@ pub(super) fn voice_feed(mut args: idn_open_protocol::cli::Args) {
     let token = token(&args);
     parent_pipe();
     if let Err(e) = idn_ffmpeg::voice_feed::run(&source, &url, &token, vox, &STOP) {
-        eprintln!("idn-codec: {e}");
-        std::process::exit(1);
+        idn_common::err_line!("idn-codec: {e}");
+        idn_common::log::exit(1);
     }
 }
 
@@ -38,8 +38,8 @@ pub(super) fn voice_out(mut args: idn_open_protocol::cli::Args) {
     let token = token(&args);
     parent_pipe();
     if let Err(e) = idn_ffmpeg::voice_out::run(&url, &token, &name, &STOP) {
-        eprintln!("idn-codec: {e}");
-        std::process::exit(1);
+        idn_common::err_line!("idn-codec: {e}");
+        idn_common::log::exit(1);
     }
 }
 
@@ -61,6 +61,6 @@ fn parent_pipe() {
         while std::io::Read::read(&mut stdin, &mut buf).is_ok_and(|n| n > 0) {}
         STOP.store(true, std::sync::atomic::Ordering::SeqCst);
         std::thread::sleep(std::time::Duration::from_secs(2));
-        std::process::exit(0);
+        idn_common::log::exit(0);
     });
 }

@@ -99,7 +99,7 @@ pub fn temp_state(tmp: &std::path::Path) -> PathBuf {
         own.insert(tmp.to_owned(), dir.clone());
         return dir;
     }
-    eprintln!(
+    crate::err_line!(
         "idn: no state folder of this user's own could be made in {}: nothing is kept (set \
          IDN_STATE_DIR)",
         tmp.display()

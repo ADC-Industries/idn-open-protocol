@@ -7,7 +7,7 @@
 
 use idn_audio::timed::{at, ends};
 use idn_open_protocol::node::clock::{
-    ClockInfo, clear_here, forget_here, is_ptp_grandmaster, set_here, status,
+    ClockInfo, clear_here, forget_here, is_ptp_grandmaster, set_here, site_clock_of, status,
 };
 use idn_open_protocol::ptp::Mapping;
 use idn_sound::counted::Counted;
@@ -62,11 +62,15 @@ struct Heard {
 }
 
 /// `seconds` of a clip that gives no numbers, on a card. `node(ms)` is what the Node says at
-/// that time, asked ten times a second.
-fn play(seconds: i64, node: impl Fn(i64) -> Option<ClockInfo>) -> Heard {
+/// that time, asked ten times a second. `keeps`: its time goes on as it was when that is
+/// another clock than before.
+fn play(seconds: i64, keeps: bool, node: impl Fn(i64) -> Option<ClockInfo>) -> Heard {
     let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
     forget_here();
     let (mut end, mut out) = ends(RATE, 1);
+    if keeps {
+        end = end.keeps_its_clock();
+    }
     let (mut counted, mut unheard) = (Counted::default(), Unheard::default());
     let mut heard = Heard {
         silent: 0,
@@ -79,7 +83,8 @@ fn play(seconds: i64, node: impl Fn(i64) -> Option<ClockInfo>) -> Heard {
         {
             set_here(info);
         }
-        let (now, clock) = at(mono(ms));
+        end.numbered_by(None);
+        let (now, clock) = end.read_at(mono(ms));
         let stamp = Ns::from(ms * MS) + SITE;
         let account = counted.account(Some(stamp), RATE, BLOCK, now);
         end.arrived_at(&account, &[vec![0.25f32; BLOCK]], now, clock);
@@ -88,7 +93,7 @@ fn play(seconds: i64, node: impl Fn(i64) -> Option<ClockInfo>) -> Heard {
         assert!(waited.max(learned) <= 15 * MS, "{ms} ms: {learned} ns");
         if ms % 10 == 0 {
             let mut mix = vec![0.0f32; CARD];
-            let (now, clock) = at(mono(ms + 3));
+            let (now, clock) = out.read_at(mono(ms + 3));
             out.add_at(&mut mix, 1, 5 * MS, now, clock);
             if ms >= 1_000 {
                 heard.silent += mix.iter().filter(|x| x.abs() < 0.2).count();
@@ -96,6 +101,13 @@ fn play(seconds: i64, node: impl Fn(i64) -> Option<ClockInfo>) -> Heard {
         }
     }
     heard.taken_anew = end.taken_anew();
+    let card = end.plays().expect("it plays");
+    assert_eq!(card.stalls, 0, "the card was called all the time");
+    if heard.silent == 0 {
+        assert!(card.silent_ms == 0.0, "{} ms", card.silent_ms);
+    } else {
+        assert!(card.silent_ms < 300.0, "{} ms", card.silent_ms);
+    }
     forget_here();
     heard
 }
@@ -112,7 +124,7 @@ fn a_clip_plays_on_while_the_node_is_started_again() {
         (ANOTHER, -30 * MS),
         (ANOTHER, 3_600_000 * MS),
     ] {
-        let heard = play(40, |ms| match ms {
+        let heard = play(40, false, |ms| match ms {
             0..10_000 => Some(said(ms, "slave", true, LEADER, 0)),
             10_000..13_000 => None,
             13_000..16_000 => Some(said(ms, "listening", false, ITSELF, -7_000 * MS)),
@@ -141,7 +153,7 @@ fn a_clip_plays_on_while_the_node_is_started_again() {
 /// of the clip is missing, though no Node says anything meanwhile.
 #[test]
 fn a_clip_plays_on_while_the_node_in_the_program_is_started_again() {
-    let heard = play(40, |ms| match ms {
+    let heard = play(40, false, |ms| match ms {
         0..10_000 => Some(said(ms, "slave", true, LEADER, 0)),
         10_000..14_000 => {
             if ms == 10_000 {
@@ -166,13 +178,66 @@ fn a_clip_plays_on_while_the_node_in_the_program_is_started_again() {
 /// after one short gap when the site's clock is there.
 #[test]
 fn a_clip_that_began_before_the_first_lock_is_heard() {
-    let heard = play(20, |ms| match ms {
+    let heard = play(20, false, |ms| match ms {
         0..10_000 => Some(said(ms, "slave", false, LEADER, ms % 700 * MS)),
         _ => Some(said(ms, "slave", true, LEADER, 0)),
     });
     assert!(!heard.unheard);
     assert!(heard.silent < 3 * RATE as usize / 10, "{}", heard.silent);
     assert_eq!(heard.taken_anew, 1);
+}
+
+/// The same for sound that keeps its clock: nothing of it is missing or silent, whatever
+/// clock is heard first, and whichever takes its place.
+#[test]
+fn a_clip_that_keeps_its_clock_plays_on_by_any_other() {
+    for (first, leader, off_ns) in [
+        (false, LEADER, 0),
+        (true, ANOTHER, 40_000),
+        (true, ANOTHER, 30 * MS),
+        (true, ANOTHER, -3_600_000 * MS),
+    ] {
+        let heard = play(20, true, |ms| match ms {
+            0..10_000 => Some(said(ms, "slave", first, LEADER, 0)),
+            _ => Some(said(ms, "slave", true, leader, off_ns)),
+        });
+        let what = format!("{leader}, {off_ns} ns off, locked at first: {first}");
+        assert!(!heard.unheard, "{what}");
+        assert_eq!((heard.silent, heard.taken_anew), (0, 0), "{what}");
+    }
+}
+
+/// Its time goes on without a step when the site's clock is heard, for the blocks and for the
+/// card; and goes over to that clock once the sound is numbered by it, or before any sound.
+#[test]
+fn sound_goes_over_to_the_clock_it_is_numbered_by() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    forget_here();
+    let (end, mut out) = ends(RATE, 1);
+    let mut end = end.keeps_its_clock();
+    let own = end.read_at(mono(0));
+    assert_eq!((own, out.read_at(mono(0))), (at(mono(0)), own));
+    let account = Counted::default().account(None, RATE, BLOCK, own.0);
+    end.arrived_at(&account, &[vec![0.25f32; BLOCK]], own.0, own.1);
+    set_here(said(0, "slave", true, LEADER, 0));
+    let site = site_clock_of(LEADER).expect("locked");
+    for ms in [5, 500] {
+        let goes_on = (own.0 + Ns::from(ms * MS), own.1);
+        end.numbered_by(None);
+        assert_eq!(end.read_at(mono(ms)), goes_on);
+        assert_eq!(out.read_at(mono(ms)), goes_on);
+    }
+    end.numbered_by(Some(site));
+    let by_it = (Ns::from(mono(600)) + SITE, site);
+    assert_eq!(end.read_at(mono(600)), by_it);
+    assert_eq!(out.read_at(mono(600)), by_it);
+    // No sound has come yet: by the clock that is heard.
+    forget_here();
+    let (end, _) = ends(RATE, 1);
+    let mut end = end.keeps_its_clock();
+    set_here(said(0, "slave", true, LEADER, 0));
+    assert_eq!(end.read_at(mono(600)), by_it);
+    forget_here();
 }
 
 /// Should the card ever go by another clock than the blocks, for whatever reason, nothing is

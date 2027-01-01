@@ -824,7 +824,7 @@ impl Receiver {
             .audio_at
             .is_some_and(|t| t.elapsed() < Duration::from_secs(1));
         let rtt = n.rtt_ms;
-        // (On the site clock the way here is in the engine's sum.)
+        // (On the site clock the way here is in the engine's sum, and as last seen after it.)
         let way_ms = if figures.network_whole {
             0.0
         } else {
@@ -840,6 +840,9 @@ impl Receiver {
             target_ms: figures.target_ms,
             net_ms: figures.net_ms,
             net_learned_ms: figures.net_learned_ms,
+            brief_ms: figures.brief_ms,
+            dead_moments: figures.dead_moments,
+            longest_dead_ms: figures.longest_dead_ms,
             loss_pct: loss * 100.0,
             rtt_ms: rtt,
             clock: clock.name,

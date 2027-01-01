@@ -24,6 +24,9 @@ pub const SITE_MANAGER: u16 = 29202;
 /// The Site Manager's Voice (HTTPS, `IDN_VOICE_HTTPS`): the API's port plus one. Voice
 /// over IDN's link is on the site's door ([`SITE_MANAGER_QUIC`], UDP).
 pub const SITE_VOICE: u16 = 29203;
+/// Voice as a program of its own (`idn-voice-server`): plain HTTP on 127.0.0.1 for programs
+/// on its machine (`IDN_VOICE_LOCAL_PORT`).
+pub const VOICE_LOCAL: u16 = 29205;
 /// Linking two computers without a site (TCP).
 pub const PAIR_LINK: u16 = 29204;
 /// The site's door (UDP): the machine link, Voice's link and site media (idn-nat.md §NAT.6).
@@ -120,6 +123,7 @@ pub const SERVICES: &[u16] = &[
     NODE_LAN_API,
     SITE_MANAGER,
     SITE_VOICE,
+    VOICE_LOCAL,
     PAIR_LINK,
     SITE_MANAGER_QUIC,
     NODE_API,

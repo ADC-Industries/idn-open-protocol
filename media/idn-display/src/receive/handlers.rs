@@ -1,10 +1,11 @@
 //! The receiving thread's steps: the input's settings, and each event the
 //! input gives (a picture, the source's capabilities, the connection's state).
 
+use super::aside::Aside;
 use super::*;
 
-/// What the receiving thread keeps from picture to picture: the GPU's tone map and
-/// SpeedHQ reconstruction, and what it said once.
+/// What is kept from picture to picture by the thread that makes them ready to draw
+/// ([`super::aside`]): the GPU's tone map and SpeedHQ reconstruction, and what it said once.
 pub(super) struct Pictures {
     pub(super) recon: idn_shq_gpu::OrCpu,
     pub(super) tone: ToneOnGpu,
@@ -12,8 +13,91 @@ pub(super) struct Pictures {
     pub(super) down: idn_open_protocol::gpu::ReadBuffers,
     pub(super) on_gpu_said: bool,
     pub(super) unshown_said: bool,
-    /// Picture and sound by one delay.
-    pub(super) engine: engine::Engine,
+    /// The GPU failed: the input is to decode by itself from now on.
+    pub(super) gpu_gone: bool,
+}
+
+impl Pictures {
+    pub(super) fn new(making: &Making) -> Pictures {
+        // A picture too large for the GPU's buffers on the CPU alone; every one once the
+        // GPU fails (one 8K picture kept a display on the CPU for good).
+        let recon = making.gpu.as_ref().map(|h| {
+            let gpu = idn_shq_gpu::Gpu::adopt(h.device.clone(), h.queue.clone())
+                .with_errors(making.gpu_errors.clone());
+            idn_shq_gpu::Reconstructor::new(Arc::new(gpu))
+        });
+        Pictures {
+            recon: idn_shq_gpu::OrCpu::new(recon),
+            tone: ToneOnGpu::new(making.gpu_software, making.gpu_errors.clone()),
+            down: Default::default(),
+            on_gpu_said: false,
+            unshown_said: false,
+            gpu_gone: false,
+        }
+    }
+}
+
+/// What that thread has to know of the feed.
+pub(super) struct Making {
+    pub(super) source: String,
+    pub(super) gpu: Option<idn_open_protocol::gpu::GpuHandIn>,
+    pub(super) gpu_software: bool,
+    pub(super) gpu_errors: idn_open_protocol::gpu::ErrorSlot,
+    pub(super) game: bool,
+    pub(super) link: Arc<Link>,
+}
+
+/// A picture ready to draw.
+pub(super) struct Ready {
+    picture: Picture,
+    timestamp: i64,
+    metadata: Option<String>,
+    received: Instant,
+    present_at: Option<Instant>,
+}
+
+/// What comes back from that thread for each picture.
+pub(super) struct Made {
+    /// `None`: it can't be shown.
+    pub(super) ready: Option<Ready>,
+    /// [`Pictures::gpu_gone`].
+    pub(super) gpu_gone: bool,
+}
+
+/// A picture that is made ready no later than this after it came is not late, in milliseconds
+/// ([`Aside::new`]).
+const MADE_WITHIN_MS: u32 = 50;
+
+/// That thread, for the feed of `making`; `woken` is called for each picture it is done with.
+pub(super) fn pictures_aside(
+    making: Making,
+    woken: impl Fn() + Send + 'static,
+) -> std::io::Result<Aside<idn_open_protocol::input::VideoIn, Made>> {
+    // (For games: none waiting behind the one being made.)
+    let most = if making.game {
+        1
+    } else {
+        InputConfig::new("").queue
+    };
+    let within = idn_common::switches::value("IDN_DISPLAY_MADE_WITHIN_MS")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(MADE_WITHIN_MS);
+    let keep = std::time::Duration::from_millis(u64::from(within));
+    let make = move || {
+        if making.game {
+            // (Said by the receiving thread, where it isn't allowed.)
+            idn_common::rt::audio_this_thread();
+        }
+        let mut pics = Pictures::new(&making);
+        move |v| {
+            let ready = make_ready(v, &making, &mut pics);
+            Made {
+                ready,
+                gpu_gone: pics.gpu_gone,
+            }
+        }
+    };
+    Aside::new(most, keep, make, woken)
 }
 
 /// The input's settings for `cfg`'s source, asking for the channels `asked`.
@@ -52,37 +136,30 @@ pub(super) fn input_config(cfg: &Config, asked: &Option<Vec<u16>>) -> InputConfi
     }
 }
 
-/// A picture that came: made ready to draw (reconstructed, tone-mapped as it needs),
-/// counted in what was seen and handed to `latest`, the window woken.
-#[inline]
-pub(super) fn on_video(
+/// A picture that came, made ready to draw (reconstructed, tone-mapped as it needs) and
+/// counted in what was seen. `None`: it can't be shown.
+fn make_ready(
     mut v: idn_open_protocol::input::VideoIn,
-    cfg: &Config,
-    input: &Input,
+    making: &Making,
     pics: &mut Pictures,
-    link: &Link,
-    latest: &Latest,
-    woken: &impl Fn(),
-) {
+) -> Option<Ready> {
+    let link = &*making.link;
     let (w, h) = (v.picture.width, v.picture.height);
     // On the GPU (§E.27). Read back only for what needs the samples
     // here: HDR the GPU couldn't tone-map, tone-mapped on the CPU.
     let mut on_gpu = v.gpu.take();
     // SpeedHQ as coefficients: reconstructed there, as a picture
     // handed over there; on the CPU what the GPU can't take.
-    rebuild(&mut v.picture, &mut on_gpu, pics, input, &cfg.source);
+    rebuild(&mut v.picture, &mut on_gpu, pics, &making.source);
     if v.picture.planes.len() < 3 || w == 0 || h == 0 {
-        return;
+        return None;
     }
     // HDR on the GPU: tone-mapped there into RGBA (the CPU's
     // arithmetic), else read back for the CPU's. HDR decoded on the
     // CPU: its planes up and tone-mapped on the GPU (less to upload
     // than its RGBA, none of the work here), else on the CPU.
-    let Some((toned, toned_from_memory)) =
-        tone_hdr(&mut v, &mut on_gpu, (w, h), &cfg.gpu, pics, link)
-    else {
-        return;
-    };
+    let (toned, toned_from_memory) =
+        tone_hdr(&mut v, &mut on_gpu, (w, h), &making.gpu, pics, link)?;
     let kind = if let Some(rgba) = toned {
         Kind::GpuRgba(rgba)
     } else if let Some(picture) = on_gpu {
@@ -134,17 +211,35 @@ pub(super) fn on_video(
         height: h as u32,
         kind,
     };
+    Some(Ready {
+        picture,
+        timestamp: v.header.timestamp,
+        metadata: v.header.metadata,
+        received: v.received,
+        present_at: v.present_at,
+    })
+}
+
+/// A picture that is ready handed to `latest`, the window woken, or to the engine, where it
+/// waits for its moment.
+pub(super) fn on_ready(
+    ready: Ready,
+    cfg: &Config,
+    engine: &mut engine::Engine,
+    latest: &Latest,
+    woken: &impl Fn(),
+) {
+    let picture = ready.picture;
     // It waits for its moment, in step with the sound.
-    if pics.engine.takes_pictures() {
-        let h = &v.header;
-        let meta = h.metadata.as_deref();
-        pics.engine.picture(h.timestamp, meta, v.received, picture);
+    if engine.takes_pictures() {
+        let meta = ready.metadata.as_deref();
+        engine.picture(ready.timestamp, meta, ready.received, picture);
         return;
     }
     // A wall's by time: queued with its moment, shown at its refresh; else (a game's) the
     // newest at once. (The screen is woken all the same: one due by the next refresh goes
     // at once.)
-    match v.present_at.filter(|_| cfg.lead.is_some()) {
+    match ready.present_at.filter(|_| cfg.lead.is_some()) {
         Some(at) => latest.put_timed(at, picture),
         None => latest.put(picture),
     }
@@ -158,25 +253,25 @@ fn rebuild(
     picture: &mut idn_open_protocol::shq::Picture,
     on_gpu: &mut Option<idn_open_protocol::gpu::GpuPicture>,
     pics: &mut Pictures,
-    input: &Input,
     source: &str,
 ) {
     let Pictures {
-        recon, on_gpu_said, ..
+        recon,
+        on_gpu_said,
+        gpu_gone,
+        ..
     } = pics;
     if let Some(c) = picture.coefficients.take() {
         let rebuilt = recon.reconstruct_gpu_or_cpu(&c);
         if let Some(n) = recon.take_note() {
-            eprintln!("idn-display: {}: {}", source, n.line());
+            idn_common::err_line!("idn-display: {}: {}", source, n.line());
             // The input's own decoder from now on (all the cores).
-            if n.gpu_gone() {
-                input.set_coefficients(false);
-            }
+            *gpu_gone |= n.gpu_gone();
         }
         match rebuilt {
             idn_shq_gpu::Rebuilt::Gpu(g) => {
                 if !*on_gpu_said {
-                    eprintln!("idn-display: SpeedHQ reconstructed on the GPU");
+                    idn_common::err_line!("idn-display: SpeedHQ reconstructed on the GPU");
                     *on_gpu_said = true;
                 }
                 picture.planes = c
@@ -232,7 +327,7 @@ fn tone_hdr(
                 // with nothing in the log), and counted.
                 Err(e) => {
                     if !*unshown_said {
-                        eprintln!(
+                        idn_common::err_line!(
                             "idn-display: HDR pictures on the GPU can't be tone-mapped there nor read back ({e}): not shown"
                         );
                         *unshown_said = true;
@@ -264,7 +359,7 @@ pub(super) fn on_capabilities(xml: &str, input: &Input, link: &Link) {
             .as_deref()
             .is_none_or(|p| st.peer_fp.as_deref() == Some(p));
     if takes && !trusted {
-        eprintln!(
+        idn_common::err_line!(
             "idn-display: the source takes keyboard and mouse, but not over a session with {}: not sent",
             if link.peer.is_some() {
                 "the computer chosen"

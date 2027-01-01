@@ -10,7 +10,7 @@ use example::{BOTH_STOPPED, BOTH_UP, Options, Say, run};
 use idn_common::sync::LockOk as _;
 use idn_common::testing::TempDir;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,11 @@ fn lines(then: impl Fn(&[String]) + Send + Sync + 'static) -> (Lines, Say) {
 /// How many of `lines` start with `what`.
 fn count(lines: &[String], what: &str) -> usize {
     lines.iter().filter(|l| l.starts_with(what)).count()
+}
+
+/// [`run`] with nothing typed.
+fn runs(o: &Options, stop: &Receiver<()>, say: &Say) -> std::io::Result<()> {
+    run(o, stop, &channel().1, say)
 }
 
 /// On ports the system picks, a status line often, nothing on the network.
@@ -62,7 +67,7 @@ fn both_come_up_stop_and_start_again_in_one_process() {
         restarts: 1,
         ..options(&dir)
     };
-    let r = run(&o, &stop, &say);
+    let r = runs(&o, &stop, &say);
     let lines = lines.lock_ok().clone();
     let all = lines.join("\n");
     r.unwrap_or_else(|e| panic!("{e}\n{all}"));
@@ -123,7 +128,7 @@ fn a_staged_site_takes_its_place_though_an_own_service_joined_since() {
             status_every: Duration::from_millis(200),
             ..o
         };
-        let r = run(&o, &stop, &say);
+        let r = runs(&o, &stop, &say);
         let lines = lines.lock_ok().clone();
         r.unwrap_or_else(|e| panic!("{e}\n{}", lines.join("\n")));
         ca_lines(&lines)
@@ -144,7 +149,7 @@ fn a_staged_site_takes_its_place_though_an_own_service_joined_since() {
         backup_passphrase: "a passphrase for the test".into(),
         ..Options::new(dir.join("new"))
     };
-    let r = run(&o, &stop, &say);
+    let r = runs(&o, &stop, &say);
     let lines = lines.lock_ok().clone();
     let all = lines.join("\n");
     r.unwrap_or_else(|e| panic!("{e}\n{all}"));
@@ -183,11 +188,71 @@ fn a_port_in_use_fails_the_start_and_leaves_nothing_running() {
         api_port: busy.local_addr().unwrap().port(),
         ..options(&dir)
     };
-    let e = run(&o, &stop, &say).expect_err("the API's port is taken");
+    let e = runs(&o, &stop, &say).expect_err("the API's port is taken");
     assert!(e.to_string().contains("the Site Manager's API"), "{e}");
     assert_eq!(count(&lines.lock_ok(), BOTH_UP), 0);
     idn_store::Store::open_redb(&o.state.join("site-manager").join("site.redb"))
         .expect("the Site Manager stopped");
+}
+
+/// What is typed is done as a host does it, a line for each: tokens for a name on no user list,
+/// and those withdrawn. No more to read ends nothing.
+#[test]
+fn tokens_are_issued_and_withdrawn_as_typed() {
+    let dir = TempDir::new("hosted-site-typed");
+    let (tx, stop) = channel();
+    let (typed, commands) = channel();
+    for line in [
+        "token phone:7",
+        "",
+        "token phone:7",
+        "token key:7",
+        "withdraw phone:7",
+        "withdraw phone:7",
+        "tokens",
+    ] {
+        typed.send(line.to_owned()).unwrap();
+    }
+    drop(typed);
+    let (lines, say) = lines(move |all| {
+        if all.last().is_some_and(|l| l.starts_with(BOTH_UP)) {
+            let _ = tx.send(());
+        }
+    });
+    let o = Options {
+        voice_elsewhere: true,
+        ..options(&dir)
+    };
+    let r = run(&o, &stop, &commands, &say);
+    let lines = lines.lock_ok().clone();
+    let all = lines.join("\n");
+    r.unwrap_or_else(|e| panic!("{e}\n{all}"));
+    let answers: Vec<&str> = lines
+        .iter()
+        .map(String::as_str)
+        .filter(|l| {
+            ["token ", "withdraw ", "commands: "]
+                .iter()
+                .any(|w| l.starts_with(w))
+        })
+        .collect();
+    assert_eq!(answers.len(), 6, "{all}");
+    assert!(
+        answers[..2]
+            .iter()
+            .all(|l| l.starts_with("token phone:7 idn1."))
+    );
+    assert_ne!(answers[0], answers[1]);
+    assert!(answers[2].starts_with("token key:7: refused: "), "{all}");
+    assert!(
+        answers[3].starts_with("withdraw phone:7: 2 token(s)"),
+        "{all}"
+    );
+    assert!(
+        answers[4].starts_with("withdraw phone:7: 0 token(s)"),
+        "{all}"
+    );
+    assert_eq!(count(&lines, BOTH_STOPPED), 1, "{all}");
 }
 
 /// A signed release of `product` for this system: what the Site Manager offers with it, and
@@ -272,11 +337,12 @@ fn a_node_started_again_has_its_own_state_in_the_process() {
 #[test]
 fn the_command_line_is_checked() {
     let read = |line: &str| Options::read(line.split_whitespace().map(str::to_owned));
-    let o = read("/s --api-port 0 --restart 3 --then-exit --programs /p")
+    let o = read("/s --api-port 0 --restart 3 --then-exit --programs /p --voice-elsewhere")
         .unwrap()
         .expect("options");
     assert_eq!(o.state, Path::new("/s"));
     assert_eq!((o.api_port, o.restarts, o.then_exit), (0, 3, true));
+    assert!(o.voice_elsewhere && !o.voice);
     assert_eq!(o.programs_dir.as_deref(), Some(Path::new("/p")));
     assert!(read("--help").unwrap().is_none());
     for wrong in [
