@@ -104,7 +104,7 @@ impl Enrollment {
 
     /// The pairing code this machine shows for its clients to type (idn-node.md §N.42.3):
     /// made by the site's Site Manager and sent here when asked; six
-    /// digits, the same one until it is used, burnt or 5 minutes old. With when it ends
+    /// digits, the same one until it is used, burnt or 10 minutes old. With when it ends
     /// (Unix seconds): ask again then, or after a pairing. A client's request with it
     /// ([`request_key`](Self::request_key), the code as the PIN) is checked by the site,
     /// which tells its host the code was right.

@@ -6,7 +6,7 @@
 //! its region (`lift.wgsl`: SDR as BT.2408 maps it). Any program size: the passes are
 //! dispatched over its width and height.
 
-use crate::frame::Frame;
+use crate::frame::{Frame, Samples};
 use idn_open_protocol::color::Transfer;
 
 /// A picture to lift this frame: its region's base and its planes' offsets (sample
@@ -21,6 +21,30 @@ pub(crate) struct LiftJob {
     /// Not a picture but a luma wipe's pattern: its levels copied as they are (scaled
     /// to 16 bits), not lifted, so the HDR wipe runs as the SDR one.
     pub raw: bool,
+}
+
+/// A frame's HDR program under way.
+pub(crate) struct PendingHdr {
+    /// The readback buffers it uses.
+    pub index: usize,
+    /// Written 4:2:0.
+    pub is_420: bool,
+    /// Read back into this memory.
+    pub read: bool,
+    /// Where it stays on the GPU.
+    pub picture: Option<idn_open_protocol::gpu::GpuPicture>,
+}
+
+/// An HDR program's picture as it came out of the compositor.
+pub struct HdrProgram {
+    /// Its samples, where they were wanted here: P216 (`width × height × 2`), or P016 (`width ×
+    /// (height + ceil(height / 2))`) when [`is_420`](Self::is_420).
+    pub samples: Option<Vec<u16>>,
+    /// The same picture on the GPU, planes apart, 16 bits a sample: its own for as long as it
+    /// is held. Mixed on its coded samples: only while something takes it there.
+    pub picture: Option<idn_open_protocol::gpu::GpuPicture>,
+    /// 4:2:0, else 4:2:2.
+    pub is_420: bool,
 }
 
 /// The HDR pass's state.
@@ -43,11 +67,11 @@ pub(crate) struct HdrPath {
     pub globals: wgpu::Buffer,
     /// This frame's lifts, and its pictures that came with their own 16-bit planes.
     pub jobs: Vec<LiftJob>,
-    pub direct: Vec<(LiftJob, std::sync::Arc<crate::frame::Hdr16>)>,
-    /// Frames submitted with an HDR pass: their readback index, and whether written 4:2:0.
-    pub pending: std::collections::VecDeque<(usize, bool)>,
-    /// The last HDR program read back (P216, or P016 when 4:2:0), for the program's output.
-    pub last: Option<(Vec<u16>, bool)>,
+    pub direct: Vec<(LiftJob, std::sync::Arc<Frame>)>,
+    /// Frames submitted with an HDR pass, oldest first.
+    pub pending: std::collections::VecDeque<PendingHdr>,
+    /// The last HDR program that came out, for the program's output.
+    pub last: Option<HdrProgram>,
     /// The 16-bit pictures fit the device's buffers (twice the 8-bit ones: 2160p
     /// pictures may not): else the program is made HDR on the CPU meanwhile.
     pub fits: bool,
@@ -166,6 +190,15 @@ impl HdrPath {
         true
     }
 
+    /// The 16-bit pictures let go of: the program is mixed in linear light, from pictures of
+    /// its own. ([`ensure_pics`](Self::ensure_pics) makes them again.)
+    pub fn let_go_pictures(&mut self) {
+        self.pics.clear();
+        self.pics_size = 0;
+        self.jobs.clear();
+        self.direct.clear();
+    }
+
     /// The P216 program's buffers for a `w` × `h` program (a P016 one fits in them).
     pub fn ensure_out(&mut self, device: &wgpu::Device, w: usize, h: usize, unified: bool) {
         if self.out_size == (w, h) {
@@ -194,7 +227,6 @@ impl HdrPath {
         };
         self.readback = [rb(), rb()];
         self.out_size = (w, h);
-        self.pending.clear();
     }
 
     /// The layers' table for the HDR pass: as the 8-bit one, its PiP borders' colours
@@ -303,8 +335,13 @@ impl HdrPath {
     /// This frame's pictures with their own 16-bit planes, written into their regions of
     /// `dst` as they are (sample index i at byte 2i).
     pub fn write_direct(&self, queue: &wgpu::Queue, dst: &wgpu::Buffer) {
-        for (j, h) in &self.direct {
-            for (k, plane) in [&h.y, &h.cb, &h.cr].into_iter().enumerate() {
+        for (j, pic) in &self.direct {
+            let samples = pic.original.as_ref().map(|o| &o.samples);
+            let Some(Samples::Here(planes)) = samples else {
+                continue;
+            };
+            let from = std::time::Instant::now();
+            for (k, plane) in planes.iter().enumerate() {
                 let at = j.offs[k] as u64 * 2;
                 let mut bytes: Vec<u8> = Vec::with_capacity(plane.len() * 2 + 2);
                 for v in plane.iter() {
@@ -318,6 +355,7 @@ impl HdrPath {
                     queue.write_buffer(dst, at, &bytes);
                 }
             }
+            pic.went_up(from.elapsed());
         }
     }
 }

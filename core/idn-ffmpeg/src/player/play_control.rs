@@ -35,6 +35,9 @@ impl Play {
                 // Counted like any picture's time: a one-picture file (a still) has only
                 // this one, and its loop's length comes from it.
                 self.last_video_t = self.last_video_t.max(t);
+                // (Here as for any other: one that stays on the GPU goes out by another way,
+                // where nothing looks.)
+                self.late_by(t);
                 self.take_picture(frame, gpu, t);
             }
             d.flush();

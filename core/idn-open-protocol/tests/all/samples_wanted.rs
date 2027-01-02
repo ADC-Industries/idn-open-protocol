@@ -45,8 +45,10 @@ fn samples_are_wanted_by_taps_that_want_them_and_by_receivers() {
             planes: Arc::new(vec![plane(64, 120), plane(32, 128), plane(32, 128)]),
             timestamp: None,
             timecode: None,
+            own_clock: false,
             audio: None,
             coded: None,
+            color: None,
         });
         let _ = input.recv(Duration::from_millis(50));
     }
@@ -102,8 +104,10 @@ fn a_receiver_through_the_ring_wants_samples_only_there() {
         ]),
         timestamp: None,
         timecode: None,
+        own_clock: false,
         audio: None,
         coded: None,
+        color: None,
     };
     // Until its pictures come through the ring.
     let end = Instant::now() + Duration::from_secs(15);
@@ -143,6 +147,180 @@ fn a_receiver_through_the_ring_wants_samples_only_there() {
     assert!(p.planes[2].data.iter().all(|&b| b == 200));
 }
 
+/// A picture whose samples are left where they are (`send_planes_later`) is never read by the
+/// thread that sends it, and reaches both a receiver through the ring and one over the
+/// connection with its samples; a tap that reads samples is given none of it.
+#[test]
+fn a_picture_read_later_is_read_by_its_receivers() {
+    use idn_open_protocol::picture::SamplesLater;
+    struct Elsewhere {
+        sender: std::thread::ThreadId,
+        by_the_sender: AtomicBool,
+    }
+    impl SamplesLater for Elsewhere {
+        fn read(&self, planes: &mut [&mut [u8]]) -> bool {
+            if std::thread::current().id() == self.sender {
+                self.by_the_sender.store(true, Ordering::Relaxed);
+            }
+            for (p, v) in planes.iter_mut().zip([60u8, 128, 128]) {
+                p.fill(v);
+            }
+            true
+        }
+        fn there(&self) -> bool {
+            true
+        }
+        fn done(&self) {}
+    }
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let out = Output::new(&publisher, OutputConfig::new("Later")).unwrap();
+    let tapped = Arc::new(AtomicBool::new(false));
+    let t = tapped.clone();
+    let _tap = out.tap_while(|| false, move |_| t.store(true, Ordering::Relaxed));
+    let addr = format!("127.0.0.1:{}", out.port());
+    let far = Input::open(InputConfig {
+        machine: false,
+        ..InputConfig::new(&addr)
+    })
+    .unwrap();
+    let here = Input::open(InputConfig::new(&addr)).unwrap();
+    let from = Arc::new(Elsewhere {
+        sender: std::thread::current().id(),
+        by_the_sender: AtomicBool::new(false),
+    });
+    let sizes = |w: usize| Plane {
+        width: w,
+        height: 36,
+        data: Vec::new(),
+    };
+    let (mut ring, mut connection) = (false, false);
+    let end = Instant::now() + Duration::from_secs(20);
+    while !(ring && connection) {
+        assert!(
+            Instant::now() < end,
+            "ring: {ring}, connection: {connection}"
+        );
+        let f = PlanarFrame {
+            layout: Fourcc::Shq2,
+            width: 64,
+            height: 36,
+            planes: Arc::new(vec![sizes(64), sizes(32), sizes(32)]),
+            timestamp: None,
+            timecode: None,
+            own_clock: false,
+            audio: None,
+            coded: None,
+            color: None,
+        };
+        out.send_planes_later(f, from.clone()).unwrap();
+        let near = |v: &u8| v.abs_diff(60) <= 2;
+        while let Some(ev) = far.recv(Duration::from_millis(10)) {
+            if let InputEvent::Video(v) = ev {
+                connection |= v.picture.planes[0].data.first().is_some_and(near);
+            }
+        }
+        while let Some(ev) = here.recv(Duration::from_millis(10)) {
+            if let InputEvent::Video(v) = ev {
+                ring |= v.via == "machine" && v.picture.planes[0].data.first().is_some_and(near);
+            }
+        }
+    }
+    assert!(!from.by_the_sender.load(Ordering::Relaxed));
+    assert!(!tapped.load(Ordering::Relaxed), "a tap got none of it");
+}
+
+/// An input of this same process takes a picture whose samples are left where they are as a
+/// receiver does: it reads them on its own thread, and doesn't make the application send them
+/// with its pictures (`taps_want_samples`), though it wants them in this process's memory. One
+/// taken back before it was read is counted as late, not shown.
+#[test]
+fn an_input_of_this_process_reads_a_picture_left_where_it_is() {
+    use idn_open_protocol::input::ConnectionState;
+    use idn_open_protocol::picture::SamplesLater;
+    struct Elsewhere {
+        sender: std::thread::ThreadId,
+        by_the_sender: AtomicBool,
+        there: bool,
+    }
+    impl SamplesLater for Elsewhere {
+        fn read(&self, planes: &mut [&mut [u8]]) -> bool {
+            if std::thread::current().id() == self.sender {
+                self.by_the_sender.store(true, Ordering::Relaxed);
+            }
+            for (p, v) in planes.iter_mut().zip([60u8, 90, 200]) {
+                p.fill(v);
+            }
+            self.there
+        }
+        fn there(&self) -> bool {
+            self.there
+        }
+        fn done(&self) {}
+    }
+    let (_publisher, out) = output("Read here");
+    let input = Input::open(InputConfig {
+        local: true,
+        ..InputConfig::new(&format!("127.0.0.1:{}", out.port()))
+    })
+    .unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while !matches!(
+        input.recv(Duration::from_millis(50)),
+        Some(InputEvent::State(ConnectionState::Connected(_)))
+    ) {
+        assert!(Instant::now() < end, "not connected");
+    }
+    assert!(!out.taps_want_samples(), "it reads them itself");
+    assert!(out.samples_wanted(), "its samples are wanted all the same");
+    assert!(
+        out.samples_wanted_off_ring(),
+        "here, not straight into shared memory"
+    );
+    let from = |there| {
+        Arc::new(Elsewhere {
+            sender: std::thread::current().id(),
+            by_the_sender: AtomicBool::new(false),
+            there,
+        })
+    };
+    let frame = || PlanarFrame {
+        planes: Arc::new(idn_open_protocol::picture::sizes_only(&[
+            (64, 36),
+            (32, 36),
+            (32, 36),
+        ])),
+        ..ready(0)
+    };
+    // Taken back before it is read, then one still there.
+    out.send_planes_later(frame(), from(false)).unwrap();
+    let whole = from(true);
+    out.send_planes_later(frame(), whole.clone()).unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    let got = loop {
+        assert!(Instant::now() < end, "no picture came");
+        if let Some(InputEvent::Video(v)) = input.recv(Duration::from_millis(50)) {
+            break v;
+        }
+    };
+    assert_eq!(got.via, "local");
+    for (p, v) in got.picture.planes.iter().zip([60u8, 90, 200]) {
+        assert!(p.data.len() == p.width * p.height && p.data.iter().all(|&b| b == v));
+    }
+    assert!(!whole.by_the_sender.load(Ordering::Relaxed));
+    let st = input.stats();
+    assert_eq!((st.video, st.late), (1, 1), "shown, and taken back");
+    // A recorder beside it still has every picture sent with its samples.
+    let recorder = out.tap(|_| {});
+    assert!(out.taps_want_samples());
+    drop(recorder);
+    assert!(!out.taps_want_samples());
+    drop(input);
+}
+
 /// A receiver on this machine keeps its pictures through the ring while a receiver over
 /// the network gets SpeedHQ from the GPU (§E.26, §E.27). The output sends its samples
 /// only while `samples_wanted` says so, as the switcher does: counted out while the GPU
@@ -171,7 +349,10 @@ fn a_receiver_here_keeps_the_ring_beside_one_the_gpu_encodes_for() {
     .unwrap();
     let here = Input::open(InputConfig::new(&addr)).unwrap();
     let (w, h) = (64u32, 36u32);
-    let (at, bytes) = slot_layout(&[(w, h), (w / 2, h), (w / 2, h)]);
+    let (at, bytes) = slot_layout(
+        &[(w, h), (w / 2, h), (w / 2, h)],
+        idn_open_protocol::picture::Depth::Eight,
+    );
     let buffer = hand.device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: bytes,
@@ -188,10 +369,7 @@ fn a_receiver_here_keeps_the_ring_beside_one_the_gpu_encodes_for() {
         }
     }
     hand.queue.write_buffer(&buffer, 0, &data);
-    let pic = GpuPicture {
-        buffer: Arc::new(buffer),
-        planes: at.clone(),
-    };
+    let pic = GpuPicture::eight(Arc::new(buffer), at.clone());
     let plane = |pw: u32, v: u8, samples: bool| Plane {
         width: pw as usize,
         height: h as usize,
@@ -212,8 +390,10 @@ fn a_receiver_here_keeps_the_ring_beside_one_the_gpu_encodes_for() {
         ]),
         timestamp: None,
         timecode: None,
+        own_clock: false,
         audio: None,
         coded: None,
+        color: None,
     };
     // The last pictures the receiver here got, by how they came.
     let mut via: std::collections::VecDeque<&'static str> = Default::default();
@@ -265,7 +445,10 @@ fn an_idle_recorder_on_the_gpu_gets_no_empty_pictures() {
     let out = Output::new(&publisher, OutputConfig::new("Program")).unwrap();
     out.use_gpu(Some(hand.clone()));
     let (w, h) = (64u32, 36u32);
-    let (at, bytes) = slot_layout(&[(w, h), (w / 2, h), (w / 2, h)]);
+    let (at, bytes) = slot_layout(
+        &[(w, h), (w / 2, h), (w / 2, h)],
+        idn_open_protocol::picture::Depth::Eight,
+    );
     let buffer = hand.device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: bytes,
@@ -274,10 +457,7 @@ fn an_idle_recorder_on_the_gpu_gets_no_empty_pictures() {
             | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
-    let pic = GpuPicture {
-        buffer: Arc::new(buffer),
-        planes: at,
-    };
+    let pic = GpuPicture::eight(Arc::new(buffer), at);
     let plane = |pw: u32| Plane {
         width: pw as usize,
         height: h as usize,
@@ -290,8 +470,10 @@ fn an_idle_recorder_on_the_gpu_gets_no_empty_pictures() {
         planes: Arc::new(vec![plane(w), plane(w / 2), plane(w / 2)]),
         timestamp: None,
         timecode: None,
+        own_clock: false,
         audio: None,
         coded: None,
+        color: None,
     };
     let recording = Arc::new(AtomicBool::new(true));
     let (got, empty) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
@@ -344,17 +526,17 @@ fn a_picture_on_the_gpu_with_its_compressed_one_keeps_its_gpu_picture() {
     let out = Output::new(&publisher, OutputConfig::new("File")).unwrap();
     out.use_gpu(Some(hand.clone()));
     let (w, h) = (64u32, 36u32);
-    let (at, bytes) = slot_layout(&[(w, h), (w / 2, h), (w / 2, h)]);
+    let (at, bytes) = slot_layout(
+        &[(w, h), (w / 2, h), (w / 2, h)],
+        idn_open_protocol::picture::Depth::Eight,
+    );
     let buffer = hand.device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: bytes,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
-    let pic = GpuPicture {
-        buffer: Arc::new(buffer),
-        planes: at,
-    };
+    let pic = GpuPicture::eight(Arc::new(buffer), at);
     let plane = |pw: u32| Plane {
         width: pw as usize,
         height: h as usize,
@@ -380,6 +562,7 @@ fn a_picture_on_the_gpu_with_its_compressed_one_keeps_its_gpu_picture() {
             planes: Arc::new(vec![plane(w), plane(w / 2), plane(w / 2)]),
             timestamp: None,
             timecode: None,
+            own_clock: false,
             audio: None,
             coded: Some(CodedPicture {
                 codec: Codec::H264,
@@ -387,6 +570,7 @@ fn a_picture_on_the_gpu_with_its_compressed_one_keeps_its_gpu_picture() {
                 data: vec![0, 0, 0, 1, 0x65],
                 extra: Vec::new(),
             }),
+            color: None,
         };
         out.send_planes_gpu_only(f, pic.clone()).unwrap();
     }
@@ -396,6 +580,83 @@ fn a_picture_on_the_gpu_with_its_compressed_one_keeps_its_gpu_picture() {
         "each with its picture on the GPU"
     );
     assert_eq!(none.load(Ordering::Relaxed), 0);
+}
+
+/// A picture of 16 bits a sample on the GPU only: a tap that takes them gets it as it is,
+/// another in 8 bits; an output without the GPU can't round it, and refuses it. An 8-bit
+/// one goes to both as it came.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_tap_on_the_gpu_gets_the_depth_it_takes() {
+    use idn_open_protocol::gpu::{GpuPicture, open_device, slot_layout};
+    use idn_open_protocol::picture::{Depth, sizes_only};
+    use std::sync::Mutex;
+    let Some(hand) = open_device("test", false) else {
+        idn_common::testing::skip("gpu", "no GPU here");
+        return;
+    };
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let out = Output::new(&publisher, OutputConfig::new("Deep")).unwrap();
+    let picture = |depth: Depth| {
+        let (at, bytes) = slot_layout(&[(64, 36), (32, 36), (32, 36)], depth);
+        let buffer = hand.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: bytes,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let data = 0x6480u16.to_le_bytes().repeat(bytes as usize / 2);
+        hand.queue.write_buffer(&buffer, 0, &data);
+        let mut pic = GpuPicture::eight(Arc::new(buffer), at);
+        if depth == Depth::Sixteen {
+            (pic.desc.depth, pic.desc.bits) = (depth, 10);
+        }
+        pic
+    };
+    let frame = || PlanarFrame {
+        layout: Fourcc::Shq2,
+        width: 64,
+        height: 36,
+        planes: Arc::new(sizes_only(&[(64, 36), (32, 36), (32, 36)])),
+        ..Default::default()
+    };
+    let deep = picture(Depth::Sixteen);
+    assert!(out.send_planes_gpu_only(frame(), deep.clone()).is_err());
+    out.use_gpu(Some(hand.clone()));
+    let came: Arc<Mutex<Vec<(&str, GpuPicture)>>> = Arc::default();
+    let note = |name: &'static str| {
+        let came = came.clone();
+        move |f: &idn_open_protocol::api::TappedFrame| {
+            let g = f.gpu.clone().expect("on the GPU");
+            assert_eq!(f.desc().depth, g.desc.depth);
+            came.lock().unwrap().push((name, g));
+        }
+    };
+    let _eight = out.tap_gpu_while(|| true, note("8"));
+    let _sixteen = out.tap_gpu_precise_while(|| true, note("16"));
+    assert!(!out.samples_wanted());
+    out.send_planes_gpu_only(frame(), deep.clone()).unwrap();
+    let got = std::mem::take(&mut *came.lock().unwrap());
+    let named = |name: &str| got.iter().find(|g| g.0 == name).expect("came").1.clone();
+    assert!(Arc::ptr_eq(&named("16").buffer, &deep.buffer));
+    assert_eq!(named("16").desc.bits, 10);
+    let eight = named("8");
+    assert_eq!(eight.desc.depth, Depth::Eight);
+    assert_eq!(eight.read_planes(&hand).unwrap()[2], [0x65; 32 * 36]);
+    let plain = picture(Depth::Eight);
+    out.send_planes_gpu_only(frame(), plain.clone()).unwrap();
+    let got = std::mem::take(&mut *came.lock().unwrap());
+    assert_eq!(got.len(), 2);
+    assert!(
+        got.iter()
+            .all(|(_, g)| Arc::ptr_eq(&g.buffer, &plain.buffer))
+    );
 }
 
 /// A 64 × 36 picture of ready planes, its luma `v`.
@@ -412,8 +673,10 @@ fn ready(v: u8) -> PlanarFrame {
         planes: Arc::new(vec![plane(64, v), plane(32, 128), plane(32, 128)]),
         timestamp: None,
         timecode: None,
+        own_clock: false,
         audio: None,
         coded: None,
+        color: None,
     }
 }
 

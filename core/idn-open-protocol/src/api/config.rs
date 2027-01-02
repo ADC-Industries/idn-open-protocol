@@ -233,12 +233,27 @@ pub struct OutputConfig {
     /// ask its receivers ([`Output::identify_receivers`]). Announced only when on, so that
     /// a receiver never asks an output that would do nothing. Default: off.
     pub identify: bool,
+    /// Send over two networks at once (two switches, or two VLANs over two cards), so that
+    /// losing one is neither heard nor seen: an input that can be reached on both gets every
+    /// picture and block of sound over each, and takes whichever copy is there first. Costs
+    /// twice the bytes. `None` (the default): as the machine is set (`IDN_NETWORKS`), else
+    /// one network. An input on this machine never gets anything twice.
+    ///
+    /// ```
+    /// use idn_open_protocol::api::OutputConfig;
+    /// use idn_open_protocol::roads::Networks;
+    ///
+    /// let mut cfg = OutputConfig::new("Program");
+    /// cfg.networks = Some(Networks::both()); // every network card of the machine
+    /// cfg.networks = Networks::parse("both:eth0,eth1"); // or these two
+    /// ```
+    pub networks: Option<crate::roads::Networks>,
 }
 
 impl OutputConfig {
     /// Fills in what the site sets for this output (`options/1`, §E.20): `link.enabled`
     /// is a publisher matter, so here `quality`, `frames.enabled`, `regions.enabled`,
-    /// `adapt.enabled`, `adapt.floor`, `adapt.loss_pct`, `mcast.*` and `codec.policy` (the
+    /// `adapt.enabled`, `adapt.floor`, `adapt.loss_pct`, `networks.mode`, `mcast.*` and `codec.policy` (the
     /// encoder stays the application's; not when the machine's IDN Node sets an encoding,
     /// [`crate::node::video`]). Call it first, then set the user's own values: local wins.
     pub fn apply_site(&mut self, site: &crate::trust::Resolved) {
@@ -259,6 +274,12 @@ impl OutputConfig {
         }
         if let Some(p) = site.f64("adapt.loss_pct") {
             self.loss_pct = p.clamp(0.0, 100.0);
+        }
+        // (A machine's own setting is closer to the output than the site's.)
+        if let Some(mode) = site.get("networks.mode")
+            && crate::roads::Networks::of_machine().is_none()
+        {
+            self.networks = crate::roads::NetworksMode::from_name(mode).map(Into::into);
         }
         match site.get("mcast.mode") {
             Some("off") => self.multicast = None,
@@ -320,6 +341,7 @@ impl OutputConfig {
             remote_control: false,
             listed: true,
             identify: false,
+            networks: None,
         }
     }
 }

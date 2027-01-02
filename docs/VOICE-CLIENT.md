@@ -259,7 +259,8 @@ handset a new one (the old one stops working at once).
 ## 4. The control WebSocket
 
 `GET BASE/ws` with the sign-in (§2), or `?auth=first` and the sign-in as the first
-message (§2); `?resume=TOKEN&have=…` for a handset coming back (§6). JSON text messages each way, each an object with `t` (its type); sound as binary
+message (§2); `?resume=TOKEN&have=…` for a handset coming back (§6); `data_ack=1` and
+`data_from=TOKEN` for a client that acknowledges app data (§4.5). JSON text messages each way, each an object with `t` (its type); sound as binary
 messages (§7). A message to the server is 64 KiB at most; one from it, 4 MiB at most
 (`history`, `missed`, a large site's `presence` or `hello` pass 64 KiB: allow for
 them). The server never drops a JSON message; it sends waiting ones between sound
@@ -317,7 +318,8 @@ later `settings` message (§4.2's table) brings new values, taken for your next 
 `driver:…` or `handset:…`). Sound always travels in the connection's own messages
 (§7: on the WebSocket or IDN's link). `link.quic`: where IDN's link is (§12), `null` where it isn't offered; try
 the host you reached the server by at `port` first, then `addrs`. `resume`, `resumed` (and `backlog` when resumed): handsets
-only; keep the newest `resume` of every `hello`. A second `hello`
+only; keep the newest `resume` of every `hello`. `data_from`: only to a client that said
+`data_ack` (§4.5). A second `hello`
 replaces what the client knew of itself (identity, rights, channel list, `joined`).
 `features`: whether voice and text messages are on for you on this site (§11, "Switches"),
 each channel's own aside. With `voice` false make no audio and don't ask for the
@@ -582,7 +584,8 @@ whole site. Guests have none (`not_signed_in`).
 ```
 
 The first is yours, the second its answer (`status` is the program's own word, 1 to 32 of
-`a-z 0-9 _`; `payload` may be left out), the third a push (no `id`, no answer expected).
+`a-z 0-9 _`; `payload` may be left out), the third a push (no `id`, no answer expected; with a
+`seq` if you acknowledge them, below).
 `topic`: 1 to 64 of `A-Z a-z 0-9 . _ / -`. `payload`: any text, at most `data_max_bytes`
 (16384) of UTF-8 either way. `id` is given back as it came, a number or a text; Voice doesn't
 look for repeats, so a program that must not act twice looks at the `id` (an app that tries
@@ -601,18 +604,53 @@ where it couldn't be read):
 | `timeout` | no answer within `data_timeout_s` (10 s), an answer whose `status` isn't as above, or one that couldn't be queued for you (more than 4 MiB of answers would wait): the program may have acted all the same |
 | any other | the program refused it, with its own code and words: only a program that uses the Voice crate itself can (`DataReply::refuse`). One behind a Site Manager (`answer_data`, `answerData`, `POST /api/voice/data/{request}/answer`) can only answer, and says no by its `status` |
 
-At most once, both ways: nothing is kept for someone who isn't connected, nor over a dropped
-link. A push goes to every connected session of the person; a session waiting to resume gets
-none, then or later. The answer to a request made before a resume comes on the new
-connection if it is there in time. At most 32 pushes wait for a slow connection, then the
-oldest are dropped. `data_dropped` in the status counts those, and the answers that couldn't
-be queued (`timeout` above).
+At most once, both ways. A request isn't kept over a dropped link; the answer to one made
+before a resume comes on the new connection if it is there in time. A push goes to every
+connected session of the person, and for a client that acknowledges pushes it is kept until
+it has.
 
-A device that goes to sleep still counts as connected until the server notices the silence
-(up to 30 s): a push in that time is handed to its session and lost, and nothing tells the app
-later. So an app treats pushes as hints: after every `hello` with `resumed: false`, and after
-waking, it asks the program anew for what it shows. The first request right after waking may
-still end with `machine_offline` or `timeout`; ask again once `connected`.
+**Acknowledging pushes.** Say so as you connect: `data_ack=1` in the WebSocket's query, or
+`"data_ack": 1` in the `auth` message (§2, §12). `1` is the version, the only one. A server
+that does it gives a `data_from` in its `hello`, the name of your app's stream of pushes, and
+each push then has a number that counts up in that stream:
+
+```json
+{"t": "hello", …, "data_from": "n7…"}
+{"t": "data", "seq": 5, "topic": "orders/changed", "payload": "{\"order\":881}"}
+{"t": "data_ack", "seq": [5, 6, 7]}
+```
+
+- Acknowledge every push that has a `seq`, once the app has it: exact numbers, several in one
+  message where they come together (at most 1024). On IDN's link send it on the data stream
+  while that is open, else on the first; either is taken.
+- **Keep** the numbers you had and the `data_from`. A push not acknowledged is sent again on
+  the next connection, in order, also when only the data stream closed: drop one whose number
+  you had, and acknowledge it again. Look at each number, not at the highest alone: on IDN's
+  link one sent on the first stream may overtake one on the data stream. The last 1024 are
+  enough; take one further back as had.
+- Give the `data_from` you hold at every connection (`data_from=TOKEN`, `"data_from"` in
+  `auth`). A handset that resumes its session has its stream with it. Anyone else gets a new
+  session at each connection, and by that name what was kept for the one before.
+- If a connection's first `hello` names another stream than yours, yours is gone: forget its
+  numbers. If it names none, the server doesn't do this: forget both, and there is nothing to
+  acknowledge. A later `hello` on the connection without it changes nothing. It is a secret as
+  the `resume` token is.
+
+A push is kept for `data_keep_s` (60 s) from when it was made, at most `data_keep_count` (32) and
+`data_keep_bytes` (512 KiB) for one app; past those the oldest goes. So a device that slept
+for 20 s has on waking what was pushed meanwhile. **Lost** is a push older than that, one
+past those limits, one to an app that wasn't there within the last `data_keep_s`, signed
+off (`bye`) or had its session ended by the server (an account removed, a password changed), and, for a client that doesn't acknowledge, every push to a device asleep: it
+still counts as connected until the server notices the silence (up to 30 s). So an app asks
+the program anew for what it shows after a `hello` with `resumed: false` and after a longer
+sleep. One end by the server loses nothing kept: `the site's Site Manager hasn't answered for
+too long`. What was pushed waits as after a lost link; sign in again with your `data_from` once the
+Site Manager is back. The first request right after waking may still end with `machine_offline` or `timeout`;
+ask again once `connected`.
+
+For a client that doesn't acknowledge, at most 32 pushes wait for a slow connection, then the
+oldest are dropped. `data_dropped` in the status counts those, the kept ones dropped
+unacknowledged, and the answers that couldn't be queued (`timeout` above).
 
 `data_max_bytes` and `data_piece_bytes` are in `hello`'s `link`, and in the `settings` message
 when they change.
@@ -644,7 +682,7 @@ the stream below, or a smaller `data_piece_bytes`.
 
 **On IDN's link: a stream of its own.** After `hello`, open a second bidirectional stream; its
 first frame is `{"t": "data_stream"}` (within 10 s). From then on `data`, `data_answer`, the
-pushes and app data's errors go there, whole, in the same frames as on the first stream (§12).
+pushes, your `data_ack` and app data's errors go there, whole, in the same frames as on the first stream (§12).
 Without it, or once it has ended, they go on the first stream, whole; it can be opened
 again. A frame on it that is wrong ends that stream alone.
 
@@ -672,15 +710,30 @@ its `pong` no longer than that.
 `DataReply` it is given (`send` or `refuse`, from any thread), and `session`, told as each
 person's session starts, resumes and ends (a handset given another driver: ended for the one,
 started for the other, under the same number). `Voice::send_data(keys, topic, payload)` pushes
-and says how many sessions it was handed to; `Voice::data_sessions()` lists those there now.
+and answers `sessions` (how many it was handed to), `push` (its id) and `kept` (for how many
+apps away now it is kept); `Voice::data_sessions()` lists those there now. What became of a
+push is told once for each session it was for, by `DataHost::delivered`, and can be asked for
+by its id for `data_state_s` (300 s; the last 4096 pushes at most) with `Voice::data_state`:
+
+| state | |
+|---|---|
+| `delivered` | the app acknowledged it |
+| `not_in_time` | not acknowledged within `data_keep_s`, or dropped before: past the limits kept, signed off, the session ended by the server (not for a Site Manager that doesn't answer: kept as after a lost link), app data switched off. It may have arrived all the same, its acknowledgement lost |
+| `no_ack` | handed to the connection of a client that doesn't acknowledge (or `data_keep_s` is 0): no more is known |
+| `waiting` | only when asked for: kept, not acknowledged yet |
+
+`session` there is the one the push was made for; an app back on a new session may have had it
+on that. An app that never comes back (a page closed without `bye`) is `not_in_time` for what
+was pushed within `data_keep_s` of its going.
 A program behind a Site Manager has the same as calls (HOSTING.md, "App data on Voice's
 connection") and, where it reads its endpoint's event stream over HTTP, as routes:
-`POST /api/voice/data/{request}/answer`, `POST /api/voice/data`, `GET /api/voice/sessions`
-(MEDIA-API.md §5). They are the endpoint's own API's, not under `BASE`.
+`POST /api/voice/data/{request}/answer`, `POST /api/voice/data`, `GET /api/voice/push/{push}`,
+`GET /api/voice/sessions` (MEDIA-API.md §5). They are the endpoint's own API's, not under `BASE`.
 
 **In the client libraries** (the browser's and the Rust one) a request made while not connected,
 or whose link was lost before the answer, ends with the code `machine_offline`: the library
-says it, not the server. The program may have had the request.
+says it, not the server. The program may have had the request. Both acknowledge pushes by
+themselves, once the app's listener has run, and drop one that comes again.
 
 ## 5. Drivers and people (the dispatch system)
 
@@ -1298,6 +1351,10 @@ new one.
 | `data_per_min` | 600 | 10–6000 | app data requests a session may send a minute |
 | `data_timeout_s` | 10 | 1–60 | the site's program has this long to answer one |
 | `data_piece_bytes` | 4096 | 1024–16384 | app data longer than this goes over a WebSocket in pieces of this size |
+| `data_keep_s` | 60 | 0–3600 | a push is kept this long for an app that acknowledges them and hasn't yet; 0: none is kept |
+| `data_keep_count` | 32 | 1–256 | pushes kept for one app at most |
+| `data_keep_bytes` | 524288 | 32768–8388608 | and bytes of them (one alone may be longer) |
+| `data_state_s` | 300 | 10–3600 | what became of a push can be asked for this long |
 | `keep_days` | 30 | | recordings and messages kept (0: until deleted) |
 | `dispatch` | [] | | users and roles with dispatch (`[{"user"} or {"role"}]`) |
 | `dispatch_waits_for_dispatch` | false | | a dispatcher doesn't cut another off: a half-duplex channel where one talks is `busy` for the others, and their all-calls leave it out (false: the last to talk takes the floor); in a dispatch line for each conversation (§4.4) |
@@ -1453,10 +1510,12 @@ dropped, not held.
 (one deadline for both):
 
 ```json
-{"t": "auth", "credential": "idnv1.h4kq2x7ma.n3…", "resume": "q3…", "have": "17:204,23:9"}
+{"t": "auth", "credential": "idnv1.h4kq2x7ma.n3…", "resume": "q3…", "have": "17:204,23:9",
+ "data_ack": 1, "data_from": "n7…"}
 ```
 
-`resume` and `have` as on the WebSocket (§6), only when coming back. An app signed in
+`resume` and `have` as on the WebSocket (§6), only when coming back; `data_ack` and
+`data_from` only from a client that acknowledges app data (§4.5). An app signed in
 as a site user gives its site token (`idn1.…`, §2) as `credential`; a person the site's
 program signed in, its credential (`idnp1.…`, §5); the site's program may give its
 Bearer token (the API key); no cookies, no guests. The WebSocket takes the same frame

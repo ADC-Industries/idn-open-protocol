@@ -1,5 +1,6 @@
 //! What each side offers the other: the catalogue sent, offers taken in, outputs made for the far side's sources.
 
+use super::choice::Takes;
 use super::*;
 use idn_open_protocol::discovery::{Source, split_full_name};
 
@@ -329,10 +330,11 @@ impl Session {
             }
         };
         let mut cfg = OutputConfig::new(name);
-        // Receivers here that take H.264/HEVC get the link's stream as it is.
+        // Receivers here that decode the link's stream get it as it is, whichever codec it is
+        // in (an output passes on compressed pictures it couldn't encode itself, too).
         let ff: Arc<dyn EncoderFactory> = self.ff.clone();
         cfg.codec = Some(idn_open_protocol::codec::CodecOutput::new(ff))
-            .filter(|c| c.encoder.codecs().contains(&self.settings.codec));
+            .filter(|c| !c.encoder.codecs().is_empty());
         // (The name held before the output is announced.)
         let held = OfferedName::hold(&s.name);
         Ok(FarOutput {
@@ -394,6 +396,10 @@ impl Session {
                     o.subscribed = true;
                     o.retry_at = None;
                     msgs.push(json!({"t": "subscribe", "source": name}));
+                    // (With it, so that the first pictures come as they are wanted.)
+                    if self.far_wants.load(Ordering::Relaxed) {
+                        msgs.push(Takes::here(&*self.ff).want(name));
+                    }
                 }
             } else if let Some(d) = o.direct.take() {
                 // No one here any more: the direct feed ends at once (it costs the far

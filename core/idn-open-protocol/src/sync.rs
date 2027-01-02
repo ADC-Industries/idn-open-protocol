@@ -306,6 +306,10 @@ fn wall_us() -> i64 {
 const STEP_US: i64 = 2_000_000;
 /// The need is the 99th percentile of lateness over this window, plus a frame.
 const NEED_WINDOW: Duration = Duration::from_secs(10);
+/// What a display needs is worked out anew this often at most, and its figures are told as
+/// often ([`Receiver::stats_due`]): that window holds thousands of blocks of sound, and this is
+/// asked for at each of them.
+const NEED_EVERY: Duration = Duration::from_millis(250);
 /// Delay used in auto mode before anything is known: three frame periods.
 const START_FRAMES: f64 = 3.0;
 /// The longest group delay, in milliseconds (announced or reported).
@@ -414,6 +418,8 @@ struct Held {
     /// The offset its moment was worked out with. Where that was from its arrival, the one by
     /// which it was stamped just as it arrived.
     offset: Option<i64>,
+    /// The delay its moment was worked out with, in microseconds.
+    delay_us: i64,
     /// Its moment is right, whatever is found of the source's clock from here on: it was
     /// stamped before that clock was set.
     fixed: bool,
@@ -430,18 +436,9 @@ impl Held {
                 at.checked_sub(by).unwrap_or(at)
             }
         };
-        let later = |wall: i64| wall.saturating_add(by_us);
         self.at = moved(self.at);
-        match &mut self.event {
-            InputEvent::Video(v) => {
-                v.present_at = v.present_at.map(moved);
-                v.present_site_us = v.present_site_us.map(later);
-            }
-            InputEvent::Audio(a) => {
-                a.present_at = a.present_at.map(moved);
-                a.present_site_us = a.present_site_us.map(later);
-            }
-            _ => {}
+        if let (Some(at), Some(wall)) = presentation(&self.event) {
+            stamp(&mut self.event, moved(at), wall.saturating_add(by_us));
         }
     }
 }
@@ -837,8 +834,20 @@ pub(crate) struct Receiver {
     sound: Option<SyncSound>,
     /// When the last sound block held was, or is, to be handed over.
     sound_out: Option<Instant>,
+    /// The presentation instant of the last picture handed over.
+    picture_out: Option<Instant>,
+    /// The delay in use as the last moment was worked out, in microseconds: nothing held has
+    /// a longer one.
+    delay_us: i64,
     /// What it was last said to need was no need: the sender is to hear so at once.
     withdrawn: bool,
+    /// What it needs, as last worked out, and when ([`need_at`](Self::need_at)).
+    known: Option<(Instant, Need)>,
+    /// How it stood as its figures were last told, and when ([`stats_due`](Self::stats_due)).
+    told: Option<(Instant, Standing)>,
+    /// How often the need was worked out.
+    #[cfg(test)]
+    worked_out: std::cell::Cell<usize>,
     /// When the thread that times the frames stood still, counted from `began`: what came
     /// meanwhile was not late on its way ([`stood_ms`](Self::stood_ms)).
     still: Still,
@@ -853,13 +862,27 @@ const AT_WORK: Duration = Duration::from_secs(1);
 pub(crate) const LOOK_SOON: Duration = Duration::from_millis(20);
 
 /// What a display needs of its group's delay, in milliseconds.
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Need {
     /// With what the sound adds, where that counts.
     all: Option<f64>,
     /// [`SyncStats::sound_need_ms`] and [`SyncStats::sound_adds_ms`].
     sound: Option<f64>,
     sound_adds: Option<f64>,
+}
+
+/// What a display's figures are told at once for, when any of it changes.
+#[derive(Clone, Copy, PartialEq)]
+struct Standing {
+    clocked: bool,
+    /// The sender's clock is measured.
+    measured: bool,
+    /// [`SyncStats::site_clock`].
+    site: bool,
+    /// It names this machine's site clock and isn't believed, and whether it looks right.
+    doubted: bool,
+    looks_right: bool,
+    announced_ms: Option<f64>,
 }
 
 /// The lateness (`late`: when, ms) that counts: the 99th percentile, but no more than was
@@ -872,8 +895,8 @@ fn reached(late: &VecDeque<(Instant, f64)>, rise: usize) -> Option<f64> {
         return None;
     }
     let mut v: Vec<f64> = late.iter().map(|(_, l)| *l).collect();
-    v.sort_by(f64::total_cmp);
-    let p99 = v[((v.len() - 1) as f64 * 0.99).round() as usize];
+    let at = ((v.len() - 1) as f64 * 0.99).round() as usize;
+    let p99 = *v.select_nth_unstable_by(at, f64::total_cmp).1;
     // (Seconds counted from a late one to the next a second or more after it: a stall at
     // the turn of a second is one, not two.)
     let seconds = |level: f64| {
@@ -887,9 +910,14 @@ fn reached(late: &VecDeque<(Instant, f64)>, rise: usize) -> Option<f64> {
         n
     };
     let seen = if seconds(f64::NEG_INFINITY) < rise {
-        v[v.len() / 2]
+        let half = v.len() / 2;
+        *v.select_nth_unstable_by(half, f64::total_cmp).1
+    } else if seconds(p99) >= rise {
+        // (So was any level below it: nothing is to be put in order, as there are thousands.)
+        p99
     } else {
         // (The higher the level, the fewer seconds reached it.)
+        v.sort_unstable_by(f64::total_cmp);
         v[v.partition_point(|l| seconds(*l) >= rise).max(1) - 1]
     };
     Some(p99.min(seen).max(0.0))
@@ -920,7 +948,13 @@ impl Receiver {
             rise: rise_after(),
             sound: None,
             sound_out: None,
+            picture_out: None,
+            delay_us: 0,
             withdrawn: false,
+            known: None,
+            told: None,
+            #[cfg(test)]
+            worked_out: Default::default(),
             still: Still::new(StillSettings::of_a_thread()),
             began: Instant::now(),
         }
@@ -958,6 +992,7 @@ impl Receiver {
     pub(crate) fn new_session(&mut self, same_source: bool) {
         let last = std::mem::take(&mut self.peer);
         self.withdrawn = false;
+        self.look_anew();
         self.change_held(|h| h.fixed = true);
         if same_source {
             self.peer.lateness = last.lateness;
@@ -980,14 +1015,23 @@ impl Receiver {
     /// it was no need: it is taken back ([`report`](Self::report)), so that the group's delay
     /// isn't held for it.
     fn forget_late(&mut self) {
-        self.withdrawn |= self.cfg.delay == SyncDelay::Auto && self.need_ms().is_some();
+        self.withdrawn |= self.cfg.delay == SyncDelay::Auto && self.need().all.is_some();
         self.peer.forget_late();
+        self.look_anew();
+    }
+
+    /// What it needed is no longer so: worked out anew, and its figures told, at the next look.
+    fn look_anew(&mut self) {
+        self.known = None;
+        self.told = None;
     }
 
     /// How its sound is played by time here; `None`: it isn't (any more), and what it needed
     /// is forgotten.
     pub(crate) fn set_sound(&mut self, sound: Option<SyncSound>) {
-        self.sound = sound;
+        if std::mem::replace(&mut self.sound, sound) != sound {
+            self.look_anew();
+        }
         if sound.is_none() {
             self.peer.sound.clear();
             self.peer.late(SOUND).clear();
@@ -1170,7 +1214,7 @@ impl Receiver {
         // (By what it was set by, which all displays find alike. `moment` itself finds a clock
         // set back only once a picture is more than 2 s late, the delay counted twice: anything
         // less is followed here.)
-        let delay_us = (self.delay_ms() * 1000.0) as i64;
+        let delay_us = (self.delay_at(now) * 1000.0) as i64;
         if !same {
             self.peer.set_at = Some(now);
             if by.saturating_abs() > STEP_US.saturating_add(delay_us.saturating_mul(2)) {
@@ -1378,9 +1422,40 @@ impl Receiver {
             }
         });
         if sound_moved {
-            let sound = self.held.iter().filter(|h| h.stream == SOUND);
-            self.sound_out = sound.map(|h| h.at).max();
+            self.sound_out = self.last_sound();
         }
+    }
+
+    /// When the last of the sound held is to be handed over.
+    fn last_sound(&self) -> Option<Instant> {
+        let sound = self.held.iter().filter(|h| h.stream == SOUND);
+        sound.map(|h| h.at).max()
+    }
+
+    /// The delay in use is `delay_us` at `now`. Where it fell, everything held moves with it,
+    /// whatever its moment came from: by the longer one, what follows would overtake it, and
+    /// the picture would jump back and forth until the last of it was out. Of the pictures
+    /// whose moment is past then only the newest is shown, the others are late; the sound goes
+    /// out in order, all of it. (After a rise what follows comes later still: nothing to do.)
+    fn settle_delay(&mut self, delay_us: i64, now: Instant) {
+        let was = std::mem::replace(&mut self.delay_us, delay_us);
+        if delay_us >= was || self.held.is_empty() {
+            return;
+        }
+        self.change_held(|h| {
+            let by = (h.delay_us - delay_us).max(0);
+            h.shift(-by);
+            h.delay_us -= by;
+        });
+        self.sound_out = self.last_sound().or(self.sound_out);
+        let lead = self.cfg.lead;
+        let past = |h: &Held| h.stream == PICTURES && h.at + lead <= now;
+        let pictures = self.held.iter().filter(|h| past(h));
+        let newest = pictures.map(|h| (h.at, h.seq)).max();
+        let all = self.held.len();
+        self.held
+            .retain(|h| !past(h) || Some((h.at, h.seq)) == newest);
+        self.late += all - self.held.len();
     }
 
     /// The group's announced delay (auto mode, §E.14.4).
@@ -1394,6 +1469,8 @@ impl Receiver {
     /// period, and with [`SyncSound::hold_pictures`] what its sound needs over that, up to
     /// its limit. `None` while a new connection settles ([`settle_time`]).
     fn need(&self) -> Need {
+        #[cfg(test)]
+        self.worked_out.set(self.worked_out.get() + 1);
         let Some(pictures) = reached(&self.peer.lateness, self.rise).map(|l| l + self.frame_ms)
         else {
             return Need::default();
@@ -1414,12 +1491,28 @@ impl Receiver {
         }
     }
 
-    fn need_ms(&self) -> Option<f64> {
-        self.need().all
+    /// [`need`](Self::need) at `now`, as worked out within the last [`NEED_EVERY`].
+    fn need_at(&mut self, now: Instant) -> Need {
+        if let Some((at, need)) = self.known
+            && now.saturating_duration_since(at) < NEED_EVERY
+        {
+            return need;
+        }
+        let need = self.need();
+        self.known = Some((now, need));
+        need
     }
 
-    /// The delay in use, in milliseconds.
-    fn delay_ms(&self) -> f64 {
+    /// The delay in use at `now`, in milliseconds.
+    fn delay_at(&mut self, now: Instant) -> f64 {
+        let by_need =
+            self.cfg.delay == SyncDelay::Auto && self.clocked() && self.peer.announced_ms.is_none();
+        let need = by_need.then(|| self.need_at(now).all).flatten();
+        self.delay_by(need)
+    }
+
+    /// The delay in use, in milliseconds, where this display needs `need`.
+    fn delay_by(&self, need: Option<f64>) -> f64 {
         match self.cfg.delay {
             SyncDelay::Frames(n) => n as f64 * self.frame_ms,
             SyncDelay::Millis(m) => m as f64,
@@ -1432,7 +1525,7 @@ impl Receiver {
                 .peer
                 .announced_ms
                 .map(|a| a.min(max_need_ms() + self.frame_ms))
-                .or_else(|| self.need_ms())
+                .or(need)
                 .unwrap_or(START_FRAMES * self.frame_ms),
         }
     }
@@ -1477,7 +1570,8 @@ impl Receiver {
         if let Some((n, d)) = t.frame_rate.filter(|(n, d)| *n > 0 && *d > 0) {
             self.frame_ms = frame_period_ms(n, d);
         }
-        let delay_us = (self.delay_ms() * 1000.0) as i64;
+        let delay_us = (self.delay_at(now) * 1000.0) as i64;
+        self.settle_delay(delay_us, now);
         // Unclocked, or no offset measured yet: the delay from arrival.
         let since = now.saturating_duration_since(t.received).as_micros() as i64;
         let age = now_wall
@@ -1634,6 +1728,7 @@ impl Receiver {
             lateness: video.then_some(0.0),
             length_us,
         };
+        let stream = if video { PICTURES } else { SOUND };
         let Moment { at, wall, due } = self.moment(&timed, now, now_wall);
         if !video && due != Due::Step {
             self.note_sound(stamped.timestamp, now, now_wall);
@@ -1645,10 +1740,11 @@ impl Receiver {
             Due::Step => {
                 while let Some(mut h) = self.held.pop() {
                     stamp(&mut h.event, at, wall);
-                    self.flushed.push(h.event);
+                    let event = self.handed_over(h.event, h.stream);
+                    self.flushed.push(event);
                 }
                 stamp(&mut event, at, wall);
-                return Some(event);
+                return Some(self.handed_over(event, stream));
             }
             // Late: dropped so this display stays in step (§E.14.5). Judged by the
             // presentation instant, not the earlier hand-over with a lead.
@@ -1661,7 +1757,7 @@ impl Receiver {
             Due::In(wait) if wait <= 0 => {
                 stamp(&mut event, at, wall);
                 self.flush_due(now);
-                return Some(event);
+                return Some(self.handed_over(event, stream));
             }
             Due::In(_) | Due::FromArrival => stamp(&mut event, at, wall),
         }
@@ -1686,10 +1782,9 @@ impl Receiver {
         }
         if hand_over <= now {
             self.flush_due(now);
-            return Some(event);
+            return Some(self.handed_over(event, stream));
         }
         self.seq += 1;
-        let stream = if video { PICTURES } else { SOUND };
         let offset = match self.peer.site {
             _ if timed_by_arrival => {
                 let since = now.saturating_duration_since(stamped.received).as_micros() as i64;
@@ -1705,6 +1800,7 @@ impl Receiver {
             stream,
             marked: self.peer.marked,
             offset,
+            delay_us: self.delay_us,
             fixed: false,
         });
         None
@@ -1723,9 +1819,23 @@ impl Receiver {
 
     /// Moves the held events due by `now` to [`flushed`](Self::take_flushed), in order.
     fn flush_due(&mut self, now: Instant) {
-        while self.held.peek().is_some_and(|h| h.at <= now) {
-            self.flushed.push(self.held.pop().expect("peeked").event);
+        let due = self.due_at(now);
+        self.flushed.extend(due);
+    }
+
+    /// `event` of `stream` as it is handed over. A picture is shown no earlier than the one
+    /// before it: with a lead that one may still wait for its refresh, by a moment from before
+    /// the delay fell or the sender's clock was measured anew, and would be shown after this.
+    fn handed_over(&mut self, mut event: InputEvent, stream: usize) -> InputEvent {
+        if stream == PICTURES
+            && let (Some(at), Some(wall)) = presentation(&event)
+        {
+            let last = self.picture_out.map_or(at, |last| last.max(at));
+            self.picture_out = Some(last);
+            let by = last.duration_since(at).as_micros() as i64;
+            stamp(&mut event, last, wall.saturating_add(by));
         }
+        event
     }
 
     /// The held events let go ahead of the event [`schedule`](Self::schedule) returned (at
@@ -1747,36 +1857,61 @@ impl Receiver {
     fn due_at(&mut self, now: Instant) -> Vec<InputEvent> {
         let mut out = Vec::new();
         while self.held.peek().is_some_and(|h| h.at <= now) {
-            out.push(self.held.pop().expect("peeked").event);
+            let h = self.held.pop().expect("peeked");
+            out.push(self.handed_over(h.event, h.stream));
         }
         out
     }
 
     /// The report to the sender (§E.14.4), about once a second, while it does `sync/1`. A need
     /// that was none is taken back at once: by a report without one.
-    pub(crate) fn report(&mut self) -> Option<String> {
-        let every = Duration::from_secs(1);
-        if !self.clocked() || (!self.withdrawn && self.last_report.elapsed() < every) {
+    pub(crate) fn report(&mut self, now: Instant) -> Option<String> {
+        let waited = now.saturating_duration_since(self.last_report);
+        if !self.clocked() || (!self.withdrawn && waited < Duration::from_secs(1)) {
             return None;
         }
         let withdrawn = std::mem::take(&mut self.withdrawn);
-        self.last_report = Instant::now();
+        self.last_report = now;
+        let delay_ms = self.delay_at(now);
         let mut e = crate::xml::Element::new("x_idn_sync")
             .with_attr("group", &self.cfg.group)
-            .with_attr("delay_ms", &format!("{:.1}", self.delay_ms()))
+            .with_attr("delay_ms", &format!("{delay_ms:.1}"))
             .with_attr("frame_ms", &format!("{:.3}", self.frame_ms));
         if self.cfg.delay == SyncDelay::Auto
             && !withdrawn
-            && let Some(n) = self.need_ms()
+            && let Some(n) = self.need_at(now).all
         {
             e = e.with_attr("need_ms", &format!("{n:.1}"));
         }
         Some(e.to_xml())
     }
 
-    pub(crate) fn stats(&self) -> SyncStats {
+    /// The figures at `now`, where they are to be told: [`NEED_EVERY`] after the last ones, or
+    /// at once when something changed that isn't a number measured all the time.
+    pub(crate) fn stats_due(&mut self, now: Instant) -> Option<SyncStats> {
+        let doubted = self.peer.marked && self.peer.trust.doubted;
+        let standing = Standing {
+            clocked: self.clocked(),
+            measured: !self.peer.samples.is_empty(),
+            site: self.peer.site,
+            doubted,
+            looks_right: doubted && self.peer.trust.against.is_some(),
+            announced_ms: self.peer.announced_ms,
+        };
+        let told = |(at, was): (Instant, Standing)| {
+            was == standing && now.saturating_duration_since(at) < NEED_EVERY
+        };
+        if self.told.is_some_and(told) {
+            return None;
+        }
+        self.told = Some((now, standing));
+        let need = self.need_at(now);
+        Some(self.stats_by(need))
+    }
+
+    /// The figures, where this display needs `need`.
+    fn stats_by(&self, need: Need) -> SyncStats {
         let offset = self.offset().filter(|_| self.clocked());
-        let need = self.need();
         let doubted = self.peer.marked && self.peer.trust.doubted;
         SyncStats {
             mode: match (self.clocked(), self.cfg.delay) {
@@ -1785,7 +1920,7 @@ impl Receiver {
                 (true, _) => "fixed",
             },
             group: self.cfg.group.clone(),
-            delay_ms: self.delay_ms(),
+            delay_ms: self.delay_by(need.all),
             offset_us: offset.map(|o| o.0),
             offset_spread_us: offset.map(|o| o.1),
             site_clock: self.clocked() && self.peer.site,
@@ -1816,6 +1951,15 @@ fn stamp(event: &mut InputEvent, at: Instant, wall: i64) {
             a.present_site_us = Some(wall);
         }
         _ => {}
+    }
+}
+
+/// What [`stamp`] put on it.
+fn presentation(event: &InputEvent) -> (Option<Instant>, Option<i64>) {
+    match event {
+        InputEvent::Video(v) => (v.present_at, v.present_site_us),
+        InputEvent::Audio(a) => (a.present_at, a.present_site_us),
+        _ => (None, None),
     }
 }
 

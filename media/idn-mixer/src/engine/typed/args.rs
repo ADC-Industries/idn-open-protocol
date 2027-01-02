@@ -507,6 +507,12 @@ pub struct DeskPatch {
     /// The figure for `net_wait` `"ceiling"` and `"fixed"`, 0 to 1000 ms (20 by default); kept with the desk, not in snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net_wait_ms: Option<u32>,
+    /// How much a network source is given on top of what its path is found to need, 0 to 50 percent of that, without what the source says it added before (5 by default), never less than 0.3 ms (0: that alone): a single block later than all before it is heard so; a fixed wait has the 0.3 ms alone, and a ceiling holds for both together; kept with the desk, not in snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_safety_pct: Option<u32>,
+    /// Whether a source the site's Discovery Server doesn't have is looked for on the local network (mDNS), from its next look-up (on by default; in JSON, null: as the desk was started); kept with the desk, not in snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mdns_fallback: Option<bool>,
     /// For how many days a network source that is not heard is remembered with the delay it needed, so it begins with that when it is heard again: 0 to 365 (30 by default; 0: none is remembered); kept with the desk, not in snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net_kept_days: Option<u32>,

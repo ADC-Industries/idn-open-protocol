@@ -52,7 +52,7 @@ test('credential: the auth frame goes first and nothing else before hello', asyn
   const joined = voice.join(3);
   ws.open();
   await tick();
-  assert.deepEqual(ws.sent, [{ t: 'auth', credential: 'idnp1.abc.secret' }]);
+  assert.deepEqual(ws.sent, [{ t: 'auth', credential: 'idnp1.abc.secret', data_ack: 1 }]);
   await tick(20);
   assert.equal(ws.sent.length, 1, 'nothing else before hello');
   ws.recv(hello());
@@ -71,12 +71,12 @@ test('credential: a function is asked again at each reconnect', async () => {
   let n = 0;
   const voice = client(server, { signIn: { credential: async () => `idnp1.k.${++n}` } });
   const ws1 = await online(voice, server);
-  assert.deepEqual(ws1.sent[0], { t: 'auth', credential: 'idnp1.k.1' });
+  assert.deepEqual(ws1.sent[0], { t: 'auth', credential: 'idnp1.k.1', data_ack: 1 });
   ws1.drop();
   const ws2 = await server.next();
   ws2.open();
   await until(() => ws2.sent.length > 0);
-  assert.deepEqual(ws2.sent[0], { t: 'auth', credential: 'idnp1.k.2' });
+  assert.deepEqual(ws2.sent[0], { t: 'auth', credential: 'idnp1.k.2', data_ack: 1 });
   voice.close();
 });
 
@@ -98,7 +98,7 @@ test('credential: a failed fetch at a reconnect is tried again, at the first con
   const ws4 = await fourth;
   ws4.open();
   await until(() => ws4.sent.length > 0);
-  assert.deepEqual(ws4.sent[0], { t: 'auth', credential: 'idnp1.k.2' });
+  assert.deepEqual(ws4.sent[0], { t: 'auth', credential: 'idnp1.k.2', data_ack: 1 });
   ws4.recv(hello());
   assert.equal(voice.state, 'online');
   assert.ok(states.some(([s, why]) => s === 'reconnecting' && /HTTP 502/.test(why)), JSON.stringify(states));
@@ -169,7 +169,7 @@ test('cookie: the plain address, nothing sent before hello', async () => {
   const voice = client(server, { signIn: { cookie: true } });
   const p = voice.connect();
   const ws = server.last;
-  assert.equal(ws.url, URL_WS);
+  assert.equal(ws.url, `${URL_WS}?data_ack=1`);
   ws.open();
   await tick(10);
   assert.equal(ws.sent.length, 0);
@@ -1006,7 +1006,7 @@ test('an expired sign-in with a credential function reconnects with a fresh one;
   const ws2 = await server.next();
   ws2.open();
   await until(() => ws2.sent.length > 0);
-  assert.deepEqual(ws2.sent[0], { t: 'auth', credential: 'idnp1.k.2' });
+  assert.deepEqual(ws2.sent[0], { t: 'auth', credential: 'idnp1.k.2', data_ack: 1 });
   voice.close();
   const server2 = makeServer();
   const fixed = client(server2, { signIn: { credential: 'idnp1.k.x' } });

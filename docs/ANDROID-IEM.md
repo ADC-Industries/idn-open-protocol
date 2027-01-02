@@ -31,7 +31,7 @@ the C ABI for iOS: spec `idn-iem.md`, `media/idn-iem/README.md`. The desk's side
 ```kotlin
 // app/build.gradle.kts
 dependencies {
-    implementation(files("libs/idn-iem-0.4.59-Beta94.aar"))
+    implementation(files("libs/idn-iem-0.4.60-Beta95.aar"))
 }
 ```
 
@@ -101,7 +101,9 @@ iem.close()
 - **The delay by hand:** `IdnIemConfig.netWait` is `"ceiling"` (the default: the wait for the
   network is learned, `netWaitMs` = 95 ms at the most), `"auto"` (learned, no ceiling) or
   `"fixed"` (always exactly `netWaitMs`: it never grows by itself; what comes later is
-  covered). It counts from the next `connect`.
+  covered). On top of it `netSafetyPct` percent of that wait are waited (5; 0 to 50; at least
+  0.3 ms), so a packet a little later than was learned is still heard; `"fixed"` has the 0.3 ms
+  alone. Both count from the next `connect`.
 - **Events:** every type with its fields, and what to do about it: the table "Events" in
   `media/idn-iem/README.md`. An output that is lost and can't be opened again is an `error`
   event (`"error": "output"`) and `status()`'s `error` until the library has it again

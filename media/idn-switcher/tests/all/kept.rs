@@ -30,6 +30,35 @@ fn start(dir: &std::path::Path, name: &str) -> std::sync::Arc<Service> {
     .expect("it starts")
 }
 
+/// Whether sources the site's list doesn't have are looked for on the local network: on as it
+/// comes, changed while the switcher runs, kept; null is how it was started.
+#[test]
+fn looking_on_the_local_network_is_switched_and_kept() {
+    let dir = idn_common::testing::TempDir::new("idn-switcher-mdns-fallback");
+    let svc = start(&dir, "LocalNetworkTest");
+    let usual = SwitcherConfig::default().mdns_fallback;
+    assert_eq!(svc.state()["mdns_fallback"], usual);
+    svc.command("mdns_fallback", &json!({"on": !usual}))
+        .unwrap();
+    assert_eq!(svc.state()["mdns_fallback"], !usual);
+    let e = svc.command("mdns_fallback", &json!({})).unwrap_err();
+    assert!(e.contains("true, false or null"), "{e}");
+    let e = svc
+        .command("mdns_fallback", &json!({"on": "yes"}))
+        .unwrap_err();
+    assert!(e.contains("on"), "{e}");
+    assert_eq!(svc.state()["mdns_fallback"], !usual);
+    // An input that is no source on the network was found nowhere.
+    svc.command("add_input", &json!({"colour": "#808080", "label": "Grey"}))
+        .unwrap();
+    assert!(svc.state()["inputs"][0]["found_by"].is_null());
+    drop(svc);
+    let svc = start(&dir, "LocalNetworkTest");
+    assert_eq!(svc.state()["mdns_fallback"], !usual, "kept");
+    svc.command("mdns_fallback", &json!({"on": null})).unwrap();
+    assert_eq!(svc.state()["mdns_fallback"], usual);
+}
+
 #[test]
 fn layers_multiview_and_kept_inputs_are_kept_between_runs() {
     let dir = idn_common::testing::TempDir::new("idn-switcher-kept");
@@ -180,7 +209,7 @@ fn the_programs_settings_come_back_and_what_was_on_air_only_after_its_own_restar
     cmd(
         "audio",
         json!({"source": {"input": mic}, "gain_db": -6.0, "delay_ms": 120, "denoise": true,
-            "take_feed": true, "net_wait": "fixed", "net_wait_ms": 40}),
+            "take_feed": true, "net_wait": "fixed", "net_wait_ms": 40, "net_safety_pct": 8}),
     );
     cmd(
         "captions",
@@ -193,6 +222,7 @@ fn the_programs_settings_come_back_and_what_was_on_air_only_after_its_own_restar
         (&kept["net_wait"], &kept["net_wait_ms"]),
         (&json!("fixed"), &json!(40))
     );
+    assert_eq!(kept["net_safety_pct"], json!(8));
     let check = |st: &Value| {
         let sting = &st["stingers"][1];
         assert_eq!(label(st, &sting["input"]), "Clip", "{sting}");
@@ -219,6 +249,7 @@ fn the_programs_settings_come_back_and_what_was_on_air_only_after_its_own_restar
             (&a["net_wait"], &a["net_wait_ms"]),
             (&json!("fixed"), &json!(40))
         );
+        assert_eq!(a["net_safety_pct"], json!(8));
         let c = &st["captions"];
         assert_eq!(
             (&c["on"], &c["clear_after"], &c["from"]),
@@ -324,6 +355,69 @@ fn a_program_setting_whose_input_is_missing_stays_saved() {
     assert_eq!(v["captions"]["on"], true);
     assert_eq!(v["stingers"][0]["input"], gone, "kept: {v}");
     assert_eq!(v["audio"]["source"], "none", "set since: {v}");
+}
+
+/// The memory for delayed pictures is set a part at a time, refused out of its range with what may
+/// be, in force at once, and kept over a restart; 0 is as the switcher was started.
+#[test]
+fn the_memory_for_delays_is_set_and_kept() {
+    let dir = idn_common::testing::TempDir::new("idn-switcher-kept-delay-memory");
+    let svc = start(&dir, "KeptDelayMemory");
+    let was = svc.state()["delay_memory"].clone();
+    assert_eq!(
+        (&was["whole"], &was["delay_mb"]),
+        (&json!(false), &Value::Null)
+    );
+    let set = |svc: &Service, v: Value| svc.command("delay_memory", &v);
+    set(
+        &svc,
+        json!({"whole": true, "held_mb": 512, "delay_mb": 256}),
+    )
+    .unwrap();
+    set(&svc, json!({"gpu_mb": 96, "gpu_total_mb": 192})).unwrap();
+    let highest = was["highest_mb"].as_u64().expect("known");
+    let e = set(&svc, json!({"whole": false, "delay_mb": highest + 1})).unwrap_err();
+    assert!(
+        e.starts_with(&format!("delay_mb: 64 to {highest} MiB")),
+        "{e}"
+    );
+    for bad in [
+        json!({}),
+        json!({"gpu_mb": 63}),
+        json!({"held_mb": highest + 1}),
+        json!({"gpu_mb": -1}),
+        json!({"delay_mb": 100.5}),
+        json!({"whole": "yes"}),
+        json!({"more": 1}),
+    ] {
+        assert!(set(&svc, bad.clone()).is_err(), "{bad}");
+    }
+    let holds = |svc: &Service| {
+        let m = svc.state()["delay_memory"].clone();
+        assert_eq!(
+            (&m["whole"], &m["delay_mb"]),
+            (&json!(true), &json!(256)),
+            "{m}"
+        );
+        assert_eq!(m["held_mb"], 512);
+        let of_set = json!({"held_mb": 512, "delay_mb": 256, "gpu_mb": 96, "gpu_total_mb": 192});
+        assert_eq!(m["set"], of_set);
+    };
+    holds(&svc);
+    svc.close(Duration::from_secs(1));
+    drop(svc);
+    let svc = start(&dir, "KeptDelayMemory2");
+    holds(&svc);
+    set(
+        &svc,
+        json!({"held_mb": 0, "delay_mb": 0, "gpu_mb": 0, "gpu_total_mb": 0, "whole": false}),
+    )
+    .unwrap();
+    let now = svc.state()["delay_memory"].clone();
+    for k in ["whole", "held_mb", "delay_mb", "gpu_mb", "set"] {
+        assert_eq!(now[k], was[k], "{k}");
+    }
+    svc.close(Duration::from_secs(1));
 }
 
 /// The last stage is set a part at a time, refused out of its ranges, shown in the state and

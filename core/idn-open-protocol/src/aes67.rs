@@ -627,7 +627,7 @@ pub struct SapListener {
 impl SapListener {
     /// Listens on `interface` (an address of this machine, [`local_address`]).
     pub fn start(interface: Ipv4Addr) -> io::Result<SapListener> {
-        let sock = receiver_socket(SAP_GROUP, SAP_PORT, interface)?;
+        let mut sock = receiver_socket(SAP_GROUP, SAP_PORT, interface)?;
         let streams: Arc<Mutex<Streams>> = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
         let (st, s) = (streams.clone(), stop.clone());
@@ -635,7 +635,14 @@ impl SapListener {
             .name("idn-aes67-sap-listen".into())
             .spawn(move || {
                 let mut buf = vec![0u8; 65536];
+                let mut card = crate::discovery::ifaces::Returns::watch(&[interface]);
+                let mut again = false;
                 while !s.load(Ordering::Relaxed) {
+                    // (A card that went away and came back is in no group: joined again.)
+                    again |= card.came_back();
+                    if again && let Ok(new) = receiver_socket(SAP_GROUP, SAP_PORT, interface) {
+                        (sock, again) = (new, false);
+                    }
                     let Some((n, from)) = idn_common::net::recv_or_wait(&sock, &mut buf) else {
                         continue;
                     };

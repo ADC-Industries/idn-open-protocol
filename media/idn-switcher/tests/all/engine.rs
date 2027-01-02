@@ -66,8 +66,10 @@ impl Colour {
                             planes: Arc::new(f.into_planes()),
                             timestamp: None,
                             timecode: None,
+                            own_clock: false,
                             audio: None,
                             coded: None,
+                            color: None,
                         });
                     }
                     std::thread::sleep(Duration::from_millis(33));

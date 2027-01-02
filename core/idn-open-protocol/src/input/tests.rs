@@ -1,6 +1,6 @@
 //! Tests of inputs: configuration, the event queue, fields, limits and the inbox.
 
-use super::session::Source;
+use super::session::{DecColor, Source};
 use super::*;
 
 /// What is kept of the session and of its source, by its fields' own names in these tests.
@@ -86,6 +86,7 @@ fn dropping_an_hx_frame_never_leaves_a_broken_sequence() {
         q: Mutex::default(),
         ready: Condvar::new(),
         cap: 3,
+        wait: Duration::from_millis(250),
         sound_cap: Duration::from_millis(500),
         keep: false,
         stats: Default::default(),
@@ -96,6 +97,7 @@ fn dropping_an_hx_frame_never_leaves_a_broken_sequence() {
         spare_rgba: Mutex::default(),
         identify: Mutex::default(),
         list: Mutex::default(),
+        roads: Mutex::default(),
     };
     // Keyframe 0, then P-frames 1 and 2: the queue is full.
     for (k, n) in [(true, 0), (false, 1), (false, 2)] {
@@ -125,6 +127,7 @@ fn dropping_an_hx_frame_keeps_frames_from_a_queued_keyframe() {
         q: Mutex::default(),
         ready: Condvar::new(),
         cap: 4,
+        wait: Duration::from_millis(250),
         sound_cap: Duration::from_millis(500),
         keep: false,
         stats: Default::default(),
@@ -135,6 +138,7 @@ fn dropping_an_hx_frame_keeps_frames_from_a_queued_keyframe() {
         spare_rgba: Mutex::default(),
         identify: Mutex::default(),
         list: Mutex::default(),
+        roads: Mutex::default(),
     };
     for (k, n) in [(true, 0), (false, 1), (true, 2), (false, 3)] {
         q.push(hx(k, n));
@@ -208,6 +212,7 @@ fn a_queue_kept_for_a_file_drops_no_sound() {
             rgb: ColorConfig::default(),
             via: "test",
             received: Instant::now(),
+            ready: Instant::now(),
             decode_cpu: Duration::ZERO,
             decoder: "",
             #[cfg(feature = "gpu")]
@@ -220,6 +225,7 @@ fn a_queue_kept_for_a_file_drops_no_sound() {
         q: Mutex::default(),
         ready: Condvar::new(),
         cap: 2,
+        wait: Duration::from_millis(250),
         sound_cap: Duration::from_millis(sound_ms),
         keep,
         stats: Default::default(),
@@ -230,6 +236,7 @@ fn a_queue_kept_for_a_file_drops_no_sound() {
         spare_rgba: Mutex::default(),
         identify: Mutex::default(),
         list: Mutex::default(),
+        roads: Mutex::default(),
     };
     let fill = |q: &Queue| {
         for n in 0..10 {
@@ -537,6 +544,72 @@ fn assert_lines(v: &VideoIn, even: u8, odd: u8) {
     }
 }
 
+/// A picture of a source above 8 bits, as its payload says: luma 100 and three eighths.
+fn deep_message(n: i64) -> Frame {
+    let mut m = video_message(0, n, 16, 100);
+    let deep: Vec<crate::shq::Plane16> = Fourcc::Shq2
+        .plane_sizes(64, 16)
+        .into_iter()
+        .zip([803u16, 1024, 1024])
+        .map(|((width, height), eighths)| crate::shq::Plane16 {
+            width,
+            height,
+            data: vec![eighths << 5; width * height],
+        })
+        .collect();
+    let planes: Vec<Plane> = deep.iter().map(crate::shq::Plane16::to_8bit).collect();
+    m.payload = crate::shq::encode::encode(
+        &crate::shq::encode::EncodeInput {
+            fourcc: Fourcc::Shq2,
+            width: 64,
+            height: 16,
+            planes: &planes,
+            precise: Some(&deep),
+        },
+        &Default::default(),
+    );
+    m
+}
+
+/// An input that takes coefficients and wants more than 8 bits: known to be above 8 (from
+/// its first picture), a source's pictures come as samples in 16 bits, or as coefficients to
+/// be made so where the application says it does that.
+#[test]
+fn pictures_above_8_bits_come_as_coefficients_where_taken_so() {
+    use crate::picture::Depth;
+    let second = |precise: bool, precise_coefficients: bool| {
+        let mut w = worker();
+        w.cfg.coefficients = true;
+        w.cfg.precise = precise;
+        w.cfg.precise_coefficients = precise_coefficients;
+        let first = pictures_of(&mut w, vec![deep_message(0)]).remove(0);
+        let c = first.picture.coefficients.as_ref().expect("coefficients");
+        assert_eq!((c.depth, c.bits), (Depth::Eight, 16));
+        assert!(first.picture.high_precision, "told whatever is asked");
+        assert_eq!((first.color.bits, first.desc().depth), (16, Depth::Eight));
+        pictures_of(&mut w, vec![deep_message(1)]).remove(0)
+    };
+    let samples = second(true, false);
+    assert!(samples.picture.coefficients.is_none());
+    let want = samples.picture.precise.as_ref().expect("16 bits");
+    assert!(want[0].data.iter().all(|&v| v == 803 << 5));
+
+    let v = second(true, true);
+    assert!(v.picture.precise.is_none() && v.picture.planes.is_empty());
+    assert_eq!(v.desc(), samples.desc());
+    assert_eq!((v.desc().depth, v.desc().bits), (Depth::Sixteen, 16));
+    let c = v.picture.coefficients.as_ref().expect("coefficients");
+    assert_eq!((c.depth, c.bits), (Depth::Sixteen, 16));
+    let made = shq::reconstruct(c);
+    assert!(made.precise.as_ref() == Some(want));
+    assert!(made.planes == samples.picture.planes);
+
+    // More than 8 bits not wanted: 8, as ever.
+    let v = second(false, true);
+    let c = v.picture.coefficients.as_ref().expect("coefficients");
+    assert_eq!((c.depth, v.desc().depth), (Depth::Eight, Depth::Eight));
+}
+
 /// The two fields of an interlaced source come out as one whole frame, with the first
 /// field's times and colours, its RGBA whole too.
 #[test]
@@ -718,11 +791,12 @@ fn inputs_refuse_pictures_beyond_4k_by_default() {
     }
 }
 
-fn queue() -> Arc<Queue> {
+pub(super) fn queue() -> Arc<Queue> {
     Arc::new(Queue {
         q: Mutex::default(),
         ready: Condvar::new(),
         cap: 8,
+        wait: Duration::from_millis(250),
         sound_cap: Duration::from_millis(500),
         keep: false,
         stats: Default::default(),
@@ -733,6 +807,7 @@ fn queue() -> Arc<Queue> {
         spare_rgba: Mutex::default(),
         identify: Mutex::default(),
         list: Mutex::default(),
+        roads: Mutex::default(),
     })
 }
 
@@ -1478,6 +1553,7 @@ fn a_new_announcement_is_followed_at_once_and_an_old_one_is_not() {
         addr,
         run: Some(instance[..8].to_owned()),
         link: false,
+        listed: true,
         fresh,
         new: fresh,
     };
@@ -1678,6 +1754,149 @@ fn a_failed_multicast_join_ends_the_session_and_the_next_asks_for_unicast() {
     assert!(!next.contains("multicast"), "{next}");
 }
 
+/// Groups joined that nothing comes from (the source sends them on another network) count as
+/// failed after a while: the session ends with an error and the next asks for unicast. Not
+/// while the source says it sends nothing the input takes, nor once something came.
+#[test]
+fn silent_multicast_groups_end_the_session_and_the_next_asks_for_unicast() {
+    // (A group and a port nobody sends to.)
+    let port = std::net::UdpSocket::bind("0.0.0.0:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let announced = format!(
+        r#"<ndi_multicast_v2><stream type="vmchq" address="239.255.77.1:{port}" id="1"/></ndi_multicast_v2>"#
+    );
+    let joined = || {
+        let mut w = worker_with(vec![Transport::Multicast]);
+        let (c, peer) = tcp_pair();
+        w.conns.insert(1, c);
+        w.active = 1;
+        w.join_multicast(&announced);
+        w.multicast.is_some().then_some((w, peer))
+    };
+    let Some((mut w, _peer)) = joined() else {
+        idn_common::testing::skip("network", "no multicast on this machine");
+        return;
+    };
+    let long_ago = || Instant::now().checked_sub(MULTICAST_SILENT);
+    w.look_after_groups();
+    assert!(w.pending_lost.is_none(), "it has its time");
+    w.mc_joined.as_mut().unwrap().silent = long_ago();
+    w.group_sent(0, Some(0));
+    w.look_after_groups();
+    assert!(w.pending_lost.is_none(), "the source sends nothing");
+    w.mc_joined.as_mut().unwrap().silent = long_ago();
+    w.group_sent(25, Some(0));
+    w.look_after_groups();
+    assert!(w.pending_lost.is_some() && w.conns.is_empty());
+    let errors = errors(&w);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("nothing came by multicast")),
+        "{errors:?}"
+    );
+    let next = enabled_streams(&mut w);
+    assert!(!next.contains("multicast"), "{next}");
+
+    // Sound alone, to an input that takes pictures too and to one that doesn't (which misses
+    // no pictures: with those alone sent it waits on).
+    for pictures in [true, false] {
+        let (mut w, _peer) = joined().unwrap();
+        w.cfg.receive_video = pictures;
+        w.mc_joined.as_mut().unwrap().silent = long_ago();
+        w.group_sent(if pictures { 0 } else { 25 }, Some(0));
+        w.look_after_groups();
+        assert!(w.pending_lost.is_none(), "nothing sent that it takes");
+        w.mc_joined.as_mut().unwrap().silent = long_ago();
+        w.group_sent(0, Some(50));
+        w.look_after_groups();
+        assert!(w.pending_lost.is_some() && w.conns.is_empty(), "{pictures}");
+    }
+
+    let (mut w, _peer) = joined().unwrap();
+    w.mc_joined.as_mut().unwrap().silent = long_ago();
+    w.group_heard("control");
+    w.look_after_groups();
+    assert!(w.pending_lost.is_none(), "it still comes another way");
+    w.group_heard("multicast");
+    assert!(w.mc_joined.as_ref().unwrap().silent.is_none());
+    w.look_after_groups();
+    assert!(w.pending_lost.is_none() && w.conns.len() == 1);
+}
+
+/// Silent groups, then nothing without them either: it is the source that sends nothing. From
+/// one that says what it sends, the input goes back to multicast and stays there; once it says
+/// it sends, be it sound alone, its groups are judged again. With media coming by unicast, or a
+/// source that doesn't say, it stays with unicast.
+#[test]
+fn a_source_that_sends_nothing_is_received_by_multicast_again() {
+    let in_session = |w: &mut Worker| {
+        let (c, peer) = tcp_pair();
+        w.conns.insert(1, c);
+        w.active = 1;
+        peer
+    };
+    let Some(long_ago) = Instant::now().checked_sub(MULTICAST_SILENT) else {
+        return;
+    };
+    let given_up = || {
+        let mut w = worker_with(vec![Transport::Multicast]);
+        w.mc_failed = Some(Instant::now());
+        w.mc_doubt = multicast::Doubt::Trying;
+        w
+    };
+    let tells = || crate::ext::Active::negotiate(Some("stats/1"));
+    let mut w = given_up();
+    let _peer = in_session(&mut w);
+    w.ext = tells();
+    w.started = Instant::now();
+    w.look_after_groups();
+    assert!(w.pending_lost.is_none(), "it has its time");
+    w.started = long_ago;
+    w.look_after_groups();
+    assert!(w.pending_lost.take().is_some() && w.conns.is_empty());
+    assert!(w.mc_failed.is_none() && w.mc_doubt == multicast::Doubt::Source);
+    let next = enabled_streams(&mut w);
+    assert!(next.contains("video_multicast_v2"), "{next}");
+    // (A group nobody sends to.)
+    w.join_multicast(concat!(
+        r#"<ndi_multicast_v2><stream type="vmchq" address="239.255.77.2:29999" id="1"/>"#,
+        "</ndi_multicast_v2>"
+    ));
+    if w.mc_joined.is_some() {
+        w.ext = tells();
+        w.mc_joined.as_mut().unwrap().silent = Some(long_ago);
+        w.look_after_groups();
+        assert!(w.pending_lost.is_none(), "not judged again");
+        w.group_sent(0, Some(25));
+        w.look_after_groups();
+        assert!(w.pending_lost.is_none(), "its time from the first sound on");
+        w.mc_joined.as_mut().unwrap().silent = Some(long_ago);
+        w.look_after_groups();
+        assert!(w.pending_lost.is_some() && w.mc_doubt == multicast::Doubt::Trying);
+    } else {
+        idn_common::testing::skip("network", "no multicast on this machine");
+    }
+
+    let mut w = given_up();
+    let _peer = in_session(&mut w);
+    w.ext = tells();
+    w.started = long_ago;
+    w.group_heard("tcp");
+    w.look_after_groups();
+    assert!(w.pending_lost.is_none() && w.mc_failed.is_some());
+
+    let mut w = given_up();
+    let _peer = in_session(&mut w);
+    w.started = long_ago;
+    w.look_after_groups();
+    assert!(w.pending_lost.is_none() && w.conns.len() == 1);
+    assert!(w.mc_failed.is_some() && w.mc_doubt == multicast::Doubt::Trying);
+}
+
 /// A rejoin for another quality that fails keeps the groups joined.
 #[test]
 fn a_failed_rejoin_for_another_quality_keeps_the_groups_joined() {
@@ -1740,6 +1959,7 @@ fn reordered_pictures_find_their_own_headers() {
             full_range: None,
             matrix: None,
             pts: Some(pts),
+            ..Default::default()
         };
         w.decoded(Codec::H264, Ok(Ok(Some(p))), None);
     }
@@ -1906,6 +2126,8 @@ fn ring_sound_waits_for_the_connections_last_block() {
             from: (None, None),
             seen: (0, 2),
             held: None,
+            behind: false,
+            copying: None,
             stop: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "gpu")]
             gpu: None,
@@ -1959,6 +2181,365 @@ fn ring_sound_waits_for_the_connections_last_block() {
     assert_eq!(heard(&w), [200]);
 }
 
+/// A worker that takes pictures from a source's ring on this machine, from the first one on.
+fn worker_on_a_picture_ring(skip_late: bool) -> Worker {
+    let mut w = worker();
+    w.cfg.skip_late = skip_late;
+    let need = crate::machine::PIC_HEAD + 16 * 8 * 2;
+    let ring = crate::machine::Ring::create("idn-test-p", need, crate::machine::PIC_SLOTS);
+    w.session.machine = Some(MachineIn {
+        control: String::new(),
+        generation: "1".into(),
+        epoch: 1,
+        #[cfg(feature = "gpu")]
+        host: None,
+        pic: Some(ring.unwrap()),
+        sound: None,
+        from: (Some(1), None),
+        seen: (0, 0),
+        held: None,
+        behind: false,
+        copying: None,
+        stop: Arc::new(AtomicBool::new(false)),
+        #[cfg(feature = "gpu")]
+        gpu: None,
+    });
+    w
+}
+
+/// The source writes picture `seq` into that ring.
+fn write_picture(w: &Worker, seq: u64) {
+    let plane = |width: usize| Plane {
+        width,
+        height: 8,
+        data: vec![128; width * 8],
+    };
+    let parts = crate::machine::Parts {
+        fourcc: Fourcc::Shq2,
+        width: 16,
+        height: 8,
+        frame_rate: (60, 1),
+        timecode: seq as i64,
+        timestamp: seq as i64,
+        planes: &[plane(16), plane(8), plane(8)],
+        precise: None,
+        high_precision: false,
+        metadata: None,
+        gpu: None,
+        gpu_depth: crate::picture::Depth::Eight,
+        gpu_only: false,
+    };
+    let ring = w.session.machine.as_ref().unwrap().pic.as_ref().unwrap();
+    assert!(crate::machine::put_picture(ring, seq, &parts));
+}
+
+/// 600 pictures, one every `every` ms, each taking `copy` ms to copy out of the ring: how many
+/// were handed over, and the longest time in ms without one. (On pretend time: what the source
+/// writes while one is copied is in the ring before that copy is asked for, which finds its
+/// slot written over just the same.)
+fn taken_from_the_ring(skip_late: bool, every: u64, copy: u64) -> (usize, u64) {
+    const PICTURES: u64 = 600;
+    let mut w = worker_on_a_picture_ring(skip_late);
+    let (mut waiting, mut told, mut written) = (VecDeque::new(), 0, 0);
+    let (mut now, mut last, mut longest) = (every, every, 0);
+    loop {
+        while told < PICTURES && (told + 1) * every <= now {
+            told += 1;
+            waiting.push_back(told);
+        }
+        let Some(seq) = waiting.pop_front() else {
+            if told == PICTURES {
+                break;
+            }
+            now = (told + 1) * every;
+            continue;
+        };
+        w.tx.video_waiting.store(waiting.len(), Ordering::Relaxed);
+        while written < PICTURES && (written + 1) * every <= now + copy {
+            written += 1;
+            write_picture(&w, written);
+        }
+        let before = w.queue.stats.lock_ok().clone();
+        w.machine_item(1, false, seq);
+        let after = w.queue.stats.lock_ok().clone();
+        // (One passed over, or gone before its copy began, takes no time.)
+        let there = (seq + crate::machine::PIC_SLOTS as u64) * every > now;
+        if after.ring.passed == before.ring.passed && there {
+            now += copy;
+        }
+        if after.video > before.video {
+            longest = longest.max(now - last);
+            last = now;
+        }
+    }
+    longest = longest.max(now - last);
+    let st = w.queue.stats.lock_ok().clone();
+    assert_eq!(
+        st.video + st.ring.gone + st.ring.passed,
+        PICTURES as usize,
+        "each counted once: {st:?}"
+    );
+    (st.video, longest)
+}
+
+/// Copies out of a source's ring that take longer than the source takes from picture to
+/// picture: as many pictures are shown as there is time to copy, and none for no longer than a
+/// few of them take, whether late ones are skipped or not.
+#[test]
+fn a_ring_too_fast_to_copy_still_shows_pictures() {
+    for skip_late in [false, true] {
+        // In time: every one.
+        assert_eq!(taken_from_the_ring(skip_late, 26, 20).0, 600);
+        for (copy, least, gap) in [(28, 480, 120), (60, 100, 250), (75, 90, 320)] {
+            let (shown, longest) = taken_from_the_ring(skip_late, 26, copy);
+            assert!(
+                shown >= least && longest <= gap,
+                "skip_late {skip_late}, {copy} ms: {shown} shown, {longest} ms without one"
+            );
+        }
+    }
+}
+
+/// A picture copied out of a source's ring is handed over though a newer one came while it
+/// was copied; only before the copy is it passed over for that one.
+#[test]
+fn a_picture_copied_from_the_ring_is_shown() {
+    let mut w = worker_on_a_picture_ring(true);
+    write_picture(&w, 1);
+    let ring = w.session.machine.as_ref().unwrap().pic.as_ref().unwrap();
+    let copied = crate::machine::get_picture(ring, 1, false).expect("there");
+    w.tx.video_waiting.store(1, Ordering::Relaxed);
+    w.machine_picture(1, copied);
+    assert_eq!(w.queue.stats.lock_ok().video, 1);
+    write_picture(&w, 2);
+    w.machine_item(1, false, 2);
+    let st = w.queue.stats.lock_ok().clone();
+    assert_eq!((st.video, st.late, st.ring.passed), (1, 1, 1));
+}
+
+/// Pictures the watcher never told of, the ring being past them as it looked, are counted as
+/// gone; not those before the source's pictures left the connection.
+#[test]
+fn pictures_gone_before_anyone_looked_are_counted() {
+    let mut w = worker_on_a_picture_ring(false);
+    w.session.machine.as_mut().unwrap().from.0 = Some(4);
+    (1..=9).for_each(|seq| write_picture(&w, seq));
+    w.machine_item(1, false, 2);
+    assert_eq!(w.queue.stats.lock_ok().ring, RingFigures::default());
+    w.machine_item(1, false, 6);
+    w.machine_item(1, false, 9);
+    let st = w.queue.stats.lock_ok().clone();
+    assert_eq!((st.video, st.ring.gone), (2, 4), "4, 5, 7 and 8");
+    assert_eq!((st.dropped, st.video_dropped), (4, 4));
+}
+
+/// A worker that takes sound from a source's ring on this machine, from block `from` on, as
+/// the source has just written block `last`.
+fn worker_on_a_sound_ring(from: u64, last: u64) -> Worker {
+    let mut w = worker();
+    let slots = crate::machine::AUDIO_SLOTS;
+    let ring = crate::machine::Ring::create("idn-test-g", 4096, slots).unwrap();
+    for seq in 1..=last {
+        let (tc, sound) = (seq as i64, [vec![0.5f32; 32]]);
+        let put = crate::machine::put_sound(&ring, seq, 48_000, tc, tc, &sound, None, None);
+        assert!(put);
+    }
+    w.session.machine = Some(MachineIn {
+        control: String::new(),
+        generation: "1".into(),
+        epoch: 1,
+        #[cfg(feature = "gpu")]
+        host: None,
+        pic: None,
+        sound: Some(ring),
+        from: (None, Some(from)),
+        seen: (0, 0),
+        held: None,
+        behind: false,
+        copying: None,
+        stop: Arc::new(AtomicBool::new(false)),
+        #[cfg(feature = "gpu")]
+        gpu: None,
+    });
+    w
+}
+
+/// Blocks of sound the watcher never told of, the ring being past them as it looked, are
+/// counted as dropped, once: not those before the source's sound left the connection, and no
+/// other time where the rings' first sound is held.
+#[test]
+fn sound_gone_before_anyone_looked_is_counted() {
+    let counted = |w: &Worker| {
+        let st = w.queue.stats.lock_ok().clone();
+        assert_eq!((st.video_dropped, st.ring), (0, RingFigures::default()));
+        (st.audio, st.dropped)
+    };
+    let mut w = worker_on_a_sound_ring(4, 100);
+    w.machine_item(1, true, 2);
+    assert_eq!(counted(&w), (0, 0));
+    w.machine_item(1, true, 40);
+    w.machine_item(1, true, 41);
+    w.machine_item(1, true, 50);
+    assert_eq!(counted(&w), (3, 36 + 8), "4 to 39, and 42 to 49");
+    // Held until the connection's last block is in, then handed over.
+    let mut w = worker_on_a_sound_ring(40, 100);
+    w.session.machine.as_mut().unwrap().held = Some(HeldSound {
+        after: 7,
+        until: Instant::now() + Duration::from_secs(60),
+        blocks: Vec::new(),
+    });
+    w.machine_item(1, true, 40);
+    w.machine_item(1, true, 45);
+    assert_eq!(counted(&w), (0, 4));
+    w.release_ring_sound(true);
+    assert_eq!(counted(&w), (2, 4));
+    // Told only now where the sound left the connection: the ring is past the first ones.
+    let mut w = worker_on_a_sound_ring(0, 100);
+    let m = w.session.machine.as_mut().unwrap();
+    (m.from, m.seen) = ((None, None), (0, 100));
+    let xml = r#"<x_idn_machine_from gen="1" sound="30"/>"#;
+    w.on_machine_from(&control::parse_element(xml).unwrap());
+    assert_eq!(counted(&w), (64, 7), "30 to 36");
+}
+
+/// An input held up for 300 ms loses none of the source's sound in blocks of 32 samples: the
+/// ring holds 500 ms, and the offer says with how many slots.
+#[test]
+fn sound_written_while_the_input_is_held_up_is_all_there() {
+    use crate::machine::{Control, Ring, offer_xml, put_sound, sound_slots};
+    const BLOCKS: u64 = 450;
+    let source = Control::create().unwrap();
+    let ring = Ring::create("idn-test-t", 4096, sound_slots(32, 48_000)).unwrap();
+    let offer = offer_xml(1, &source, None, Some(&ring), "");
+    let mut w = worker();
+    let (ours, _theirs) = tcp_pair();
+    w.conns.insert(1, ours);
+    w.active = 1;
+    w.on_text(&Frame::text(kind::CONTROL, 0, &offer), Some(1));
+    let from = r#"<x_idn_machine_from gen="1" sound="1"/>"#;
+    w.on_machine_from(&control::parse_element(from).unwrap());
+    // All of them while nobody here looks.
+    for seq in 1..=BLOCKS {
+        let (tc, sound) = (seq as i64, [vec![0.5f32; 32]]);
+        let put = put_sound(&ring, seq, 48_000, tc, tc, &sound, None, None);
+        assert!(put);
+    }
+    source.publish(true, BLOCKS);
+    loop {
+        let (_, m) = (w.rx.came_in)
+            .recv_timeout(Duration::from_secs(10))
+            .expect("told by the watcher");
+        if let Incoming::Machine(epoch, true, seq) = m {
+            w.machine_item(epoch, true, seq);
+            if seq == BLOCKS {
+                break;
+            }
+        }
+    }
+    let st = w.queue.stats.lock_ok().clone();
+    assert_eq!((st.audio, st.dropped), (BLOCKS as usize, 0));
+}
+
+/// A sound ring offered without the number of its slots, or with one no ring has, is refused:
+/// its blocks couldn't be found. Beside no sound ring the number counts for nothing, and how
+/// many blocks the watcher tells of at once stays limited.
+#[test]
+fn a_sound_ring_is_taken_only_with_its_slots() {
+    use crate::machine::{AUDIO_SLOTS, Control, Ring, offer_xml};
+    const NEWEST: u64 = 5_000;
+    let source = Control::create().unwrap();
+    let ring = Ring::create("idn-test-u", 4096, AUDIO_SLOTS).unwrap();
+    let offer = offer_xml(1, &source, None, Some(&ring), "");
+    let replaced = |offer: &str, attribute: String, by: &str| {
+        assert!(offer.contains(&attribute), "{offer}");
+        offer.replace(&attribute, by)
+    };
+    let slots = |by: &str| replaced(&offer, format!(r#" audio_slots="{AUDIO_SLOTS}""#), by);
+    let wrong = slots(r#" audio_slots="4000000000""#);
+    let no_ring = replaced(&wrong, format!(r#" audio_ring="{}""#, ring.name()), "");
+    for (offer, taken) in [
+        (&offer, true),
+        (&slots(""), false),
+        (&slots(r#" audio_slots="0""#), false),
+        (&wrong, false),
+        (&no_ring, true),
+    ] {
+        let mut w = worker();
+        let (ours, mut theirs) = tcp_pair();
+        theirs
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        w.conns.insert(1, ours);
+        w.active = 1;
+        w.on_text(&Frame::text(kind::CONTROL, 0, offer), Some(1));
+        assert_eq!(w.session.machine.is_some(), taken, "{offer}");
+        let answer = read_frame(&mut theirs, &Limits::default());
+        let answer = answer.unwrap().expect("an answer");
+        let said = control::parse_element(answer.text_payload().unwrap()).unwrap();
+        let want = ["x_idn_machine_no", "x_idn_machine_ok"][usize::from(taken)];
+        assert_eq!(said.name, want, "{offer}");
+        if offer == &no_ring {
+            source.publish(true, NEWEST);
+            let (_, m) = (w.rx.came_in)
+                .recv_timeout(Duration::from_secs(10))
+                .expect("told by the watcher");
+            let Incoming::Machine(_, true, first) = m else {
+                panic!("not a block's number");
+            };
+            assert_eq!(first, NEWEST + 1 - AUDIO_SLOTS as u64);
+        }
+    }
+}
+
+/// A source's rings that nothing here can watch are refused, as ones that can't be opened are:
+/// taken, its sound would leave the connection and nobody read it.
+#[test]
+fn rings_without_a_watcher_are_refused() {
+    let source = crate::machine::Control::create().unwrap();
+    let slots = crate::machine::AUDIO_SLOTS;
+    let ring = crate::machine::Ring::create("idn-test-w", 4096, slots).unwrap();
+    let offer = crate::machine::offer_xml(1, &source, None, Some(&ring), "");
+    for watched in [true, false] {
+        let mut w = worker();
+        let (ours, mut theirs) = tcp_pair();
+        theirs
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        w.conns.insert(1, ours);
+        w.active = 1;
+        NO_THREAD.set(!watched);
+        w.on_text(&Frame::text(kind::CONTROL, 0, &offer), Some(1));
+        assert_eq!(w.session.machine.is_some(), watched);
+        let answer = read_frame(&mut theirs, &Limits::default());
+        let answer = answer.unwrap().expect("an answer");
+        let said = answer.text_payload().unwrap();
+        let name = control::parse_element(said).unwrap().name;
+        let want = if watched {
+            "x_idn_machine_ok"
+        } else {
+            "x_idn_machine_no"
+        };
+        assert_eq!(name, want);
+    }
+}
+
+/// A picture of the ring that finds the worker's inbox full is counted once: as gone, by the
+/// next one's number.
+#[test]
+fn a_ring_picture_a_full_inbox_refuses_is_counted_once() {
+    let mut w = worker_on_a_picture_ring(false);
+    (1..=3).for_each(|seq| write_picture(&w, seq));
+    w.machine_item(1, false, 1);
+    w.tx.video_waiting
+        .store(MAX_VIDEO_WAITING, Ordering::Relaxed);
+    w.tx.send(Incoming::Machine(1, false, 2)).unwrap();
+    assert!(w.rx.came_in.try_recv().is_err(), "refused");
+    w.tx.video_waiting.store(0, Ordering::Relaxed);
+    w.machine_item(1, false, 3);
+    let st = w.queue.stats.lock_ok().clone();
+    assert_eq!((st.video, st.late, st.ring.gone), (2, 0, 1));
+}
+
 /// Multicast messages held for a lost one go with their session: they
 /// were released into the next source's session as its first pictures.
 #[test]
@@ -1989,6 +2570,136 @@ fn held_multicast_messages_go_with_their_session() {
     let (_peer, _) = l.accept().unwrap();
     w.start_session(addr, sock, None).unwrap();
     assert_eq!(held(&w), 0, "dropped as the next session starts");
+}
+
+/// A picture comes in by `via` with the time stamp `ts`, `ms` after `start`; whether it is
+/// handed over.
+fn shown_at(w: &mut Worker, ts: i64, via: &'static str, start: Instant, ms: u64) -> bool {
+    let plane = |n: usize| Plane {
+        width: n,
+        height: 2,
+        data: vec![16; n * 2],
+    };
+    let picture = Picture {
+        fourcc: crate::shq::Fourcc::Shq2,
+        width: 2,
+        height: 2,
+        format: crate::shq::Format::New,
+        quality: 90,
+        short_dc: false,
+        high_precision: false,
+        planes: vec![plane(2), plane(1), plane(1)],
+        precise: None,
+        coefficients: None,
+    };
+    let vh = VideoHeader {
+        fourcc: *b"SHQ2",
+        width: 2,
+        height: 2,
+        frame_rate_n: 30,
+        frame_rate_d: 1,
+        aspect_ratio: 1.0,
+        field_id: 0,
+        stream: 1,
+        timecode: 0,
+        timestamp: ts,
+        metadata: None,
+    };
+    let received = start + Duration::from_millis(ms);
+    let (color, rgb) = (Default::default(), Default::default());
+    w.deliver(vh, picture, None, color, rgb, via, received);
+    let events = w.queue.q.lock_ok().take_all();
+    events
+        .into_iter()
+        .any(|e| matches!(e, InputEvent::Video(_)))
+}
+
+/// After a change of way the pictures overtaken go, for 2 s at most: a source whose time stamps
+/// stand still is shown again then, one that leaves them unset at once.
+#[test]
+fn a_change_of_way_never_loses_the_pictures_for_good() {
+    let start = Instant::now();
+    for unset in [0, i64::MAX] {
+        let mut w = worker();
+        assert!(shown_at(&mut w, unset, "tcp", start, 0));
+        assert!(shown_at(&mut w, unset, "machine", start, 33), "{unset}");
+        assert!(shown_at(&mut w, unset, "machine", start, 66), "{unset}");
+    }
+    const AT: i64 = 50_000_000;
+    let mut w = worker();
+    assert!(shown_at(&mut w, AT, "tcp", start, 0));
+    assert!(shown_at(&mut w, AT, "tcp", start, 33), "the same way");
+    assert!(!shown_at(&mut w, AT, "machine", start, 1_000));
+    assert!(!shown_at(&mut w, AT, "machine", start, 2_900));
+    assert!(shown_at(&mut w, AT, "machine", start, 3_000));
+    assert!(shown_at(&mut w, AT, "machine", start, 3_033));
+    // The time counts anew after a picture handed over.
+    assert!(!shown_at(&mut w, AT, "tcp", start, 9_000));
+    assert!(shown_at(&mut w, AT + 1, "tcp", start, 9_033));
+    assert!(!shown_at(&mut w, AT, "machine", start, 11_500));
+}
+
+/// Time stamps as far apart as they can be are a clock set back, not a picture overtaken (the
+/// difference overflowed).
+#[test]
+fn absurd_time_stamps_are_compared_without_overflow() {
+    let mut w = worker();
+    let start = Instant::now();
+    assert!(shown_at(&mut w, i64::MAX, "tcp", start, 0));
+    assert!(shown_at(&mut w, i64::MIN, "machine", start, 33));
+    assert!(shown_at(&mut w, i64::MAX, "tcp", start, 66));
+}
+
+/// What is held for its moment is handed over while the input tries to connect, on each of the
+/// waits: for a link and TCP, and for a source that says nothing as the encryption is settled.
+#[test]
+fn held_frames_go_out_while_the_input_connects() {
+    use crate::sync::{Receiver, SyncConfig, SyncDelay};
+    let hold = |w: &mut Worker| {
+        w.sync = Some(Receiver::new(SyncConfig::new("g", SyncDelay::Millis(200))));
+        let held = InputEvent::Error("held".into());
+        w.present(held, true, 0, None, 0, Instant::now());
+        assert!(!errors(w).contains(&"held".to_owned()));
+    };
+    let shown = |w: &Worker| errors(w).contains(&"held".to_owned());
+
+    // (Nothing but the wait's own hand-over ends it early.)
+    let mut w = worker();
+    hold(&mut w);
+    let handed = w.queue.clone();
+    let out = w.meanwhile(move || {
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end {
+            let q = handed.q.lock_ok();
+            if q.iter().any(|e| matches!(e, InputEvent::Error(_))) {
+                return true;
+            }
+            drop(q);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    });
+    assert!(out, "while it worked");
+
+    // A port that takes the link's packets and answers none; nothing listens for TCP.
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let cfg = InputConfig {
+        transports: vec![Transport::Link],
+        link: Some(crate::link::LinkConfig::ephemeral()),
+        ..InputConfig::new("HOST (Test)")
+    };
+    let mut w = Worker::new(cfg, queue(), Arc::new(AtomicBool::new(false))).unwrap();
+    hold(&mut w);
+    let r = w.connect_control(silent.local_addr().unwrap(), Duration::from_secs(1));
+    assert!(r.is_err() && shown(&w));
+
+    // A source that takes the connection and doesn't say its version.
+    let source = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut w = worker();
+    w.cfg.secure = Some(crate::secure::SecureConfig::new("the site's words").unwrap());
+    hold(&mut w);
+    w.open_session(source.local_addr().unwrap()).unwrap();
+    assert!(shown(&w));
 }
 
 /// A picture of an ended session still decoding on the side isn't handed over:
@@ -2056,6 +2767,72 @@ fn a_picture_decoded_for_an_ended_session_is_not_handed_over() {
     assert_eq!(w.delivered, None);
 }
 
+/// What `w` asks for (`ndi_enabled_streams`) of a source it connects to; the session then
+/// ends.
+fn streams_asked(w: &mut Worker) -> crate::control::Element {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let sock = TcpStream::connect(addr).unwrap();
+    let (mut peer, _) = l.accept().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    w.start_session(addr, sock, None).unwrap();
+    let asked = loop {
+        let f = crate::frame::read_frame(&mut peer, &Default::default())
+            .unwrap()
+            .expect("the streams it asks for");
+        let e = f
+            .text_payload()
+            .ok()
+            .and_then(crate::control::parse_element);
+        if let Some(e) = e.filter(|e| e.name == "ndi_enabled_streams") {
+            break e;
+        }
+    };
+    w.end_session();
+    asked
+}
+
+/// An input says that it decodes 10-bit video (`x_idn_codec_bits`) only when its decoder does
+/// in every codec it asks for that has it, and when it decodes at all.
+#[test]
+fn an_input_says_whether_it_decodes_10_bits() {
+    use crate::codec::{CodecInput, CodecUse, DecoderFactory, VideoDecoder};
+    /// Decodes all three codecs, these in 10 bits.
+    struct TenBits(Vec<Codec>);
+    impl DecoderFactory for TenBits {
+        fn codecs(&self) -> Vec<Codec> {
+            vec![Codec::H264, Codec::Hevc, Codec::Av1]
+        }
+        fn open(&self, _: Codec) -> io::Result<Box<dyn VideoDecoder>> {
+            Err(io::Error::other("not in this test"))
+        }
+        fn decodes_ten_bits(&self, codec: Codec) -> bool {
+            self.0.contains(&codec)
+        }
+    }
+    let said = |ten: &[Codec], prefer: &[Codec], pass_through: bool| {
+        let mut c = CodecInput::new(Arc::new(TenBits(ten.to_vec())), CodecUse::Prefer);
+        c.prefer = prefer.to_vec();
+        c.pass_through = pass_through;
+        let mut w = worker();
+        w.cfg.codec = Some(c);
+        let asked = streams_asked(&mut w);
+        assert!(asked.attr("x_idn_codec").is_some());
+        asked.attr("x_idn_codec_bits").map(str::to_owned)
+    };
+    let ten = Some("10".to_owned());
+    let both = [Codec::Hevc, Codec::Av1];
+    assert_eq!(said(&both, &[], false), ten);
+    assert_eq!(said(&both[..1], &[Codec::Hevc, Codec::H264], false), ten);
+    assert_eq!(said(&both[..1], &[], false), None, "AV1 in 8 bits only");
+    assert_eq!(said(&[], &[], false), None, "a decoder that says nothing");
+    assert_eq!(said(&both, &[Codec::H264], false), None, "H.264 only");
+    assert_eq!(said(&both, &[], true), None, "handed on undecoded");
+    // No decoder: nothing said of compressed video at all.
+    let asked = streams_asked(&mut worker());
+    assert_eq!(asked.attr("x_idn_codec_bits"), None);
+}
+
 /// An input that wants pictures above 8 bits says so (`x_idn_precise`, §E.7) on every
 /// connection; one that doesn't never does.
 #[test]
@@ -2072,30 +2849,11 @@ fn every_session_says_whether_more_than_8_bits_are_wanted() {
         let mut w = Worker::new(cfg, queue(), Arc::new(AtomicBool::new(false))).unwrap();
         // The first session, then the one after a reconnect.
         for session in 0..2 {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = l.local_addr().unwrap();
-            let sock = TcpStream::connect(addr).unwrap();
-            let (mut peer, _) = l.accept().unwrap();
-            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            w.start_session(addr, sock, None).unwrap();
-            let asked = loop {
-                let f = crate::frame::read_frame(&mut peer, &Default::default())
-                    .unwrap()
-                    .expect("the streams it asks for");
-                let e = f
-                    .text_payload()
-                    .ok()
-                    .and_then(crate::control::parse_element);
-                if let Some(e) = e.filter(|e| e.name == "ndi_enabled_streams") {
-                    break e;
-                }
-            };
             assert_eq!(
-                asked.attr("x_idn_precise"),
+                streams_asked(&mut w).attr("x_idn_precise"),
                 says.then_some("1"),
                 "session {session}"
             );
-            w.end_session();
         }
     }
 }
@@ -2137,6 +2895,7 @@ fn pictures_still_in_the_decoder_go_with_their_source() {
             full_range: None,
             matrix: None,
             pts: Some(0),
+            ..Default::default()
         };
         w.decoded(Codec::H264, Ok(Ok(Some(p))), None);
         let mut q = w.queue.q.lock_ok();
@@ -2256,6 +3015,7 @@ impl crate::codec::VideoDecoder for StandIn {
             full_range: None,
             matrix: None,
             pts: Some(pts),
+            ..Default::default()
         }))
     }
 
@@ -2358,6 +3118,593 @@ fn keyframe_events(w: &mut Worker, n: i64, data: &[u8]) -> Vec<InputEvent> {
     w.poll_decoder();
     let mut q = w.queue.q.lock_ok();
     q.take_all().into_iter().collect()
+}
+
+/// A decoder of 10-bit video: what it was asked for each access unit, and what it says of the
+/// video's colours. Its luma is [`TEN`] (in 16 bits), its chroma none.
+struct TenBit {
+    says: crate::codec::Decoded,
+    /// Whether it can keep the depth.
+    can: bool,
+    /// It keeps it, asked or not.
+    always: bool,
+    deep: bool,
+    asked: Arc<Mutex<Vec<bool>>>,
+}
+
+/// A 10-bit luma sample in 16 bits: 64.5 in 8, rounded up.
+const TEN: u16 = 258 << 6;
+
+impl crate::codec::VideoDecoder for TenBit {
+    fn keep_depth(&mut self, wanted: bool) -> bool {
+        self.asked.lock_ok().push(wanted);
+        self.deep = self.can && wanted;
+        self.can
+    }
+
+    fn decode(
+        &mut self,
+        _data: &[u8],
+        _keyframe: bool,
+        pts: i64,
+    ) -> io::Result<Option<crate::codec::Decoded>> {
+        let sizes = [(2, 2), (1, 1), (1, 1)];
+        let sixteen = |((width, height), v): ((usize, usize), u16)| shq::Plane16 {
+            width,
+            height,
+            data: vec![v; width * height],
+        };
+        let deep: Vec<shq::Plane16> = sizes
+            .into_iter()
+            .zip([TEN, 512 << 6, 512 << 6])
+            .map(sixteen)
+            .collect();
+        let d = crate::codec::Decoded {
+            width: 2,
+            height: 2,
+            pts: Some(pts),
+            ..self.says.clone()
+        };
+        Ok(Some(if self.deep || self.always {
+            crate::codec::Decoded {
+                planes: crate::picture::sizes_only(&sizes),
+                precise: Some(deep),
+                ..d
+            }
+        } else {
+            // (Cut, not rounded, to be told from the input's own.)
+            let cut = |p: &shq::Plane16| Plane {
+                width: p.width,
+                height: p.height,
+                data: p.data.iter().map(|v| (v >> 8) as u8).collect(),
+            };
+            crate::codec::Decoded {
+                planes: deep.iter().map(cut).collect(),
+                ..d
+            }
+        }))
+    }
+}
+
+/// Opens [`TenBit`]s.
+struct TenBits {
+    says: crate::codec::Decoded,
+    can: bool,
+    always: bool,
+    asked: Arc<Mutex<Vec<bool>>>,
+}
+
+impl crate::codec::DecoderFactory for TenBits {
+    fn codecs(&self) -> Vec<Codec> {
+        vec![Codec::H264]
+    }
+
+    fn open(&self, _: Codec) -> io::Result<Box<dyn crate::codec::VideoDecoder>> {
+        Ok(Box::new(TenBit {
+            says: self.says.clone(),
+            can: self.can,
+            always: self.always,
+            deep: false,
+            asked: self.asked.clone(),
+        }))
+    }
+}
+
+/// An input with a [`TenBits`] that can keep the depth, of video that says `says`; and what
+/// the decoder was asked.
+fn worker_of_ten_bits(says: crate::codec::Decoded) -> (Worker, Arc<Mutex<Vec<bool>>>) {
+    worker_with_decoder(TenBits {
+        says,
+        can: true,
+        always: false,
+        asked: Arc::default(),
+    })
+}
+
+fn worker_with_decoder(decoders: TenBits) -> (Worker, Arc<Mutex<Vec<bool>>>) {
+    let mut w = worker();
+    let asked = decoders.asked.clone();
+    w.cfg.codec = Some(crate::codec::CodecInput::new(
+        Arc::new(decoders),
+        crate::codec::CodecUse::Prefer,
+    ));
+    (w, asked)
+}
+
+/// The picture of keyframe `n`.
+fn keyframe_picture(w: &mut Worker, n: i64) -> VideoIn {
+    let events = keyframe_events(w, n, b"k");
+    let picture = events.into_iter().find_map(|e| match e {
+        InputEvent::Video(v) => Some(v),
+        _ => None,
+    });
+    picture.expect("a picture")
+}
+
+/// What a video in PQ and BT.2020 says.
+fn says_pq() -> crate::codec::Decoded {
+    crate::codec::Decoded {
+        full_range: Some(false),
+        matrix: Some("bt_2020"),
+        transfer: Some(crate::color::Transfer::Pq),
+        primaries: Some(crate::color::Primaries::Bt2020),
+        ..Default::default()
+    }
+}
+
+/// An input that didn't ask for more than 8 bits gets the decoder's own 8-bit pictures of
+/// 10-bit video, and nothing else with them; so does one that asked a decoder that can't.
+#[test]
+fn compressed_video_comes_in_8_bits_unless_more_was_asked_for() {
+    for can in [true, false] {
+        let (mut w, asked) = worker_with_decoder(TenBits {
+            says: Default::default(),
+            can,
+            always: false,
+            asked: Arc::default(),
+        });
+        w.cfg.precise = !can;
+        for n in 1..=2 {
+            let v = keyframe_picture(&mut w, n);
+            assert_eq!(v.picture.planes[0].data, [64; 4], "the decoder's");
+            assert!(v.picture.precise.is_none() && !v.picture.high_precision);
+            let usual = crate::ext::ColorInfo {
+                matrix: "bt_601".into(), // (a picture of few lines)
+                ..Default::default()
+            };
+            assert_eq!(v.color, usual);
+            assert_eq!(v.desc().depth, crate::picture::Depth::Eight);
+        }
+        assert_eq!(*asked.lock_ok(), [!can; 2]);
+    }
+}
+
+/// One that asked for it gets the video's own depth, beside its rounding to 8 bits unless it
+/// said that it needs none; 8 bits are made for RGBA either way.
+#[test]
+fn compressed_video_keeps_its_depth_for_who_asks() {
+    let of = |precise_only: bool, rgba: Option<AlphaMode>| {
+        let (mut w, asked) = worker_of_ten_bits(Default::default());
+        w.cfg.precise = true;
+        w.cfg.precise_only = precise_only;
+        w.cfg.rgba = rgba;
+        let v = keyframe_picture(&mut w, 1);
+        assert_eq!(*asked.lock_ok(), [true]);
+        let deep = v.picture.precise.as_ref().expect("16 bits");
+        assert_eq!(deep[0].data, [TEN; 4]);
+        assert_eq!(v.picture.fourcc, shq::Fourcc::Shq0);
+        assert!(v.picture.high_precision);
+        assert_eq!(v.color.bits, 10);
+        let desc = v.desc();
+        assert_eq!(
+            (desc.depth, desc.bits),
+            (crate::picture::Depth::Sixteen, 10)
+        );
+        let size = |p: &Plane| (p.width, p.height);
+        let sizes: Vec<_> = v.picture.planes.iter().map(size).collect();
+        assert_eq!(sizes, [(2, 2), (1, 1), (1, 1)]);
+        v
+    };
+    let v = of(false, None);
+    assert_eq!(v.picture.planes[0].data, [65; 4], "rounded");
+    assert_eq!(v.picture.planes[1].data, [128]);
+    let v = of(true, None);
+    assert!(v.picture.planes.iter().all(|p| p.data.is_empty()));
+    let v = of(true, Some(AlphaMode::Opaque));
+    assert_eq!(v.picture.planes[0].data, [65; 4]);
+    assert_eq!(v.rgba.map(|r| r.len()), Some(16));
+}
+
+/// `precise_hdr` goes by the video's own transfer where the source says nothing of colour:
+/// its first picture comes in 8 bits, the next ones with their depth. Another transfer, and a
+/// source whose own words are others, stay in 8 bits.
+#[test]
+fn an_hdr_video_is_known_by_its_own_transfer() {
+    use crate::color::{Primaries, Transfer};
+    let (mut w, asked) = worker_of_ten_bits(says_pq());
+    w.cfg.precise_hdr = Some(Transfer::Pq);
+    let first = keyframe_picture(&mut w, 1);
+    assert!(first.picture.precise.is_none());
+    assert_eq!(first.color.transfer, "bt_2100_pq");
+    assert_eq!(first.color.primaries, "bt_2020");
+    assert_eq!(first.rgb.transfer, Transfer::Pq);
+    assert_eq!(first.rgb.primaries, Primaries::Bt2020);
+    assert_eq!(first.color.bits, 8);
+    let second = keyframe_picture(&mut w, 2);
+    assert!(second.picture.precise.is_some());
+    assert_eq!(second.color.bits, 10);
+    assert_eq!(*asked.lock_ok(), [false, true]);
+
+    let (mut w, asked) = worker_of_ten_bits(says_pq());
+    w.cfg.precise_hdr = Some(Transfer::Hlg);
+    for n in 1..=2 {
+        assert!(keyframe_picture(&mut w, n).picture.precise.is_none());
+    }
+    assert_eq!(*asked.lock_ok(), [false; 2]);
+
+    // An IDN source's own words (it sent some) say SDR.
+    let (mut w, asked) = worker_of_ten_bits(says_pq());
+    w.cfg.precise_hdr = Some(Transfer::Pq);
+    w.session.color = Some(Default::default());
+    for n in 1..=2 {
+        let v = keyframe_picture(&mut w, n);
+        assert_eq!(v.color, crate::ext::ColorInfo::default());
+    }
+    assert_eq!(*asked.lock_ok(), [false; 2]);
+}
+
+/// A frame's own `ndi_color_info` wins over what the video says of transfer and primaries.
+#[test]
+fn a_frames_colour_words_win_over_the_videos() {
+    let (mut w, _) = worker_of_ten_bits(says_pq());
+    let mut header = keyframe_picture(&mut w, 1).header;
+    header.metadata = Some(
+        r#"<ndi_color_info primaries="bt_709" transfer="bt_709" matrix="bt_709"/>"#.to_owned(),
+    );
+    let said = DecColor {
+        transfer: says_pq().transfer,
+        primaries: says_pq().primaries,
+        deep: true,
+        ..Default::default()
+    };
+    let (color, conv) = w.picture_color(&header, 1080, Some(said));
+    let words = crate::ext::ColorInfo {
+        bits: 10,
+        ..Default::default()
+    };
+    assert_eq!(color, words);
+    assert_eq!(conv, ColorConfig::default());
+}
+
+/// A decoder that gives more than 8 bits unasked (its pictures still on their way since they
+/// were wanted): 8 bits are handed over.
+#[test]
+fn a_deep_picture_nobody_wants_is_rounded() {
+    let (mut w, _) = worker_with_decoder(TenBits {
+        says: Default::default(),
+        can: true,
+        always: true,
+        asked: Arc::default(),
+    });
+    // (Said only of a picture above 8 bits: this input has none.)
+    w.cfg.precise_only = true;
+    let v = keyframe_picture(&mut w, 1);
+    assert_eq!(v.picture.planes[0].data, [65; 4]);
+    assert!(v.picture.precise.is_none() && !v.picture.high_precision);
+    assert_eq!(v.color.bits, 8);
+}
+
+/// A picture the decoder kept on the GPU in 16 bits a sample is handed over as it is, its
+/// description in the video's colours; nothing of it is made in memory.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_deep_picture_on_the_gpu_is_handed_over_as_it_is() {
+    use crate::gpu::{GpuPicture, open_device, slot_layout};
+    use crate::picture::{Depth, PictureDesc, sizes_only};
+
+    /// Every access unit's picture is this one.
+    #[derive(Clone)]
+    struct Kept(GpuPicture);
+    impl crate::codec::VideoDecoder for Kept {
+        fn decode(
+            &mut self,
+            _data: &[u8],
+            _keyframe: bool,
+            pts: i64,
+        ) -> io::Result<Option<crate::codec::Decoded>> {
+            Ok(Some(crate::codec::Decoded {
+                width: 64,
+                height: 36,
+                planes: sizes_only(&[(64, 36), (32, 18), (32, 18)]),
+                pts: Some(pts),
+                ..says_pq()
+            }))
+        }
+
+        fn take_gpu(&mut self) -> Option<GpuPicture> {
+            Some(self.0.clone())
+        }
+    }
+    impl crate::codec::DecoderFactory for Kept {
+        fn codecs(&self) -> Vec<Codec> {
+            vec![Codec::H264]
+        }
+        fn open(&self, _: Codec) -> io::Result<Box<dyn crate::codec::VideoDecoder>> {
+            Ok(Box::new(self.clone()))
+        }
+    }
+
+    let Some(hand) = open_device("test", false) else {
+        idn_common::testing::skip("gpu", "no GPU here");
+        return;
+    };
+    let desc = PictureDesc::sixteen(shq::Fourcc::Shq0, 64, 36, 10);
+    let (at, size) = slot_layout(&desc.plane_sizes(), Depth::Sixteen);
+    let buffer = hand.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let mut w = worker();
+    w.cfg.precise = true;
+    w.cfg.codec = Some(crate::codec::CodecInput::new(
+        Arc::new(Kept(GpuPicture::new(Arc::new(buffer), at, desc))),
+        crate::codec::CodecUse::Prefer,
+    ));
+    let v = keyframe_picture(&mut w, 1);
+    assert!(v.picture.precise.is_none() && v.picture.high_precision);
+    assert!(v.picture.planes.iter().all(|p| p.data.is_empty()));
+    assert_eq!(
+        (v.color.bits, v.color.transfer.as_str()),
+        (10, "bt_2100_pq")
+    );
+    assert_eq!(v.gpu.as_ref().map(|g| g.desc), Some(desc.with_color(v.rgb)));
+    assert_eq!(v.desc().color.transfer, crate::color::Transfer::Pq);
+
+    // One that isn't handed over (older than the last, which came another way) leaves nothing
+    // for the next, which may not be on the GPU.
+    w.session.delivered = Some((100, "another way"));
+    assert!(!keyframe_shown(&mut w, 2, b"k"));
+    assert!(w.session.source.next_gpu.is_none());
+}
+
+/// A pipelined decoder whose picture is ready after its access unit, and says so.
+struct Waking {
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    done: Option<i64>,
+}
+
+impl crate::codec::VideoDecoder for Waking {
+    fn decode(
+        &mut self,
+        _data: &[u8],
+        _keyframe: bool,
+        pts: i64,
+    ) -> io::Result<Option<crate::codec::Decoded>> {
+        self.done = Some(pts);
+        if let Some(wake) = &self.wake {
+            wake();
+        }
+        Ok(None)
+    }
+
+    fn poll(&mut self) -> io::Result<Option<crate::codec::Decoded>> {
+        let plane = |n: usize| Plane {
+            width: n,
+            height: n,
+            data: vec![128; n * n],
+        };
+        Ok(self.done.take().map(|pts| crate::codec::Decoded {
+            width: 2,
+            height: 2,
+            planes: vec![plane(2), plane(1), plane(1)],
+            full_range: None,
+            matrix: None,
+            pts: Some(pts),
+            ..Default::default()
+        }))
+    }
+
+    fn wake_by(&mut self, wake: Arc<dyn Fn() + Send + Sync>) -> bool {
+        self.wake = Some(wake);
+        true
+    }
+}
+
+struct WakingDecoders;
+
+impl crate::codec::DecoderFactory for WakingDecoders {
+    fn codecs(&self) -> Vec<Codec> {
+        vec![Codec::H264]
+    }
+
+    fn open(&self, _: Codec) -> io::Result<Box<dyn crate::codec::VideoDecoder>> {
+        Ok(Box::new(Waking {
+            wake: None,
+            done: None,
+        }))
+    }
+}
+
+/// A decoder that says when a picture is ready wakes the input's thread for it: nothing is
+/// looked at every few milliseconds then, as it is for one that doesn't say.
+#[test]
+fn a_decoder_that_wakes_the_input_is_not_polled() {
+    let mut w = worker();
+    w.cfg.codec = Some(crate::codec::CodecInput::new(
+        Arc::new(WakingDecoders),
+        crate::codec::CodecUse::Prefer,
+    ));
+    let events = keyframe_events(&mut w, 1, b"k");
+    let header = events.iter().find_map(|e| match e {
+        InputEvent::Video(v) => Some(v.header.clone()),
+        _ => None,
+    });
+    let woken = |m: &(Instant, Incoming)| matches!(m.1, Incoming::Decoded);
+    assert_eq!(w.rx.came_in.try_iter().filter(woken).count(), 1);
+    // An access unit whose picture is still to come.
+    let unit = (2, header.expect("a picture"), "quic", Instant::now());
+    w.codec_meta.push_back(unit);
+    assert!(w.video.decoder_wakes);
+    assert!(w.longest_wait() > Duration::from_millis(5));
+    w.video.decoder_wakes = false;
+    assert_eq!(w.longest_wait(), Duration::from_millis(5));
+}
+
+/// Pictures the application left unread for longer than they may wait go when the next
+/// comes, few as they are, and are counted; until then they stay, and the state says how
+/// long the oldest has waited.
+#[test]
+fn pictures_unread_for_too_long_go_for_the_next() {
+    let (mut w, _) = worker_decoding(false, false);
+    let mut picture = |n: i64| {
+        keyframe_events(&mut w, n, b"k")
+            .into_iter()
+            .find(|e| matches!(e, InputEvent::Video(_)))
+            .expect("a picture")
+    };
+    let q = queue();
+    q.push(picture(1));
+    q.push(picture(2));
+    let second = Duration::from_secs(1);
+    for e in q.q.lock_ok().events.iter_mut() {
+        if let InputEvent::Video(v) = e {
+            v.ready = v.ready.checked_sub(second).unwrap();
+        }
+    }
+    let st = q.stats_now();
+    assert_eq!((st.pictures.waiting, st.video_dropped), (2, 0));
+    assert!(st.pictures.oldest >= second);
+    q.push(picture(3));
+    let st = q.stats_now();
+    assert_eq!(
+        (st.pictures.waiting, st.video_dropped, st.dropped),
+        (1, 2, 2)
+    );
+    assert!(st.pictures.ready.is_some());
+    let Some(InputEvent::Video(v)) = q.q.lock_ok().take(Instant::now()) else {
+        panic!("the newest stays");
+    };
+    assert_eq!(v.header.timecode, 3);
+}
+
+/// Each message comes to the worker with the moment it arrived: how long it waited for the
+/// worker is part of its picture's age.
+#[test]
+fn a_message_comes_with_its_arrival() {
+    let w = worker();
+    let before = Instant::now();
+    w.tx.send(Incoming::Decoded).unwrap();
+    let after = Instant::now();
+    let (at, _) = w.rx.came_in.try_recv().unwrap();
+    assert!(before <= at && at <= after);
+}
+
+/// The worker takes a block of sound before the pictures that wait in front of it, and counts
+/// each out of its own kind.
+#[test]
+fn the_worker_takes_sound_before_the_pictures_in_front_of_it() {
+    let mut w = worker();
+    let message = |kind| Frame {
+        kind,
+        scrambled: false,
+        version: 0,
+        ext: Vec::new(),
+        payload: Vec::new(),
+    };
+    for (way, kind) in [
+        (MediaKind::Video, kind::VIDEO),
+        (MediaKind::Video, kind::VIDEO),
+        (MediaKind::Audio, kind::AUDIO),
+    ] {
+        let m = Incoming::Media(way, "udp", Ok(message(kind)), 0);
+        w.tx.send(m).unwrap();
+    }
+    let mut taken = || match w.next_message(&mut None) {
+        worker::Next::Message(Incoming::Media(_, _, Ok(f), _)) => {
+            let left = [&w.tx.video_waiting, &w.tx.audio_waiting];
+            (f.kind, left.map(|n| n.load(Ordering::Relaxed)))
+        }
+        _ => panic!("a message waits"),
+    };
+    assert_eq!(taken(), (kind::AUDIO, [2, 0]));
+    assert_eq!(taken(), (kind::VIDEO, [1, 0]));
+    assert_eq!(taken(), (kind::VIDEO, [0, 0]));
+}
+
+/// Sound taken on a thread of its own: each call gets its own kind, in order, whatever came
+/// before it, and what is left is the other's.
+#[test]
+fn sound_and_the_rest_are_taken_apart() {
+    let q = queue();
+    q.push(InputEvent::Log("one".into()));
+    q.push(sound_block(1));
+    q.push(InputEvent::Log("two".into()));
+    q.push(sound_block(2));
+    let mut waiting = q.q.lock_ok();
+    let mut sound = || waiting.take_of(Instant::now(), Wanted::Sound);
+    for n in [1, 2] {
+        let Some(InputEvent::Audio(a)) = sound() else {
+            panic!("a block waits");
+        };
+        assert_eq!(a.header.timecode, n);
+    }
+    assert!(sound().is_none());
+    assert_eq!(waiting.sound, Duration::ZERO);
+    assert_eq!(waiting.len(), 2);
+}
+
+/// Two threads wait on one input, one for sound and one for the rest: each returns for what is
+/// its own, the other waits on, and a wake is for both.
+#[test]
+fn each_of_two_that_wait_gets_what_is_its_own() {
+    let input = Input {
+        queue: queue(),
+        cmd: mpsc::channel().0,
+        stop: Arc::default(),
+        worker: None,
+        _node: None,
+    };
+    let long = Duration::from_secs(20);
+    let began = Instant::now();
+    std::thread::scope(|threads| {
+        let (to, sound) = mpsc::channel();
+        threads.spawn({
+            let input = &input;
+            move || (0..2).for_each(|_| to.send(input.recv_sound(long)).unwrap())
+        });
+        let (to, rest) = mpsc::channel();
+        threads.spawn({
+            let input = &input;
+            move || (0..2).for_each(|_| to.send(input.recv_but_sound(long)).unwrap())
+        });
+        input.queue.push(sound_block(1));
+        assert!(matches!(sound.recv(), Ok(Some(InputEvent::Audio(_)))));
+        assert!(rest.try_recv().is_err(), "nothing for the other");
+        input.queue.push(hx(true, 1));
+        assert!(matches!(rest.recv(), Ok(Some(InputEvent::Compressed(_)))));
+        assert!(sound.try_recv().is_err(), "nothing for the other");
+        input.wake();
+        assert!(matches!(sound.recv(), Ok(None)));
+        assert!(matches!(rest.recv(), Ok(None)));
+    });
+    assert!(began.elapsed() < long / 2);
+}
+
+fn sound_block(timecode: i64) -> InputEvent {
+    let header = AudioHeader {
+        fourcc: crate::media::FOURCC_IDF3,
+        samples: 32,
+        channels: 1,
+        sample_rate: 48_000,
+        timecode,
+        timestamp: timecode,
+        metadata: None,
+        account: None,
+    };
+    let channels = vec![vec![0.0; 32]];
+    InputEvent::Audio(AudioIn::new(header, channels, "udp", Instant::now()))
 }
 
 /// A video the GPU can't decode reaches software at its third keyframe, though each error
@@ -2528,10 +3875,11 @@ fn worker_in_a_used_session() -> Worker {
         s.mc_seq[0].push(number, message(), Duration::from_secs(9));
     }
     (s.link_late_seen, s.link_peer_key) = (5, Some("key".into()));
-    s.report_base = [1; 7];
+    s.report_base = [1; 8];
     s.channels_requested = Some(vec![0]);
     (s.size_requested, s.every_requested) = (Some((640, 360)), Some(2));
     s.delivered = Some((1, "quic"));
+    s.overtaken = Some(Instant::now());
     s.trip = Some(Trip::measured(1_000));
     s.first_field = Some(FirstField {
         vh: header(1),
@@ -2551,7 +3899,10 @@ fn worker_in_a_used_session() -> Worker {
     s.decoder = Some((Codec::H264, decoder));
     s.codec_meta
         .push_back((0, header(0), "quic", Instant::now()));
-    s.dec_color = Some((Some(true), None));
+    s.dec_color = Some(DecColor {
+        full_range: Some(true),
+        ..Default::default()
+    });
     s.dec_color_logged = s.dec_color;
     (s.hx_need_key, s.hx_wait) = (false, None);
     (s.dec_time, s.dec_n) = (1.0, 9);
@@ -2635,6 +3986,7 @@ fn assert_nothing_of_a_session(s: &Session) {
         fallback_reported,
         quic_peer,
         multicast,
+        mc_joined,
         mc_announcement,
         mc_keys,
         mc_seq,
@@ -2643,27 +3995,32 @@ fn assert_nothing_of_a_session(s: &Session) {
         link_late_seen,
         link_peer_key,
         machine,
+        small,
         trip,
         report_base,
         channels_requested,
         size_requested,
         every_requested,
         delivered,
+        overtaken,
         first_field,
         ahead_next,
+        roads,
         source: _,
     } = s;
+    assert!(!roads.two() && !roads.is_second(0));
     assert!(peer_instance.is_none() && color.is_none());
     assert!(!secure && !squic_offered && !fallback_reported);
     assert!(quic_peer.is_none() && multicast.is_none() && mc_announcement.is_none());
+    assert!(mc_joined.is_none());
     assert!(mc_keys.is_none() && mc_seq.iter().all(|q| q.next_deadline().is_none()));
     assert!(quiet.heard == 0 && !quiet.asking.load(Ordering::Relaxed));
     assert!(link.is_none() && *link_late_seen == 0 && link_peer_key.is_none());
-    assert!(machine.is_none() && trip.is_none());
-    assert_eq!(*report_base, [0; 7]);
+    assert!(machine.is_none() && small.is_empty() && trip.is_none());
+    assert_eq!(*report_base, [0; 8]);
     assert_eq!(*channels_requested, None);
     assert_eq!((*size_requested, *every_requested), (None, None));
-    assert_eq!(*delivered, None);
+    assert_eq!((*delivered, *overtaken), (None, None));
     assert!(first_field.is_none() && ahead_next.is_none());
 }
 
@@ -2961,6 +4318,8 @@ fn only_the_same_source_is_taken_at_the_last_address() {
             link: None,
             list: Some(list.into()),
             expect: Some("HOST (Test)".into()),
+            by: Some(FoundBy::Site),
+            stranger: false,
         };
         assert!(w.on_resolved(Ok(found), &mut None));
         assert_eq!(w.conns.len(), 1);
@@ -3015,6 +4374,8 @@ fn a_source_reached_by_name_is_remembered() {
         link: None,
         list: list.map(str::to_owned),
         expect: None,
+        by: None,
+        stranger: false,
     };
     let mut w = worker();
     assert!(w.on_resolved(Ok(found(None)), &mut None));
@@ -3026,4 +4387,259 @@ fn a_source_reached_by_name_is_remembered() {
     assert_eq!(says(&mut w), None, "a routed target");
     w.finding.last_addr = Some(addr);
     assert_eq!(says(&mut w), Some(addr));
+}
+
+/// A look-up of `source` in `list`, the fallback to the local network on, and what was found
+/// at `port` by `by`.
+fn look_of(list: &str, source: &str) -> Look {
+    Look {
+        source: source.into(),
+        iface: None,
+        list: Some(list.into()),
+        fallback: true,
+        stranger: false,
+    }
+}
+
+fn found_by(by: FoundBy, port: u16) -> Found {
+    Found {
+        addr: SocketAddr::from(([127, 0, 0, 1], port)),
+        how: String::new(),
+        link: None,
+        list: None,
+        expect: None,
+        by: Some(by),
+        stranger: false,
+    }
+}
+
+fn not_there() -> NotFound {
+    let e = io::Error::new(io::ErrorKind::NotFound, "no source named X on the list");
+    NotFound::Missing(e)
+}
+
+fn no_answer() -> NotFound {
+    let e = io::Error::new(io::ErrorKind::TimedOut, "the list doesn't answer");
+    NotFound::NoAnswer(e)
+}
+
+/// A name the site's list doesn't have is taken from the local network, as a stranger; while
+/// that is off, the answer is the list's own.
+#[test]
+fn a_name_the_list_lacks_is_looked_for_on_the_network() {
+    let mut look = look_of("192.0.2.20:5959", "CAMERA (Main)");
+    let heard = || Ok(found_by(FoundBy::LocalNetwork, 15_990));
+    let f = look.after_the_list(Err(not_there()), heard).unwrap();
+    assert_eq!((f.by, f.stranger), (Some(FoundBy::LocalNetwork), true));
+    assert_eq!(f.addr.port(), 15_990);
+    // On neither: the list's answer, and that the network was asked too.
+    let nobody = || Err(io::Error::from(io::ErrorKind::NotFound));
+    let e = look.after_the_list(Err(not_there()), nobody).err().unwrap();
+    assert_eq!(
+        e.to_string(),
+        "no source named X on the list, nor on the local network"
+    );
+    look.fallback = false;
+    let asked = || -> io::Result<Found> { panic!("the network is asked though that is off") };
+    let e = look.after_the_list(Err(not_there()), asked).err().unwrap();
+    assert_eq!(e.to_string(), "no source named X on the list");
+    // No list (no site): the local network was the one asked, and nobody is a stranger.
+    look.fallback = true;
+    look.list = None;
+    let f = found_by(FoundBy::LocalNetwork, 15_991);
+    let asked = || -> io::Result<Found> { panic!("the network is asked twice") };
+    assert!(!look.after_the_list(Ok(f), asked).unwrap().stranger);
+}
+
+/// The network isn't asked, so nothing heard there can be taken first, for a name the list
+/// has or had, for an address, nor while the list doesn't answer (but for a source that was
+/// found there before).
+#[test]
+fn the_network_is_not_asked_for_what_may_be_the_sites() {
+    let asked = || -> io::Result<Found> { panic!("the local network is asked") };
+    let list = "192.0.2.21:5959";
+    let mut look = look_of(list, "HOST (Site's)");
+    let f = look
+        .after_the_list(Ok(found_by(FoundBy::Site, 15_992)), asked)
+        .unwrap();
+    assert_eq!((f.by, f.stranger), (Some(FoundBy::Site), false));
+    let e = look.after_the_list(Err(no_answer()), asked).err().unwrap();
+    assert_eq!(e.to_string(), "the list doesn't answer");
+    look.stranger = true;
+    let heard = || Ok(found_by(FoundBy::LocalNetwork, 15_993));
+    let f = look.after_the_list(Err(no_answer()), heard).unwrap();
+    assert!(f.stranger, "found there before");
+    // The site had it: it is off, or the list was just started again.
+    known::note_the_sites(list, "host (site's)");
+    assert!(look.after_the_list(Err(not_there()), asked).is_err());
+    assert!(look.after_the_list(Err(no_answer()), asked).is_err());
+    let look = look_of(list, "10.0.0.5:5961");
+    assert!(look.after_the_list(Err(not_there()), asked).is_err());
+}
+
+/// A list that answers is believed for the names it has, and remembered as having had them.
+#[test]
+fn a_name_on_the_list_is_the_sites_for_good() {
+    use crate::discovery::{DiscoveryServer, ds::SourceRegistration, responder::Published};
+    const NAME: &str = "SITESOWN (Cam)";
+    let server = DiscoveryServer::start(0).unwrap();
+    let sv = format!("127.0.0.1:{}", server.port());
+    let source = Published {
+        name: NAME.into(),
+        port: 15_994,
+        groups: vec!["public".into()],
+        routing: false,
+        idn_ext: None,
+    };
+    let signed_up = SourceRegistration::start(sv.parse::<SocketAddr>().unwrap(), &source);
+    let mut look = look_of(&sv, "sitesown (cam)");
+    look.fallback = false;
+    let within = Duration::from_secs(15);
+    idn_common::testing::wait_for("the source in the list", within, || {
+        look.now(Duration::from_secs(2))
+            .is_ok_and(|f| f.by == Some(FoundBy::Site) && !f.stranger)
+    });
+    drop(signed_up);
+    assert!(known::is_the_sites(&sv, NAME));
+    assert!(!known::is_the_sites(&sv, "SITESOWN (Other)"));
+}
+
+/// The setting reaches the input that runs through any clone of it.
+#[test]
+fn the_fallback_is_switched_while_an_input_runs() {
+    let on = MdnsFallback::new(true);
+    let mut cfg = InputConfig::new("HOST (Test)");
+    cfg.mdns_fallback = on.clone();
+    let w = Worker::new(cfg, queue(), Arc::new(AtomicBool::new(false))).unwrap();
+    assert!(w.look().fallback);
+    on.set(false);
+    assert!(!w.look().fallback);
+}
+
+/// A stranger to the site that is lost and announces itself again on the local network is not
+/// taken for the site's: it isn't connected to from that, and the next look finds a stranger as
+/// before. Announced by the site's list, it is the site's and followed at once.
+#[test]
+fn a_stranger_announced_again_stays_a_stranger() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let lost = |secure| {
+        let cfg = InputConfig {
+            discovery_server: Some("192.0.2.22:5959".into()),
+            secure,
+            ..InputConfig::new("HOST (Test)")
+        };
+        let mut w = Worker::new(cfg, queue(), Arc::new(AtomicBool::new(false))).unwrap();
+        w.note_found(&Found {
+            addr,
+            stranger: true,
+            ..found_by(FoundBy::LocalNetwork, 0)
+        });
+        w.finding.ever_connected = true;
+        w.finding.last_addr = Some(addr);
+        w
+    };
+    let announced = |listed| announced::Announced {
+        addr,
+        run: None,
+        link: false,
+        listed,
+        fresh: true,
+        new: true,
+    };
+    let is = |w: &Worker| {
+        let by = w.queue.stats.lock_ok().found_by;
+        (by, w.finding.stranger)
+    };
+    let a_stranger = (Some(FoundBy::LocalNetwork), true);
+    let later = Some(Instant::now() + Duration::from_secs(30));
+
+    let words = crate::secure::SecureConfig::new("the site's words").unwrap();
+    let (mut w, mut retry_at) = (lost(Some(words)), later);
+    w.finding.news = Some(announced(false));
+    w.tick(&mut retry_at);
+    assert!(w.conns.is_empty() && retry_at == later, "the usual looks");
+    assert_eq!(is(&w), a_stranger);
+    let heard = || Ok(found_by(FoundBy::LocalNetwork, addr.port()));
+    let found = w.look().after_the_list(Err(not_there()), heard).unwrap();
+    w.note_found(&found);
+    assert_eq!(is(&w), a_stranger);
+
+    let (mut w, mut retry_at) = (lost(None), later);
+    w.finding.news = Some(announced(true));
+    w.tick(&mut retry_at);
+    assert_eq!((w.conns.len(), retry_at), (1, None));
+    assert_eq!(is(&w), (Some(FoundBy::Site), false));
+}
+
+/// A source the site doesn't know is offered nothing of the site's, and no link: what it is
+/// told is what an input with no encryption says. It shows where it was found, and the log
+/// says so once; found on the list at a later look, it is the site's.
+#[test]
+fn a_stranger_is_offered_nothing_of_the_sites() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let cfg = InputConfig {
+        secure: Some(crate::secure::SecureConfig::new("the site's words").unwrap()),
+        link: Some(crate::link::LinkConfig::ephemeral()),
+        ..InputConfig::new("HOST (Test)")
+    };
+    let mut w = Worker::new(cfg, queue(), Arc::new(AtomicBool::new(false))).unwrap();
+    let offers = |w: &Worker| {
+        let v = w.version_said();
+        let version = control::parse_element(&v).unwrap();
+        let has = |a: &str| version.attr(a).is_some();
+        let key = has("x_idn_keyid") || has("x_idn_ca") || has("x_idn_fp");
+        let ext = version.attr("x_idn_ext").unwrap_or_default().to_owned();
+        (key || ext.contains("secure/"), ext.contains("link/"))
+    };
+    assert_eq!(offers(&w), (true, true));
+    let at = |by, stranger| Found {
+        addr,
+        stranger,
+        ..found_by(by, 0)
+    };
+    let said = |w: &Worker| {
+        let q = w.queue.q.lock_ok();
+        q.iter()
+            .filter(
+                |e| matches!(e, InputEvent::Log(m) if m.contains("taken from the local network")),
+            )
+            .count()
+    };
+    assert!(!w.note_found(&at(FoundBy::LocalNetwork, true)));
+    assert!(w.note_found(&at(FoundBy::LocalNetwork, true)));
+    assert_eq!(said(&w), 1, "once");
+    assert_eq!(offers(&w), (false, false));
+    let shown = |w: &Worker| w.queue.stats.lock_ok().found_by;
+    assert_eq!(shown(&w), Some(FoundBy::LocalNetwork));
+    assert!(w.look().stranger);
+    w.note_found(&at(FoundBy::Site, false));
+    assert_eq!(offers(&w), (true, true));
+    assert_eq!(shown(&w), Some(FoundBy::Site));
+}
+
+/// UDP's short form (§E.33) is read from a source that listed it, until the next session starts;
+/// never from one that didn't.
+#[test]
+fn short_packets_are_read_from_a_source_that_listed_them() {
+    let mut w = worker_with(vec![Transport::Udp]);
+    let reads = |w: &Worker| {
+        let short = w.intake.udp_short.as_ref().unwrap();
+        short.load(Ordering::Relaxed)
+    };
+    assert!(!reads(&w), "before its source says anything");
+    for (ext, listed) in [
+        (r#" x_idn_ext="stats/1 udp-short/1""#, true),
+        (r#" x_idn_ext="stats/1""#, false),
+        (r#" x_idn_ext="udp-short/1""#, true),
+        ("", false),
+    ] {
+        let version = format!(r#"<ndi_version text="3" video="7" audio="5"{ext}/>"#);
+        w.on_text(&Frame::text(kind::CONTROL, 0, &version), None);
+        assert_eq!(reads(&w), listed, "{ext}");
+    }
+    w.intake.source_sends_short(true);
+    w.intake.new_session();
+    assert!(!reads(&w), "the next session's source");
 }

@@ -450,13 +450,18 @@ impl SquicSender {
     /// new video is skipped once about two frames are waiting (at least 512 kB), as on
     /// the NDI QUIC path, so latency stays at a few frames; audio only far behind. Each is
     /// judged by its own backlog: audio waiting on a slow path never keeps video skipped.
-    pub fn send(&self, is_video: bool, frame_bytes: Vec<u8>) -> bool {
+    pub fn send(&self, is_video: bool, frame_bytes: impl Into<bytes::Bytes>) -> bool {
         self.media.send(Kind::of(is_video), frame_bytes)
     }
 
     /// Why the connection failed, once it has.
     pub fn failed(&self) -> Option<String> {
         self.media.failed()
+    }
+
+    /// Bytes of sound queued and not yet handed to quinn.
+    pub(crate) fn sound_waiting(&self) -> u64 {
+        self.media.backlog().waiting(Kind::Sound)
     }
 }
 

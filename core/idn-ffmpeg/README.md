@@ -5,7 +5,11 @@ Hardware video encoders and decoders for the IDN Open Protocol's compressed vide
 
 - **Encoding (hardware only):** VA-API on AMD and Intel GPUs (Linux), NVENC on
   NVIDIA, AMF on AMD and Quick Sync on Intel (Windows): H.264, HEVC and AV1 as the GPU
-  allows. Without one, outputs stay on SpeedHQ.
+  allows, HEVC and AV1 in 10 bits too where a try at the start shows it
+  (`Ffmpeg::ten_bit_encoders`). Without one, outputs stay on SpeedHQ. Where several do a
+  codec, they are measured once in the background (`EncoderTrial`,
+  `IDN_ENCODER_TRIAL=0`: not) and the first that keeps up is used from then on; one that
+  doesn't open gives way to the next.
 - **Decoding:** the GPU first by default (VA-API on AMD and Intel under Linux, NVDEC
   on NVIDIA, D3D11VA on any GPU under Windows), measured against software on every core
   on the stream's own pictures and kept unless it falls behind or costs clearly more CPU
@@ -19,7 +23,8 @@ Hardware video encoders and decoders for the IDN Open Protocol's compressed vide
 
 It also has the gateways (R.12): `gateway` streams an output to RTMP(S)
 and SRT and records it to MP4 or MKV (one shared encode, reconnects per destination; a
-recording waits for a slow disk with up to `StreamSettings::file_buffer_mb` in memory, then
+recording may have an encoder of its own with settings made for a file,
+`StreamSettings::own_recording`; it waits for a slow disk with up to `StreamSettings::file_buffer_mb` in memory, then
 goes on in a new file, and is `Failed` when its file's end can't be written),
 and `player` plays a video file as an output (decoded for everyone, H.264/HEVC passed
 through to `codec/1` inputs when the file allows). The player decodes automatically
@@ -32,7 +37,11 @@ more goes out in 10 bits (12-bit as 10), its samples copied from the decoder's p
 8-bit one, one with alpha and an RGB one in 8 bits. `PlayerConfig::ten_bit = false`,
 `idn-codec play --8-bit` or `IDN_PLAYER_10BIT=0` keeps 8 bits, which cost less CPU, memory
 and network. The pictures it reads ahead take at most `PlayerConfig::read_ahead_mb` (256 MB;
-two pictures at least). `player::ListPlayer` plays a list of videos, sound files and
+two pictures at least). With the application's GPU (`FilePlayer::use_gpu`, Linux) the pictures
+the GPU decodes stay there while only this process takes them there, those in 10 bits in 16 bits
+a sample. A stream (`ingest`) and a camera or capture card (`capture`) of 10 bits or more go
+out in 10 bits the same way (`ten_bit` in their configurations, `--8-bit` for `idn-codec`).
+`player::ListPlayer` plays a list of videos, sound files and
 pictures one after another on one output (a switcher's list input), by hand or in turn,
 looping or not.
 

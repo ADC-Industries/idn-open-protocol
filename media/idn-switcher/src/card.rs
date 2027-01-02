@@ -6,6 +6,7 @@ use idn_audio::timed::TimedIn;
 use idn_audio::{Capture, CaptureConfig, Playback, PlaybackConfig};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::Samples;
+use idn_sound::safety::Safety;
 use idn_sound::time::Account;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -221,6 +222,14 @@ impl CardIn {
     }
 }
 
+/// Where the switcher's own sound goes into `card`. (Handed on inside this program, on no way
+/// that could be uneven: with the fixed room alone on top.)
+fn own_sound(card: &Playback) -> TimedIn {
+    let mut sound = card.timed();
+    sound.set_safety(Safety::default().alone());
+    sound
+}
+
 /// The monitor on a sound card (§S.24), on a thread of its own like [`CardIn`]; stopped
 /// when dropped.
 pub struct CardOut {
@@ -265,7 +274,7 @@ impl CardOut {
                             return;
                         }
                     };
-                    *timed.lock_ok() = Some(p.timed());
+                    *timed.lock_ok() = Some(own_sound(&p));
                     // (Nobody waits for it any more: closed again.)
                     if tx.send(Ok(())).is_err() {
                         return;
@@ -281,7 +290,7 @@ impl CardOut {
                             *timed.lock_ok() = None;
                             let line = match Playback::start(&cfg) {
                                 Ok(n) => {
-                                    *timed.lock_ok() = Some(n.timed());
+                                    *timed.lock_ok() = Some(own_sound(&n));
                                     p = Some(n);
                                     "switcher: the monitor's sound card opened again".to_owned()
                                 }

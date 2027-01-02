@@ -61,6 +61,8 @@ pub const SLOW_RUN: u32 = 30;
 pub struct Choice<M: Candidate> {
     /// What may be tried, in order (one: fixed, nothing tried).
     candidates: Vec<M>,
+    /// The same as given, while the GPU's are out after a failure.
+    all: Vec<M>,
     /// Still to try this round.
     queue: Vec<M>,
     trial: Option<Trial<M>>,
@@ -77,6 +79,9 @@ pub struct Choice<M: Candidate> {
     /// costs delay (OBS's SpeedHQ read-back: 0.10), negative where the GPU is the way
     /// unless the CPU is clearly cheaper (network decoders).
     pub gpu_must_save: f64,
+    /// A decision looked at again after this ([`AGAIN`]); `None`: only when the format
+    /// changes or the GPU falls behind.
+    pub again: Option<Duration>,
     /// The decision's log line starts with this (`SpeedHQ decoded by`).
     what: &'static str,
 }
@@ -106,6 +111,7 @@ impl<M: Candidate> Choice<M> {
     pub fn new(candidates: Vec<M>, gpu_must_save: f64, what: &'static str) -> Choice<M> {
         let mode = candidates.first().copied().unwrap_or(M::CPU);
         Choice {
+            all: candidates.clone(),
             candidates,
             queue: Vec::new(),
             trial: None,
@@ -116,11 +122,48 @@ impl<M: Candidate> Choice<M> {
             slow_run: 0,
             min_trial: MIN_TRIAL,
             gpu_must_save,
+            again: Some(AGAIN),
             what,
         }
     }
 
-    /// The GPU failed: only the CPU from now on.
+    /// The way to use for pictures of `format`, known from before (this machine measured
+    /// it once): in use from now on, nothing tried. A way that isn't among the candidates
+    /// is no answer (the next picture starts a trial).
+    pub fn known(&mut self, format: ([u8; 4], u32, u32), mode: M) -> Step<M> {
+        if !self.candidates.contains(&mode) {
+            return Step::default();
+        }
+        self.queue.clear();
+        self.trial = None;
+        self.format = Some(format);
+        self.decided = Instant::now();
+        self.slow_run = 0;
+        let switch = (mode != self.mode).then_some(mode);
+        self.mode = mode;
+        Step { switch, log: None }
+    }
+
+    /// The GPU, out since [`gpu_failed`](Self::gpu_failed), is tried again: its ways are
+    /// candidates again, and the next picture starts a trial. With one candidate there is
+    /// none to start: that one is switched to now.
+    pub fn gpu_back(&mut self) -> Step<M> {
+        self.candidates.clone_from(&self.all);
+        self.queue.clear();
+        self.trial = None;
+        self.format = None;
+        let only = match self.candidates[..] {
+            [m] if m != self.mode => m,
+            _ => return Step::default(),
+        };
+        self.mode = only;
+        Step {
+            switch: Some(only),
+            log: None,
+        }
+    }
+
+    /// The GPU failed: only the CPU from now on (until [`gpu_back`](Self::gpu_back)).
     pub fn gpu_failed(&mut self) {
         self.candidates.retain(|m| !m.on_gpu());
         if self.candidates.is_empty() {
@@ -129,6 +172,11 @@ impl<M: Candidate> Choice<M> {
         self.queue.clear();
         self.trial = None;
         self.mode = M::CPU;
+    }
+
+    /// The first of the GPU's ways among the candidates, if there is one now.
+    pub fn first_on_gpu(&self) -> Option<M> {
+        self.candidates.iter().copied().find(|m| m.on_gpu())
     }
 
     /// Whether a trial is running (pictures are being measured).
@@ -251,7 +299,8 @@ impl<M: Candidate> Choice<M> {
         let Some(t) = self.trial.as_mut() else {
             // Decided: the GPU falling behind, or time for another look.
             self.slow_run = if slow { self.slow_run + 1 } else { 0 };
-            if self.slow_run >= SLOW_RUN || self.decided.elapsed() >= AGAIN {
+            let again = self.again.is_some_and(|t| self.decided.elapsed() >= t);
+            if self.slow_run >= SLOW_RUN || again {
                 self.slow_run = 0;
                 return self.start_round();
             }
@@ -514,6 +563,53 @@ mod tests {
         // The first picture starts the round; then each GPU trial its settling pictures
         // and one counted.
         assert_eq!(n, 1 + 2 * (SETTLE as usize + 1), "{n} pictures");
+    }
+
+    /// A way known from before is used with nothing tried, until the GPU falls behind.
+    #[test]
+    fn a_known_way_is_used_untried() {
+        let cost = |m| match m {
+            Mode::Cpu => (10.0, None, 6.0),
+            _ => (20.0, Some(10.0), 12.0),
+        };
+        let mut c = quick(vec![F64, Mode::Cpu]);
+        c.again = None;
+        assert_eq!(c.known(FMT, Mode::Cpu).switch, Some(Mode::Cpu));
+        assert!(run(&mut c, cost, 200).is_empty());
+        assert_eq!((c.mode, c.trying()), (Mode::Cpu, false));
+        // A way that isn't offered here isn't taken.
+        assert_eq!(c.known(FMT, F32), Step::default());
+        assert_eq!(c.known(FMT, F64).switch, Some(F64));
+        let behind = |m| match m {
+            Mode::Cpu => (10.0, None, 6.0),
+            _ => (20.0, Some(40.0), 12.0),
+        };
+        assert_eq!(run(&mut c, behind, 200).len(), 1);
+        assert_eq!(c.mode, Mode::Cpu);
+    }
+
+    /// Out after a failure, the GPU's ways are candidates again once it is back.
+    #[test]
+    fn a_gpu_that_is_back_is_tried() {
+        let mut c = quick(vec![F64, Mode::Cpu]);
+        c.gpu_failed();
+        assert!(run(&mut c, |_| (40.0, None, 6.0), 100).is_empty());
+        assert_eq!(c.gpu_back(), Step::default());
+        let logs = run(
+            &mut c,
+            |m| match m {
+                Mode::Cpu => (40.0, None, 6.0),
+                _ => (20.0, Some(10.0), 18.0),
+            },
+            200,
+        );
+        assert_eq!((c.mode, logs.len()), (F64, 1), "{logs:?}");
+        // Set to the GPU: at once.
+        let mut c = quick(vec![F64]);
+        c.gpu_failed();
+        assert_eq!(c.mode, Mode::Cpu);
+        assert_eq!(c.gpu_back().switch, Some(F64));
+        assert_eq!(c.mode, F64);
     }
 
     #[test]

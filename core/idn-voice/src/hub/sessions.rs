@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::data::SessionEvent;
+use crate::pushes::DataAcks;
 use idn_voice_audio::reason;
 
 impl Hub {
@@ -19,11 +20,17 @@ impl Hub {
         who: Who,
         tx: tokio::sync::mpsc::UnboundedSender<Out>,
     ) -> Result<(Sid, Arc<FrameQueue>), Refusal> {
-        self.connect_on(who, out::OutTx::plain(tx))
+        self.connect_on(who, out::OutTx::plain(tx), &DataAcks::default())
     }
 
-    /// [`Self::connect`] on a connection's own queue.
-    fn connect_on(&self, mut who: Who, tx: out::OutTx) -> Result<(Sid, Arc<FrameQueue>), Refusal> {
+    /// [`Self::connect`] on a connection's own queue, its client acknowledging app data as
+    /// `acks` says.
+    fn connect_on(
+        &self,
+        mut who: Who,
+        tx: out::OutTx,
+        acks: &DataAcks,
+    ) -> Result<(Sid, Arc<FrameQueue>), Refusal> {
         let dispatch = self.dispatch(&who);
         let settings = if who.user {
             self.store.try_user_settings(who.key()).map_err(|e| {
@@ -76,6 +83,7 @@ impl Hub {
             None => FrameQueue::new(self.budget.clone()),
         });
         let resume = who.handset.as_ref().map(|_| signin::resume_token());
+        let pushes = Self::pushes_opened(&mut st, None, id, &who, acks);
         let s = Session {
             who: who.clone(),
             features: Self::features(&st, &who),
@@ -101,12 +109,14 @@ impl Hub {
             replays_audited: Default::default(),
             asked: Default::default(),
             data: Default::default(),
+            pushes,
         };
         let mut hello = Self::hello(&st, id, &who, &settings, dispatch);
         if let Some(r) = resume {
             hello["resume"] = json!(r);
             hello["resumed"] = json!(false);
         }
+        Self::pushes_again(&st, &s, &mut hello);
         send(&s, hello);
         // A dispatcher has the SOS alerts not yet acknowledged at once (§V.13).
         if dispatch {
@@ -133,10 +143,11 @@ impl Hub {
         &self,
         who: Who,
         tx: out::OutTx,
+        acks: &DataAcks,
     ) -> Result<(Sid, Arc<FrameQueue>), Refusal> {
         let handset = who.handset.as_ref().map(|h| h.id.clone());
         let person = who.person.as_ref().map(|p| p.id.clone());
-        let made = self.connect_on(who, tx)?;
+        let made = self.connect_on(who, tx, acks)?;
         if let Some(id) = handset {
             self.handset_connected(made.0);
             self.handset_follow(&id);
@@ -236,8 +247,16 @@ impl Hub {
     /// account removed, a password changed, a sign-in token withdrawn): its connection is
     /// sent `bye` with `why`, and the session goes now, its talk, floors and calls with
     /// it. (Ending some only by the `bye` let such a session act until its client read
-    /// it, 20 s or more for one that didn't, its `bye` queued again at every check.)
+    /// it, 20 s or more for one that didn't, its `bye` queued again at every check.) The
+    /// pushes kept for its app go with it.
     pub(super) fn end_session_locked(&self, st: &mut State, id: Sid, why: &str) {
+        Self::pushes_over(st, id);
+        self.end_expected_back_locked(st, id, why);
+    }
+
+    /// [`Self::end_session_locked`] for one whose user did nothing to end it and is
+    /// expected back: the pushes kept wait for its app, as after a lost link.
+    pub(super) fn end_expected_back_locked(&self, st: &mut State, id: Sid, why: &str) {
         // (Before the `bye`: nothing is sent after it.)
         Self::end_replay_locked(st, id);
         if let Some(s) = st.sessions.get(&id) {
@@ -265,6 +284,9 @@ impl Hub {
         let Some(s) = st.sessions.remove(&id) else {
             return;
         };
+        if let Some(p) = s.pushes {
+            st.pushes.leave(p, id.into(), Instant::now());
+        }
         self.data_event(SessionEvent::Ended, id, &s.who);
         if s.who.user && s.who.feed.is_none() {
             Self::presence_changed(st);

@@ -206,22 +206,23 @@ pub(super) fn status_now(
     let seen = newest
         .map(|r| r.link.seen.lock_ok().clone())
         .unwrap_or_default();
-    let pictures =
-        newest
-            .filter(|r| r.with.2.is_some() || r.by_time)
-            .map(|r| crate::proto::PictureStats {
-                by_time: r.by_time,
-                refresh_ms: paced
-                    .as_ref()
-                    .and_then(|c| c.period(now))
-                    .map_or(0.0, |p| (p.as_secs_f64() * 1e6).round() / 1e3),
-                early: r.timing.early,
-                on_time: r.timing.on_time,
-                late: r.timing.late,
-                skipped: r.latest.skipped(),
-                mean_ms: (r.timing.mean_ms() * 10.0).round() / 10.0,
-                worst_ms: (r.timing.worst_ms * 10.0).round() / 10.0,
-            });
+    let pictures = newest.filter(|r| r.with.2.is_some() || r.by_time).map(|r| {
+        let (repeated, skipped) = r.latest.repeated_and_skipped();
+        crate::proto::PictureStats {
+            by_time: r.by_time,
+            refresh_ms: paced
+                .as_ref()
+                .and_then(|c| c.period(now))
+                .map_or(0.0, |p| (p.as_secs_f64() * 1e6).round() / 1e3),
+            early: r.timing.early,
+            on_time: r.timing.on_time,
+            late: r.timing.late,
+            skipped,
+            repeated,
+            mean_ms: (r.timing.mean_ms() * 10.0).round() / 10.0,
+            worst_ms: (r.timing.worst_ms * 10.0).round() / 10.0,
+        }
+    });
     let dt = now.duration_since(ch.rate_at.0).as_secs_f64();
     if dt >= 1.0 {
         let bytes = st.as_ref().map_or(0, |s| s.video_bytes + s.audio_bytes);
@@ -280,6 +281,8 @@ fn status_stats(
     let clock = idn_open_protocol::node::clock::in_use();
     crate::proto::Stats {
         decode_limit: None,
+        // (Put in by the caller, which has it.)
+        genlock: None,
         clock_in_use: clock.name().to_owned(),
         clock_held_s: clock.held_s(),
         bitrate_kbps: (ch.rates.0 * 10.0).round() / 10.0,
@@ -303,6 +306,7 @@ fn status_stats(
         transport: seen.via.to_owned(),
         encrypted: st.as_ref().is_some_and(|s| s.encrypted),
         site_trust: st.as_ref().is_some_and(|s| s.site_trust),
+        found_by: (st.as_ref().and_then(|s| s.found_by)).map(|f| f.name().to_owned()),
         reconnects: st.as_ref().map_or(0, |s| s.reconnects as u64),
         decode_errors: st.as_ref().map_or(0, |s| s.video_errors as u64),
         sync: st
@@ -332,6 +336,7 @@ fn status_stats(
                 longest_dead_ms: (w.dead.count > 0).then(|| w.dead.longest_ms()),
             }
         }),
+        age: ch.shown.as_ref().and_then(|r| r.ages.told(Instant::now())),
         // A wall's pictures: by time or as they come, and how they met their
         // moments (§D.8.7).
         pictures,
@@ -342,7 +347,7 @@ fn status_stats(
 pub(super) fn say_status(ch: &mut Child, status: Status, now: Instant) {
     // Said again when what matters changes (not the figures), or each second.
     let key = format!(
-        "{:?}{:?}{}{}{}{:?}{:?}{:?}",
+        "{:?}{:?}{}{}{}{:?}{:?}{:?}{:?}",
         status.state,
         status.showing,
         status.reason,
@@ -350,7 +355,8 @@ pub(super) fn say_status(ch: &mut Child, status: Status, now: Instant) {
         status.gave_up,
         status.routed_to,
         status.stats.source_size,
-        status.stats.sound_card
+        status.stats.sound_card,
+        status.stats.genlock.as_ref().map(|l| l.state)
     );
     if key != ch.said || now.duration_since(ch.said_at) >= Duration::from_secs(1) {
         ch.said = key;

@@ -50,7 +50,10 @@ mod tests {
             idn_common::testing::skip("gpu", "no GPU here");
             return;
         };
-        let (planes, bytes) = slot_layout(&[(37, 9), (19, 5), (19, 5)]);
+        let (planes, bytes) = slot_layout(
+            &[(37, 9), (19, 5), (19, 5)],
+            idn_open_protocol::picture::Depth::Eight,
+        );
         let mut data = vec![0u8; bytes as usize];
         for (k, p) in planes.iter().enumerate() {
             for y in 0..p.height as usize {
@@ -65,10 +68,7 @@ mod tests {
             mapped_at_creation: false,
         });
         hand.queue.write_buffer(&buffer, 0, &data);
-        let pic = GpuPicture {
-            buffer: Arc::new(buffer),
-            planes,
-        };
+        let pic = GpuPicture::eight(Arc::new(buffer), planes);
         let sizes = plane_sizes(&pic);
         assert!(sizes.iter().all(|p| p.data.is_empty()));
         let got = read_back(&sizes, &pic, &hand, &ReadBuffers::default()).unwrap();

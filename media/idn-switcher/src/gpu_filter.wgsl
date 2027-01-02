@@ -22,9 +22,10 @@ struct Params {
     // The picture had alpha before this step (else 255 everywhere).
     had_alpha: u32,
     opacity: u32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
+    // How far a scroll moves the picture: to the right (even), down.
+    dx: u32,
+    dy: u32,
+    _pad: u32,
 }
 
 @group(0) @binding(0) var<uniform> p: Params;
@@ -106,6 +107,15 @@ fn sharpened(x: u32, row: u32, y: u32) -> u32 {
     return u32(clamp(v + ((d * bitcast<i32>(table[0])) >> 8u), 1, 254));
 }
 
+// The row a scroll brings to `row`, and the pixel to `x`.
+fn row_before(row: u32) -> u32 {
+    return (row + p.h - p.dy) % p.h;
+}
+
+fn x_before(x: u32) -> u32 {
+    return (x + p.w - p.dx) % p.w;
+}
+
 // Luma sample `i` (row-major) after the step.
 fn out_y(i: u32) -> u32 {
     let row = i / p.w;
@@ -124,6 +134,9 @@ fn out_y(i: u32) -> u32 {
                 return lut(y, cb_at(c, row), cr_at(c, row)) & 255u;
             }
             return lut_odd(x - 1u, c, row) & 255u;
+        }
+        case 7u: {
+            return y_at(x_before(x), row_before(row));
         }
         default: {
             return y;
@@ -153,6 +166,11 @@ fn out_c(j: u32, second: bool) -> u32 {
         }
         case 2u: {
             return (table[(b << 8u) | r] >> shift) & 255u;
+        }
+        case 7u: {
+            let from_c = (c + p.cw - p.dx / 2u) % p.cw;
+            let from_row = row_before(row);
+            return select(cb_at(from_c, from_row), cr_at(from_c, from_row), second);
         }
         default: {
             return select(b, r, second);
@@ -187,6 +205,13 @@ fn out_a(i: u32) -> u32 {
         }
         case 4u: {
             return keyed(i, table[y_at(x, row)] & 255u);
+        }
+        case 6u: {
+            // A mask's coverage, a byte a pixel.
+            return keyed(i, (table[i >> 2u] >> ((i & 3u) * 8u)) & 255u);
+        }
+        case 7u: {
+            return a_at(row_before(row) * p.w + x_before(x));
         }
         default: {
             return a_at(i);

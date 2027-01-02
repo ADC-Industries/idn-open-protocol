@@ -1,22 +1,21 @@
 //! What the receiving thread hands the picture thread: pictures, the oldest given up when
 //! the host is behind, and that a session ended.
 
-use idn_common::sync::LockOk as _;
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, PoisonError};
-use std::time::Duration;
+use idn_common::sync::{CondvarOk as _, LockOk as _};
+use idn_common::waiting::{self, Limit};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
-/// Pictures waiting for the picture thread, at most: as many as an input keeps for a
-/// program that is behind.
+/// Pictures waiting for the picture thread, at most, beside the time they may wait: as many
+/// as an input keeps for a program that is behind.
 const MOST: usize = 8;
 
 /// The pictures between the two threads (`T`: a picture).
 pub(super) struct Pictures<T> {
-    waiting: Mutex<VecDeque<T>>,
+    /// (It counts the pictures given up, the host being behind.)
+    waiting: Mutex<waiting::Pictures<T>>,
     ready: Condvar,
-    /// Pictures given up, the host being behind.
-    dropped: AtomicU64,
     /// The session ended since this was last asked.
     lost: AtomicBool,
     /// One of the two threads has ended: the other ends too.
@@ -26,42 +25,30 @@ pub(super) struct Pictures<T> {
 impl<T> Pictures<T> {
     pub(super) fn new() -> Self {
         Pictures {
-            waiting: Mutex::new(VecDeque::with_capacity(MOST)),
+            waiting: Mutex::new(waiting::Pictures::new(Limit::of(MOST))),
             ready: Condvar::new(),
-            dropped: AtomicU64::new(0),
             lost: AtomicBool::new(false),
             ended: AtomicBool::new(false),
         }
     }
 
-    /// `p` for the picture thread; the oldest one waiting comes back when there are too
-    /// many (counted).
-    pub(super) fn put(&self, p: T) -> Option<T> {
-        let old = {
-            let mut q = self.waiting.lock_ok();
-            let old = if q.len() >= MOST { q.pop_front() } else { None };
-            q.push_back(p);
-            old
-        };
+    /// `p`, come at `now`, for the picture thread; the oldest ones waiting come back when
+    /// they waited too long or are too many (counted).
+    pub(super) fn put(&self, now: Instant, p: T) -> Vec<T> {
+        let old = self.waiting.lock_ok().put(now, p);
         self.ready.notify_one();
-        if old.is_some() {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-        }
         old
     }
 
     /// The next picture, waited for up to `most`.
     pub(super) fn next(&self, most: Duration) -> Option<T> {
         let q = self.waiting.lock_ok();
-        let (mut q, _) = self
-            .ready
-            .wait_timeout_while(q, most, |q| q.is_empty())
-            .unwrap_or_else(PoisonError::into_inner);
-        q.pop_front()
+        let (mut q, _) = self.ready.wait_timeout_while_ok(q, most, |q| q.is_empty());
+        q.take()
     }
 
     pub(super) fn dropped(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
+        self.waiting.lock_ok().waited(Instant::now()).dropped
     }
 
     pub(super) fn session_lost(&self) {
@@ -100,13 +87,19 @@ mod tests {
     #[test]
     fn a_host_behind_gets_the_newest_pictures() {
         let p = Pictures::new();
-        let back: Vec<usize> = (0..MOST + 3).filter_map(|i| p.put(i)).collect();
+        let t = Instant::now();
+        let back: Vec<usize> = (0..MOST + 3).flat_map(|i| p.put(t, i)).collect();
         assert_eq!(back, [0, 1, 2]);
         assert_eq!(p.dropped(), 3);
         for i in 3..MOST + 3 {
             assert_eq!(p.next(Duration::ZERO), Some(i));
         }
         assert_eq!(p.next(Duration::from_millis(1)), None);
+        // One that waited longer than it may goes too, few as they are.
+        assert!(p.put(t, 100).is_empty());
+        assert_eq!(p.put(t + Duration::from_secs(10), 101), [100]);
+        assert_eq!(p.next(Duration::ZERO), Some(101));
+        assert_eq!(p.dropped(), 4);
     }
 
     /// Either thread's end is seen by the other; a session's end is told once.

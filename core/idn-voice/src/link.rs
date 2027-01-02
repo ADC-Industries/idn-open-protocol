@@ -393,6 +393,7 @@ impl Voice {
             peer,
             signed.resume,
             signed.have,
+            signed.acks,
         )
         .await;
         // (A `bye` sent: read before the close, as an error is.)
@@ -408,8 +409,9 @@ const DATA_PART: usize = 16 << 10;
 /// Session `sid`'s app data stream (§V.14): the client's second, its first frame
 /// `{"t": "data_stream"}`; then `data` from it, and its answers and the pushes to it,
 /// behind the first stream's commands and sound. Ended, or its frames wrong, it alone is
-/// closed, app data goes on the first stream again, and the client may open another. Runs
-/// until the connection ends.
+/// closed, app data goes on the first stream again (the pushes kept once more: what was
+/// written to the one closed may be lost), and the client may open another. Runs until the
+/// connection ends.
 pub(crate) async fn data_streams(
     hub: Arc<Hub>,
     conn: quinn::Connection,
@@ -441,6 +443,8 @@ pub(crate) async fn data_streams(
                 }
                 if v["t"] == "data" {
                     hub.data_request(sid, &v);
+                } else if v["t"] == "data_ack" {
+                    hub.data_acked(sid, &v);
                 }
             }
         };
@@ -462,6 +466,7 @@ pub(crate) async fn data_streams(
             _ = taken => {}
             _ = sent => {}
         }
+        hub.data_again(sid, generation);
     }
 }
 

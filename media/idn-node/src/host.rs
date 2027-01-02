@@ -1031,7 +1031,8 @@ impl Handle {
     /// Joins the site with a join code from its Site Manager (idn-node.md §N.11.8), as
     /// `idn-node join CODE` does: the code goes to the site, and [`site_status`] then says
     /// the answer (`code_accepted` waiting for approval, `enrolled`, `wrong_code` with the
-    /// tries left, `code_expired`, `code_needed`). The code is for the site whose address
+    /// tries left, `code_expired`, `code_needed`, or `error` with why: a site that takes no
+    /// codes isn't asked for approval instead). The code is for the site whose address
     /// is set: to join another site while in one, [`set_site`](Self::set_site) its address
     /// first (the active site stays remembered, idn-node.md §N.43), then the code. Refused
     /// with why: no site address yet ([`set_site`](Self::set_site), or one found by site

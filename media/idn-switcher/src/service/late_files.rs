@@ -268,7 +268,10 @@ impl Service {
         for file in [
             MONITOR_FILE,
             CHROMA_FILE,
+            MIXING_FILE,
             CLOCK_FILE,
+            DELAY_MEMORY_FILE,
+            NETWORK_FILE,
             RECORDINGS_FILE,
             SCREENS_FILE,
             SHOW_FILE,
@@ -283,7 +286,10 @@ impl Service {
             match file {
                 MONITOR_FILE => self.give_monitor(&doc),
                 CHROMA_FILE => self.give_chroma(&doc),
+                MIXING_FILE => self.give_mixing(&doc),
                 CLOCK_FILE => self.give_clock(&doc),
+                DELAY_MEMORY_FILE => self.give_delay_memory(&doc),
+                NETWORK_FILE => self.give_network(&doc),
                 RECORDINGS_FILE => self.give_recordings(&doc),
                 SCREENS_FILE => {
                     if let Some(list) = doc.as_array() {

@@ -79,7 +79,9 @@ count anew. How long that time is, for each receiver:
 
 The delay is the whole of it, from the source's card to this one's output, so a set one must
 cover both cards' blocks and buffers too; the status says when it is too short. What the path
-needs is its known parts added up, the lateness its blocks have shown, and a small safety.
+needs is its known parts added up, the lateness its blocks have shown, and a safety: 5 % of what
+this connection itself needs (`IDN_SOUND_SAFETY_PCT`, 0 to 50; what the source added before is not
+counted), at least 0.3 ms, for a single block that is later than all before it. (Beside a wait or a delay set by hand it is the 0.3 ms alone.)
 
 The lateness is learned from the arrivals, so the delay grows when the network gets worse.
 Where that isn't wanted, `--net-wait` (`recv`, `recv --routable` and `mic`) says how long the

@@ -1,16 +1,86 @@
 //! Sources over the link: subscribing, sending one, receiving the far side's.
 
+use super::choice::{Takes, Wanted, is_deep, own_colours};
+use super::times::{At, PacketTimes, Placed, SoundCount};
 use super::video::{FarVideo, Said};
 use super::*;
-use idn_open_protocol::api::AudioOptions;
-use idn_open_protocol::codec::{AacError, AacIn};
+use crate::coded::CodedByPts;
+use crate::failures::FailureRun;
+use idn_open_protocol::codec::{AacError, AacIn, Decoded};
+use idn_open_protocol::shq::{Fourcc, Plane16};
 
 /// What the far end asks of a source being sent: a keyframe, what its receivers send the
 /// source, and what it wants the source as.
 pub(super) struct Asked<'a> {
     pub keyframe: &'a AtomicBool,
     pub back: &'a Mutex<Waiting>,
-    pub want: &'a Mutex<(Ask, bool)>,
+    pub want: &'a Mutex<Wanted>,
+}
+
+/// A source being sent, as its two threads share it: one has its sound, the other its
+/// pictures and all else, so that no block waits for a picture to be encoded or sent.
+#[derive(Clone, Copy)]
+struct Sending<'a> {
+    name: &'a str,
+    /// Connected to again by the pictures' thread, for more than 8 bits.
+    input: &'a Mutex<Arc<Input>>,
+    /// The subscription's end.
+    stop: &'a AtomicBool,
+    /// One of the two has ended: the other does.
+    over: &'a AtomicBool,
+    /// Bytes that crossed without the link's encoder (sound, NDI|HX as it came, metadata): a
+    /// source the encoder never opens for reserves what it really sends.
+    carried: &'a AtomicU64,
+}
+
+/// What one thread has replaced while another may still use it. Letting go of the last of it
+/// may wait for its threads: the one that replaced it does that, never the other.
+pub(super) struct Replaced<T>(Option<Arc<T>>);
+
+impl<T> Default for Replaced<T> {
+    fn default() -> Self {
+        Replaced(None)
+    }
+}
+
+impl<T> Replaced<T> {
+    /// Keeps `old` until no other has it.
+    pub fn keep(&mut self, old: Arc<T>) {
+        self.0 = Some(old);
+    }
+
+    /// Lets go of it here once no other has it; whether nothing is kept any more.
+    pub fn let_go(&mut self) -> bool {
+        self.0 = self.0.take().and_then(|old| Arc::try_unwrap(old).err());
+        self.0.is_none()
+    }
+}
+
+/// Says that a thread of a [`Sending`] is over, however it ends.
+struct Over<'a>(&'a AtomicBool);
+
+impl Drop for Over<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Sending<'_> {
+    /// Sends `m`, which crosses without the link's encoder.
+    fn carry(&self, to: &mut SiteSend, m: &[u8]) -> io::Result<()> {
+        self.carried
+            .fetch_add(4 + m.len() as u64, Ordering::Relaxed);
+        to.send(m)
+    }
+}
+
+/// `message` as a far side gets it that takes the source's times (`takes`), if there is one,
+/// or doesn't.
+pub(super) fn with_time(takes: bool, time: Option<SourceTime>, message: Vec<u8>) -> Vec<u8> {
+    match time.filter(|_| takes) {
+        Some(t) => timed_message(t, &message),
+        None => message,
+    }
 }
 
 /// The picture rate said of a source sent with one picture in `every`.
@@ -58,6 +128,44 @@ impl<K: PartialEq> NoDecoder<K> {
     pub fn opened(&mut self) -> bool {
         self.0.take().is_some()
     }
+}
+
+/// A far source's decoded picture as it is offered here, `coded` beside it, and its 16-bit
+/// planes where it has more than 8 bits: then in its own colours.
+pub(super) fn shown(
+    p: Decoded,
+    coded: Option<CodedPicture>,
+) -> (PlanarFrame, Option<Arc<Vec<Plane16>>>) {
+    let deep = p.precise.is_some();
+    // (The chroma of more than 8 bits comes as the video has it.)
+    let full_rows = deep && p.planes.get(1).is_some_and(|c| c.height == p.height);
+    let color = own_colours(crate::decode::colours(&p)).filter(|_| deep);
+    let frame = PlanarFrame {
+        layout: if full_rows {
+            Fourcc::Shq2
+        } else {
+            Fourcc::Shq0
+        },
+        width: p.width,
+        height: p.height,
+        planes: Arc::new(p.planes),
+        timestamp: None,
+        timecode: None,
+        own_clock: false,
+        audio: None,
+        coded,
+        color,
+    };
+    (frame, p.precise.map(Arc::new))
+}
+
+/// Gives a picture the time `placed` (none: it is sent as it comes). The timecode too, which
+/// the sound's goes with ([`SoundCount`]). A time that isn't site time is sent without the site
+/// clock's mark (`own_clock`), as the sound's is.
+pub(super) fn dated(frame: &mut PlanarFrame, placed: Option<Placed>) {
+    let stamp = placed.map(|p| p.stamp);
+    (frame.timestamp, frame.timecode) = (stamp, stamp);
+    frame.own_clock = placed.is_some_and(|p| !p.site);
 }
 
 impl Session {
@@ -146,8 +254,39 @@ impl Session {
             .expect("thread");
     }
 
+    /// Whether a source being sent goes on.
+    fn sending(&self, s: &Sending<'_>) -> bool {
+        ![s.stop, s.over, &self.stop]
+            .iter()
+            .any(|f| f.load(Ordering::Relaxed))
+    }
+
+    /// The stream in `slot` for `source`'s `kind`, opened with the first message for it.
+    fn stream<'a>(
+        &self,
+        slot: &'a mut Option<SiteSend>,
+        source: &str,
+        kind: &str,
+    ) -> io::Result<&'a mut SiteSend> {
+        if slot.is_none() {
+            let mut s = self.conn.open_uni()?;
+            s.send(
+                json!({"source": source, "kind": kind})
+                    .to_string()
+                    .as_bytes(),
+            )?;
+            *slot = Some(s);
+        }
+        Ok(slot.as_mut().expect("opened above"))
+    }
+
+    /// `message` with the time its source gave it, where the far side takes that.
+    fn timed(&self, time: Option<SourceTime>, message: Vec<u8>) -> Vec<u8> {
+        with_time(self.far_times.load(Ordering::Relaxed), time, message)
+    }
+
     /// Receives `name` here, looked up on `server` (`None`: mDNS) as the catalogue found
-    /// it, and sends it across until told to stop.
+    /// it, and sends it across until told to stop: its sound from a thread of its own.
     pub(super) fn send_source(
         &self,
         name: &str,
@@ -156,70 +295,180 @@ impl Session {
         reserved: &AtomicU64,
         asked: Asked<'_>,
     ) -> io::Result<()> {
+        // `None` is mDNS: the Input puts the Node's Discovery Server in its place, but a
+        // link end looks on mDNS only when its Node has none (`idn link` takes the Node's).
+        // (`precise`: with more than 8 bits. Asked for once the source turns out to have
+        // them and they can cross: decoding them costs more.)
+        let from = |precise: bool| {
+            Input::open(InputConfig {
+                discovery_server: server.clone(),
+                // (Where the catalogue found it, and nowhere else: another source of its name
+                // on this network isn't the one the far side asked for.)
+                mdns_fallback: false.into(),
+                secure: Some(self.settings.secure.clone()),
+                receiver_name: "site link".into(),
+                queue: 4,
+                precise,
+                ..InputConfig::new(name)
+            })
+        };
+        let input = Mutex::new(Arc::new(from(false)?));
+        let (over, carried) = (AtomicBool::new(false), AtomicU64::new(0));
+        // (Here, so that it outlives the sound's thread.)
+        let mut replaced = Replaced::default();
+        let sending = Sending {
+            name,
+            input: &input,
+            stop,
+            over: &over,
+            carried: &carried,
+        };
+        std::thread::scope(|threads| {
+            let sound = std::thread::Builder::new()
+                .name("idn-site-sound".into())
+                .spawn_scoped(threads, || {
+                    let _over = Over(&over);
+                    self.send_sound(sending)
+                })?;
+            let pictures = {
+                let _over = Over(&over);
+                self.send_pictures(sending, &from, &mut replaced, reserved, asked)
+            };
+            let sound = sound
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("sending its sound failed")));
+            pictures.and(sound)
+        })
+    }
+
+    /// The sound of a source being sent, until that ends.
+    fn send_sound(&self, sending: Sending<'_>) -> io::Result<()> {
+        let name = sending.name;
+        let mut out: Option<SiteSend> = None;
+        let mut aac = AacIn::default();
+        // Sound as Opus once the link is tight (§N.14.2); kept from then on, so it doesn't
+        // switch back and forth.
+        let mut opus: Option<crate::opus::OpusEncoder> = None;
+        let mut packets = PacketTimes::default();
+        let mut sound = |out: &mut SiteSend,
+                         rate: u32,
+                         ch: &[Vec<f32>],
+                         time: Option<SourceTime>|
+         -> io::Result<()> {
+            let fits = rate == 48_000 && ch.len() == 2 && self.far_opus.load(Ordering::Relaxed);
+            let tight = match self.settings.sound {
+                SoundCoding::Pcm => false,
+                SoundCoding::Opus => true,
+                SoundCoding::Auto => {
+                    self.settings.limit_mbps < TIGHT_MBPS
+                        || self.scale.load(Ordering::Relaxed) < 100
+                }
+            };
+            if fits && (opus.is_some() || tight) {
+                if opus.is_none() {
+                    opus = Some(crate::opus::OpusEncoder::open()?);
+                    log(&format!("{name}: sound as Opus"));
+                }
+                packets.fed(time, ch[0].len().min(ch[1].len()));
+                let coded = opus.as_mut().unwrap().push(ch)?;
+                for (t, p) in packets.of(coded.len()).into_iter().zip(&coded) {
+                    sending.carry(out, &self.timed(t, opus_message(p)))?;
+                }
+                return Ok(());
+            }
+            sending.carry(out, &self.timed(time, audio_message(rate, ch)))
+        };
+        // Codec errors in a row: each costs a packet; too many end the link (the video's
+        // are the live encoder's).
+        let mut failures = FailureRun::default();
+        while self.sending(&sending) {
+            let input = sending.input.lock_ok().clone();
+            match input.recv_sound(Duration::from_millis(200)) {
+                Some(InputEvent::Audio(a)) => {
+                    let h = &a.header;
+                    let time = SourceTime::of(h.timestamp, h.metadata.as_deref());
+                    let out = self.stream(&mut out, name, "audio")?;
+                    sound(out, h.sample_rate, &a.channels, time)?;
+                }
+                Some(InputEvent::CompressedAudio(c)) => {
+                    let h = &c.header;
+                    let time = SourceTime::of(h.timestamp, h.metadata.as_deref());
+                    // The far side takes AAC as it came: sent so (no decode, no re-encode).
+                    if self.far_aac.load(Ordering::Relaxed) {
+                        let m = aac_message(&idn_open_protocol::codec::CodedAudio {
+                            data: c.data,
+                            config: c.config,
+                            samples: h.samples,
+                            channels: h.channels,
+                            sample_rate: h.sample_rate,
+                        });
+                        let out = self.stream(&mut out, name, "audio")?;
+                        sending.carry(out, &self.timed(time, m))?;
+                        continue;
+                    }
+                    // A packet the decoder refuses is dropped, the decoder opened again for
+                    // the next (the link goes on).
+                    let channels = match aac.decode(&c.config, &c.data, |x| self.ff.open_aac(x)) {
+                        Ok(ch) => {
+                            failures.ok();
+                            ch
+                        }
+                        Err(e) => {
+                            let (what, e) = match e {
+                                AacError::Open(e) => ("opening the AAC decoder", e),
+                                AacError::Decode(e) => ("AAC decode", e),
+                            };
+                            if failures.failed(&e)? {
+                                log(&format!("{name}: {what}: {e}"));
+                            }
+                            continue;
+                        }
+                    };
+                    if !channels.is_empty() {
+                        let out = self.stream(&mut out, name, "audio")?;
+                        sound(out, h.sample_rate, &channels, time)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(s) = &mut out {
+            s.finish();
+        }
+        Ok(())
+    }
+
+    /// The pictures and metadata of a source being sent, and what the far side asks of it,
+    /// until that ends. `from` connects to the source (`true`: with more than 8 bits);
+    /// `replaced` keeps the input that was connected before.
+    fn send_pictures(
+        &self,
+        sending: Sending<'_>,
+        from: &dyn Fn(bool) -> io::Result<Input>,
+        replaced: &mut Replaced<Input>,
+        reserved: &AtomicU64,
+        asked: Asked<'_>,
+    ) -> io::Result<()> {
         let Asked {
             keyframe,
             back,
             want,
         } = asked;
-        // `None` is mDNS: the Input puts the Node's Discovery Server in its place, but a
-        // link end looks on mDNS only when its Node has none (`idn link` takes the Node's).
-        let input = Input::open(InputConfig {
-            discovery_server: server,
-            secure: Some(self.settings.secure.clone()),
-            receiver_name: "site link".into(),
-            queue: 4,
-            ..InputConfig::new(name)
-        })?;
-        let header = |kind: &str| json!({"source": name, "kind": kind}).to_string();
-        let (mut video, mut audio): (Option<SiteSend>, Option<SiteSend>) = (None, None);
-        let open = |slot: &mut Option<SiteSend>, kind: &str| -> io::Result<()> {
-            if slot.is_none() {
-                let mut s = self.conn.open_uni()?;
-                s.send(header(kind).as_bytes())?;
-                *slot = Some(s);
-            }
-            Ok(())
-        };
-        let mut enc =
-            crate::live::LiveEncoder::new(self.settings.codec, &format!("site link: {name}"));
+        let name = sending.name;
+        let mut input = sending.input.lock_ok().clone();
+        let mut precise = false;
+        let mut video: Option<SiteSend> = None;
+        // The times of the pictures in the encoder.
+        let mut times = CodedByPts::<SourceTime>::new(8);
+        // What the far end takes: until its `want` says so, 8 bits in the codec every end does.
+        let mut takes = Takes::default();
+        let mut enc = crate::live::LiveEncoder::new(
+            self.settings.codec.unwrap_or(Codec::H264),
+            &format!("site link: {name}"),
+        );
+        // The receivers' tally there, for a source connected to again.
+        let mut tally = (false, false);
         let (mut enc_scale, mut period) = (100u32, Duration::from_millis(33));
-        let mut aac = AacIn::default();
-        // Sound as Opus once the link is tight (§N.14.2); kept from then on, so it doesn't
-        // switch back and forth.
-        let mut opus: Option<crate::opus::OpusEncoder> = None;
-        // What crosses without the link's encoder (sound, NDI|HX as it came, metadata),
-        // bytes: a source the encoder never opens for reserves what it really sends.
-        let carried = std::cell::Cell::new(0u64);
-        let carry = |s: &mut SiteSend, m: &[u8]| -> io::Result<()> {
-            carried.set(carried.get() + 4 + m.len() as u64);
-            s.send(m)
-        };
-        let mut sound =
-            |audio: &mut Option<SiteSend>, rate: u32, ch: &[Vec<f32>]| -> io::Result<()> {
-                let fits = rate == 48_000 && ch.len() == 2 && self.far_opus.load(Ordering::Relaxed);
-                let tight = match self.settings.sound {
-                    SoundCoding::Pcm => false,
-                    SoundCoding::Opus => true,
-                    SoundCoding::Auto => {
-                        self.settings.limit_mbps < TIGHT_MBPS
-                            || self.scale.load(Ordering::Relaxed) < 100
-                    }
-                };
-                if fits && (opus.is_some() || tight) {
-                    if opus.is_none() {
-                        opus = Some(crate::opus::OpusEncoder::open()?);
-                        log(&format!("{name}: sound as Opus"));
-                    }
-                    for p in opus.as_mut().unwrap().push(ch)? {
-                        carry(audio.as_mut().unwrap(), &opus_message(&p))?;
-                    }
-                    return Ok(());
-                }
-                carry(audio.as_mut().unwrap(), &audio_message(rate, ch))
-            };
-        // Codec errors in a row: each costs a packet; too many end the link (the video's
-        // are the live encoder's).
-        let mut audio_failures = crate::failures::FailureRun::default();
         let started = Instant::now();
         // The encoder opened (its bit rate reserved), and since when `carried` counts.
         let (mut fitted, mut window) = (false, Instant::now());
@@ -232,15 +481,22 @@ impl Session {
         let (mut ask, mut owed, mut fixed): (Ask, bool, Option<bool>) = ((None, None), false, None);
         // Pictures since one in N was asked for: the first of each N is sent.
         let mut nth = 0u32;
-        while !stop.load(Ordering::Relaxed) && !self.stop.load(Ordering::Relaxed) {
+        while self.sending(&sending) {
+            replaced.let_go();
             // The far end's wish taken up: the source asked for the size (an IDN source
             // then sends no more; another is scaled down here), the pictures thinned
             // here.
             let new = {
                 let mut w = want.lock_ok();
-                std::mem::take(&mut w.1).then_some(w.0)
+                std::mem::take(&mut w.new).then(|| (w.ask, w.takes.clone()))
             };
-            if let Some(new) = new {
+            if let Some((new, theirs)) = new {
+                if theirs != takes {
+                    let best = |c: &[Codec], depth| self.ff.best_codec(c, depth);
+                    let (eight, ten) = theirs.codecs(self.settings.codec, self.settings.bits, best);
+                    enc.set_codecs(eight, ten);
+                    takes = theirs;
+                }
                 input.set_max_size(new.0);
                 enc.set_max(new.0.map(|(w, h)| (w as usize, h as usize)));
                 if new.1 != ask.1 {
@@ -258,7 +514,10 @@ impl Session {
             let waiting = back.lock_ok().take();
             for b in waiting {
                 match b {
-                    Back::Tally(program, preview) => input.set_tally(program, preview),
+                    Back::Tally(program, preview) => {
+                        tally = (program, preview);
+                        input.set_tally(program, preview);
+                    }
                     Back::Meta(xml) => input.send_metadata(&xml),
                 }
             }
@@ -266,7 +525,7 @@ impl Session {
             // it sends (it kept the first reservation for good); one it
             // opened for, its share and its sound.
             if window.elapsed() >= RESERVE_EVERY {
-                let (bytes, dt) = (carried.take(), window.elapsed());
+                let (bytes, dt) = (sending.carried.swap(0, Ordering::Relaxed), window.elapsed());
                 beside = super::rate::beside_reserve(bytes, dt);
                 let r = if fitted {
                     video_res + beside
@@ -276,11 +535,25 @@ impl Session {
                 reserved.store(r, Ordering::Relaxed);
                 window = Instant::now();
             }
-            let Some(ev) = input.recv(Duration::from_millis(200)) else {
+            let Some(ev) = input.recv_but_sound(Duration::from_millis(200)) else {
                 continue;
             };
             match ev {
                 InputEvent::Video(v) => {
+                    let deep = is_deep(&v);
+                    let ten = self.settings.bits.ten(deep) && v.rgb.limited && enc.takes_ten();
+                    // More than 8 bits can cross: the source connected to again for them.
+                    if deep && ten && !precise {
+                        log(&format!("{name}: more than 8 bits: received with them"));
+                        (input, precise) = (Arc::new(from(true)?), true);
+                        // (The one before goes once the sound's thread has taken this one.)
+                        let before =
+                            std::mem::replace(&mut *sending.input.lock_ok(), input.clone());
+                        replaced.keep(before);
+                        input.set_max_size(ask.0);
+                        input.set_tally(tally.0, tally.1);
+                        continue;
+                    }
                     // A picture already late is dropped, not queued behind (§N.14.2).
                     if v.received.elapsed() > Duration::from_millis(250) {
                         continue;
@@ -307,6 +580,10 @@ impl Session {
                         enc.reopen();
                     }
                     let pts = started.elapsed().as_nanos() as i64 / 100;
+                    let time = SourceTime::of(v.header.timestamp, v.header.metadata.as_deref());
+                    if let Some(t) = time {
+                        times.push(pts, t);
+                    }
                     let force = keyframe.swap(false, Ordering::Relaxed);
                     let pic = crate::live::LivePicture {
                         planes: &p.planes,
@@ -318,36 +595,33 @@ impl Session {
                     };
                     // The link's share for this source, scaled by how the link is doing,
                     // at least a floor by the picture's size.
-                    let out = enc.encode(
-                        &self.ff,
-                        &pic,
-                        |(w, h)| {
-                            fitted = true;
-                            enc_scale = scale;
-                            period = Duration::from_secs_f64(fps.1 as f64 / fps.0 as f64);
-                            let full = self.fit(w, h, reserved, beside);
-                            video_res = full;
-                            (full * scale as u64 / 100).max(bitrate_for(1.0, w, h, MIN_BITRATE))
-                        },
-                        pts,
-                        force,
-                    )?;
+                    let rate = |(w, h): (usize, usize)| {
+                        fitted = true;
+                        enc_scale = scale;
+                        period = Duration::from_secs_f64(fps.1 as f64 / fps.0 as f64);
+                        let full = self.fit(w, h, reserved, beside);
+                        video_res = full;
+                        (full * scale as u64 / 100).max(bitrate_for(1.0, w, h, MIN_BITRATE))
+                    };
+                    let out = if ten {
+                        let own = p.precise.as_deref();
+                        enc.encode16(&self.ff, &pic, own, rate, pts, force)?
+                    } else {
+                        enc.encode(&self.ff, &pic, rate, pts, force)?
+                    };
                     // Its memory back to the decoder for the next picture.
                     v.picture.recycle();
                     let Some(out) = out else { continue };
                     for e in out {
-                        open(&mut video, "video")?;
-                        let fps = said;
+                        // (An encoder may give a picture out after later ones went in.)
+                        let pts = e.pts.unwrap_or(pts);
+                        let codec = enc.codec();
+                        let m =
+                            video_message(codec, e.keyframe, size, said, pts, &e.extra, &e.data);
+                        let m = self.timed(times.take(pts).or(time), m);
+                        let out = self.stream(&mut video, name, "video")?;
                         let t = Instant::now();
-                        video.as_mut().unwrap().send(&video_message(
-                            self.settings.codec,
-                            e.keyframe,
-                            size,
-                            fps,
-                            pts,
-                            &e.extra,
-                            &e.data,
-                        ))?;
+                        out.send(&m)?;
                         if t.elapsed() > period / 2 {
                             self.blocked.store(true, Ordering::Relaxed);
                         }
@@ -358,73 +632,29 @@ impl Session {
                     if fixed != Some(true) {
                         (fixed, owed) = (Some(true), owed || ask != (None, None));
                     }
-                    open(&mut video, "video")?;
                     let h = &c.header;
-                    let size = (h.width as usize, h.height as usize);
-                    carry(
-                        video.as_mut().unwrap(),
-                        &video_message(
-                            c.codec,
-                            c.keyframe,
-                            size,
-                            (h.frame_rate_n, h.frame_rate_d),
-                            c.pts,
-                            &c.extra,
-                            &c.data,
-                        ),
-                    )?;
-                }
-                InputEvent::Audio(a) => {
-                    open(&mut audio, "audio")?;
-                    sound(&mut audio, a.header.sample_rate, &a.channels)?;
-                }
-                // The far side takes AAC as it came: sent so (no decode, no re-encode).
-                InputEvent::CompressedAudio(c) if self.far_aac.load(Ordering::Relaxed) => {
-                    open(&mut audio, "audio")?;
-                    carry(
-                        audio.as_mut().unwrap(),
-                        &aac_message(&idn_open_protocol::codec::CodedAudio {
-                            data: c.data.clone(),
-                            config: c.config.clone(),
-                            samples: c.header.samples,
-                            channels: c.header.channels,
-                            sample_rate: c.header.sample_rate,
-                        }),
-                    )?;
-                }
-                InputEvent::CompressedAudio(c) => {
-                    // A packet the decoder refuses is dropped, the decoder opened again for
-                    // the next (the link goes on).
-                    let channels = match aac.decode(&c.config, &c.data, |x| self.ff.open_aac(x)) {
-                        Ok(ch) => {
-                            audio_failures.ok();
-                            ch
-                        }
-                        Err(e) => {
-                            let (what, e) = match e {
-                                AacError::Open(e) => ("opening the AAC decoder", e),
-                                AacError::Decode(e) => ("AAC decode", e),
-                            };
-                            if audio_failures.failed(&e)? {
-                                log(&format!("{name}: {what}: {e}"));
-                            }
-                            continue;
-                        }
-                    };
-                    if !channels.is_empty() {
-                        open(&mut audio, "audio")?;
-                        sound(&mut audio, c.header.sample_rate, &channels)?;
-                    }
+                    let m = video_message(
+                        c.codec,
+                        c.keyframe,
+                        (h.width as usize, h.height as usize),
+                        (h.frame_rate_n, h.frame_rate_d),
+                        c.pts,
+                        &c.extra,
+                        &c.data,
+                    );
+                    let time = SourceTime::of(h.timestamp, h.metadata.as_deref());
+                    let out = self.stream(&mut video, name, "video")?;
+                    sending.carry(out, &self.timed(time, m))?;
                 }
                 InputEvent::Metadata { kind: 3, xml } => {
-                    open(&mut video, "video")?;
-                    carry(video.as_mut().unwrap(), &meta_message(&xml))?;
+                    let out = self.stream(&mut video, name, "video")?;
+                    sending.carry(out, &meta_message(&xml))?;
                 }
                 InputEvent::State(ConnectionState::Lost(why)) => log(&format!("{name}: {why}")),
                 _ => {}
             }
         }
-        for s in [video, audio].iter_mut().flatten() {
+        if let Some(s) = &mut video {
             s.finish();
         }
         Ok(())
@@ -437,15 +667,21 @@ impl Session {
             return;
         };
         let name = h["source"].as_str().unwrap_or_default().to_owned();
-        let Some((output, gone, _receiving)) = self.offers.lock_ok().get(&name).map(|o| {
-            let gone = o.gone.clone();
-            (o.output.clone(), gone, Receiving::new(&o.receiving))
+        let Some((output, gone, times, _receiving)) = self.offers.lock_ok().get(&name).map(|o| {
+            let (gone, times) = (o.gone.clone(), o.times.clone());
+            // (The first of its streams: with the other's times, whichever it is.)
+            if o.receiving.load(Ordering::Relaxed) == 0 {
+                times.lock_ok().begin();
+            }
+            (o.output.clone(), gone, times, Receiving::new(&o.receiving))
         }) else {
             return;
         };
         let mut video = FarVideo::default();
-        let mut coded = crate::coded::CodedByPts::<CodedPicture>::new(8);
+        let mut coded = CodedByPts::<(CodedPicture, Option<Placed>)>::new(8);
         let mut rate = (0u32, 0u32);
+        // The bits a sample the output says its pictures have.
+        let mut bits = output.color_info().bits;
         let mut opus: Option<crate::opus::OpusDecoder> = None;
         let (mut no_opus, mut no_aac) =
             (NoDecoder::<()>::default(), NoDecoder::<Vec<u8>>::default());
@@ -454,6 +690,7 @@ impl Session {
         // AAC as the source sent it: decoded here for receivers that take samples, and
         // sent on as it came to those that take AAC.
         let mut aac = AacIn::default();
+        let mut count = SoundCount::default();
         while let Ok(Some(m)) = r.recv() {
             // No longer offered here: the output is let go of.
             if gone.load(Ordering::Relaxed) {
@@ -461,9 +698,16 @@ impl Session {
             }
             self.received
                 .fetch_add(m.len() as u64 + 4, Ordering::Relaxed);
+            // Its time here, by its arrival: what decoding it takes makes it older, no more.
+            let (time, m) = parse_timed(&m);
+            let placed = time.map(|t| {
+                let ours = idn_open_protocol::node::clock::is_our_clock(t.clock);
+                let at = At::now();
+                times.lock_ok().place(&self.settings.times, t, ours, at)
+            });
             match m.first() {
                 Some(b'V') => {
-                    let Some(v) = parse_video(&m) else { continue };
+                    let Some(v) = parse_video(m) else { continue };
                     if v.fps != rate && v.fps.0 > 0 && v.fps.1 > 0 {
                         rate = v.fps;
                         output.set_frame_rate(rate);
@@ -483,31 +727,39 @@ impl Session {
                     if got.fed {
                         coded.push(
                             v.pts,
-                            CodedPicture {
-                                codec: v.codec,
-                                keyframe: v.keyframe,
-                                data: v.data.to_vec(),
-                                extra: v.extra.to_vec(),
-                            },
+                            (
+                                CodedPicture {
+                                    codec: v.codec,
+                                    keyframe: v.keyframe,
+                                    data: v.data.to_vec(),
+                                    extra: v.extra.to_vec(),
+                                },
+                                placed,
+                            ),
                         );
                     }
                     for p in got.pictures {
-                        let c = coded.take(p.pts.unwrap_or(v.pts));
-                        let _ = output.send_planes(PlanarFrame {
-                            layout: idn_open_protocol::shq::Fourcc::Shq0,
-                            width: p.width,
-                            height: p.height,
-                            planes: Arc::new(p.planes),
-                            timestamp: None,
-                            timecode: None,
-                            audio: None,
-                            coded: c,
-                        });
+                        let (c, placed) = match coded.take(p.pts.unwrap_or(v.pts)) {
+                            Some((c, placed)) => (Some(c), placed),
+                            None => (None, placed),
+                        };
+                        let now = if p.precise.is_some() { 10 } else { 8 };
+                        if std::mem::replace(&mut bits, now) != now {
+                            output.set_bits(now);
+                        }
+                        let (mut frame, deep) = shown(p, c);
+                        dated(&mut frame, placed);
+                        let _ = match deep {
+                            Some(planes) => output.send_planes_precise(frame, planes),
+                            None => output.send_planes(frame),
+                        };
                     }
                 }
                 Some(b'A') => {
-                    if let Some(block) = parse_audio(&m) {
-                        let _ = output.send_audio(block, AudioOptions::default());
+                    if let Some(block) = parse_audio(m) {
+                        let n = block.channels.first().map_or(0, |c| c.len());
+                        let opts = count.options(placed, n, block.sample_rate);
+                        let _ = output.send_audio(block, opts);
                     }
                 }
                 // One Opus packet: 20 ms of stereo 48 kHz sound (§N.14.2).
@@ -531,8 +783,8 @@ impl Session {
                     }
                     match opus.as_mut().unwrap().decode(&m[1..]) {
                         Ok(ch) if !ch.is_empty() => {
-                            let _ = output
-                                .send_audio(AudioBlock::new(48_000, ch), AudioOptions::default());
+                            let opts = count.options(placed, ch[0].len(), 48_000);
+                            let _ = output.send_audio(AudioBlock::new(48_000, ch), opts);
                         }
                         Ok(_) => {}
                         Err(e) => {
@@ -541,7 +793,7 @@ impl Session {
                     }
                 }
                 Some(b'C') => {
-                    let Some(c) = parse_aac(&m) else { continue };
+                    let Some(c) = parse_aac(m) else { continue };
                     let (now, opening) = (Instant::now(), !aac.is_open_for(&c.config));
                     if opening && no_aac.waits(&c.config, now) {
                         continue;
@@ -558,14 +810,10 @@ impl Session {
                     }
                     match r {
                         Ok(ch) if !ch.is_empty() => {
+                            let mut opts = count.options(placed, ch[0].len(), c.sample_rate);
                             let block = AudioBlock::new(c.sample_rate, ch);
-                            let _ = output.send_audio(
-                                block,
-                                AudioOptions {
-                                    coded: Some(c),
-                                    ..Default::default()
-                                },
-                            );
+                            opts.coded = Some(c);
+                            let _ = output.send_audio(block, opts);
                         }
                         Ok(_) => {}
                         Err(AacError::Open(e) | AacError::Decode(e)) => {

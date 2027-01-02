@@ -20,6 +20,10 @@ const REPORT_EVERY: Duration = Duration::from_millis(50);
 /// How often it says that it is alive, unless told otherwise.
 const ALIVE_EVERY: Duration = Duration::from_secs(1);
 
+/// How long a Node that doesn't answer is waited for before it plays without it, unless told
+/// otherwise.
+const NODE_WAIT: Duration = Duration::from_secs(2);
+
 /// The waits before a looped file that can't be opened is tried again.
 const AWAY_WAITS: (Duration, Duration) = (Duration::from_millis(500), Duration::from_secs(10));
 
@@ -27,13 +31,20 @@ pub(super) fn clip_player(mut args: idn_open_protocol::cli::Args) {
     let (mut name, mut port, mut site, mut every) =
         ("Clip player".to_owned(), 0u16, false, REPORT_EVERY);
     let (mut alive, mut software) = (ALIVE_EVERY, false);
+    let (mut node_wait, mut needs_node) = (NODE_WAIT, false);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--name" => name = args.value("--name"),
             "--port" => port = args.value("--port"),
-            // Encrypted as the machine's IDN Node says; without it, unencrypted and on this
-            // machine's own address only.
+            // Encrypted as the machine's IDN Node says; without it, or while the Node is away,
+            // unencrypted and on this machine's own address only.
             "--site" => site = true,
+            // How long the Node is waited for once it hasn't answered.
+            "--node-wait-ms" => {
+                node_wait = Duration::from_millis(args.value("--node-wait-ms"));
+            }
+            // The Node is waited for as long as it takes: never unencrypted for its sake.
+            "--needs-node" => needs_node = true,
             // Everything decoded in software: no graphics device is opened.
             "--software" => software = true,
             "--report-ms" => {
@@ -63,34 +74,43 @@ pub(super) fn clip_player(mut args: idn_open_protocol::cli::Args) {
     let node = site
         .then(|| {
             // (Why is said here alone: it can name an address.)
+            let away = std::cell::Cell::new(None);
             let said = |why: &str| {
+                away.set(Some(Instant::now()));
                 idn_common::err_line!("waiting for the IDN Node ({why})");
                 say(&Report::NodeAway.line());
             };
             // (One that answers slowly takes seconds before it is said to be away.)
             say(&Report::AsksNode.line());
-            idn_open_protocol::cli::node_to_send_with("idn-codec", said, || false)
+            let waited = || {
+                let since: Option<Instant> = away.get();
+                !needs_node && since.is_some_and(|s| s.elapsed() >= node_wait)
+            };
+            idn_open_protocol::cli::node_to_send_with("idn-codec", said, waited)
         })
         .flatten();
+    if site && node.is_none() {
+        // (What played went on without the Node, so does one started again meanwhile. Nothing
+        // leaves this machine.)
+        idn_common::err_line!("the IDN Node doesn't answer: unencrypted, on this machine only");
+        say(&Report::Unencrypted.line());
+    }
     // (From here on it has to get on: what was waited for above is the Node.)
     let on = Playing::begins();
-    let publisher = Publisher::new(PublisherConfig {
-        unlisted: true,
-        local_only: node.is_none(),
-        secure: node.as_ref().map(|n| n.secure_config()),
-        groups: vec!["idn-switcher-media".into()],
-        monitoring: false,
-        ..Default::default()
-    })
-    .unwrap_or_else(|e| {
+    let publisher = publisher_with(node.as_ref()).unwrap_or_else(|e| {
         idn_common::err_line!("publisher: {e}");
         idn_common::log::exit(1)
     });
     // (Opening the graphics device has a limit of its own with whoever started it, told by
     // this word: one that starts slowly doesn't hang.)
     let ff = on.limited(|| Ffmpeg::probe_decoders(software, || say(&Report::OpensDevice.line())));
+    // (Looked for on: with it, whoever connects from then on is encrypted.)
+    let mut later = (site && node.is_none())
+        .then(|| idn_open_protocol::cli::node_later("idn-codec"))
+        .flatten();
     let mut player = Player {
         publisher,
+        node,
         out: OutputConfig {
             port,
             ..OutputConfig::new(&name)
@@ -104,6 +124,10 @@ pub(super) fn clip_player(mut args: idn_open_protocol::cli::Args) {
     let mut said = String::new();
     loop {
         on.step();
+        if let Some(n) = later.as_ref().and_then(|l| l.try_recv().ok()) {
+            later = None;
+            player.has_node(n);
+        }
         match commands.recv_timeout(every) {
             Ok(c) => player.does(c),
             Err(RecvTimeoutError::Timeout) => player.tries_again(),
@@ -118,6 +142,19 @@ pub(super) fn clip_player(mut args: idn_open_protocol::cli::Args) {
             }
         }
     }
+}
+
+/// Its source's announcer: with the encryption of `node`, or without one unencrypted and on
+/// this machine's own address only.
+fn publisher_with(node: Option<&idn_open_protocol::node::Node>) -> std::io::Result<Publisher> {
+    Publisher::new(PublisherConfig {
+        unlisted: true,
+        local_only: node.is_none(),
+        secure: node.map(|n| n.secure_config()),
+        groups: vec!["idn-switcher-media".into()],
+        monitoring: false,
+        ..Default::default()
+    })
 }
 
 /// Says every so often that it is alive, on a thread of its own from the start: neither the
@@ -166,6 +203,8 @@ enum Plays {
 
 struct Player {
     publisher: Publisher,
+    /// The machine's IDN Node, held for as long as it plays: its encryption goes through it.
+    node: Option<idn_open_protocol::node::Node>,
     out: OutputConfig,
     ff: Arc<Ffmpeg>,
     plays: Plays,
@@ -206,6 +245,29 @@ impl Player {
             error: e.to_string(),
         });
         idn_common::log::exit(1);
+    }
+
+    /// The machine's Node answers, after it began without: what it plays goes on, sent with the
+    /// site's encryption to whoever connects from now on, as is all it plays later.
+    fn has_node(&mut self, node: idn_open_protocol::node::Node) {
+        let taken = publisher_with(Some(&node)).and_then(|p| {
+            match &self.plays {
+                Plays::File(f) => f.output().take_site(&p)?,
+                Plays::List(l) => l.output().take_site(&p)?,
+                Plays::Nothing | Plays::Opened(_) | Plays::Away { .. } => {}
+            }
+            Ok(p)
+        });
+        match taken {
+            Ok(p) => {
+                (self.publisher, self.node) = (p, Some(node));
+                idn_common::err_line!("the IDN Node answers: encrypted from now on");
+                say(&Report::Encrypted.line());
+            }
+            Err(e) => {
+                idn_common::err_line!("the IDN Node answers, but it goes on unencrypted: {e}")
+            }
+        }
     }
 
     fn status(&self) -> Option<Report> {

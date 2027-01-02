@@ -128,8 +128,22 @@ impl<D: Decode> Bench<D> {
 
     /// The same, the network waited for as `wait` says.
     fn waiting(wait: NetWait, wave: fn(i64) -> f32, frame: usize, coders: Vec<Coder>) -> Self {
+        // (No share of the delay on top but where a test asks for one: so the room is the
+        // same whatever was learned.)
+        Self::sharing(0, wait, wave, frame, coders)
+    }
+
+    /// The same, `share` hundredths of the delay waited on top.
+    fn sharing(
+        share: u32,
+        wait: NetWait,
+        wave: fn(i64) -> f32,
+        frame: usize,
+        coders: Vec<Coder>,
+    ) -> Self {
         let mut settings = TimedSettings::default();
         settings.learn.wait = wait;
+        settings.safety = Safety::of_pct(share);
         // (Nothing allowed for the network but what is learned, so each figure is exact.)
         settings.learn.first_ns = 0;
         let shared = Arc::new(Shared::default());
@@ -345,9 +359,13 @@ fn plain(wave: fn(i64) -> f32, frame: usize) -> Bench<Plain> {
 }
 
 fn plain_waiting(wait: NetWait, wave: fn(i64) -> f32, frame: usize) -> Bench<Plain> {
+    plain_sharing(0, wait, wave, frame)
+}
+
+fn plain_sharing(share: u32, wait: NetWait, wave: fn(i64) -> f32, frame: usize) -> Bench<Plain> {
     let coder =
         || -> Coder { Box::new(|pcm: &[f32]| pcm.iter().flat_map(|x| x.to_le_bytes()).collect()) };
-    Bench::waiting(wait, wave, frame, vec![coder(), coder()])
+    Bench::sharing(share, wait, wave, frame, vec![coder(), coder()])
 }
 
 fn near(a: f64, b: f64, by: f64, what: &str) {
@@ -1250,6 +1268,37 @@ fn a_frame_takes_its_cover_s_place_until_its_time() {
     let c = b.counters();
     assert_eq!((c.concealed, c.late), (was.concealed + 1, was.late + 1));
     assert_eq!(b.holes(), holes);
+}
+
+/// A single frame a little later than was learned: with a share of the wait on top it is heard,
+/// with the fixed room alone it comes too late. A fixed wait, and a ceiling that leaves nothing,
+/// have that room alone.
+#[test]
+fn a_frame_a_little_later_than_learned_is_heard_with_a_share_on_top() {
+    let run = |share: u32, wait: NetWait| {
+        let mut b = plain_sharing(share, wait, stair, 240);
+        b.wakes_late = Some(0);
+        b.run(6.0, now_and_then);
+        near(b.part(Part::Network) as f64, 4e6, 1e4, "waited, ns");
+        let (was, safety) = (b.missed(), b.part(Part::Safety));
+        b.run(6.9, |t| {
+            let here = (t * RATE / 240.0).round() as i64 == 1_300;
+            Fate::Comes(if here { 4_350_000 } else { 0 })
+        });
+        heard_as_stated(&b, 0.3, 1.0);
+        (b.missed() - was, safety)
+    };
+    // (Of the 4 ms that were learned; the frame's 5 ms are not counted.)
+    assert_eq!(run(15, NetWait::Auto), (0, 600_000));
+    for (share, wait) in [
+        (0, NetWait::Auto),
+        (15, NetWait::Fixed(4 * MS)),
+        (15, NetWait::Ceiling(4 * MS)),
+    ] {
+        let (missed, safety) = run(share, wait);
+        assert!(missed > 0, "{share}, {wait:?}");
+        assert_eq!(safety, 300_000, "{share}, {wait:?}");
+    }
 }
 
 /// The same with the flow's own codec: a frame that takes its cover's place joins the sound

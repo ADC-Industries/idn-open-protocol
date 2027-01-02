@@ -10,8 +10,8 @@ use std::net::Ipv4Addr;
 /// a network adapter was pulled and put back, and led on its own time.
 #[derive(Debug, Default)]
 pub(super) struct JoinedAt {
-    /// The interface's name and address (`None`: none was found).
-    at: Option<(String, Ipv4Addr)>,
+    /// The interface (`None`: none was found).
+    at: Option<Interface>,
     /// It went since.
     gone: bool,
 }
@@ -23,18 +23,19 @@ impl JoinedAt {
         let at = set
             .or(route)
             .and_then(|a| up.iter().find(|i| i.addr == a))
-            .map(|i| (i.name.clone(), i.addr));
+            .cloned();
         JoinedAt { at, gone: false }
     }
 
     /// Whether the clock is to start again: its interface went, and it is back or `now`
-    /// has another. One still there is kept when the system's choice moves (a VPN coming
+    /// has another. One back within a second has its name and address but another number of
+    /// the system's, and isn't the one joined on. One still there is kept when the system's choice moves (a VPN coming
     /// up would take the clock off its network).
     fn moved(&mut self, up: &[Interface], now: &JoinedAt) -> bool {
         self.gone |= !self
             .at
             .as_ref()
-            .is_some_and(|(name, addr)| up.iter().any(|i| i.name == *name && i.addr == *addr));
+            .is_some_and(|at| up.iter().any(|i| i.name == at.name && i.is_same(at)));
         self.gone && now.at.is_some()
     }
 }
@@ -213,7 +214,7 @@ impl NodeCore {
         if !self.clock_joined.lock_ok().moved(&up, &now) {
             return;
         }
-        if let Some((name, addr)) = &now.at {
+        if let Some(Interface { name, addr, .. }) = &now.at {
             self.log(&format!(
                 "site clock: the network changed: starting again on {name} ({addr})"
             ));
@@ -708,6 +709,7 @@ mod joined_tests {
             addr: Ipv4Addr::new(192, 168, 1, last),
             netmask: Ipv4Addr::new(255, 255, 255, 0),
             loopback: false,
+            index: 0,
         };
         let (lan, wifi) = (nic("lan", 10), nic("wifi", 20));
         let (both, only_wifi) = ([lan.clone(), wifi.clone()], [wifi.clone()]);
@@ -716,13 +718,24 @@ mod joined_tests {
         };
 
         let mut j = now(&both, Some(&lan));
-        assert_eq!(j.at, Some(("lan".to_owned(), lan.addr)));
+        assert_eq!(j.at, Some(lan.clone()));
         // Its own still there: kept, also as the system chooses another.
         assert!(!j.moved(&both, &now(&both, Some(&lan))));
         assert!(!j.moved(&both, &now(&both, Some(&wifi))));
         // Gone with nothing else up: waits. Back at the same address: again.
         assert!(!j.moved(&[], &now(&[], None)));
         assert!(j.moved(&both, &now(&both, Some(&lan))));
+
+        // Away and back between two looks: another number, where the system gives them.
+        let numbered = |index| {
+            [Interface {
+                index,
+                ..lan.clone()
+            }]
+        };
+        let mut j = now(&numbered(2), Some(&lan));
+        assert!(!j.moved(&numbered(2), &now(&numbered(2), Some(&lan))));
+        assert!(j.moved(&numbered(7), &now(&numbered(7), Some(&lan))));
 
         // Another in its place.
         let mut j = now(&both, Some(&lan));

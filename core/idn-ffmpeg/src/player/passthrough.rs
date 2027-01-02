@@ -106,7 +106,7 @@ pub(super) fn codec_name(id: ff::AVCodecID) -> String {
 }
 
 /// A video stream's [`Description`], as the file states it.
-pub(super) fn stream_description(s: &StreamInfo) -> Description {
+pub(crate) fn stream_description(s: &StreamInfo) -> Description {
     Description {
         format: crate::ffi::pix_fmt(s.pix_fmt),
         space: s.color_space,
@@ -166,6 +166,51 @@ pub(super) fn describe(d: &Description, c: &mut idn_open_protocol::color::ColorC
         _ => Primaries::Bt709,
     };
     c.limited = true;
+}
+
+/// What a live source's output last said of its pictures (a stream taken in, a webcam):
+/// their colours, their bits and whether they are two woven fields, said again only when they
+/// change. Without it an SD camera went out as BT.709 and an HDR stream as SDR.
+pub(crate) struct Said {
+    /// Its pictures may go out in 10 bits ([`sent_bits`]); `None`: the bits said stay as the
+    /// application described them.
+    ten_bit: Option<bool>,
+    colour: Option<Description>,
+    woven: Option<bool>,
+}
+
+impl Said {
+    /// Nothing said yet; `ten_bit` as [`Said::ten_bit`] has it.
+    pub fn new(ten_bit: Option<bool>) -> Said {
+        Said {
+            ten_bit,
+            colour: None,
+            woven: None,
+        }
+    }
+
+    /// `out` described as `frame` (of `stream`) says it is, before it goes out.
+    pub fn say(
+        &mut self,
+        out: &idn_open_protocol::api::Output,
+        frame: &FrameRef,
+        stream: &Description,
+    ) {
+        let d = or_stream(frame.description(), stream);
+        if self.colour != Some(d) {
+            self.colour = Some(d);
+            let mut c = idn_open_protocol::color::ColorConfig::default();
+            describe(&d, &mut c);
+            out.set_color(&c);
+            if let Some(ten_bit) = self.ten_bit {
+                out.set_bits(sent_bits(d.format, ten_bit));
+            }
+        }
+        let woven = frame.fields().is_some();
+        if self.woven.replace(woven) != Some(woven) {
+            out.set_interlaced(woven);
+        }
+    }
 }
 
 /// avcC / hvcC (MP4, MKV): the NAL length size and the parameter sets in Annex B.
@@ -233,5 +278,9 @@ impl EncoderFactory for WithFileCodec {
 
     fn open(&self, cfg: &EncoderConfig) -> io::Result<Box<dyn VideoEncoder>> {
         EncoderFactory::open(&*self.gpu, cfg)
+    }
+
+    fn encodes_ten_bits(&self, codec: Codec) -> bool {
+        EncoderFactory::encodes_ten_bits(&*self.gpu, codec)
     }
 }

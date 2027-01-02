@@ -13,6 +13,9 @@ use std::collections::BTreeSet;
 /// Scenes' layers, by the scene input's id.
 type Scenes = BTreeMap<u32, Vec<Item>>;
 
+/// Filters run on the GPU on pictures of so many samples across, or a multiple of them.
+const FILTERS_WIDE: usize = 8;
+
 /// What the usage needs to know of one input.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct InputFacts {
@@ -20,6 +23,8 @@ pub(super) struct InputFacts {
     pub(super) follows: Option<u32>,
     /// A delay input (what it shows is then wanted whole, and drawn when a scene).
     pub(super) delay: bool,
+    /// A virtual shot.
+    pub(super) shot: bool,
     /// Recorded on its own (an ISO).
     pub(super) iso: bool,
     /// Received at full size for a reason of its own: recorded (an ISO or sound tracks),
@@ -27,12 +32,17 @@ pub(super) struct InputFacts {
     pub(super) kept: bool,
     /// Filters on it (a scene with filters is drawn, never passed through, §S.12).
     pub(super) filtered: bool,
+    /// Those of a scene run on the GPU where the frame clock draws it.
+    pub(super) filters_on_gpu: bool,
+    /// Its pictures held back by its delays (§S.28).
+    pub(super) delayed: bool,
 }
 
 impl InputFacts {
     /// The facts of `slot` now. `held`: received for a reason that isn't in the slot (a track
-    /// of a sound-track recording, a camera moved over its own connection).
-    fn of(slot: &Slot, held: bool) -> InputFacts {
+    /// of a sound-track recording, a camera moved over its own connection). `on_gpu`: the frame
+    /// clock draws the scenes on the GPU.
+    fn of(slot: &Slot, held: bool, on_gpu: bool) -> InputFacts {
         let (follows, delay) = match slot.source() {
             Source::Ptz { camera, .. } => (Some(*camera), false),
             Source::Virtual { input, .. } => (Some(*input), false),
@@ -43,9 +53,15 @@ impl InputFacts {
         InputFacts {
             follows,
             delay,
+            shot: matches!(slot.source(), Source::Virtual { .. }),
             iso,
             kept: iso || held || slot.link.keep_active.load(Ordering::Relaxed),
             filtered: slot.pics.filters.lock_ok().is_some(),
+            #[cfg(feature = "gpu")]
+            filters_on_gpu: on_gpu && slot.pics.gpu_filters.takes(FILTERS_WIDE),
+            #[cfg(not(feature = "gpu"))]
+            filters_on_gpu: on_gpu,
+            delayed: !hold_of(slot).is_zero(),
         }
     }
 }
@@ -67,9 +83,10 @@ pub(super) fn facts_of(
     let tracks = sh.sound.tracks.lock_ok();
     held.extend(tracks.iter().flat_map(|r| &r.inputs));
     drop(tracks);
+    let on_gpu = sh.clock.scenes_left.lock_ok().is_some();
     inputs
         .iter()
-        .map(|(id, slot)| (*id, InputFacts::of(slot, held.contains(id))))
+        .map(|(id, slot)| (*id, InputFacts::of(slot, held.contains(id), on_gpu)))
         .collect()
 }
 
@@ -85,12 +102,18 @@ pub(super) struct UsageViews {
     pub(super) mixes_on_gpu: bool,
     /// A preview output is sent (its bus is taken whole on the CPU).
     pub(super) preview_out: bool,
+    /// The virtual shots the frame clock cut out itself for the last frame (`ClockScenes`).
+    pub(super) shots_cut: BTreeSet<u32>,
 }
 
 impl UsageViews {
-    /// The views as they are now. Thumbnails asked for longer ago than they are kept are
-    /// forgotten here.
-    pub(super) fn now(sh: &Shared, inputs: &BTreeMap<u32, Arc<Slot>>) -> UsageViews {
+    /// The views as they are now (`shots_cut` as there). Thumbnails asked for longer ago than
+    /// they are kept are forgotten here.
+    pub(super) fn now(
+        sh: &Shared,
+        inputs: &BTreeMap<u32, Arc<Slot>>,
+        shots_cut: BTreeSet<u32>,
+    ) -> UsageViews {
         let mut tiles = Vec::new();
         if multiview_wanted(sh) {
             for t in layout_of(sh, inputs) {
@@ -109,6 +132,7 @@ impl UsageViews {
             thumbs,
             mixes_on_gpu: sh.comp.mixes_on_gpu.load(Ordering::Relaxed),
             preview_out: sh.outs.preview_out.is_some(),
+            shots_cut,
         }
     }
 }
@@ -136,6 +160,13 @@ pub(super) struct Usage {
     /// while the mixes are composed on the CPU, the preview's while a preview output is
     /// sent. (A virtual shot not in here is made small: the GPU crops it itself.)
     pub(super) whole: BTreeSet<u32>,
+    /// The scenes to draw at the program's size ([`drawn_scenes_of`]).
+    pub(super) scenes: BTreeSet<u32>,
+    /// The virtual shots shown in a scene that is drawn, on a mix's bus too.
+    pub(super) shots_in_scenes: BTreeSet<u32>,
+    /// Those with filters of their own on a bus as they are: the filters run on the whole
+    /// shot, not on what the GPU crops out of the camera's picture as it composes.
+    pub(super) shots_filtered: BTreeSet<u32>,
 }
 
 impl Usage {
@@ -181,6 +212,20 @@ impl Usage {
             held: held_of(s, scenes, facts),
             tiles,
             whole: whole_of(s, scenes, facts, views),
+            scenes: {
+                let mut drawn = drawn_scenes_of(s, scenes, facts);
+                drawn.retain(|id| scenes.contains_key(id));
+                drawn
+            },
+            shots_in_scenes: shots_in_scenes(s, scenes, facts),
+            shots_filtered: {
+                let shown = buses_of(s).into_iter();
+                let filtered = |id: &u32| facts.get(id).is_some_and(|f| f.shot && f.filtered);
+                shown
+                    .filter_map(|b| resolved(b, scenes, facts))
+                    .filter(filtered)
+                    .collect()
+            },
         }
     }
 }
@@ -302,12 +347,19 @@ fn held_of(s: &State, scenes: &Scenes, facts: &BTreeMap<u32, InputFacts>) -> BTr
     held
 }
 
-/// What the scene worker draws at the program's size (with the scenes inside each): the
-/// buses' scenes, stinger clips, the luma wipe's pattern, ISOs and what delays show (ids
-/// that are not scenes are passed over there). Called by the scene worker itself, with
-/// the state as it is when it draws: it draws ahead of the frame, and a usage the frame
-/// clock made would be up to a frame behind a cut to a scene not drawn yet.
-pub(super) fn drawn_scenes_of(s: &State, facts: &BTreeMap<u32, InputFacts>) -> BTreeSet<u32> {
+/// What is drawn at the program's size (with the scenes inside each): the buses' scenes,
+/// stinger clips, the luma wipe's pattern, ISOs, what other inputs show (a delay input, a
+/// virtual shot cut out of it), and of those inside a mix's scenes the ones whose own filters
+/// can't be run as the mix is drawn (ids that are not scenes are passed over there). For a frame,
+/// by its own state ([`Usage::scenes`]). Called by the
+/// scene worker itself too, with the state as it is when it draws: it draws ahead of the
+/// frame, and a usage the frame clock made would be up to a frame behind a cut to a scene not
+/// drawn yet.
+pub(super) fn drawn_scenes_of(
+    s: &State,
+    scenes: &Scenes,
+    facts: &BTreeMap<u32, InputFacts>,
+) -> BTreeSet<u32> {
     let mut drawn: BTreeSet<u32> = [s.program, s.preview].into_iter().flatten().collect();
     drawn.extend(s.stingers.iter().flatten().map(|st| st.input));
     if let Kind::Luma { pattern, .. } = s.kind {
@@ -317,13 +369,66 @@ pub(super) fn drawn_scenes_of(s: &State, facts: &BTreeMap<u32, InputFacts>) -> B
         if f.iso {
             drawn.insert(*id);
         }
-        if f.delay
-            && let Some(src) = f.follows
-        {
-            drawn.insert(src);
+        // (Whether it is on a bus or not: its own pictures are made of it for its tile.)
+        drawn.extend(f.follows);
+    }
+    // (A mix draws its scenes at its own size, with their filters and picture delays
+    // ([`MixScenes`]); one that follows the program shows what the program does.)
+    for m in s.mixes.values().filter(|m| !m.follow) {
+        let there = m.width.is_multiple_of(FILTERS_WIDE);
+        let from_here = |id: &u32| {
+            let f = facts.get(id);
+            f.is_some_and(|f| f.filtered && !(f.filters_on_gpu && there))
+        };
+        let pattern = match m.kind {
+            Kind::Luma { pattern, .. } => Some(pattern),
+            _ => None,
+        };
+        let buses = m.buses(s.program, s.preview);
+        for b in buses.into_iter().chain([pattern]) {
+            let mut inside = shown_by(b, scenes, facts);
+            if let Some(b) = b {
+                inside.remove(&b);
+            }
+            drawn.extend(inside.into_iter().filter(from_here));
         }
     }
     drawn
+}
+
+/// The program's buses and the mixes'.
+fn buses_of(s: &State) -> Vec<Option<u32>> {
+    let mut buses = vec![s.program, s.preview];
+    buses.extend(s.mixes.values().flat_map(|m| m.buses(s.program, s.preview)));
+    buses
+}
+
+/// What bus `b` shows, a scene that passes one input through being that input
+/// ([`resolve_with`]).
+fn resolved(b: Option<u32>, scenes: &Scenes, facts: &BTreeMap<u32, InputFacts>) -> Option<u32> {
+    resolve_with(
+        b,
+        scenes,
+        |src| facts.contains_key(&src),
+        |scene| facts.get(&scene).is_some_and(|f| !f.filtered),
+    )
+}
+
+/// The virtual shots in the scenes that are drawn ([`Usage::shots_in_scenes`]).
+fn shots_in_scenes(s: &State, scenes: &Scenes, facts: &BTreeMap<u32, InputFacts>) -> BTreeSet<u32> {
+    let mut roots = buses_of(s);
+    roots.extend(drawn_scenes_of(s, scenes, facts).into_iter().map(Some));
+    let drawn: BTreeSet<u32> = roots
+        .into_iter()
+        .filter_map(|b| resolved(b, scenes, facts))
+        .filter(|r| scenes.contains_key(r))
+        .collect();
+    let mut shots = BTreeSet::new();
+    for scene in drawn {
+        shots.extend(shown_by(Some(scene), scenes, facts));
+    }
+    shots.retain(|id| facts.get(id).is_some_and(|f| f.shot));
+    shots
 }
 
 /// What the CPU takes whole ([`Usage::whole`]).
@@ -333,29 +438,24 @@ fn whole_of(
     facts: &BTreeMap<u32, InputFacts>,
     views: &UsageViews,
 ) -> BTreeSet<u32> {
-    let resolve = |b: Option<u32>| {
-        resolve_with(
-            b,
-            scenes,
-            |src| facts.contains_key(&src),
-            |scene| facts.get(&scene).is_some_and(|f| !f.filtered),
-        )
-    };
+    let resolve = |b: Option<u32>| resolved(b, scenes, facts);
     let mut whole = BTreeSet::new();
     // Shown by a delay.
     whole.extend(facts.values().filter(|f| f.delay).filter_map(|f| f.follows));
-    // In a scene on a bus that is drawn (not passed through): drawn there from it.
-    let mut buses = vec![s.program, s.preview];
-    buses.extend(s.mixes.values().flat_map(|m| m.buses(s.program, s.preview)));
-    for b in buses {
-        if let Some(r) = resolve(b)
-            && scenes.contains_key(&r)
-        {
+    // In a scene on a bus that is drawn (not passed through): drawn there from it. A virtual
+    // shot with filters on a bus as it is: from it too. But not one the frame clock cuts out
+    // itself.
+    let cut = |i: &u32| views.shots_cut.contains(i);
+    for b in buses_of(s) {
+        let Some(r) = resolve(b) else { continue };
+        if scenes.contains_key(&r) {
             whole.extend(
                 shown_by(Some(r), scenes, facts)
                     .into_iter()
-                    .filter(|&i| i != r),
+                    .filter(|i| *i != r && !cut(i)),
             );
+        } else if facts.get(&r).is_some_and(|f| f.shot && f.filtered) && !cut(&r) {
+            whole.insert(r);
         }
     }
     whole.extend(s.stingers.iter().flatten().map(|st| st.input));
@@ -409,6 +509,7 @@ mod tests {
             5,
             InputFacts {
                 follows: Some(1),
+                shot: true,
                 ..Default::default()
             },
         );
@@ -432,7 +533,9 @@ mod tests {
             delay_ms: 0,
             audio_denoise: false,
             last_stage: LastStage::default(),
+            mdns_fallback: None,
             net_wait: NET_WAIT,
+            net_safety_pct: NET_SAFETY_PCT,
             take_feed: false,
             triggers: Vec::new(),
             stingers: vec![None; STINGERS],
@@ -440,6 +543,7 @@ mod tests {
             mixes: BTreeMap::new(),
             monitor: Monitor::default(),
             chroma: crate::chroma::ChromaPrefs::default(),
+            mixing: crate::mixing::MixingPrefs::default(),
         }
     }
 
@@ -518,8 +622,8 @@ mod tests {
     fn a_scene_inside_a_scene_is_on_air_with_what_it_shows() {
         let u = usage(&state(Some(13), None));
         assert_eq!(u.on_air, set(&[13, 11, 2, 3]));
-        let (_, facts) = setup();
-        assert!(drawn_scenes_of(&state(Some(13), None), &facts).contains(&13));
+        let (scenes, facts) = setup();
+        assert!(drawn_scenes_of(&state(Some(13), None), &scenes, &facts).contains(&13));
         // The hidden-or-shown walk holds the inner scene too (received, ready).
         assert!(u.held.contains(&11) && u.held.contains(&2));
         // A virtual shot in a scene: it and its camera are on air, and it is taken whole
@@ -542,6 +646,113 @@ mod tests {
         );
         assert!(u.on_air.contains(&5) && u.on_air.contains(&1));
         assert!(!u.whole.contains(&5), "passed through: the GPU crops it");
+    }
+
+    /// The scenes to draw for a frame, and the virtual shots shown in them: as the frame's own
+    /// state has them, so a scene cut to is among them at once. A shot with filters of its own
+    /// is cut out whole on a bus too. The workers make no whole pictures of those the frame
+    /// clock cut out itself.
+    #[test]
+    fn a_frame_knows_the_scenes_and_shots_to_draw() {
+        let u = usage(&state(Some(10), Some(14)));
+        assert_eq!(
+            (&u.scenes, &u.shots_in_scenes),
+            (&set(&[10, 14]), &set(&[5]))
+        );
+        assert!(u.shots_filtered.is_empty());
+        let (scenes, mut facts) = setup();
+        let mut s = state(Some(5), Some(1));
+        let of = |s: &State, facts: &BTreeMap<u32, InputFacts>, cut: &[u32]| {
+            let views = UsageViews {
+                mixes_on_gpu: true,
+                shots_cut: set(cut),
+                ..Default::default()
+            };
+            Usage::of(s, &scenes, facts, &views)
+        };
+        let u = of(&s, &facts, &[]);
+        assert!(u.scenes.is_empty() && u.shots_filtered.is_empty());
+        assert!(!u.whole.contains(&5), "the GPU crops it");
+        // Filters on it.
+        if let Some(f) = facts.get_mut(&5) {
+            f.filtered = true;
+        }
+        let u = of(&s, &facts, &[]);
+        assert_eq!(u.shots_filtered, set(&[5]));
+        assert!(u.whole.contains(&5), "until the frame clock cuts it");
+        assert!(!of(&s, &facts, &[5]).whole.contains(&5));
+        // In a scene.
+        s.program = Some(14);
+        assert!(of(&s, &facts, &[]).whole.contains(&5));
+        assert!(!of(&s, &facts, &[5]).whole.contains(&5));
+        // Shown by a delay input: whole, whoever cuts it.
+        facts.insert(
+            6,
+            InputFacts {
+                follows: Some(5),
+                delay: true,
+                ..Default::default()
+            },
+        );
+        assert!(of(&s, &facts, &[5]).whole.contains(&5));
+    }
+
+    /// A scene shown only through a virtual shot of it is drawn for that; and one with filters
+    /// inside another on a mix's bus alone where the GPU doesn't run them as the mix is drawn:
+    /// the mix takes its input's picture then, and draws all others itself.
+    #[test]
+    fn a_scene_is_drawn_for_whatever_takes_its_picture() {
+        let (scenes, mut facts) = setup();
+        let of = |s: &State, facts: &BTreeMap<u32, InputFacts>| {
+            Usage::of(s, &scenes, facts, &UsageViews::default()).scenes
+        };
+        let mut s = state(Some(7), None);
+        assert_eq!(of(&s, &facts), set(&[]));
+        let shot = InputFacts {
+            follows: Some(12),
+            shot: true,
+            ..Default::default()
+        };
+        facts.insert(7, shot);
+        assert_eq!(of(&s, &facts), set(&[12]));
+        facts.remove(&7);
+        s.program = None;
+        s.mixes.insert(
+            1,
+            MixState {
+                name: "Side".into(),
+                slot: 0,
+                width: 1280,
+                height: 720,
+                program: Some(13),
+                preview: None,
+                kind: Kind::Mix,
+                duration: 1.0,
+                position: 0.0,
+                running: false,
+                follow: false,
+                dropped: Default::default(),
+            },
+        );
+        assert_eq!(of(&s, &facts), set(&[]));
+        if let Some(f) = facts.get_mut(&11) {
+            f.filtered = true;
+        }
+        assert_eq!(of(&s, &facts), set(&[11]));
+        // On the bus itself: filtered after it is drawn, wherever that is.
+        if let Some(f) = facts.get_mut(&13) {
+            (f.filtered, f.delayed) = (true, true);
+        }
+        assert_eq!(of(&s, &facts), set(&[11]));
+        if let Some(f) = facts.get_mut(&11) {
+            f.filters_on_gpu = true;
+        }
+        assert_eq!(of(&s, &facts), set(&[]));
+        // A width the GPU's filters don't take.
+        if let Some(m) = s.mixes.get_mut(&1) {
+            m.width = 1282;
+        }
+        assert_eq!(of(&s, &facts), set(&[11]));
     }
 
     /// A key (a title keyed over the program's camera) is on air while its layer shows;

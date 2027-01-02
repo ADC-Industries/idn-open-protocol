@@ -398,13 +398,44 @@ fn a_changed_address_keeps_the_browsers_membership() {
         interface: Some(old),
     })
     .unwrap();
-    if q.joined != [old] {
+    let joined = |q: &MdnsQuerier| q.joined.iter().map(|i| i.0).collect::<Vec<_>>();
+    if joined(&q) != [old] {
         idn_common::testing::skip("network", "no multicast on the loopback interface here");
         return;
     }
-    q.use_interfaces(vec![new]);
-    assert_eq!(q.joined, [new]);
+    q.use_interfaces(vec![(new, 0)]);
+    assert_eq!(joined(&q), [new]);
     assert!(q.shared.is_some());
+}
+
+/// A card that went away and came back with the same address is in no group: it is joined
+/// again, and asked through a new socket. A look that doesn't know its number changes nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_card_that_came_back_is_joined_again() {
+    let addr = Ipv4Addr::LOCALHOST;
+    let mut q = MdnsQuerier::open(&BrowseOptions {
+        interface: Some(addr),
+    })
+    .unwrap();
+    if q.joined.is_empty() || q.oneshot.is_empty() {
+        idn_common::testing::skip("network", "no multicast on the loopback interface here");
+        return;
+    }
+    // SAFETY: a NUL-terminated name.
+    let lo = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
+    // (As the system numbers it, so that it can be left by that.)
+    q.use_interfaces(vec![(addr, lo)]);
+    q.joined = vec![(addr, lo)];
+    q.oneshot[0].0 = (addr, lo);
+    q.use_interfaces(vec![(addr, 0)]);
+    assert_eq!(q.joined, [(addr, lo)]);
+    assert_eq!(q.oneshot[0].0, (addr, lo));
+    // (The system refuses a group joined twice: that it is in with the new number says the
+    // old one was left and the group joined again.)
+    q.use_interfaces(vec![(addr, lo + 1)]);
+    assert_eq!(q.joined, [(addr, lo + 1)]);
+    assert_eq!(q.oneshot[0].0, (addr, lo + 1));
 }
 
 /// The preferred interface is chosen again when asked, and says whether it changed.
@@ -420,21 +451,21 @@ fn the_preferred_interface_is_chosen_again() {
 #[test]
 fn a_browser_picks_up_interfaces_that_come_up_later() {
     let real = mdns_interfaces(&BrowseOptions { interface: None });
-    if real == [Ipv4Addr::UNSPECIFIED] {
+    if real == [(Ipv4Addr::UNSPECIFIED, 0)] {
         idn_common::testing::skip("network", "no multicast interface here");
         return;
     }
     let mut q = MdnsQuerier::open(&BrowseOptions { interface: None }).unwrap();
     // As at boot, before DHCP: nothing but the placeholder.
-    q.use_interfaces(vec![Ipv4Addr::UNSPECIFIED]);
+    q.use_interfaces(vec![(Ipv4Addr::UNSPECIFIED, 0)]);
     assert!(q.refresh(), "new interfaces are noticed");
     assert_eq!(q.ifaces, real);
     assert_eq!(q.oneshot.len(), real.len());
     assert!(q.oneshot.iter().all(|(i, _)| real.contains(i)));
     assert!(!q.refresh(), "nothing changed since");
-    // A fixed interface is never changed.
+    // A fixed interface is changed for no other.
     let mut fixed = MdnsQuerier::open(&BrowseOptions {
-        interface: Some(real[0]),
+        interface: Some(real[0].0),
     })
     .unwrap();
     assert!(!fixed.refresh());
@@ -461,7 +492,7 @@ fn a_browsers_list_never_goes_empty_as_the_list_server_moves() {
     };
     let _at_old = ds::SourceRegistration::start(a, &published("DESK (Main)", 15_991));
     let node = Arc::new(ListAddress::new(Some(&a.to_string())));
-    let browser = Browser::on(None, ListServer::Node(node.clone())).unwrap();
+    let browser = Browser::on(None, ListServer::Node(node.clone()), None).unwrap();
     let port = || {
         let all = browser.sources();
         all.iter().find(|s| s.name == "DESK (Main)").map(|s| s.port)
@@ -491,4 +522,37 @@ fn a_browsers_list_never_goes_empty_as_the_list_server_moves() {
         assert_eq!(port(), Some(15_992), "held while mDNS looks");
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// The Discovery Server stops and starts again at the same address: its list is empty until the
+/// programs have signed up again, the browser's never.
+#[test]
+fn a_browsers_list_never_goes_empty_as_the_list_server_starts_again() {
+    let server = DiscoveryServer::start(0).unwrap();
+    let port = server.port();
+    let at = SocketAddr::from(([127, 0, 0, 1], port));
+    let _desk = ds::SourceRegistration::start(
+        at,
+        &responder::Published {
+            name: "DESK (Again)".into(),
+            port: 15_993,
+            groups: vec!["public".into()],
+            routing: false,
+            idn_ext: None,
+        },
+    );
+    let browser = Browser::on(None, ListServer::Fixed(at), None).unwrap();
+    let there = || browser.sources().iter().any(|s| s.name == "DESK (Again)");
+    idn_common::testing::wait_for("the desk", Duration::from_secs(15), there);
+    while browser.recv(Duration::ZERO).is_some() {}
+    drop(server);
+    let _again = DiscoveryServer::start(port).unwrap();
+    // (The browser is back after 1 s, the desk signs up again after `ds::RETRY`.)
+    let end = std::time::Instant::now() + ds::RETRY * 3;
+    while std::time::Instant::now() < end {
+        assert!(there());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let told = browser.recv(Duration::ZERO);
+    assert!(told.is_none(), "{told:?}");
 }

@@ -149,7 +149,11 @@ test('voice and messaging as options and while it runs', { timeout: 60000 }, asy
   assert.deepEqual(await ep.setFeatures({ data: false }), { voice: false, messaging: false, data: false });
   await assert.rejects(ep.sendData(['person:U1'], 'orders', 'x'), code('turned_off'));
   assert.deepEqual(await ep.setFeatures({ data: true }), { voice: false, messaging: false, data: true });
-  assert.deepEqual(await ep.sendData(['person:U1'], 'orders', 'x'), { sessions: 0 });
+  const nobody = await ep.sendData(['person:U1'], 'orders', 'x');
+  assert.deepEqual({ ...nobody, push: 0 }, { sessions: 0, push: 0, kept: 0 });
+  assert.deepEqual(await ep.dataState(nobody.push), []);
+  await assert.rejects(ep.dataState(1), code('not_found'));
+  await assert.rejects(ep.dataState(-1), code('bad_request'));
   assert.deepEqual(await ep.voiceSessions(), []);
   await assert.rejects(ep.sendData('person:U1', 'orders', 'x'), code('bad_request'));
   await assert.rejects(ep.answerData(1, 'ok'), code('not_found'));
@@ -211,9 +215,14 @@ test('app data over the socket: asked, answered, pushed, sessions told', { timeo
   assert.equal(answer.payload, 'taken');
   await assert.rejects(ep.answerData(body.request, 'ok'), code('not_found'));
 
-  assert.deepEqual(await ep.sendData(['person:U17', 'person:U18'], 'orders/due', 'now'), { sessions: 1 });
+  const sent = await ep.sendData(['person:U17', 'person:U18'], 'orders/due', 'now');
+  assert.deepEqual({ ...sent, push: 0 }, { sessions: 1, push: 0, kept: 0 });
   const pushed = await ws.got.waitFor((m) => m.t === 'data');
   assert.deepEqual([pushed.topic, pushed.payload], ['orders/due', 'now']);
+  // (This socket said nothing of acknowledging.)
+  const became = await s.waitFor((m) => m.type === 'voice.data_delivered');
+  assert.deepEqual(became.body, { push: sent.push, key: 'person:U17', session: me.session, state: 'no_ack' });
+  assert.deepEqual(await ep.dataState(sent.push), [became.body]);
 
   // Withdrawn: its session ends, and the application is told.
   await ep.request('DELETE', '/voice/api/person/U17');

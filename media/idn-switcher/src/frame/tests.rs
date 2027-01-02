@@ -69,6 +69,36 @@ fn a_picture_without_samples_comes_out_black() {
     }
 }
 
+/// A 4:2:0 picture made 4:2:2 keeps its luma where it is, not copied, and has each row of its
+/// chroma twice; an odd height too.
+#[test]
+fn a_half_chroma_picture_keeps_its_luma() {
+    let (w, h) = (64usize, 35usize);
+    let (cw, ch) = (w / 2, h.div_ceil(2));
+    let plane = |width: usize, height: usize| Plane {
+        width,
+        height,
+        data: (0..width * height).map(|i| (i / width) as u8).collect(),
+    };
+    let p = Picture {
+        fourcc: Fourcc::Shq0,
+        width: w,
+        height: h,
+        format: idn_open_protocol::shq::Format::New,
+        quality: 100,
+        short_dc: false,
+        high_precision: false,
+        planes: vec![plane(w, h), plane(cw, ch), plane(cw, ch)],
+        precise: None,
+        coefficients: None,
+    };
+    let (copied, luma) = (Frame::from_picture(&p), p.planes[0].data.as_ptr());
+    let f = Frame::from_owned(p);
+    assert_eq!(f.y().as_ptr(), luma);
+    assert_eq!(f, copied);
+    assert!((0..h).all(|y| f.cb()[y * cw] as usize == y / 2));
+}
+
 /// A picture as a JPEG: well formed, smaller than its samples; odd sizes too.
 #[test]
 fn a_frame_makes_a_jpeg() {
@@ -675,6 +705,33 @@ fn memory_counted_as_allocated_and_made_to_fit() {
     let before = g.bytes();
     g.fit_memory();
     assert_eq!(g.bytes(), before);
+}
+
+/// How long a picture that was read from the GPU takes to go up there again is noted on the thread
+/// it goes up on, each time and all its parts; what goes up of it is its samples, with the 16 bits
+/// it is kept with. Of others nothing is noted.
+#[cfg(feature = "gpu")]
+#[test]
+fn what_goes_up_again_is_measured() {
+    let ms = std::time::Duration::from_millis;
+    let plain = Frame::solid(32, 16, Ycc::WHITE);
+    let mut f = Frame::solid(32, 16, Ycc::WHITE).into_brought();
+    assert!(f.to_go_up() && !plain.to_go_up() && !f.clone().to_go_up());
+    plain.went_up(ms(9));
+    assert_eq!(Frame::gone_up(), ms(0));
+    f.went_up(ms(3));
+    f.went_up(ms(2));
+    assert_eq!(Frame::gone_up(), ms(5));
+    // (For another input, some seconds later: the whole of it again.)
+    assert!(f.to_go_up());
+    f.went_up(ms(4));
+    assert_eq!(Frame::gone_up(), ms(4));
+    assert_eq!(f.up_bytes(), 2 * 32 * 16);
+    f.original = Some(Arc::new(Original {
+        color: ColorConfig::default(),
+        samples: Samples::Here([vec![0; 32 * 16], vec![0; 16 * 16], vec![0; 16 * 16]]),
+    }));
+    assert_eq!(f.up_bytes(), 3 * 2 * 32 * 16);
 }
 
 /// A picture that can't be read back from the GPU is the last one of its source that was,

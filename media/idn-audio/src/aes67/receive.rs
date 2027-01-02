@@ -76,7 +76,7 @@ impl Aes67Receiver {
         let clock: Arc<Mutex<Option<(String, u8)>>> = Arc::new(Mutex::new(d.ptp.clone()));
         let th_clock = clock.clone();
         let iface = local_address(cfg.interface);
-        let sock = receiver_socket(d.group, d.port, iface)?;
+        let mut sock = receiver_socket(d.group, d.port, iface)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stats: Arc<Mutex<RecvStats>> = Arc::default();
         let received = Arc::new(AtomicU64::new(0));
@@ -102,6 +102,8 @@ impl Aes67Receiver {
                 // (Its address too: the numbers are easily copied.)
                 let mut source: Option<Held> = None;
                 let mut far_behind = 0u32;
+                // Nothing came at the last turn; the group is to be joined again.
+                let (mut quiet, mut again) = (false, false);
                 // (Kept whoever sends: a new sender's gaps are no freer.)
                 let mut silence = SilenceLeft::new(Instant::now());
                 // The site's clock, while the stream's as last announced
@@ -112,13 +114,23 @@ impl Aes67Receiver {
                         .as_ref()
                         .and_then(|(g, _)| idn_open_protocol::node::clock::site_clock_of(g))
                 };
+                let mut card = idn_open_protocol::discovery::ifaces::Returns::watch(&[iface]);
                 while !s.load(Ordering::Relaxed) {
+                    // (A card that went away and came back is in no group: joined again, once
+                    // nothing comes.)
+                    if quiet {
+                        again |= card.came_back();
+                        if again && let Ok(new) = receiver_socket(d.group, d.port, iface) {
+                            (sock, again) = (new, false);
+                        }
+                    }
                     // (Datagrams can come without a break.)
                     pause.turn();
                     let (n, from) = match idn_common::net::recv_or_wait(&sock, &mut buf) {
                         Some((n, from)) => (n, Some(from.ip())),
                         None => (0, None),
                     };
+                    quiet = n == 0;
                     if let Some(from) = from.filter(|_| n > 0) {
                         rx.fetch_add(1, Ordering::Relaxed);
                         let Some(p) = parse_rtp(&buf[..n]) else {

@@ -548,6 +548,12 @@ impl Switcher {
         &self.shared.outs.program_out
     }
 
+    /// How late the program's pictures are by the switcher's own plan: beside what is measured
+    /// of its output from there on. As the state's `program_delay`.
+    pub fn planned_delay(&self) -> PlannedDelay {
+        *self.shared.clock.planned.lock_ok()
+    }
+
     /// Every output, for screens and other local viewers (Wave 3, idn-display): what it
     /// is (`program`, `preview`, `multiview`, `monitor`, `mix`), its full name and its
     /// port on this machine.
@@ -686,9 +692,68 @@ impl Switcher {
         self.shared.clock.frame_sync.load(Ordering::Relaxed)
     }
 
+    /// The memory delayed pictures may take, and who pays where that isn't enough: the delay
+    /// (it shows fewer pictures) or the program (its frames may be late). Changes only what is
+    /// given, at once: with more room, an input that showed fewer pictures keeps all again as far
+    /// as they fit; with less, what is too much is read from the GPU, or fewer are kept. A figure
+    /// past what this machine or its GPU has is refused.
+    pub fn set_delay_memory(&self, change: DelayMemory) -> Result<(), String> {
+        self.change_delay_memory(change, false)
+    }
+
+    /// [`set_delay_memory`](Self::set_delay_memory) with what was `saved` by an earlier run:
+    /// nothing is refused, and nothing in force past what there is here.
+    pub(crate) fn take_delay_memory(&self, saved: DelayMemory) {
+        let _ = self.change_delay_memory(saved, true);
+    }
+
+    fn change_delay_memory(&self, change: DelayMemory, saved: bool) -> Result<(), String> {
+        let _more = self.shared.comp.limits.change(change, saved)?;
+        #[cfg(feature = "gpu")]
+        self.shared.comp.kept_on_gpu.changed(_more);
+        self.edit(|_| Ok(()))
+    }
+
+    /// What of it is set, for saving.
+    pub fn delay_memory(&self) -> DelayMemory {
+        self.shared.comp.limits.set()
+    }
+
     /// The compositor's chroma setting as set (§S.2a), for saving.
     pub fn compositor_chroma(&self) -> crate::chroma::ChromaPrefs {
         self.shared.state.lock_ok().chroma
+    }
+
+    /// How the GPU compositor mixes the program (§S.9): `auto` (in linear light where the GPU
+    /// keeps up with it, as measured), linear, or on the coded samples; `knee` (0–1) and
+    /// `peak_nits` (203–10000) are how light above the SDR white is brought under it in linear
+    /// mixing. Changes only what is given. What a transition looks like doesn't change on air:
+    /// another way of mixing waits until nothing is on the program (the state's `mixing` says
+    /// so); `knee` and `peak_nits` are taken by the next frame. A `setting` given again gives a
+    /// GPU that fell behind another chance.
+    pub fn set_compositor_mixing(
+        &self,
+        setting: Option<crate::mixing::MixingSetting>,
+        knee: Option<f32>,
+        peak_nits: Option<f32>,
+    ) -> Result<(), String> {
+        self.edit(|s| {
+            let mut m = s.mixing.with_shoulder(knee, peak_nits)?;
+            if let Some(v) = setting {
+                m.setting = v;
+            }
+            s.mixing = m;
+            Ok(())
+        })?;
+        if setting.is_some() {
+            self.shared.comp.mixing.lock_ok().chooser.set_anew();
+        }
+        Ok(())
+    }
+
+    /// The compositor's mixing as set (§S.9), for saving.
+    pub fn compositor_mixing(&self) -> crate::mixing::MixingPrefs {
+        self.shared.state.lock_ok().mixing
     }
 
     pub(super) fn edit(

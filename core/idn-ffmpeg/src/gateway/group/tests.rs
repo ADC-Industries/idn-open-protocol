@@ -2,10 +2,12 @@ use super::{
     DEEP_AGAIN, Depth, EightBit, EncodeState, Encoding, PLAIN_LEFT_OUT, TenBit,
     drop_picture_keep_sound, fit, gap_to_fill, silence_len,
 };
+use crate::gateway::picture::Picture;
 use crate::gateway::{State, StreamSettings, testing};
 use idn_open_protocol::api::TappedFrame;
 use idn_open_protocol::codec::{Encoded, VideoEncoder};
-use idn_open_protocol::shq::{Fourcc, Plane};
+use idn_open_protocol::color::{ColorConfig, Transfer};
+use idn_open_protocol::shq::{Fourcc, Plane, Plane16};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -30,7 +32,7 @@ fn frame() -> TappedFrame {
 #[test]
 fn a_dropped_picture_keeps_its_sound_and_spares_other_groups() {
     // Only this group has it: changed in place.
-    let mut only = Arc::new(frame());
+    let mut only = Arc::new(Picture::from(frame()));
     drop_picture_keep_sound(&mut only);
     assert!(only.planes.is_empty());
     assert_eq!(only.width, 0);
@@ -40,7 +42,7 @@ fn a_dropped_picture_keeps_its_sound_and_spares_other_groups() {
 
     // Shared: this group's entry becomes the sound alone; the other's keeps its
     // picture.
-    let other = Arc::new(frame());
+    let other = Arc::new(Picture::from(frame()));
     let mut mine = other.clone();
     drop_picture_keep_sound(&mut mine);
     assert!(!Arc::ptr_eq(&mine, &other));
@@ -176,6 +178,60 @@ fn an_hdr_stream_comes_back_after_pictures_without_16_bits() {
     assert!(st.venc.is_some() && st.enc.open_is_hdr());
 }
 
+/// Pictures in other colours than the encoder was opened for: a few are left out where they are
+/// of another transfer (an SDR picture never goes into a PQ video), encoded where only the rest
+/// differs; more open the encoder again.
+#[test]
+fn other_colours_get_an_encoder_of_their_own() {
+    for (same_transfer, meanwhile) in [(false, Depth::Drop), (true, Depth::Keep)] {
+        let mut e = Encoding::new();
+        for _ in 0..3 {
+            for _ in 0..PLAIN_LEFT_OUT {
+                assert_eq!(e.colours(false, same_transfer), meanwhile);
+            }
+            assert_eq!(e.colours(true, true), Depth::Keep, "counted in a row");
+        }
+        for _ in 0..PLAIN_LEFT_OUT {
+            assert_eq!(e.colours(false, same_transfer), meanwhile);
+        }
+        assert_eq!(e.colours(false, same_transfer), Depth::Reopen);
+    }
+
+    // In the group, with an encoder of 10 bits open in `colour`.
+    let g = testing::group(Vec::new());
+    let ff = crate::Ffmpeg::probe();
+    let open = |colour| {
+        let mut st = EncodeState::new(1);
+        st.enc.installed(true);
+        st.colour = Some(colour);
+        st.venc = Some((Box::new(Fake { works: true }), (4, 2), 6_000_000));
+        st
+    };
+    let mut deep = frame();
+    let sixteen = |p: &Plane| Plane16 {
+        width: p.width,
+        height: p.height,
+        data: p.data.iter().map(|&v| u16::from(v) << 8).collect(),
+    };
+    deep.precise = Some(Arc::new(frame().planes.iter().map(sixteen).collect()));
+    let pq = ColorConfig {
+        transfer: Transfer::Pq,
+        ..Default::default()
+    };
+    // SDR pictures above 8 bits, a PQ video: left out, the encoder kept.
+    let mut st = open(pq);
+    for _ in 0..PLAIN_LEFT_OUT {
+        assert!(!g.open_video(&ff, &mut st, &deep, (4, 2)));
+    }
+    assert!(st.venc.is_some());
+    // An SDR video of 10 bits takes them, and 8-bit ones between them.
+    let mut st = open(ColorConfig::default());
+    for f in [&deep, &frame(), &deep] {
+        assert!(g.open_video(&ff, &mut st, f, (4, 2)));
+    }
+    assert!(st.venc.is_some() && st.enc.open_is_hdr());
+}
+
 /// An HDR picture never goes to the GPU encoder path: no encoder opened on the GPU
 /// for 10 bits, and none drawn into on the GPU (it isn't tone-mapped there).
 #[test]
@@ -254,7 +310,7 @@ fn a_live_recording_without_an_encoder_isnt_shown_live() {
     let picture = |st: &mut EncodeState, works: bool| {
         st.enc.opened(false, true);
         st.venc = Some((Box::new(Fake { works }), (4, 2), 6_000_000));
-        g.encode_picture(st, &frame(), (4, 2), 0, true);
+        g.encode_picture(st, &frame().into(), (4, 2), 0, true);
     };
     for _ in 0..2 {
         picture(&mut st, false);
@@ -304,7 +360,7 @@ fn a_step_back_in_the_stamps_carries_the_time_on() {
     assert_eq!(st.origin(&at(4 * s + period - 200_000), false, later), t0);
     // Sound alone, 3 s behind: left alone.
     let mut sound = at(s);
-    sound.planes = Arc::default();
+    sound.planes = Default::default();
     assert_eq!(st.origin(&sound, false, later), t0);
     assert_eq!(st.origin(&at(4 * s + 2 * period), false, later), t0);
 }
@@ -372,7 +428,7 @@ fn a_step_forward_in_the_stamps_is_taken_out() {
     let mut st = EncodeState::new(1);
     st.origin(&at(5 * s, true), true, now);
     let mut sound = at(5 * s + 4_000_000, true);
-    sound.planes = Arc::default();
+    sound.planes = Default::default();
     assert_eq!(st.origin(&sound, true, after(400)), 5 * s);
     assert_eq!(
         st.origin(&at(5 * s + 8_000_000, true), true, after(800)),
@@ -384,7 +440,7 @@ fn a_step_forward_in_the_stamps_is_taken_out() {
     let mut st = EncodeState::new(1);
     st.origin(&at(5 * s, false), false, now);
     let mut sound = at(45 * s, true);
-    sound.planes = Arc::default();
+    sound.planes = Default::default();
     let t0 = st.origin(&sound, false, after(33));
     assert_eq!(45 * s - t0, period);
     assert_eq!(
@@ -405,7 +461,7 @@ fn a_stall_of_the_pictures_keeps_them_with_the_sound() {
     let early = 35 * ms;
     let sound = |ts: i64, length: i64| {
         let mut f = frame();
-        (f.planes, f.timestamp, f.sample_rate) = (Arc::default(), ts, 48_000);
+        (f.planes, f.timestamp, f.sample_rate) = (Default::default(), ts, 48_000);
         let n = (length * 48_000 / s) as usize;
         f.audio = idn_open_protocol::api::Samples::share(vec![vec![0.0; n]; 2]);
         f
@@ -833,7 +889,7 @@ fn silence_stands_in_for_sound_that_is_left_out() {
 #[test]
 fn a_dropped_picture_keeps_its_sounds_number() {
     let account = numbered_block(5).account;
-    let mut only = Arc::new(frame().with_account(account));
+    let mut only = Arc::new(Picture::from(frame().with_account(account)));
     let other = only.clone();
     let mut mine = other.clone();
     drop_picture_keep_sound(&mut mine);
@@ -842,4 +898,166 @@ fn a_dropped_picture_keeps_its_sounds_number() {
     drop_picture_keep_sound(&mut only);
     assert!(only.planes.is_empty());
     assert_eq!(only.account, account);
+}
+
+/// An encoder that looks two pictures ahead: they come out at its end.
+struct Ahead(Vec<Encoded>);
+
+impl VideoEncoder for Ahead {
+    fn encode(
+        &mut self,
+        _planes: &[Plane],
+        _layout: Fourcc,
+        pts: i64,
+        force_keyframe: bool,
+    ) -> std::io::Result<Vec<Encoded>> {
+        self.0.push(Encoded {
+            data: vec![1],
+            keyframe: force_keyframe,
+            extra: Vec::new(),
+            pts: Some(pts),
+        });
+        Ok(if self.0.len() > 2 {
+            vec![self.0.remove(0)]
+        } else {
+            Vec::new()
+        })
+    }
+
+    fn finish(&mut self) -> std::io::Result<Vec<Encoded>> {
+        Ok(std::mem::take(&mut self.0))
+    }
+}
+
+/// Notes the GPU each picture is given with.
+#[cfg(feature = "gpu")]
+struct OnWhich(Arc<std::sync::Mutex<Vec<Option<u64>>>>);
+
+#[cfg(feature = "gpu")]
+impl VideoEncoder for OnWhich {
+    fn encode(
+        &mut self,
+        _planes: &[Plane],
+        _layout: Fourcc,
+        _pts: i64,
+        _force_keyframe: bool,
+    ) -> std::io::Result<Vec<Encoded>> {
+        panic!("from memory: it has no samples there");
+    }
+
+    fn encode_gpu(
+        &mut self,
+        _picture: &idn_open_protocol::gpu::GpuPicture,
+        hand: &idn_open_protocol::gpu::GpuHandIn,
+        _pts: i64,
+        _force_keyframe: bool,
+    ) -> Option<std::io::Result<Vec<Encoded>>> {
+        let on = idn_open_protocol::gpu::device_key(&hand.device);
+        self.0.lock().unwrap().push(on);
+        Some(Ok(Vec::new()))
+    }
+}
+
+/// A picture that waits for its encoder while the application gives the output another GPU, or
+/// none, is encoded on the one it is on; one that doesn't say which is passed over.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_waiting_picture_is_encoded_on_its_own_gpu() {
+    use idn_open_protocol::api::{Output, OutputConfig, PlanarFrame, Publisher, PublisherConfig};
+    use idn_open_protocol::gpu::{GpuHandIn, device_key, open_device, slot_layout};
+    use idn_open_protocol::picture::{Depth, sizes_only};
+    let open = || open_device("test", false);
+    let (Some(first), Some(second)) = (open(), open()) else {
+        idn_common::testing::skip("gpu", "no GPU here");
+        return;
+    };
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let out = Output::new(&publisher, OutputConfig::new("Waiting")).unwrap();
+    let waiting: Arc<std::sync::Mutex<Vec<TappedFrame>>> = Arc::default();
+    let queue = waiting.clone();
+    let _tap = out.tap_gpu_precise_while(
+        || true,
+        move |f: &TappedFrame| queue.lock().unwrap().push(f.clone()),
+    );
+    let send = |hand: &GpuHandIn| {
+        let (planes, bytes) = slot_layout(&[(64, 32), (32, 32), (32, 32)], Depth::Eight);
+        let buffer = hand.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test"),
+            size: bytes,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let f = PlanarFrame {
+            layout: Fourcc::Shq2,
+            width: 64,
+            height: 32,
+            planes: Arc::new(sizes_only(&[(64, 32), (32, 32), (32, 32)])),
+            ..Default::default()
+        };
+        out.send_planes_gpu_sizes(f, &buffer, &planes).unwrap();
+    };
+    for hand in [&first, &second] {
+        out.use_gpu(Some(hand.clone()));
+        send(hand);
+    }
+    out.use_gpu(None);
+    let mut waiting = std::mem::take(&mut *waiting.lock().unwrap());
+    assert_eq!(waiting.len(), 2);
+    let mut unsaid = waiting[0].clone();
+    unsaid.gpu_hand = None;
+    waiting.push(unsaid);
+
+    let g = testing::group(Vec::new());
+    let mut st = EncodeState::new(1);
+    st.enc.opened(false, false);
+    let given = Arc::new(std::sync::Mutex::new(Vec::new()));
+    st.venc = Some((Box::new(OnWhich(given.clone())), (64, 32), 6_000_000));
+    for f in waiting {
+        g.encode_picture(&mut st, &f.into(), (64, 32), 0, true);
+    }
+    let keys = [&first, &second].map(|h| device_key(&h.device));
+    assert_eq!(*given.lock().unwrap(), keys);
+    assert!(st.venc.is_some());
+}
+
+/// A recording with an encoder of its own, stopped: it ends once the pictures the encoder
+/// held are in its queue, before its group does; stopped after the group ended, at once.
+#[test]
+fn a_stopped_recording_gets_the_pictures_its_encoder_holds() {
+    let settings = StreamSettings::default();
+    let d = testing::recording("/nowhere/a.mp4".into(), &settings);
+    let mut g = testing::group(vec![d.clone()]);
+    Arc::get_mut(&mut g).expect("nobody else has it").at_leisure = true;
+    let mut st = EncodeState::new(1);
+    st.enc.opened(false, true);
+    st.venc = Some((Box::new(Ahead(Vec::new())), (4, 2), 6_000_000));
+    for i in 0..5 {
+        let mut f = frame();
+        f.timestamp = i * 400_000;
+        g.encode_picture(&mut st, &f.into(), (4, 2), 0, true);
+    }
+    let times = || -> Vec<i64> {
+        let mut q = d.queue.lock().unwrap();
+        std::iter::from_fn(|| q.pop().map(|w| w.pkt.pts)).collect()
+    };
+    assert_eq!(times(), [0, 3_600, 7_200]);
+    assert!(!g.give_held(&mut st), "nobody stopped");
+
+    let stopped = std::sync::Mutex::default();
+    g.dests.lock().unwrap().clear();
+    g.stop_last(&d, &stopped);
+    assert_eq!(stopped.lock().unwrap().len(), 1);
+    assert!(!d.stop.load(Ordering::Relaxed), "waits for them");
+    assert!(g.give_held(&mut st));
+    g.end();
+    assert!(d.stop.load(Ordering::Relaxed) && g.stop.load(Ordering::Relaxed));
+    assert_eq!(times(), [10_800, 14_400]);
+
+    let late = testing::recording("/nowhere/b.mp4".into(), &settings);
+    g.stop_last(&late, &stopped);
+    assert!(late.stop.load(Ordering::Relaxed));
 }

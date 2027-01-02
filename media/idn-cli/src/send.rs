@@ -15,6 +15,8 @@ use idn_open_protocol::hx::{
     AccessUnit, CompressedPacket, FLAG_KEYFRAME, FOURCC_AAC, FOURCC_H264, FOURCC_HEVC,
     access_units, adts_frames,
 };
+use idn_open_protocol::picture::Planes8;
+use idn_open_protocol::roads::{Networks, NetworksMode};
 use idn_open_protocol::sender::{MediaFrame, Sender, SenderConfig};
 use idn_open_protocol::shq::{Fourcc, Plane, Plane16};
 use std::sync::Arc;
@@ -133,7 +135,9 @@ const USAGE: &str = "usage: idn send [--name NAME] [--size WxH] [--fps N/D] [--f
          \x20               [--passphrase TEXT|-|@FILE | env IDN_PASSPHRASE] [--require-encryption] [--sticky-file PATH] [--no-node]\n\
          \x20               [--p216 [--hdr pq|hlg]] [--pause START:LEN] [--no-link] [--frame-streams] [--adapt [--floor Q]]\n\
          \x20               [--loss-pct P (messages lost in a second before --adapt and file transfers react, %: 0.5)]\n\
+         \x20               [--networks one|both|auto[:INTERFACE,INTERFACE] (over two networks at once; env IDN_NETWORKS)]\n\
          \x20               [--regions] [--mc-encrypted | --mc-per-receiver] [--mc-unsigned] [--mc-key-interval SECS]\n\
+         \x20               [--mc-interface ADDRESS (the network the multicast goes out on; env IDN_MULTICAST_INTERFACE)]\n\
          \x20               [--no-listing] [--separate-audio] [--pace FPS (real rate under the --fps label)]\n\
          \x20               [--site (apply the site's options for this output, with --trust-dir or the IDN Node; they win over flags here)]";
 
@@ -163,6 +167,8 @@ struct Opts {
     adapt: bool,
     floor: u8,
     loss_pct: f64,
+    /// Over two networks at once (`roads/1`).
+    networks: Networks,
     regions: bool,
     mc: idn_open_protocol::mcast::McConfig,
     interlaced: bool,
@@ -214,6 +220,7 @@ impl Opts {
             adapt: false,
             floor: 50,
             loss_pct: idn_open_protocol::sender::LOSS_PCT,
+            networks: Networks::of_machine().unwrap_or_default(),
             regions: false,
             mc: idn_open_protocol::mcast::McConfig::default(),
             interlaced: false,
@@ -262,11 +269,18 @@ impl Opts {
             "--adapt" => self.adapt = true,
             "--floor" => self.floor = args.value("--floor"),
             "--loss-pct" => self.loss_pct = args.value("--loss-pct"),
+            "--networks" => {
+                let said: String = args.value("--networks");
+                self.networks = Networks::parse(&said).unwrap_or_else(|| {
+                    args.fail("--networks: one, both or auto, then :interface,interface")
+                })
+            }
             "--regions" => self.regions = true,
             "--mc-encrypted" => self.mc.mode = idn_open_protocol::mcast::Mode::Encrypted,
             "--mc-per-receiver" => self.mc.mode = idn_open_protocol::mcast::Mode::PerReceiver,
             "--mc-unsigned" => self.mc.signatures = false,
             "--mc-key-interval" => self.mc.key_interval = key_interval_option(args),
+            "--mc-interface" => self.mc.interface = Some(args.value("--mc-interface")),
             "--interlaced" => self.interlaced = true,
             "--hx" => self.hx_file = Some(args.value("--hx")),
             "--aac" => self.aac_file = Some(args.value("--aac")),
@@ -383,6 +397,11 @@ impl Opts {
         if let Some(p) = view.f64("adapt.loss_pct") {
             self.loss_pct = p.clamp(0.0, 100.0);
         }
+        if let Some(m) = view.get("networks.mode").and_then(NetworksMode::from_name)
+            && Networks::of_machine().is_none()
+        {
+            self.networks = m.into();
+        }
         if let Some(v) = view.bool("link.enabled") {
             self.link = v;
         }
@@ -433,6 +452,7 @@ impl Opts {
             codec: None,
             route: None,
             identify: false,
+            networks: self.networks.clone(),
         }
     }
 }
@@ -571,6 +591,10 @@ pub fn main() -> std::io::Result<()> {
     let secure_view: SecureView = secure_cfg
         .as_ref()
         .map(|c| (c.passphrase_key().is_some(), c.site.clone()));
+    if o.multicast {
+        let media = (!host.all_interfaces).then_some(host.addr);
+        o.mc.interface = o.mc.outgoing(media);
+    }
     let sender = Sender::start(o.port, o.sender_config(&full, color, secure_cfg))?;
     let ext = format!(
         "{} {}",
@@ -942,7 +966,7 @@ impl HxOut<'_> {
             fourcc: Fourcc::Shq2,
             width: self.size.0,
             height: self.size.1,
-            planes: Arc::default(),
+            planes: Default::default(),
             frame_rate: self.fps,
             audio: Vec::new(),
             sample_rate,
@@ -1063,6 +1087,8 @@ fn send_frames(sender: &Sender, p: Pattern, report_status: &dyn Fn(u64)) -> std:
     // The pictures sent last (the pattern's buffers are filled again once the sender
     // has let go of one).
     let mut kept: Vec<Arc<Vec<Plane>>> = Vec::new();
+    // The 16-bit card in 8 bits: made once, if a receiver takes no more.
+    let eight = precise.clone().map(Planes8::from_sixteen);
     while start.elapsed() < Duration::from_secs(secs) {
         let due = start + Duration::from_nanos(frame_dur.as_nanos() as u64 * n);
         if let Some(d) = due.checked_duration_since(Instant::now()) {
@@ -1099,28 +1125,27 @@ fn send_frames(sender: &Sender, p: Pattern, report_status: &dyn Fn(u64)) -> std:
             width: size.0,
             height: size.1,
             frame_rate: fps,
-            planes: {
+            planes: if let Some(p) = &eight {
+                p.clone()
+            } else {
                 // An earlier frame's planes the sender has let go of, filled again.
                 let reuse = kept
                     .iter()
                     .position(|a| Arc::strong_count(a) == 1)
                     .and_then(|i| Arc::try_unwrap(kept.swap_remove(i)).ok());
-                let planes = Arc::new(match &precise {
-                    Some(p) => p.iter().map(Plane16::to_8bit).collect(),
-                    None => picture(
-                        fourcc,
-                        size.0,
-                        size.1,
-                        if still { 0 } else { n },
-                        interlaced,
-                        reuse,
-                    ),
-                });
+                let planes = Arc::new(picture(
+                    fourcc,
+                    size.0,
+                    size.1,
+                    if still { 0 } else { n },
+                    interlaced,
+                    reuse,
+                ));
                 kept.push(planes.clone());
                 if kept.len() > 6 {
                     kept.remove(0);
                 }
-                planes
+                planes.into()
             },
             // --separate-audio: the sound goes as its own message (the API's
             // send_audio), not with the picture.
@@ -1150,7 +1175,7 @@ fn send_frames(sender: &Sender, p: Pattern, report_status: &dyn Fn(u64)) -> std:
                 fourcc,
                 width: 0,
                 height: 0,
-                planes: Arc::default(),
+                planes: Default::default(),
                 frame_rate: fps,
                 audio: idn_open_protocol::api::Samples::share(vec![
                     tone.clone(),
@@ -1182,7 +1207,7 @@ fn send_frames(sender: &Sender, p: Pattern, report_status: &dyn Fn(u64)) -> std:
                     // (`encodes`: SpeedHQ pictures encoded since the start, as receivers
                     // are told in `x-idn-shq-encodes`.)
                     idn_common::tool_line!(
-                        "\nt={:.0}s tally{}{} encodes {} receivers: {}",
+                        "\nt={:.0}s tally{}{} encodes {} receivers: {}; sound by {} thread(s), turns late {}, longest {:.2} ms",
                         start.elapsed().as_secs_f64(),
                         if st.on_program { " program" } else { "" },
                         if st.on_preview {
@@ -1199,7 +1224,10 @@ fn send_frames(sender: &Sender, p: Pattern, report_status: &dyn Fn(u64)) -> std:
                                 format!("{name} Q{q} skipped {sk} audio dropped {ad}")
                             })
                             .collect::<Vec<_>>()
-                            .join(", ")
+                            .join(", "),
+                        st.sound_threads,
+                        st.sound_late_turns,
+                        st.sound_worst_turn.as_secs_f64() * 1000.0
                     );
                 }
             }

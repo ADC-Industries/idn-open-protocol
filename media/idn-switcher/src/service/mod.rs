@@ -50,6 +50,7 @@ mod kept_program;
 mod late_files;
 mod lifecycle;
 mod parsing;
+mod read_later;
 mod recordings;
 mod report;
 mod threads;
@@ -240,6 +241,8 @@ pub struct Service {
     /// Asks for `unrestored` to be tried now; gone with the service, or once it is closed
     /// (`None`), which ends their thread.
     retry_now: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    /// Changes of titles and lists that wait for their files.
+    changes: read_later::Changes,
     /// Its folder, and every file of what it keeps there.
     store: Arc<store::Store>,
     /// The settings kept for each input, each saved by a thread of its own
@@ -467,6 +470,8 @@ const CAMERAS_FILE: &str = "cameras.json";
 /// keeps its name from when it held one number per input: a number alone is read as a
 /// sound delay.)
 const AUDIO_OFFSETS_FILE: &str = "audio-offsets.json";
+/// Inputs' settings for interlaced pictures (`input_fields`: `{deinterlace, order}`), by uid.
+const INPUT_FIELDS_FILE: &str = "input-fields.json";
 /// Scenes' desk snapshots recalled as they go live, by uid.
 const SCENE_SNAPSHOTS_FILE: &str = "scene-snapshots.json";
 /// Title templates, by name; timers (§S.19).
@@ -476,8 +481,14 @@ const TIMERS_FILE: &str = "timers.json";
 const MONITOR_FILE: &str = "monitor.json";
 /// The compositor's chroma setting, "4:2:2 for graphics" and hold (§S.2a).
 const CHROMA_FILE: &str = "chroma.json";
+/// How the compositor mixes the program (§S.9): its setting, and its shoulder's.
+const MIXING_FILE: &str = "mixing.json";
 /// What the frame clock follows (`clock`).
 const CLOCK_FILE: &str = "clock.json";
+/// The memory delayed pictures may take, and who pays where it isn't enough (`delay_memory`).
+const DELAY_MEMORY_FILE: &str = "delay-memory.json";
+/// How sources are found (`mdns_fallback`).
+const NETWORK_FILE: &str = "network.json";
 /// Where recordings go (`recordings`).
 const RECORDINGS_FILE: &str = "recordings.json";
 /// What each screen shows (idn-display §D.3).
@@ -497,6 +508,7 @@ const SETUP_FILES: &[&str] = &[
     FILTERS_FILE,
     CAMERAS_FILE,
     AUDIO_OFFSETS_FILE,
+    INPUT_FIELDS_FILE,
     SCENE_SNAPSHOTS_FILE,
     TIMERS_FILE,
     SHOW_FILE,
@@ -507,6 +519,7 @@ const SETTING_FILES: &[&str] = &[
     FILTERS_FILE,
     CAMERAS_FILE,
     AUDIO_OFFSETS_FILE,
+    INPUT_FIELDS_FILE,
     SCENE_SNAPSHOTS_FILE,
 ];
 /// The setup loaded last.
@@ -594,6 +607,8 @@ struct MediaFiles {
     asking: Arc<UnderWay<u32>>,
     /// Those of them that open a file on this machine, [`FILE_TRIES`] at most.
     opening: Arc<UnderWay<u32>>,
+    /// The titles' pictures read lately.
+    titles_read: media::TitlesRead,
     /// The holds on the library's files the inputs are made from.
     held: held::HeldFiles,
     /// How files and lists are played, and the files marked bad.
@@ -646,6 +661,9 @@ pub struct ServiceConfig {
     /// When a file that ends its player, or the program reading it (a picture), is no longer
     /// tried.
     pub bad_clip: BadClip,
+    /// What a file or list input's player that starts while the machine's IDN Node is away does
+    /// (`--clip-node-away`).
+    pub clip_node_away: ClipNodeAway,
     /// The largest pictures read (stills, slides, titles' pictures, masks), and how long
     /// reading one may take.
     pub pictures: PictureBounds,
@@ -653,6 +671,9 @@ pub struct ServiceConfig {
     /// to open (`--open-wait`); `None`: 5 s. One whose disk or server hasn't answered by
     /// then is added all the same: it says what it waits for, and comes in once it answers.
     pub open_wait: Option<Duration>,
+    /// How the GPU compositor mixes the program (`--mixing`), whatever was saved; `None`: as
+    /// saved, else as `switcher.mixing` says (`auto`).
+    pub mixing: Option<crate::mixing::MixingSetting>,
 }
 
 /// When a file that ends the program playing it is given up: not tried again until it
@@ -682,6 +703,39 @@ impl Default for BadClip {
             together: Duration::from_secs(2),
             silent: Duration::from_secs(5),
         }
+    }
+}
+
+/// What a player of its own ([`ServiceConfig::clips_in_process`] off) does that starts while the
+/// machine's IDN Node, whose encryption it uses, doesn't answer: one started again after it
+/// ended, say. (One that plays goes on without the Node either way.)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ClipNodeAway {
+    /// It plays after 2 s, and sends to its switcher unencrypted, on 127.0.0.1 only, until the
+    /// Node is back (`unencrypted`).
+    #[default]
+    Unencrypted,
+    /// It waits for the Node for as long as it takes, and its input stands still (`wait`).
+    Wait,
+}
+
+impl ClipNodeAway {
+    /// As the command line and the state say it.
+    pub fn name(self) -> &'static str {
+        match self {
+            ClipNodeAway::Unencrypted => "unencrypted",
+            ClipNodeAway::Wait => "wait",
+        }
+    }
+}
+
+impl std::str::FromStr for ClipNodeAway {
+    type Err = String;
+    fn from_str(s: &str) -> Result<ClipNodeAway, String> {
+        [ClipNodeAway::Unencrypted, ClipNodeAway::Wait]
+            .into_iter()
+            .find(|w| w.name() == s)
+            .ok_or_else(|| "\"unencrypted\" or \"wait\"".into())
     }
 }
 

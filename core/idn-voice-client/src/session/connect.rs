@@ -51,16 +51,13 @@ pub(super) type Connected = Result<(Conn, Value), Refused>;
 /// port with no room now (busy): QUIC again soon, the WebSocket not tried meanwhile, a few
 /// times in a row (`link_busy`); past them, as QUIC failing.
 async fn connect(sh: &Shared) -> Connected {
-    let (resume, link) = {
-        let st = sh.state.lock_ok();
-        (st.resume(), st.link)
-    };
+    let (back, link) = sh.back();
     let cfg = &sh.cfg;
     let mut last = None;
     if let Some(to) = sh.quic_target() {
         match timeout(
             to.budget(link.connect),
-            conn::quic(cfg, &to, &sh.endpoints, link.times(), resume.as_ref()),
+            conn::quic(cfg, &to, &sh.endpoints, link.times(), &back),
         )
         .await
         {
@@ -96,7 +93,7 @@ async fn connect(sh: &Shared) -> Connected {
     if cfg.transport != TransportChoice::Quic {
         let within = Duration::from_millis(cfg.ws_connect_ms);
         for url in &cfg.urls {
-            match timeout(within, conn::websocket(cfg, url, resume.as_ref())).await {
+            match timeout(within, conn::websocket(cfg, url, &back)).await {
                 Ok(Ok(c)) => return Ok(c),
                 Ok(Err(e @ Refused::Credential { .. })) => return Err(e),
                 Ok(Err(e)) => last = Some(e),

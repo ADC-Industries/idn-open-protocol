@@ -505,8 +505,10 @@ fn a_recording_keeps_sound_with_its_pictures() {
             ]),
             timestamp: Some(tick),
             timecode: None,
+            own_clock: false,
             audio: None,
             coded: None,
+            color: None,
         });
         let due = start + Duration::from_secs_f64((n + 1) as f64 / 30.0);
         std::thread::sleep(due.saturating_duration_since(Instant::now()));

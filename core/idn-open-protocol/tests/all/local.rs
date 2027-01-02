@@ -27,8 +27,10 @@ fn feed(out: Arc<Output>, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> 
                 planes: Arc::new(vec![plane(w, 77), plane(w / 2, 100), plane(w / 2, 150)]),
                 timestamp: None,
                 timecode: None,
+                own_clock: false,
                 audio: Some(AudioBlock::new(48000, vec![vec![0.25; 1600]; 2])),
                 coded: None,
+                color: None,
             });
             std::thread::sleep(Duration::from_millis(33));
         }
@@ -192,11 +194,13 @@ fn a_local_input_takes_what_it_asked_for() {
             planes: planes.clone(),
             timestamp: None,
             timecode: None,
+            own_clock: false,
             audio: Some(AudioBlock::new(
                 48000,
                 vec![vec![0.1; 480], vec![0.2; 480], vec![0.3; 480]],
             )),
             coded: None,
+            color: None,
         });
         std::thread::sleep(Duration::from_millis(15));
         take();

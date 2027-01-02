@@ -352,7 +352,7 @@ impl Client {
         if t == "bye" {
             return Err(bad("sign off with close, not bye"));
         }
-        if matches!(t, "data" | "data_part" | "data_stream") {
+        if matches!(t, "data" | "data_part" | "data_stream" | "data_ack") {
             return Err(bad("app data goes by request_data"));
         }
         let targeted = talk_target_ok(&v);

@@ -15,6 +15,7 @@ pub(super) fn ingest(mut args: idn_open_protocol::cli::Args) {
             "--name" => name = Some(args.value("--name")),
             "--port" => port = args.value("--port"),
             "--no-pass-through" => cfg.pass_through = false,
+            "--8-bit" => cfg.ten_bit = false,
             "--timeout" => cfg.timeout = Duration::from_secs(args.value::<u64>("--timeout").max(1)),
             "--channels" => {
                 cfg.channels = args.value("--channels");

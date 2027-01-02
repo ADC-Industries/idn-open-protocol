@@ -392,6 +392,35 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         frame_sync: Option<bool>,
     },
+    /// Sets how much memory delayed pictures may take, and who pays where that isn't enough; each
+    /// part optional, one at least. At once, and kept for the next start. A figure of 0: what the
+    /// switcher was started with.
+    DelayMemory {
+        /// On: every delayed picture is kept and shown, and the program's frames may be late for
+        /// it. Off (the default): the program keeps its frames, and a delay shows fewer pictures.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        whole: Option<bool>,
+        /// The most an input's pictures held for its own picture delay (`input_delay`) take, MiB;
+        /// past it the delay is cut short. 64 to this machine's memory.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        held_mb: Option<u32>,
+        /// The most an input's pictures kept for its delay inputs take, MiB, in all; past it the
+        /// delay is cut short. 64 to this machine's memory.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delay_mb: Option<u32>,
+        /// The most of an input's delayed pictures that stays on the GPU, MiB, and that of all
+        /// inputs together: 64 to three quarters of the GPU's memory.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gpu_mb: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gpu_total_mb: Option<u32>,
+    },
+    /// Whether a source the site's Discovery Server doesn't have is looked for on the local
+    /// network (mDNS), from each input's next look-up; kept.
+    MdnsFallback {
+        /// On or off; `None` (null): as the switcher was started.
+        on: Option<bool>,
+    },
     /// Sets the compositor's chroma (§S.2a); each part optional.
     CompositorChroma {
         /// `auto` (4:2:0 while every live video input is 4:2:0), `422` (always) or `420`
@@ -404,6 +433,22 @@ pub enum Command {
         /// Seconds 4:2:0 must be wanted before it is taken (0–60, default 2).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hold_s: Option<f64>,
+    },
+    /// Sets how the compositor mixes the program (§S.9); each part optional. What a transition
+    /// looks like never changes on air: another way of mixing waits until nothing is on the
+    /// program.
+    CompositorMixing {
+        /// `auto` (in linear light where the GPU keeps up with it), `linear` or `coded`. Given
+        /// again, a GPU that fell behind gets another chance.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        setting: Option<String>,
+        /// The SDR white's part up to which light stays as it is, where brighter light is
+        /// brought under it (0–1, default 1).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        knee: Option<f64>,
+        /// The nits that become the SDR white there (203–10000, default 1000).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peak_nits: Option<f64>,
     },
     /// Removes an input.
     RemoveInput {
@@ -429,6 +474,17 @@ pub enum Command {
         /// below zero its picture waits instead).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sound_ms: Option<i64>,
+    },
+    /// How an input's interlaced pictures are taken; one not given stays as it is.
+    InputFields {
+        /// The input.
+        id: InputRef,
+        /// `auto` (deinterlaced when its source says it is interlaced), `off` or `on`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deinterlace: Option<String>,
+        /// The field taken first: `auto`, `top` or `bottom`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        order: Option<String>,
     },
     /// Puts a scene on preview (only scenes go on the buses).
     Preview {
@@ -487,8 +543,8 @@ pub enum Command {
     Ftb {},
     /// Sets the program's sound: its source, trim, delay, noise reduction and feed (§S.26).
     Audio {
-        /// The source (without it, only `take_feed`, `denoise`, `net_wait` and `net_wait_ms`
-        /// may be given).
+        /// The source (without it, only `take_feed`, `denoise`, `net_wait`, `net_wait_ms`
+        /// and `net_safety_pct` may be given).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<AudioSourceSpec>,
         /// The trim in dB, with `source` (unchanged if missing).
@@ -513,6 +569,11 @@ pub enum Command {
         /// 20 by default).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         net_wait_ms: Option<u32>,
+        /// How much is waited on top of what a source's connection needs, in percent (0 to 50; 5
+        /// by default), and never less than 0.3 ms: a single block later than the rest is
+        /// heard. 0: the 0.3 ms alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        net_safety_pct: Option<u32>,
     },
     /// Sets the last stage of the outputs with sound: nothing leaves above its ceiling.
     /// Each part optional (unchanged if missing).
@@ -806,6 +867,12 @@ pub enum Command {
         /// How long all has to be well for a step back, seconds: 1 to 3600 (default 20).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         iso_back_after_s: Option<f64>,
+        /// Recordings have an encoder of their own with settings made for a file: a rate that
+        /// follows the picture, better modes, key frames further apart. False: they take the
+        /// streams' encode where the settings match. Not set: as the site says
+        /// (`gateway.recording_own_encoder`), else false. From the next recording on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        own_encoder: Option<bool>,
         /// The streams and recordings that run start again by themselves after a crash of the
         /// switcher, each recording in a new file (default true).
         #[serde(default, skip_serializing_if = "Option::is_none")]

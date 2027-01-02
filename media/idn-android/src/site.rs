@@ -16,13 +16,14 @@ use crate::health;
 use idn_common::sync::LockOk as _;
 use idn_link::config::{OutboxConfig, Settings};
 use idn_link::machine::client::{LinkClient, LinkConfig, Value};
-use idn_link::machine::sites::{Joined, LinkSite, OnLeave, SiteStore, Standalone, ca_id};
+use idn_link::machine::sites::{Joined, LinkSite, OnLeave, SiteStore, Standalone, ca_id, urls_at};
 use idn_open_protocol::discovery::site::find_sites;
 use idn_open_protocol::trust::{DeviceRole, Enrollment, EnrollmentConfig, TrustState};
 use idn_open_protocol::xml::Element;
 use serde_json::{Value as Json, json};
 use std::collections::VecDeque;
 use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -48,9 +49,16 @@ const HEALTH_EVERY: Duration = Duration::from_secs(60);
 /// A trust connection down this long while the link is up: the device counts as off its
 /// site's network.
 const LAN_GONE: Duration = Duration::from_secs(20);
-/// A trust connection down this long while the link is up: its site is looked for on the
-/// LAN again, at another address.
+/// A trust connection down this long: its site is looked for on the LAN again, at another
+/// address.
 const LAN_LOST: Duration = Duration::from_secs(60);
+/// How long the addresses announced for the site are asked at one look at most (a flood of
+/// forged announcements); the last one asked may take longer.
+const PROVE_MOST: Duration = Duration::from_secs(15);
+/// How often a link that is down is given the address the site is reached at on the LAN.
+const LINK_LOOK_EVERY: Duration = Duration::from_secs(2);
+/// The file in the slot with the address the site was last connected at.
+const LAST_SERVER: &str = "last_server";
 /// The files the site sent are looked over this often: one that isn't in the media cache
 /// is put there.
 const FILES_EVERY: Duration = Duration::from_secs(60);
@@ -329,11 +337,11 @@ impl Site {
 
     /// Joins with a pairing code from the Site Manager (on the LAN).
     pub fn join_code(&self, code: &str) -> io::Result<()> {
-        let e = match self.enrollment() {
-            Some(e) => e,
-            None => self.start_lan(None)?,
-        };
-        e.join_with_code(code)?;
+        match self.enrollment() {
+            Some(e) => e.join_with_code(code)?,
+            // (With the code from the start: begun without, it asked for approval first.)
+            None => drop(self.start_lan_as(None, false, Some(code))?),
+        }
         // (In place of a join by token still waiting to be admitted.)
         self.link.cancel_waiting();
         Ok(())
@@ -467,14 +475,23 @@ impl Site {
     /// Starts the trust connection to `server` (none: the app's, else the site found on
     /// the LAN: one with the slot's CA if the device has one, else the only one there).
     fn start_lan(&self, server: Option<String>) -> io::Result<Arc<Enrollment>> {
-        self.start_lan_as(server, false)
+        self.start_lan_as(server, false, None)
     }
 
     /// As [`start_lan`](Self::start_lan); `adopt`: the agent taking up a site the device
-    /// holds, only ever the site with the slot's CA (never "the only one there").
-    fn start_lan_as(&self, server: Option<String>, adopt: bool) -> io::Result<Arc<Enrollment>> {
+    /// holds, only ever the site with the slot's CA (never "the only one there"). `code`: the
+    /// join code typed, which the first join goes with.
+    fn start_lan_as(
+        &self,
+        server: Option<String>,
+        adopt: bool,
+        code: Option<&str>,
+    ) -> io::Result<Arc<Enrollment>> {
         let _one = self.starting.lock_ok();
         if let Some(e) = self.enrollment() {
+            if let Some(code) = code {
+                e.join_with_code(code)?;
+            }
             return Ok(e);
         }
         if self.stop.load(Ordering::Relaxed) {
@@ -488,46 +505,101 @@ impl Site {
                 if adopt && mine.is_none() {
                     return Err(io::Error::new(io::ErrorKind::NotFound, "no site held"));
                 }
-                let sites = find_sites(FIND_FOR);
+                let look = || {
+                    if self.stop.load(Ordering::Relaxed) {
+                        return Err(io::Error::new(io::ErrorKind::Interrupted, "stopping"));
+                    }
+                    let sites = find_sites(FIND_FOR);
+                    let pick = match &mine {
+                        Some(ca) => sites.iter().find(|s| announced_as(&s.ca, ca)),
+                        None if sites.len() == 1 => sites.first(),
+                        None if sites.is_empty() => None,
+                        None => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!(
+                                    "{} sites on this network: give the site's address",
+                                    sites.len()
+                                ),
+                            ));
+                        }
+                    };
+                    pick.map(|s| s.server()).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::NotFound, "no IDN site found on this network")
+                    })
+                };
+                let last = if adopt { self.last_server() } else { None };
+                let at = last_or_found(last, |at| self.proven_at(at), look);
                 if adopt && self.slot_ca() != mine {
                     return Err(io::Error::new(
                         io::ErrorKind::Interrupted,
                         "the site was left",
                     ));
                 }
-                let pick = match &mine {
-                    Some(ca) => sites.iter().find(|s| &s.ca == ca),
-                    None if sites.len() == 1 => sites.first(),
-                    None if sites.is_empty() => None,
-                    None => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!(
-                                "{} sites on this network: give the site's address",
-                                sites.len()
-                            ),
-                        ));
-                    }
-                };
-                pick.map(|s| s.server()).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::NotFound, "no IDN site found on this network")
-                })?
+                at?
             }
         };
-        self.enrol_at(server)
+        self.enrol_at(server, code)
+    }
+
+    /// The address the site held was last connected at, if one is kept.
+    fn last_server(&self) -> Option<SocketAddr> {
+        let s = std::fs::read_to_string(self.slot().join(LAST_SERVER)).ok()?;
+        s.trim().parse().ok()
+    }
+
+    /// Whether the site the device holds answers at `at`: shown by its certificate, before
+    /// anything is started there. (Another network may have another machine at that address.)
+    fn proven_at(&self, at: SocketAddr) -> io::Result<()> {
+        let site = self
+            .store
+            .active_checked()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no site held"))?;
+        let key = self.store.key().clone();
+        let creds = idn_link::tls::creds(key, site.cert, site.ca, Some(&site.crl))?;
+        idn_open_protocol::trust::site_answers_at(at, &creds)
+    }
+
+    /// The address member `e` is connected at kept in the slot, for the next start: the site
+    /// may not be found by its announcement then (a network that drops multicast).
+    fn keep_server(&self, e: &Arc<Enrollment>) -> io::Result<()> {
+        if !matches!(e.state(), TrustState::Enrolled { connected: true }) {
+            return Ok(());
+        }
+        // (Under `starting`: a site left meanwhile doesn't get its folder back.)
+        let _one = self.starting.lock_ok();
+        let server = self.server.lock_ok().clone();
+        let Ok(at) = server.parse::<SocketAddr>() else {
+            return Ok(());
+        };
+        if self.last_server() == Some(at)
+            || !self.enrollment().is_some_and(|now| Arc::ptr_eq(&now, e))
+        {
+            return Ok(());
+        }
+        // (A join by token may have put another site in the slot.)
+        let of = e.creds().map(|c| c.anchor.ca_id().to_owned());
+        if of.is_none() || of != self.slot_ca() || !self.holds_site() {
+            return Ok(());
+        }
+        idn_common::fsutil::write_private(&self.slot().join(LAST_SERVER), server.as_bytes())
     }
 
     /// The trust connection to `server` started and held as the device's. (Called with
     /// `starting` held and none there.)
-    fn enrol_at(&self, server: String) -> io::Result<Arc<Enrollment>> {
+    fn enrol_at(&self, server: String, code: Option<&str>) -> io::Result<Arc<Enrollment>> {
         self.slot_key()?;
-        let e = Enrollment::start(EnrollmentConfig {
+        let cfg = EnrollmentConfig {
             discovery_server: server.clone(),
             state_dir: self.slot(),
             name: format!("{} (Display)", self.name),
             role: DeviceRole::Input,
             passphrase: None,
-        })?;
+        };
+        let e = match code {
+            Some(code) => Enrollment::start_with_code(cfg, code)?,
+            None => Enrollment::start(cfg)?,
+        };
         idn_web::lan::use_membership(&e);
         *self.server.lock_ok() = server;
         *self.enrollment.lock_ok() = Some(e.clone());
@@ -550,31 +622,55 @@ impl Site {
     }
 
     /// Whether the site is to be looked for at another address: member `e`'s connection
-    /// down for [`LAN_LOST`] with the link up, and the address not the app's own choice.
-    /// Never while a join waits for a code or an approval (that isn't `enrolled`).
+    /// down for [`LAN_LOST`], and the address not the app's own choice ([`lost`]).
     fn lan_lost(&self, e: &Enrollment, now: Instant) -> bool {
-        self.discovery.is_none()
-            && matches!(e.state(), TrustState::Enrolled { connected: false })
-            && self
-                .lan_down_since
-                .lock_ok()
-                .is_some_and(|t| now.duration_since(t) >= LAN_LOST)
-            && self.link.status().connected
+        self.discovery.is_none() && lost(&e.state(), *self.lan_down_since.lock_ok(), now)
     }
 
-    /// The device's site looked for on the LAN: at another address than `old` goes to, the
+    /// While the link is down and the site connected on the LAN: the link tries it at that
+    /// address too, beside those it has. (They came from the link itself: with all of them
+    /// out of date, after a move to another network, it never came up again.)
+    fn link_follows(&self, e: &Enrollment) {
+        if !matches!(e.state(), TrustState::Enrolled { connected: true })
+            || self.link.status().connected
+        {
+            return;
+        }
+        let server = self.server.lock_ok().clone();
+        if let Ok(SocketAddr::V4(at)) = server.parse()
+            && let Some(site) = self.store.active()
+            && let Some(urls) = urls_at(&site.urls, *at.ip())
+        {
+            self.store.keep_urls(&site.slot, &urls);
+        }
+    }
+
+    /// The device's site looked for on the LAN: at another address than `old` goes to, once
+    /// the site has shown its certificate there (an announcement alone is anyone's), the
     /// trust connection is made there, in place of `old`. (It went on asking the old
     /// address until the app was started again.)
     fn follow_server(&self, old: &Arc<Enrollment>) -> io::Result<()> {
         let Some(mine) = self.slot_ca() else {
             return Ok(());
         };
+        let Some(creds) = old.creds() else {
+            return Ok(());
+        };
         let sites = find_sites(FIND_FOR);
-        let Some(server) = moved_to(
+        let now = self.server.lock_ok().clone();
+        let asked = Instant::now();
+        let server = moved_to(
             sites.iter().map(|s| (s.ca.as_str(), s.server())),
             &mine,
-            &self.server.lock_ok(),
-        ) else {
+            &now,
+        )
+        .into_iter()
+        .take_while(|_| asked.elapsed() < PROVE_MOST && !self.stop.load(Ordering::Relaxed))
+        .find(|s| {
+            s.parse::<SocketAddr>()
+                .is_ok_and(|at| idn_open_protocol::trust::site_answers_at(at, &creds).is_ok())
+        });
+        let Some(server) = server else {
             return Ok(());
         };
         let _one = self.starting.lock_ok();
@@ -590,7 +686,7 @@ impl Site {
         idn_open_protocol::log::log(&format!("site: its Site Manager is at {server} now"));
         *self.enrollment.lock_ok() = None;
         old.close();
-        self.enrol_at(server)?;
+        self.enrol_at(server, None)?;
         *self.lan_down_since.lock_ok() = None;
         Ok(())
     }
@@ -615,7 +711,11 @@ impl Site {
         // certificate: that site revoked this device, and it asked to join it again.)
         if e.is_none() && self.holds_site() && now >= st.adopt_at {
             st.adopt_at = now + ADOPT_EVERY;
-            let _ = self.start_lan_as(None, true);
+            let r = self.start_lan_as(None, true, None);
+            let at = r.map(|_| self.server.lock_ok().clone());
+            if let Some(line) = adopt_line(&mut st.adopt_said, at) {
+                idn_open_protocol::log::log(&line);
+            }
         }
         self.follow_lan(e.as_ref(), now);
         if let Some(e) = &e
@@ -628,6 +728,19 @@ impl Site {
             }
             // (The next turn goes on with the connection there is now.)
             return;
+        }
+        if let Some(e) = &e
+            && now >= st.link_at
+        {
+            st.link_at = now + LINK_LOOK_EVERY;
+            self.link_follows(e);
+            let failed = self.keep_server(e).err().map(|e| e.to_string());
+            if let Some(why) = &failed
+                && st.keep_said != failed
+            {
+                idn_open_protocol::log::log(&format!("site: its address isn't kept: {why}"));
+            }
+            st.keep_said = failed;
         }
         self.follow_files_member(self.on_lan());
         if let Some(e) = &e {
@@ -895,21 +1008,81 @@ impl SiteStore for Store {
     }
 }
 
-/// The address of the site with the CA `mine` among `sites` (each its CA and its address),
-/// when none of them is at `now`: it moved there.
+/// Where the site held is: at `last`, the address it was last connected at, once `proven`
+/// there; else where `look` finds it on the network. The error says why neither.
+fn last_or_found(
+    last: Option<SocketAddr>,
+    proven: impl FnOnce(SocketAddr) -> io::Result<()>,
+    look: impl FnOnce() -> io::Result<String>,
+) -> io::Result<String> {
+    let Some(at) = last else {
+        return look();
+    };
+    match proven(at) {
+        Ok(()) => Ok(at.to_string()),
+        Err(why) => look().map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("{e}, and not at {at}, where it was last: {why}"),
+            )
+        }),
+    }
+}
+
+/// What the log is told of a look for the site held (`at`: where it is): when it starts to
+/// fail, when the reason changes (`said`: the last one told) and when the site is found.
+fn adopt_line(said: &mut Option<String>, at: io::Result<String>) -> Option<String> {
+    match at {
+        Ok(at) => {
+            *said = None;
+            Some(format!("site: its Site Manager is at {at}: connecting"))
+        }
+        // (Left or stopped meanwhile.)
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => None,
+        Err(e) => {
+            let why = e.to_string();
+            if said.as_ref() == Some(&why) {
+                return None;
+            }
+            let line = format!(
+                "site: no connection on the network: {why} (tried again every {} s)",
+                ADOPT_EVERY.as_secs()
+            );
+            *said = Some(why);
+            Some(line)
+        }
+    }
+}
+
+/// Whether a member whose trust connection is in `state`, down since `down`, is to look for
+/// its site at another address `now`: after [`LAN_LOST`] and for as long as it is down, the
+/// link up or not (on another network both are down, and the device may be there long before
+/// its Site Manager). Never while a join waits for a code or an approval (that isn't
+/// `enrolled`).
+fn lost(state: &TrustState, down: Option<Instant>, now: Instant) -> bool {
+    matches!(state, TrustState::Enrolled { connected: false })
+        && down.is_some_and(|t| now.saturating_duration_since(t) >= LAN_LOST)
+}
+
+/// Whether a site announced with the CA fingerprint `announced` is the one whose id is
+/// `mine`: an id is the fingerprint's first 16 digits ([`ca_id`]), and an announcement gives
+/// the fingerprint whole. (Compared as equal, a site held was never found again: a display
+/// started again stayed without its site.)
+fn announced_as(announced: &str, mine: &str) -> bool {
+    !mine.is_empty() && announced.starts_with(mine)
+}
+
+/// The addresses the site with the CA `mine` has among `sites` (each its CA and its address)
+/// other than `now`, which didn't answer: it may have moved to one of them.
 fn moved_to<'a>(
     sites: impl Iterator<Item = (&'a str, String)>,
     mine: &str,
     now: &str,
-) -> Option<String> {
-    let at: Vec<String> = sites
-        .filter(|(ca, _)| *ca == mine)
+) -> Vec<String> {
+    sites
+        .filter(|(ca, server)| announced_as(ca, mine) && server != now)
         .map(|(_, server)| server)
-        .collect();
-    if at.iter().any(|s| s == now) {
-        return None;
-    }
-    at.into_iter().next()
+        .collect()
 }
 
 /// The name a file sent as `name` has in the media cache: none for one with a path that
@@ -984,6 +1157,12 @@ struct Files {
 struct RunState {
     last_trust: Option<TrustState>,
     adopt_at: Instant,
+    /// Why the site held wasn't found, as last logged ([`adopt_line`]).
+    adopt_said: Option<String>,
+    /// Why its address couldn't be kept, as last logged ([`Site::keep_server`]).
+    keep_said: Option<String>,
+    /// When the link is next given the address the site is reached at ([`Site::link_follows`]).
+    link_at: Instant,
     report_at: Option<Instant>,
     last_report: String,
     health_at: Option<Instant>,
@@ -1025,6 +1204,9 @@ fn run(site: std::sync::Weak<Site>) {
     let mut st = RunState {
         last_trust: None,
         adopt_at: Instant::now(),
+        adopt_said: None,
+        keep_said: None,
+        link_at: Instant::now(),
         report_at: None,
         last_report: String::new(),
         health_at: None,
@@ -1091,6 +1273,25 @@ mod tests {
         .unwrap()
     }
 
+    /// Puts a site in the slot of `s`, as a join by token does.
+    fn hold_a_site(s: &Site) {
+        use idn_open_protocol::trust::pki::{Ca, KeyFile};
+        let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+        let (cert, _) = ca.issue(&s.store.key().spki(), "Lobby", "input").unwrap();
+        s.store
+            .join(&Joined {
+                ca: ca.cert_der(),
+                cert,
+                crl: Vec::new(),
+                urls: vec!["ws://127.0.0.1:1/l".into()],
+                name: "Lobby".into(),
+                name_given: true,
+                site_name: None,
+                tags: Default::default(),
+            })
+            .unwrap();
+    }
+
     #[test]
     fn a_new_device_holds_no_site_and_reports_the_display() {
         let d = std::env::temp_dir().join(format!("idn-site-{}", std::process::id()));
@@ -1116,23 +1317,9 @@ mod tests {
     /// and a restart doesn't take the site up again. (It was asked for ever.)
     #[test]
     fn a_site_that_revoked_the_device_is_let_go() {
-        use idn_open_protocol::trust::pki::{Ca, KeyFile};
         let d = std::env::temp_dir().join(format!("idn-site-revoked-{}", std::process::id()));
         let s = site(&d);
-        let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
-        let (cert, _) = ca.issue(&s.store.key().spki(), "Lobby", "input").unwrap();
-        s.store
-            .join(&Joined {
-                ca: ca.cert_der(),
-                cert,
-                crl: Vec::new(),
-                urls: vec!["ws://127.0.0.1:1/l".into()],
-                name: "Lobby".into(),
-                name_given: true,
-                site_name: None,
-                tags: Default::default(),
-            })
-            .unwrap();
+        hold_a_site(&s);
         let held = s.store.active().expect("the site");
         // (The agent takes the site up on the LAN too.)
         let until = |what: &str, ok: &dyn Fn() -> bool| {
@@ -1290,21 +1477,140 @@ mod tests {
         assert_eq!(a.attr("uptime_s"), Some("61"));
     }
 
-    /// The site's address is another one only when it answers there and not where it was.
+    /// The site is asked for at the other addresses announced with its CA, of any network;
+    /// never at another site's, nor again where it didn't answer.
     #[test]
     fn a_site_moved_is_the_one_with_its_ca() {
         let sites = |list: &[(&'static str, &str)]| {
             let own: Vec<_> = list.iter().map(|(ca, at)| (*ca, at.to_string())).collect();
             moved_to(own.into_iter(), "aa", "10.0.0.5:5959")
         };
-        assert_eq!(sites(&[]), None);
-        assert_eq!(sites(&[("bb", "10.0.0.9:5959")]), None);
+        assert!(sites(&[]).is_empty());
+        assert!(sites(&[("bb", "10.0.0.9:5959")]).is_empty());
+        assert!(sites(&[("aa", "10.0.0.5:5959")]).is_empty());
         assert_eq!(
-            sites(&[("bb", "10.0.0.9:5959"), ("aa", "10.0.0.8:5959")]).as_deref(),
-            Some("10.0.0.8:5959")
+            sites(&[("bb", "10.0.0.9:5959"), ("aa", "10.0.0.8:5959")]),
+            ["10.0.0.8:5959"]
         );
-        let both = [("aa", "10.0.0.8:5959"), ("aa", "10.0.0.5:5959")];
-        assert_eq!(sites(&both), None);
+        let both = [("aa", "192.168.50.8:5959"), ("aa", "10.0.0.5:5959")];
+        assert_eq!(sites(&both), ["192.168.50.8:5959"]);
+    }
+
+    /// A site is announced with its CA's fingerprint whole, and held by that one's first 16
+    /// digits: the site held is the one announced so, and no other.
+    #[test]
+    fn a_site_held_is_found_by_its_announcement() {
+        let d = std::env::temp_dir().join(format!("idn-site-announced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let key = idn_open_protocol::trust::pki::KeyFile::load_or_create(&d.join("k")).unwrap();
+        let whole = key.fingerprint();
+        let _ = std::fs::remove_dir_all(&d);
+        let id = &whole[..16];
+        assert!(whole.len() > 16);
+        assert!(announced_as(&whole, id));
+        assert!(announced_as(id, id));
+        assert!(!announced_as(&whole[1..], id));
+        assert!(!announced_as(&whole, ""));
+        assert!(!announced_as("", id));
+        assert_eq!(
+            moved_to(
+                [(whole.as_str(), "10.0.0.8:5959".to_owned())].into_iter(),
+                id,
+                "10.0.0.5:5959"
+            ),
+            ["10.0.0.8:5959"]
+        );
+    }
+
+    /// A site held is first asked for where it was last, and looked for on the network when
+    /// it doesn't show itself there; the error names both.
+    #[test]
+    fn a_site_held_is_asked_for_where_it_was_last() {
+        let last: SocketAddr = "10.0.0.5:5959".parse().unwrap();
+        let found = || Ok("10.0.0.8:5959".to_owned());
+        let none = || Err(io::Error::new(io::ErrorKind::NotFound, "none found"));
+        let refused = |_| Err(io::Error::other("another site"));
+        let at = last_or_found(Some(last), |_| Ok(()), || panic!("looked for"));
+        assert_eq!(at.unwrap(), "10.0.0.5:5959");
+        let at = last_or_found(Some(last), refused, found);
+        assert_eq!(at.unwrap(), "10.0.0.8:5959");
+        let e = last_or_found(Some(last), refused, none).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        let e = e.to_string();
+        for part in ["none found", "10.0.0.5:5959", "another site"] {
+            assert!(e.contains(part), "{e}");
+        }
+        // (None kept: a display joined before one was.)
+        let e = last_or_found(None, |_| panic!("asked"), none).unwrap_err();
+        assert_eq!(e.to_string(), "none found");
+    }
+
+    /// The address kept is read back, and another site that answers there is not taken for
+    /// the one held.
+    #[test]
+    fn another_site_where_the_site_was_last_is_refused() {
+        let d = idn_common::testing::TempDir::new("android-last-server");
+        let s = site(&d);
+        assert_eq!(s.last_server(), None);
+        hold_a_site(&s);
+        assert_eq!(s.last_server(), None);
+        let (server, _heard) = scripted_site("approval", None);
+        std::fs::write(s.slot().join(LAST_SERVER), &server).unwrap();
+        let at = s.last_server().unwrap();
+        assert_eq!(at.to_string(), server);
+        let e = s.proven_at(at).unwrap_err().to_string();
+        assert!(e.contains("different site"), "{e}");
+        std::fs::write(s.slot().join(LAST_SERVER), "10.0.").unwrap();
+        assert_eq!(s.last_server(), None);
+        s.stop();
+    }
+
+    /// A look that fails is logged once for each reason, and the site found after it.
+    #[test]
+    fn a_look_that_fails_is_logged_once() {
+        let fails = |why: &str| Err(io::Error::new(io::ErrorKind::NotFound, why.to_owned()));
+        let mut said = None;
+        assert!(
+            adopt_line(&mut said, fails("none"))
+                .unwrap()
+                .contains("none")
+        );
+        assert_eq!(adopt_line(&mut said, fails("none")), None);
+        let left = io::Error::new(io::ErrorKind::Interrupted, "left");
+        assert_eq!(adopt_line(&mut said, Err(left)), None);
+        assert_eq!(adopt_line(&mut said, fails("none")), None);
+        assert!(
+            adopt_line(&mut said, fails("full"))
+                .unwrap()
+                .contains("full")
+        );
+        let found = adopt_line(&mut said, Ok("10.0.0.5:5959".into())).unwrap();
+        assert!(found.contains("10.0.0.5:5959"), "{found}");
+        assert!(
+            adopt_line(&mut said, fails("full")).is_some(),
+            "failing anew"
+        );
+    }
+
+    /// A site out of reach is looked for from a minute on and for as long as it is, also with
+    /// the link down; not while it is connected, or a join waits.
+    #[test]
+    fn a_site_out_of_reach_is_looked_for_without_end() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let down = TrustState::Enrolled { connected: false };
+        assert!(!lost(&down, Some(start), at(59)));
+        for s in (60..6 * 3600).step_by(30) {
+            assert!(lost(&down, Some(start), at(s)), "{s}");
+        }
+        assert!(!lost(&down, None, at(600)));
+        let up = TrustState::Enrolled { connected: true };
+        assert!(!lost(&up, Some(start), at(600)));
+        let waiting = TrustState::Pending {
+            code: "1234".into(),
+        };
+        assert!(!lost(&waiting, Some(start), at(600)));
     }
 
     /// A file goes into the cache whole, also over what a run cut short left there: a link
@@ -1349,6 +1655,99 @@ mod tests {
         std::fs::write(&in_slot, &key[..key.len() / 2]).unwrap();
         s.slot_key().unwrap();
         assert_eq!(std::fs::read(&in_slot).unwrap(), key);
+        s.stop();
+    }
+
+    /// A site whose join mode is `mode` and that answers each join with `answer`, if any: its
+    /// address, and what it hears after each hello.
+    fn scripted_site(
+        mode: &str,
+        answer: Option<&'static str>,
+    ) -> (String, std::sync::mpsc::Receiver<Element>) {
+        use idn_open_protocol::trust::{pki, proto};
+        let ca = pki::Ca::from_key(pki::KeyFile::generate().unwrap()).unwrap();
+        let hello = Element::new("idn_trust_ok")
+            .with_attr("version", "2")
+            .with_attr("ca", &proto::b64(&ca.cert_der()))
+            .with_attr("join", mode)
+            .to_xml();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = l.local_addr().unwrap().to_string();
+        let (tx, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let mut s = s.unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                while let Ok(Some(m)) = proto::recv(&mut s) {
+                    if m.name == "idn_trust" {
+                        let _ = proto::send(&mut s, &hello);
+                        continue;
+                    }
+                    if let (true, Some(a)) = (m.name == "idn_join", answer) {
+                        let _ = proto::send(&mut s, a);
+                    }
+                    let _ = tx.send(m);
+                }
+            }
+        });
+        (server, heard)
+    }
+
+    fn site_at(dir: &Path, server: String) -> Arc<Site> {
+        Site::start(
+            dir,
+            "Lobby left",
+            None,
+            Some(server),
+            OUTBOX_MIN_MB,
+            Box::new(|| None),
+        )
+        .unwrap()
+    }
+
+    /// A join code for a site that takes none: the app is told so, and the site hears of no
+    /// join, not even before the code.
+    #[test]
+    fn a_code_for_a_site_that_takes_none_asks_for_nothing() {
+        use idn_open_protocol::trust::CODE_NOT_TAKEN;
+        let (server, heard) = scripted_site("approval", None);
+        let d = idn_common::testing::TempDir::new("android-no-codes");
+        let s = site_at(&d, server);
+        s.join_code("482 913").unwrap();
+        idn_common::testing::wait_for("the answer", Duration::from_secs(10), || {
+            s.state()["trust"] == json!({"state": "error", "error": CODE_NOT_TAKEN})
+        });
+        assert!(heard.recv_timeout(Duration::from_secs(1)).is_err());
+        s.stop();
+    }
+
+    /// A site that turns the code away is not asked for approval after it (it could give that
+    /// itself), until the person asks for it.
+    #[test]
+    fn a_code_turned_away_is_not_followed_by_a_join_without_one() {
+        let (server, heard) = scripted_site(
+            "code_or_approval",
+            Some(r#"<idn_join_status state="closed"/>"#),
+        );
+        let d = idn_common::testing::TempDir::new("android-code-closed");
+        let s = site_at(&d, server);
+        s.join_code("482 913").unwrap();
+        let first = heard.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(first.name, "idn_join");
+        assert!(first.attr("pake").is_some());
+        // (A device that asks again by itself does so 3 s after this answer.)
+        let again = heard.recv_timeout(Duration::from_secs(4));
+        assert!(again.is_err(), "{again:?}");
+        let trust = s.state()["trust"].clone();
+        assert_eq!(trust["state"], "error", "{trust}");
+        assert!(
+            trust["error"].as_str().unwrap().contains("without one"),
+            "{trust}"
+        );
+        s.join_approval().unwrap();
+        let asked = heard.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(asked.name, "idn_join");
+        assert!(asked.attr("pake").is_none());
         s.stop();
     }
 

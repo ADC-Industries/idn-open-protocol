@@ -635,7 +635,8 @@ mod tests {
         };
         let begin = |who| {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-            let (sid, _) = h.begin(who, crate::hub::out::OutTx::plain(tx)).unwrap();
+            let tx = crate::hub::out::OutTx::plain(tx);
+            let (sid, _) = h.begin(who, tx, &Default::default()).unwrap();
             let joined = h.st.lock_ok().sessions[&sid].channels.contains_key(&crew);
             (h.who(sid).unwrap(), joined, rx)
         };

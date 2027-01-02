@@ -59,7 +59,7 @@
 //!
 //! After it is made, a player allocates nothing, locks nothing and waits for nothing.
 
-use crate::conceal::{Conceal, ConcealSettings, ConcealStats};
+use crate::conceal::{Conceal, ConcealSettings, ConcealStats, before};
 use crate::convert::{Converter, Position, Settings};
 use crate::pause::{PAUSE_NS, Pause};
 use crate::ring::Reader;
@@ -173,14 +173,7 @@ impl Channel {
         let came = self.reader.came();
         self.reader.read_gaps(first, out, gaps);
         let was = self.conceal.stats().missing_samples;
-        // (No delay goes back further before the beginning than the ring is long. Once sound
-        // was heard that is a place by another clock: nothing is heard there, and that counts.)
-        let held = self.reader.len() as i64;
-        let far = (self.reader.first()).is_some_and(|n| n.saturating_sub(first) > held);
-        let due = match far && self.conceal.heard() {
-            true => 0,
-            false => before(&self.reader, first, len),
-        };
+        let due = self.conceal.never_due(&self.reader, first, len);
         self.conceal.process_due(out, gaps, due);
         let absent = self.conceal.stats().missing_samples - was;
         self.missing += self.pause.note(came, first, len, absent as usize);
@@ -844,14 +837,6 @@ impl Player {
     fn samples(&self, ns: i64) -> i64 {
         crate::time::samples_up(ns.max(0), self.in_rate)
     }
-}
-
-/// How many of the `len` samples from number `first` on lie before the first sound that
-/// ever arrived: all of them while none has.
-fn before(reader: &Reader, first: SampleNo, len: usize) -> usize {
-    reader.first().map_or(len, |n| {
-        n.saturating_sub(first).clamp(0, len as i64) as usize
-    })
 }
 
 /// The sound at the part `t` (0 to 1) of the way from `y1` to `y2`, by the curve through

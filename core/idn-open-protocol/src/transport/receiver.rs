@@ -85,6 +85,8 @@ fn udp_loop(
     generation: Option<Arc<std::sync::atomic::AtomicU64>>,
     // Unicast: the identifiers, renewed with each session (`which`: 0 video, 1 audio).
     live: Option<(crate::quic::server::StreamIds, usize)>,
+    // Unicast: whether the session's source sends the short form (`UdpUnicast::short`).
+    short: Option<Arc<AtomicBool>>,
     // Unicast: the session's sender (not checked: see where datagrams are read).
     _sender: Option<Allowed>,
     // Where messages lost are counted. (Not those of encrypted multicast: they are asked for
@@ -99,9 +101,13 @@ fn udp_loop(
     let mut pause = Pause::new();
     let mut id = id;
     let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
+    // Whether the short form (§E.33) isn't read: plain multicast is for every receiver, NDI ones
+    // too, and an NDI source's other flags mean nothing (§6.5).
+    let ndi_only = || sealed.is_none() && short.as_ref().is_none_or(|s| !s.load(Ordering::Relaxed));
     let fresh = |id: u32| {
         let mut r = UdpReassembler::new(id, limits);
         r.wrap = sealed.as_ref().map(|s| s.1);
+        r.ndi_only = ndi_only();
         r
     };
     // Acquire: a generation seen means the identifiers renewed before it are seen too.
@@ -119,6 +125,20 @@ fn udp_loop(
     let mut out = Vec::new();
     // Of this stream's lost messages, those counted.
     let mut told = 0;
+    // What the sessions before this one came to: packets, repaired, lost, messages,
+    // dropped. (One datagram after a session's end began the count anew, and the closing
+    // line said 0 of everything.)
+    let mut before = [0u64; 5];
+    let counts = |r: &UdpReassembler| {
+        let st = &r.stats;
+        [
+            st.packets,
+            st.recovered,
+            st.lost,
+            st.messages,
+            st.dropped_messages,
+        ]
+    };
     while !stop.load(Ordering::Relaxed) {
         // (Datagrams can come without a break.)
         if urgent {
@@ -142,11 +162,16 @@ fn udp_loop(
         let d = &buf[..n];
         // A new control session: its sequence starts again (§6.5); nothing of the last
         // session's groups may be mixed in, nor anything sent with its identifier.
-        if gen_now() != seen_gen {
+        // (Or what the source lists came, a moment into the session: groups of the one form
+        // are none of the other.)
+        if gen_now() != seen_gen || ndi_only() != r.ndi_only {
             seen_gen = gen_now();
             if let Some((ids, which)) = &live {
                 let now = ids.get();
                 id = if *which == 0 { now.0 } else { now.1 };
+            }
+            for (sum, n) in before.iter_mut().zip(counts(&r)) {
+                *sum += n;
             }
             r = fresh(id);
             told = 0;
@@ -171,11 +196,15 @@ fn udp_loop(
             sink(kind, via, f);
         }
     }
-    let st = r.stats;
+    let [packets, recovered, lost_packets, messages, dropped] = closing(before, counts(&r));
     crate::log::log(&format!(
-        "  {via} {kind:?} id {id}: {} packets, {} repaired by FEC, {} lost, {} messages, {} dropped",
-        st.packets, st.recovered, st.lost, st.messages, st.dropped_messages
+        "  {via} {kind:?} id {id}: {packets} packets, {recovered} repaired by FEC, {lost_packets} lost, {messages} messages, {dropped} dropped",
     ));
+}
+
+/// What a UDP loop's closing line counts: every session's, not the last one's alone.
+fn closing(before: [u64; 5], last: [u64; 5]) -> [u64; 5] {
+    std::array::from_fn(|i| before[i] + last[i])
 }
 
 /// UDP unicast (§6.3): one socket per media type on the advertised port.
@@ -187,6 +216,9 @@ pub struct UdpUnicast {
     pub generation: Arc<std::sync::atomic::AtomicU64>,
     /// The identifiers: renewed for each session.
     pub ids: crate::quic::server::StreamIds,
+    /// The session's source listed `udp-short/1`: its packets may be of the short form (§E.33).
+    /// From any other source none is taken for one. False when a session starts.
+    pub short: Arc<AtomicBool>,
 }
 
 impl UdpUnicast {
@@ -211,6 +243,7 @@ impl UdpUnicast {
         let stop = endpoint.stop.clone();
         let generation: Arc<std::sync::atomic::AtomicU64> = Arc::default();
         let ids = crate::quic::server::StreamIds::random();
+        let short: Arc<AtomicBool> = Arc::default();
         let mut adv = Vec::new();
         for (port, kind) in [
             (video_port, MediaKind::Video),
@@ -229,7 +262,7 @@ impl UdpUnicast {
             adv.push((sock.local_addr()?.port(), id));
             let (sink, stop, session) = (sink.clone(), stop.clone(), generation.clone());
             let (live, allowed) = ((ids.clone(), which), allowed.clone());
-            let lost = lost.clone();
+            let (lost, short) = (lost.clone(), short.clone());
             endpoint.threads.push(
                 std::thread::Builder::new()
                     .name("idn-udp-in".into())
@@ -246,6 +279,7 @@ impl UdpUnicast {
                             None,
                             Some(session),
                             Some(live),
+                            Some(short),
                             Some(allowed),
                             lost,
                             sound_only && kind == MediaKind::Audio,
@@ -259,6 +293,7 @@ impl UdpUnicast {
             endpoint,
             generation,
             ids,
+            short,
         })
     }
 }
@@ -379,6 +414,7 @@ pub fn start_multicast(
                         sink,
                         stop,
                         sealed,
+                        None,
                         None,
                         None,
                         None,
@@ -543,35 +579,37 @@ fn serve_pair(
                 let mut pause = Pause::new();
                 let mut r = ChunkReader::new(io::BufReader::with_capacity(1 << 18, conn));
                 let mut out = Vec::new();
-                // (Either side ending ends both: the second reader was left running when the
-                // first returned an error, and pairs over the limit ran.)
-                let end = |r: io::Result<()>| {
-                    done.store(true, Ordering::Relaxed);
-                    r
-                };
+                // (Either side ending ends both, a panic included: the second reader was
+                // left running when the first returned an error, and pairs over the limit
+                // ran.)
+                struct Ends(Arc<AtomicBool>);
+                impl Drop for Ends {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Relaxed);
+                    }
+                }
+                let _ends = Ends(done.clone());
                 while !stop.load(Ordering::Relaxed) && !done.load(Ordering::Relaxed) {
                     if urgent {
                         pause.turn();
                     }
                     // The session ended (or another began): its pair is closed.
                     if allowed_session(&allowed) != session {
-                        return end(Ok(()));
+                        return Ok(());
                     }
                     let c = match r.read_chunk() {
                         Ok(Some(c)) => c,
-                        Ok(None) => return end(Ok(())),
+                        Ok(None) => return Ok(()),
                         Err(e) if crate::transport::is_poll_timeout(&e) => {
                             continue;
                         }
-                        Err(e) => return end(Err(e)),
+                        Err(e) => return Err(e),
                     };
                     // Handed on under the lock: a message the other connection finished just
                     // after could otherwise go first (an HX frame before its reference, sound
                     // blocks swapped). The sink only queues.
                     let mut g = asm.lock_ok();
-                    if let Err(e) = g.push(c, &mut out) {
-                        return end(Err(e));
-                    }
+                    g.push(c, &mut out)?;
                     for f in out.drain(..) {
                         sink(kind, "tcp", f);
                     }
@@ -654,6 +692,7 @@ mod tests {
                     Some(g),
                     Some(live),
                     None,
+                    None,
                     Arc::default(),
                     false,
                 )
@@ -675,6 +714,15 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         t.join().unwrap();
         assert!(answered, "the renewed identifier's probe wasn't answered");
+    }
+
+    /// A session that ended takes its counts into the closing line.
+    #[test]
+    fn the_closing_line_counts_every_session() {
+        assert_eq!(
+            closing([1_799_936, 2, 3, 112_496, 1], [16, 0, 0, 1, 0]),
+            [1_799_952, 2, 3, 112_497, 1]
+        );
     }
 
     /// A message lost on the way (more than its error correction repairs) is counted, for
@@ -715,6 +763,61 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(lost.get(), (0, 1));
+    }
+
+    /// The short form is read from a source that listed it, and from no other: flags an NDI
+    /// source sets beyond first and last are passed over (§6.5).
+    #[test]
+    fn the_short_form_is_read_only_from_a_source_that_listed_it() {
+        use super::super::udp::{NDI_DATA_PACKET, packetize, packetize_short};
+        let (tx, rx) = std::sync::mpsc::channel();
+        let u = UdpUnicast::start(
+            0,
+            0,
+            Limits::default(),
+            Allowed::default(),
+            Arc::new(move |_, _, f| {
+                let _ = tx.send(f);
+            }),
+            Arc::default(),
+            false,
+        )
+        .unwrap();
+        let me = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (port, id) = u.audio;
+        let send = |p: &[u8]| me.send_to(p, ("127.0.0.1", port)).unwrap();
+        let wait = Duration::from_secs(5);
+        let frame = |tag: u8| Frame {
+            kind: crate::frame::kind::AUDIO,
+            scrambled: false,
+            version: 0,
+            ext: vec![0; 57],
+            payload: vec![tag; 200],
+        };
+        // Every other flag set, the short form's among them. (Without the parity packet: it
+        // would come after the frame, perhaps after what is set next.)
+        let ndi = |tag: u8, seq: &mut u16| {
+            for mut p in packetize(&frame(tag).encode(), id, seq)
+                .into_iter()
+                .take(15)
+            {
+                p[2] |= 0xfc;
+                send(&p);
+            }
+        };
+        let mut seq = 0;
+        ndi(1, &mut seq);
+        assert_eq!(rx.recv_timeout(wait).unwrap(), Ok(frame(1)));
+        // Listed: a message of one data packet, lost, comes from its parity packet.
+        u.short.store(true, Ordering::Relaxed);
+        let p = packetize_short(&frame(2).encode(), id, &mut seq, NDI_DATA_PACKET);
+        assert_eq!(p.len(), 2);
+        send(&p[1]);
+        assert_eq!(rx.recv_timeout(wait).unwrap(), Ok(frame(2)));
+        // The next source didn't.
+        u.short.store(false, Ordering::Relaxed);
+        ndi(3, &mut 0);
+        assert_eq!(rx.recv_timeout(wait).unwrap(), Ok(frame(3)));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Finding the devices: mDNS asked (with known answers, backing off) and heard, each device's place kept.
 
 use super::*;
+use idn_open_protocol::discovery::ifaces::Returns;
 
 /// A device's PTR heard this recently isn't resolved again.
 pub(crate) const BROWSE_EVERY: Duration = Duration::from_secs(10);
@@ -78,7 +79,7 @@ pub(crate) fn browse(
 ) {
     // The responses the program's responder hears (one socket on 5353);
     // without one, a listener of its own.
-    let (socket, rx) = match heard {
+    let (mut socket, rx) = match heard {
         Some(h) => (h.socket, Some(h.rx)),
         None => match mdns::listener(ip) {
             Ok(s) => (std::sync::Arc::new(s), None),
@@ -102,8 +103,17 @@ pub(crate) fn browse(
     // Answers let go of, as last said, and when.
     let mut said: (u64, Option<Instant>) = (0, None);
     let mut buf = vec![0u8; 9000];
+    let (mut card, mut again) = (Returns::watch(&[ip]), false);
     loop {
         let now = Instant::now();
+        // The card came back: a listener of its own joins the group anew, tried until it has,
+        // and the devices are asked at once. (The responder looks after its own socket.)
+        again |= rx.is_none() && card.came_back();
+        if again && let Ok(s) = mdns::listener(ip) {
+            (socket, again) = (std::sync::Arc::new(s), false);
+            every.reset();
+            next = now;
+        }
         if dropped.swap(false, std::sync::atomic::Ordering::Relaxed) {
             every.reset();
             next = next.min(now + ASK_FIRST);

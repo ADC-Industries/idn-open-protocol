@@ -309,6 +309,38 @@ fn an_offline_desk_is_given_its_endpoints() {
     );
 }
 
+/// While an export has the desk its receivers get silence, and the numbers of that go on
+/// from the sound's before it, and the sound's after it from those.
+#[test]
+fn the_sample_numbers_go_on_over_an_exports_silence() {
+    use crate::engine::tests::{listen, next_numbered};
+    let c = Console::start(ConsoleConfig {
+        name: "Silence test".into(),
+        channels: 4,
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let render = &c.shared.render;
+    let input = listen(c.output().port());
+    // (On a busy machine the desk may leave blocks out: tried again then.)
+    let whole = idn_common::testing::wait_until(Duration::from_secs(60), || {
+        let mut next: Option<idn_sound::time::Account> = None;
+        let (mut goes_on, mut silent) = (true, false);
+        for b in 0..240 {
+            if b == 40 || b == 140 {
+                render.hold.store(b == 40, Ordering::Release);
+            }
+            silent |= render.parked.load(Ordering::Acquire);
+            let (account, _, len) = next_numbered(&input);
+            goes_on &= next.is_none_or(|n| n == account);
+            next = Some(account.skip(len));
+        }
+        goes_on && silent
+    });
+    assert!(whole, "the numbers never went on");
+}
+
 /// An offline desk's own output listens on this machine only: its port answers on the
 /// loopback address and is closed on the machine's network address.
 #[test]

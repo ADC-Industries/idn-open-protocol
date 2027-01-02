@@ -193,6 +193,8 @@ export interface HelloMessage {
   resume?: string;
   resumed?: boolean;
   backlog?: number;
+  /** The stream of app data pushes this client is on; the library names it at the next connection. */
+  data_from?: string;
 }
 export interface ChannelsMessage { t: 'channels'; channels: Channel[]; talk_default?: number | null }
 export interface PresenceMessage {
@@ -587,7 +589,11 @@ export class VoiceClient extends Emitter<VoiceEvents> {
    * `timeout`), or `timeout`, `machine_offline`, `closed`.
    */
   requestData(topic: string, payload: string, opts?: { id?: string; timeoutMs?: number }): Promise<DataAnswer>;
-  /** Each push of the site's program; returns a function that stops it. */
+  /**
+   * Each push of the site's program, once; returns a function that stops it. The library
+   * acknowledges a push once its listeners have run. One made while the link was lost comes
+   * after it, within the site's `data_keep_s` (60 s).
+   */
   onData(handler: (topic: string, payload: string) => void): () => void;
 }
 

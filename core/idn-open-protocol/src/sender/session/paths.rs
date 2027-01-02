@@ -8,12 +8,12 @@ use crate::carrier::{Kind, pictures_limit};
 /// UDP also offered), then UDP unicast, else the control connection. A transport that
 /// can't be opened (QUIC or UDP blocked by a firewall, say) is skipped: media on the
 /// control connection always works, NDI receivers accept it whatever they offered
-/// (§1.6).
+/// (§1.6). Gives the pictures' half of the path and the sound's.
 pub(in crate::sender) fn open_path(
     ip: IpAddr,
     w: &Wants,
     client: &Arc<ClientShared>,
-) -> io::Result<Path> {
+) -> io::Result<(Path, SoundWay)> {
     let skip = |what: &str, e: io::Error| {
         crate::log::log(&format!(
             "receiver {ip}: {what} unavailable ({e}); trying the next transport"
@@ -49,10 +49,7 @@ pub(in crate::sender) fn open_path(
         // Multi-TCP when TCP and unicast are offered without QUIC (§6.1).
         match tcp_pair(ip, vp).and_then(|v| Ok((v, tcp_pair(ip, ap)?))) {
             Ok((v, a)) => {
-                return Ok(Path::Tcp {
-                    video: (v, 0),
-                    audio: (a, 0),
-                });
+                return Ok((Path::Tcp { video: (v, 0) }, SoundWay::Tcp(a)));
             }
             Err(e) => skip("multi-TCP", e),
         }
@@ -60,26 +57,35 @@ pub(in crate::sender) fn open_path(
     if let Some((video, audio)) = w.udp {
         // (An IDN receiver answers every probe; what NDI receivers do isn't known.)
         let idn = !client.plain_ndi.load(Ordering::Relaxed);
-        match open_udp(ip, video, audio, idn) {
+        let form = if w.udp_short {
+            udp::Form::short_over(idn_common::net::path_to(ip))
+        } else {
+            udp::Form::Ndi
+        };
+        match open_udp(ip, video, audio, idn, form) {
             Ok(p) => return Ok(p),
             Err(e) => skip("UDP", e),
         }
     }
-    Ok(Path::Inline)
+    Ok((Path::Inline, SoundWay::Control))
 }
 
-/// QUIC media (chapter 2): connects and opens the video and audio streams.
+/// QUIC media (chapter 2): connects and opens the video and audio streams. The sound's is
+/// fed by its own thread, past the pictures' driver.
 pub(in crate::sender) fn open_quic(
     ip: IpAddr,
     port: u16,
     vid: u32,
     aid: u32,
     client: Arc<ClientShared>,
-) -> io::Result<Path> {
+) -> io::Result<(Path, SoundWay)> {
     let mut c = QuicClient::connect(SocketAddr::new(ip, port), Duration::from_secs(5))?;
     let v = c.open_media_stream(0, vid);
     let a = c.open_media_stream(1, aid);
-    // A driver thread hands messages to quinn (which runs on its own threads) and
+    let sound = c
+        .sender(a)
+        .ok_or_else(|| io::Error::other("no stream for the sound"))?;
+    // A driver thread hands pictures to quinn (which runs on its own threads) and
     // watches for the connection ending.
     let (tx, rx) = QuicQueue::new();
     let waiting = tx.waiting.clone();
@@ -95,18 +101,11 @@ pub(in crate::sender) fn open_quic(
                 // After HX video was skipped, skip it until a keyframe (§7.1.4); likewise
                 // region updates until a whole picture (§E.15.3).
                 let mut need_key = false;
-                let mut alone = crate::sender::alone::SoundAlone::new();
                 while !stop.load(Ordering::Relaxed) {
                     match rx.recv_timeout(Duration::from_millis(50)) {
                         Ok(frame) => {
-                            waiting.taken(&frame);
-                            alone.frame(frame.msgs.iter().any(|m| m.0));
-                            let video: u64 = frame
-                                .msgs
-                                .iter()
-                                .filter(|m| m.0)
-                                .map(|m| m.1.len() as u64)
-                                .sum();
+                            waiting.fetch_sub(1, Ordering::Relaxed);
+                            let video: u64 = frame.msgs.iter().map(|m| m.len() as u64).sum();
                             let was = need_key;
                             let key = frame.hx_key.or(frame.regions_whole);
                             let send_video =
@@ -126,15 +125,8 @@ pub(in crate::sender) fn open_quic(
                                 }
                             }
                             // (Each message's buffer handed on, not copied.)
-                            for (is_video, m) in frame.msgs {
-                                if is_video && !send_video {
-                                    continue;
-                                }
-                                if is_video || c.takes_sound(&m) {
-                                    c.send_message_owned(if is_video { v } else { a }, m);
-                                } else {
-                                    client.audio_dropped.fetch_add(1, Ordering::Relaxed);
-                                }
+                            for m in frame.msgs.into_iter().filter(|_| send_video) {
+                                c.send_message_owned(v, m);
                             }
                         }
                         Err(RecvTimeoutError::Timeout) => {}
@@ -148,12 +140,13 @@ pub(in crate::sender) fn open_quic(
                 c.close();
             })?;
     }
-    Ok(Path::Quic {
+    let pictures = Path::Quic {
         tx,
         failed,
         stop,
         broken,
-    })
+    };
+    Ok((pictures, SoundWay::Quic(sound)))
 }
 
 /// Whether the QUIC driver sends a frame's `video` bytes with `unacked` bytes of video still
@@ -181,16 +174,19 @@ pub(in crate::sender) fn video_goes(
 /// How long a probe's reply is waited for (§6.3.1).
 const PROBE_WAIT: Duration = Duration::from_millis(300);
 
-/// UDP unicast (§6.3): probes the receiver's ports, then sends from a fresh socket. With
+/// UDP unicast (§6.3): probes the receiver's ports, then sends from fresh sockets, one for
+/// the pictures and one for the sound (a picture's packets fill the first for a while). With
 /// `need_reply` (an IDN receiver, which answers every probe), a port that answered
 /// neither probe is an `Err`: UDP doesn't get through (a firewall between), and the
-/// control connection carries the media instead of nothing arriving.
+/// control connection carries the media instead of nothing arriving. Messages are cut into
+/// packets in `form`.
 pub(in crate::sender) fn open_udp(
     ip: IpAddr,
     (vp, vid): (u16, u32),
     (ap, aid): (u16, u32),
     need_reply: bool,
-) -> io::Result<Path> {
+    form: udp::Form,
+) -> io::Result<(Path, SoundWay)> {
     // Probe each port twice from one socket (§6.3.1), then send media from another.
     let probe = UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?;
     for (port, id) in [(vp, vid), (ap, aid)] {
@@ -209,11 +205,13 @@ pub(in crate::sender) fn open_udp(
     }
     let sock = UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?;
     let _ = socket2::SockRef::from(&sock).set_send_buffer_size(8 << 20);
-    Ok(Path::Udp {
+    let sound = UdpSound::new(SocketAddr::new(ip, ap), aid, form)?;
+    let pictures = Path::Udp {
         sock,
-        video: (SocketAddr::new(ip, vp), vid, 0),
-        audio: (SocketAddr::new(ip, ap), aid, 0),
-    })
+        video: (SocketAddr::new(ip, vp), vid),
+        form,
+    };
+    Ok((pictures, SoundWay::Udp(Box::new(sound))))
 }
 
 /// Whether `reply` arrives on `sock` within [`PROBE_WAIT`]; other datagrams (a late reply
@@ -328,14 +326,15 @@ pub(in crate::sender) fn tcp_pair(ip: IpAddr, port: u16) -> io::Result<[TcpStrea
 
 /// Starts the shared multicast stream (§6.4): random groups in 239.255.0.0/16, TTL 1,
 /// unscrambled frames; in encrypted mode each message signed and each packet sealed
-/// (§E.17). Returns the frame input and what the stream offers receivers.
+/// (§E.17). Returns the pictures' input, what the stream offers receivers, and its sound's
+/// half, for the thread that sends the output's sound (which looks after the key too).
 pub(in crate::sender) fn start_multicast(
     quality: u8,
     mc: &crate::mcast::McConfig,
     stop: Arc<AtomicBool>,
-    demand: Arc<Mutex<(usize, usize)>>,
+    demand: Arc<BoostMutex<(usize, usize)>>,
     cache: Arc<EncodeCache>,
-) -> io::Result<(Arc<FrameQueue>, McOffer)> {
+) -> io::Result<(Arc<FrameQueue>, McOffer, GroupSound)> {
     let r = crate::random::secure_random::<18>();
     // A fixed port per kind (idn_common::ports, as Dante's and AES67's), each stream on a
     // random group address of its own: (proxy video, video, sound).
@@ -374,22 +373,57 @@ pub(in crate::sender) fn start_multicast(
         sent: sent.clone(),
         quality,
     };
-    let sock = UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?;
-    sock.set_multicast_ttl_v4(1)?;
+    let [sock, sound_sock] = group_sockets(mc.interface)?;
+    // (The pictures' thread looks after both sockets: the sound's has no time for it.)
+    let also = sound_sock.try_clone()?;
+    let interface = mc.interface;
+    // Multicast frames are not scrambled: bit 15 of `type` is clear (§6.4.2).
+    let plain = Wants {
+        new_format: true,
+        plain: true,
+        ..Default::default()
+    };
+    let sound = {
+        sound_sock.set_nonblocking(true)?;
+        let _ = socket2::SockRef::from(&sound_sock).set_send_buffer_size(1 << 20);
+        GroupSound {
+            sock: sound_sock,
+            to: am.0,
+            id: am.1,
+            seq: 0,
+            packets: Default::default(),
+            group: group.clone(),
+            sent: sent.clone(),
+            demand: demand.clone(),
+            wants: Wants {
+                audio: true,
+                ..plain.clone()
+            },
+        }
+    };
     let tx = Arc::new(FrameQueue::default());
     let rx = FrameRx(tx.clone());
     std::thread::Builder::new()
         .name("idn-multicast-out".into())
         .spawn(move || {
-            let mut seqs = [0u16; 3];
+            let mut seqs = [0u16; 2];
             // Unencrypted messages' packets, reused from message to message.
             let mut packets = udp::Packets::default();
-            let mut alone = crate::sender::alone::SoundAlone::new();
+            let mut card = crate::discovery::ifaces::Returns::watch(interface.as_slice());
             while !stop.load(Ordering::Relaxed) {
-                if let Some(g) = &group {
-                    g.tick();
+                // (The system keeps the card, not the address: one that came back, or only
+                // now came up, is set again.)
+                if card.came_back()
+                    && let Some(a) = interface
+                {
+                    send_through(&sock, a);
+                    send_through(&also, a);
                 }
                 let Some(f) = rx.0.recv_timeout(Duration::from_millis(200)) else {
+                    // (With every picture sent the old ones go; with none they would stay.)
+                    if let Some(g) = &group {
+                        g.forget_pictures(Instant::now());
+                    }
                     continue;
                 };
                 // Send each group only while some receiver on multicast needs it.
@@ -397,58 +431,31 @@ pub(in crate::sender) fn start_multicast(
                 if high + low == 0 {
                     continue;
                 }
-                // (Pictures are encoded here: real-time only while the output has none.)
-                alone.frame(super::has_picture(&f));
                 let mut all: Vec<(usize, Vec<u8>)> = Vec::new();
-                // Multicast frames are not scrambled: bit 15 of `type` is clear (§6.4.2).
-                let audio_only = Wants {
-                    audio: true,
-                    new_format: true,
-                    plain: true,
-                    ..Default::default()
-                };
-                for (is_video, m) in media_frames_or_skip(
-                    &f,
-                    &Wants {
-                        video: high > 0,
-                        ..audio_only.clone()
-                    },
-                    quality,
-                    &cache,
-                    None,
-                ) {
-                    all.push((if is_video { 0 } else { 2 }, m));
-                }
-                if low > 0 {
-                    for (_, m) in media_frames_or_skip(
-                        &f,
-                        &Wants {
-                            video: true,
-                            new_format: true,
-                            low: true,
-                            plain: true,
-                            ..Default::default()
-                        },
-                        quality,
-                        &cache,
-                        None,
-                    ) {
-                        all.push((1, m));
-                    }
+                for (i, _) in [high, low].iter().enumerate().filter(|(_, n)| **n > 0) {
+                    let wants = Wants {
+                        video: true,
+                        low: i == 1,
+                        ..plain.clone()
+                    };
+                    let msgs = picture_messages_or_skip(&f, &wants, quality, &cache, None);
+                    all.extend(msgs.into_iter().map(|m| (i, m)));
                 }
                 // (Each stream that carried any of this frame.)
                 let mut carried = [false; 3];
                 for (i, m) in all {
-                    let (to, id) = [hq, lq, am][i];
+                    let (to, id) = [hq, lq][i];
                     // In batches, as unicast's (a datagram a system call was about 800 calls
                     // a 1080p picture).
                     let ok = match &group {
                         // Each data packet sent from its header and its slice of the message.
+                        // (Any receiver may be on it, so in the form they all take.)
                         None => packets
-                            .send_message(&sock, to, &m, id, &mut seqs[i])
+                            .send_message(&sock, to, &m, id, &mut seqs[i], udp::Form::Ndi)
                             .map(|()| m.len()),
                         // Signed, packetised a little smaller, then sealed (§E.17.3, §E.17.4):
-                        // sealing needs each packet whole.
+                        // sealing needs each packet whole. In the short form, which every
+                        // receiver on it takes (§E.33).
                         Some(g) => {
                             let stream = i as u8;
                             let m = g.sign_message(stream, &m);
@@ -457,7 +464,7 @@ pub(in crate::sender) fn start_multicast(
                             }
                             let size = udp::NDI_DATA_PACKET - crate::mcast::OVERHEAD;
                             let sealed: Vec<Vec<u8>> =
-                                udp::packetize_sized(&m, id, &mut seqs[i], size)
+                                udp::packetize_short(&m, id, &mut seqs[i], size)
                                     .iter()
                                     .map(|p| g.seal(stream, p))
                                     .collect();
@@ -474,7 +481,31 @@ pub(in crate::sender) fn start_multicast(
                 sent.frame(carried);
             }
         })?;
-    Ok((tx, offer))
+    Ok((tx, offer, sound))
+}
+
+/// The multicast stream's sockets, the pictures' and the sound's: TTL 1, sent through
+/// `interface` (`None`: as the system chooses).
+fn group_sockets(interface: Option<std::net::Ipv4Addr>) -> io::Result<[UdpSocket; 2]> {
+    let one = || {
+        let sock = UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?;
+        sock.set_multicast_ttl_v4(1)?;
+        if let Some(a) = interface {
+            send_through(&sock, a);
+        }
+        io::Result::Ok(sock)
+    };
+    Ok([one()?, one()?])
+}
+
+/// Sends what goes to a group from `sock` through the interface with the address `a`. While
+/// there is none, it goes as it did.
+fn send_through(sock: &UdpSocket, a: std::net::Ipv4Addr) {
+    if let Err(e) = socket2::SockRef::from(sock).set_multicast_if_v4(&a) {
+        crate::log::log(&format!(
+            "multicast can't be sent on the network of {a} ({e}): as the system chooses until it is there"
+        ));
+    }
 }
 
 impl McSent {
@@ -645,4 +676,26 @@ pub(in crate::sender) fn routing_placeholder() -> Vec<u8> {
         metadata: None,
     };
     Frame::encode_parts(kind::VIDEO, 0, true, &vh.encode(), &payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    /// Pictures and sound for a group go out on the interface set, else on the system's.
+    #[test]
+    fn multicast_is_sent_through_the_interface_set() {
+        for (set, through) in [
+            (Some(Ipv4Addr::LOCALHOST), Ipv4Addr::LOCALHOST),
+            (None, Ipv4Addr::UNSPECIFIED),
+            // Not one of this machine's (TEST-NET-1): the system's choice, and no failure.
+            (Some(Ipv4Addr::new(192, 0, 2, 1)), Ipv4Addr::UNSPECIFIED),
+        ] {
+            for sock in group_sockets(set).unwrap() {
+                let sock = socket2::SockRef::from(&sock);
+                assert_eq!(sock.multicast_if_v4().unwrap(), through);
+            }
+        }
+    }
 }

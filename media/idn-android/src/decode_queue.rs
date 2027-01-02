@@ -328,6 +328,9 @@ impl Queue {
         while self.waiting.iter().any(|w| w.us == us) || pending.is_some_and(|p| p.has(us)) {
             us += 1;
         }
+        if let When::At(at) = at {
+            self.sooner(us, at);
+        }
         self.waiting.push_back(Waiting {
             data,
             keyframe: v.keyframe,
@@ -337,6 +340,26 @@ impl Queue {
             at,
         });
         true
+    }
+
+    /// The unit with time `us` is to be on screen at `at`. Where one before it that waits has a
+    /// later moment, the wall's delay fell meanwhile, and all before it go as much sooner:
+    /// waiting for their old moments they would keep this one from the decoder until long
+    /// after its own, and with it all that came while the delay was the longer one.
+    fn sooner(&mut self, us: u64, at: i64) {
+        let moved = |w: &Waiting| match w.at {
+            When::At(was) if w.us < us => Some((was, was > at)),
+            _ => None,
+        };
+        if !self.waiting.iter().filter_map(moved).any(|(_, over)| over) {
+            return;
+        }
+        for w in &mut self.waiting {
+            if let Some((was, _)) = moved(w) {
+                let before = i64::try_from((us - w.us).saturating_mul(1000)).unwrap_or(i64::MAX);
+                w.at = When::At(was.min(at.saturating_sub(before)));
+            }
+        }
     }
 
     /// The first access unit waiting, if its time has come at `now` (monotonic ns):
@@ -503,7 +526,7 @@ mod tests {
         assert!(q.due(0).is_none());
         assert_eq!(q.step(fitting(), 0), None);
         assert!(q.take(&key(1000), Some(5), None));
-        assert!(q.take(&delta(2000), None, None));
+        assert!(q.take(&delta(2000), Some(5), None));
         assert_eq!(times(&q), [100, 200], "100 ns units as µs");
         let w = q.due(0).unwrap();
         assert_eq!((w.keyframe, w.codec, w.size), (true, Codec::H264, SIZE));
@@ -533,13 +556,55 @@ mod tests {
         let ahead = DECODE_AHEAD.as_nanos() as i64;
         let at = 10_000 * MS;
         let mut q = Queue::default();
-        q.take(&key(0), Some(at), None);
-        q.take(&delta(10), None, None);
+        q.take(&key(10), Some(at), None);
+        q.take(&delta(0), None, None);
         assert!(q.due(at - ahead - 1).is_none(), "too early");
         assert!(q.due(at - ahead).is_some_and(|w| w.at == When::At(at)));
-        // One whose moment is sooner is due already, but behind the one before it.
+        // One shown before it that comes after it (a B-picture) is due already, but behind it.
         q.fed(&mut Pending::default());
         assert!(q.due(0).is_some_and(|w| w.at == When::At(0)));
+    }
+
+    /// The wall's delay falls from 500 to 60 ms while units wait: those go to the decoder as
+    /// much sooner, and what follows them is in time.
+    #[test]
+    fn units_that_wait_go_sooner_when_the_delay_falls() {
+        let ahead = DECODE_AHEAD.as_nanos() as i64;
+        let (mut q, mut inside) = (Queue::default(), Pending::default());
+        // 25 a second, each taken and here at the same time.
+        let period = 40 * MS;
+        let come = |q: &mut Queue, n: i64, delay: i64| {
+            let v = unit(n == 0, n * period / 100);
+            let at = When::At(n * period + delay);
+            assert!(q.take_shared(&v, Arc::new(vec![7]), at, None, n * period));
+        };
+        for n in 0..4 {
+            come(&mut q, n, 500 * MS);
+        }
+        assert!(q.due(3 * period).is_none(), "early");
+        come(&mut q, 4, 60 * MS);
+        let moments: Vec<_> = q.waiting.iter().map(|w| w.at).collect();
+        let by_the_new_delay = (0..5).map(|n| When::At(n * period + 60 * MS));
+        assert!(by_the_new_delay.eq(moments));
+        // All before the newest go in at once, and that one in time.
+        let now = (4 * period + 60 * MS - ahead).max(4 * period);
+        while q.due(now).is_some() {
+            q.fed(&mut inside);
+        }
+        assert_eq!(q.load().waiting, 0);
+        // (Out in order; the ones whose moment is long past aren't shown.)
+        let out = (0..5).map(|n| q.release(&mut inside, (n * period / 1000) as u64, now));
+        let shown: Vec<_> = out.filter(|r| *r != Release::Late).collect();
+        assert_eq!(shown.last(), Some(&Release::At(4 * period + 60 * MS)));
+        assert!(shown.len() < 5);
+        // A rise, and pictures that come in another order than they are shown: as they are.
+        let mut q = Queue::default();
+        for (n, ms) in [(0, 60), (2, 140), (1, 100), (3, 620)] {
+            let v = unit(n == 0, n * period / 100);
+            assert!(q.take(&v, Some(ms * MS), None));
+        }
+        let moments: Vec<_> = q.waiting.iter().map(|w| w.at).collect();
+        assert_eq!(moments, [60, 140, 100, 620].map(|ms| When::At(ms * MS)));
     }
 
     #[test]

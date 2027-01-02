@@ -7,9 +7,11 @@
 //! (its catalogue, X.3); the other offers each as an ordinary IDN source under its own
 //! name (`HOST (name)`), and asks for it once a receiver there connects. The end that
 //! has the source receives it, encodes it on its GPU at the link's bit rate (NDI|HX
-//! sources cross as they are), and sends it on a stream of its own; the far end decodes
-//! it for SpeedHQ receivers and passes the H.264/HEVC on as it is to receivers that take
-//! it (`codec/1`). Sound crosses as 24-bit samples.
+//! sources cross as they are), and sends it on a stream of its own: in the best codec both
+//! ends can do, and in 10 bits and its own colours where the source has more than 8 bits.
+//! The far end decodes it for SpeedHQ receivers and passes the compressed video on as it is
+//! to receivers that take it (`codec/1`). Sound crosses as 24-bit samples. Both cross with
+//! the times the source gave them, and keep what is between them ([`TimeSettings`]).
 //!
 //! ```no_run
 //! # fn run(s: idn_ffmpeg::sitelink::LinkSettings, ff: std::sync::Arc<idn_ffmpeg::Ffmpeg>) -> std::io::Result<()> {
@@ -22,6 +24,7 @@
 //! ```
 
 use crate::Ffmpeg;
+use crate::gateway::Bits;
 use idn_common::backoff::Backoff;
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::access::limits::{ConnSlot, ConnSlots};
@@ -31,6 +34,7 @@ use idn_open_protocol::api::{
 use idn_open_protocol::codec::{
     Codec, CodedPicture, DecoderFactory, EncoderFactory, VideoDecoder, bitrate_for,
 };
+use idn_open_protocol::color::ColorConfig;
 use idn_open_protocol::discovery::site::SiteAnnouncer;
 use idn_open_protocol::discovery::{Browser, BrowserConfig, DiscoveryServer, groups_match};
 use idn_open_protocol::input::{ConnectionState, Input, InputConfig, InputEvent};
@@ -48,12 +52,15 @@ use std::time::{Duration, Instant};
 mod wire;
 use wire::*;
 
+mod choice;
 mod direct;
 mod media;
 mod offers;
 pub use direct::DIRECT_MBPS;
 mod rate;
+mod times;
 mod video;
+pub use times::TimeSettings;
 
 /// A hand-off's first line is read within this.
 const HANDOFF_WAIT: Duration = Duration::from_secs(5);
@@ -127,8 +134,15 @@ pub struct LinkSettings {
     pub secure: SecureConfig,
     /// This machine's link key.
     pub link: LinkConfig,
-    /// The codec video crosses in (H.264 by default: every GPU decodes it).
-    pub codec: Codec,
+    /// The codec this side's sources cross in; `None`, the default: the best the two ends can
+    /// do (AV1, else HEVC, where this one encodes and the far one decodes it, else H.264). A
+    /// far end that doesn't take the one set gets the best; one that doesn't say what it takes
+    /// gets the one set, else H.264.
+    pub codec: Option<Codec>,
+    /// Bits a sample. [`Bits::Auto`], the default: a source above 8 bits, or in HDR, crosses
+    /// in 10 and its own colours where the two ends have a codec for it (the one set, else
+    /// HEVC), else in 8 bits, SDR.
+    pub bits: Bits,
     /// 1080p's bit rate across the link, Mbit/s (default 8; scaled by picture area).
     pub mbps_1080p: f64,
     /// Remote link: the TCP port of the campus Discovery Server it runs (discovery for
@@ -151,6 +165,8 @@ pub struct LinkSettings {
     /// The most sources of one far end offered here (default [`FAR_SOURCES`]): each takes
     /// threads of its own here. The rest of its catalogue is left out, said once.
     pub sources_most: usize,
+    /// How the far side's sources are given their times here.
+    pub times: TimeSettings,
 }
 
 /// How a source's sound crosses the link (§N.14.2).
@@ -193,12 +209,14 @@ impl LinkSettings {
             campus_server: Some(idn_open_protocol::discovery::ds::DEFAULT_PORT),
             secure,
             link: LinkConfig::default(),
-            codec: Codec::H264,
+            codec: None,
+            bits: Bits::Auto,
             mbps_1080p: 8.0,
             sound: SoundCoding::Auto,
             direct_mbps: None,
             mdns_too: false,
             sources_most: FAR_SOURCES,
+            times: TimeSettings::default(),
         }
     }
 
@@ -209,6 +227,7 @@ impl LinkSettings {
             interface: None,
             discovery_server: self.discovery_server.clone(),
             secure: None,
+            mdns_fallback: None,
         }];
         if self.mdns_too && self.discovery_server.is_some() {
             v.push(BrowserConfig::default());
@@ -902,8 +921,8 @@ struct Sub {
     keyframe: Arc<AtomicBool>,
     /// What the far side's receivers send the source: tally, metadata (PTZ…), §N.14.2.
     back: Arc<Mutex<Waiting>>,
-    /// What the far end wants it as (`want`), and whether that is still to be taken up.
-    want: Arc<Mutex<(Ask, bool)>>,
+    /// What the far end wants it as (`want`).
+    want: Arc<Mutex<choice::Wanted>>,
 }
 
 /// From a far receiver to the real source.
@@ -977,6 +996,8 @@ struct Offer {
     retry_at: Option<Instant>,
     /// Its streams coming in now (its video and its sound are one each).
     receiving: Arc<AtomicUsize>,
+    /// What is added to the source's times here, the same for its pictures and its sound.
+    times: Arc<Mutex<times::Times>>,
     /// No longer offered: its streams still coming in end.
     gone: Arc<AtomicBool>,
 }
@@ -994,6 +1015,7 @@ impl Offer {
             unused_since: None,
             retry_at: None,
             receiving: Default::default(),
+            times: Default::default(),
             gone: Default::default(),
         }
     }
@@ -1136,6 +1158,12 @@ struct Session {
     /// The far side takes AAC as it came (its hello said so): an NDI|HX source's sound
     /// crosses as AAC, as its video crosses as it came, not decoded and coded again.
     far_aac: AtomicBool,
+    /// The far side answers a `want` (its hello said so): it is told which video this side
+    /// takes.
+    far_wants: AtomicBool,
+    /// The far side takes the source's own times with its pictures and sound (its hello said
+    /// so). One that doesn't stamps both as they come.
+    far_times: AtomicBool,
     refusals: Mutex<Refusals>,
     /// [`LinkStatus::video_errors`].
     video_errors: AtomicU64,
@@ -1165,6 +1193,8 @@ impl Session {
             adapt: Mutex::new((0, 0, 0.0, None)),
             far_opus: AtomicBool::new(false),
             far_aac: AtomicBool::new(false),
+            far_wants: AtomicBool::new(false),
+            far_times: AtomicBool::new(false),
             refusals: Default::default(),
             video_errors: AtomicU64::new(0),
             messages_dropped: AtomicU64::new(0),
@@ -1191,7 +1221,7 @@ impl Session {
             Err(e) => return format!("no control stream: {e}"),
         };
         *self.ctl.lock_ok() = Some(send);
-        self.send_ctl(json!({"t": "hello", "version": 1, "limit_mbps": self.settings.limit_mbps, "opus": crate::opus::AVAILABLE, "aac": true, "want": true}));
+        self.send_ctl(json!({"t": "hello", "version": 1, "limit_mbps": self.settings.limit_mbps, "opus": crate::opus::AVAILABLE, "aac": true, "want": true, "times": true}));
         // The control stream.
         {
             let me = self.clone();
@@ -1267,6 +1297,10 @@ impl Session {
                     .store(v["opus"].as_bool().unwrap_or(false), Ordering::Relaxed);
                 self.far_aac
                     .store(v["aac"].as_bool().unwrap_or(false), Ordering::Relaxed);
+                self.far_wants
+                    .store(v["want"].as_bool().unwrap_or(false), Ordering::Relaxed);
+                self.far_times
+                    .store(v["times"].as_bool().unwrap_or(false), Ordering::Relaxed);
             }
             "catalogue" => self.offer(v["sources"].as_array().cloned().unwrap_or_default()),
             "subscribe" => self.subscribe(&source),
@@ -1281,11 +1315,15 @@ impl Session {
                     s.keyframe.store(true, Ordering::Relaxed);
                 }
             }
-            // The far end wants it smaller, or with fewer pictures (a subscribed source;
-            // its sender takes it up and answers).
+            // The far end wants it smaller, or with fewer pictures, or says which video it
+            // takes (a subscribed source; its sender takes it up and answers).
             "want" => {
                 if let Some(s) = self.subs.lock_ok().get(&source) {
-                    *s.want.lock_ok() = (want_of(v), true);
+                    *s.want.lock_ok() = choice::Wanted {
+                        ask: want_of(v),
+                        takes: choice::Takes::of(v),
+                        new: true,
+                    };
                 }
             }
             // The far receivers' tally and metadata, for the real source (§N.14.2).

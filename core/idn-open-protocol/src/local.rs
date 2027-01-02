@@ -7,9 +7,10 @@
 //! [`InputConfig::local`]: crate::input::InputConfig::local
 
 use crate::input::{AudioHeader, Command, ConnectionState, InputEvent, VideoHeader};
-use crate::sender::{MediaFrame, Sender};
+use crate::sender::{MediaFrame, Sender, sound_len};
 use crate::shq::{Format, Picture, Plane};
-use idn_common::sync::LockOk as _;
+use idn_common::sync::{CondvarOk as _, LockOk as _};
+use idn_common::waiting::{Limit, Pictures};
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,52 +21,97 @@ use std::time::{Duration, Instant};
 /// This process's outputs, by port.
 static OUTPUTS: Mutex<BTreeMap<u16, Weak<Sender>>> = Mutex::new(BTreeMap::new());
 
-/// Pictures waiting between the output's thread and the input's, at most: more and the
-/// oldest picture goes, its sound staying (as a sender's queue does).
+/// Pictures waiting between the output's thread and the input's, at most, beside the time
+/// they may wait ([`Limit::of`]): the oldest goes then (the sound, in frames of its own, has
+/// a bound of its own).
 const WAITING: usize = 4;
 
-/// Frames of any kind waiting at most (sound sent on its own comes in many small blocks).
-const WAITING_ALL: usize = 64;
+/// What a frame that is no picture counts for at least in the sound waiting: those without
+/// any are bounded too.
+const LEAST_SOUND: Duration = Duration::from_micros(100);
 
 /// The frames between the output's thread and the input's.
-#[derive(Default)]
 struct Waiting {
-    q: Mutex<std::collections::VecDeque<Arc<MediaFrame>>>,
+    line: Mutex<Line>,
     cv: std::sync::Condvar,
+    /// Sound waiting, at most ([`Want::sound_queue`]).
+    sound_most: Option<Duration>,
+}
+
+/// Those frames in their order, with how much sound is among them.
+struct Line {
+    q: Pictures<Arc<MediaFrame>>,
+    sound: Duration,
+    /// Blocks of sound dropped so far.
+    sound_dropped: u64,
+}
+
+/// For a frame that is no picture: how long its sound plays (at least [`LEAST_SOUND`]).
+fn waits_for(m: &MediaFrame) -> Option<Duration> {
+    let picture = m.width > 0 && !m.planes.is_empty();
+    (!picture).then(|| sound_len(m).max(LEAST_SOUND))
 }
 
 impl Waiting {
-    /// Queues `m`; full, the oldest picture is dropped and its sound kept. Dropping the
-    /// newest frame, its sound with it, left the input behind and gaps in a switcher's
-    /// programme sound.
-    fn push(&self, m: Arc<MediaFrame>) {
-        let mut q = self.q.lock_ok();
-        let picture = |f: &Arc<MediaFrame>| f.width > 0 && !f.planes.is_empty();
-        if picture(&m) && q.iter().filter(|f| picture(f)).count() >= WAITING {
-            let i = q.iter().position(picture).unwrap();
-            match crate::sender::audio_part(&q[i]) {
-                Some(a) => q[i] = a,
-                None => {
-                    q.remove(i);
+    fn new(sound_most: Option<Duration>) -> Self {
+        Waiting {
+            line: Mutex::new(Line {
+                q: Pictures::new(Limit::of(WAITING)),
+                sound: Duration::ZERO,
+                sound_dropped: 0,
+            }),
+            cv: std::sync::Condvar::new(),
+            sound_most,
+        }
+    }
+
+    /// Queues `m`, come at `now`; for a picture the oldest ones go when they waited too long
+    /// or are too many. Sound comes in frames of its own, which stay: dropping the newest
+    /// frame, with sound in it, left the input behind and gaps in a switcher's programme
+    /// sound. Its oldest blocks go once more of it waits than may, by the time it plays. (By
+    /// the number of frames, 64 blocks of 32 samples were 43 ms.)
+    fn push(&self, now: Instant, m: Arc<MediaFrame>) {
+        let mut line = self.line.lock_ok();
+        match waits_for(&m) {
+            None => {
+                line.q.put(now, m);
+            }
+            Some(len) => {
+                while self.sound_most.is_some_and(|most| line.sound + len > most)
+                    && let Some(old) = line.q.give_up_other()
+                {
+                    line.took(&old);
+                    line.sound_dropped += 1;
                 }
+                line.sound += len;
+                line.q.put_other(m);
             }
         }
-        if q.len() >= WAITING_ALL {
-            q.pop_front();
-        }
-        q.push_back(m);
         self.cv.notify_one();
+    }
+
+    /// Pictures and blocks of sound dropped so far, the input being behind.
+    fn dropped(&self) -> (u64, u64) {
+        let line = self.line.lock_ok();
+        (line.q.waited(Instant::now()).dropped, line.sound_dropped)
     }
 
     /// The oldest frame, waiting at most `timeout`.
     fn pop(&self, timeout: Duration) -> Option<Arc<MediaFrame>> {
-        let q = self.q.lock_ok();
-        // (A poisoned queue is still a queue: as `lock_ok`.)
-        let (mut q, _) = self
+        let line = self.line.lock_ok();
+        let (mut line, _) = self
             .cv
-            .wait_timeout_while(q, timeout, |q| q.is_empty())
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        q.pop_front()
+            .wait_timeout_while_ok(line, timeout, |l| l.q.is_empty());
+        let m = line.q.take()?;
+        line.took(&m);
+        Some(m)
+    }
+}
+
+impl Line {
+    /// `m` waits no more.
+    fn took(&mut self, m: &MediaFrame) {
+        self.sound = self.sound.saturating_sub(waits_for(m).unwrap_or_default());
     }
 }
 
@@ -177,6 +223,12 @@ pub(crate) struct Want {
     ///
     /// [`InputConfig::accept_420`]: crate::input::InputConfig::accept_420
     pub takes_420: bool,
+    /// How much sound may wait, by the time it plays ([`InputConfig::sound_queue`]); `None`:
+    /// all of it does ([`InputConfig::keep_media`]).
+    ///
+    /// [`InputConfig::sound_queue`]: crate::input::InputConfig::sound_queue
+    /// [`InputConfig::keep_media`]: crate::input::InputConfig::keep_media
+    pub sound_queue: Option<Duration>,
     /// It takes pictures on the GPU (§E.27; its application gave it a GPU).
     #[cfg(feature = "gpu")]
     pub gpu: bool,
@@ -188,6 +240,11 @@ pub(crate) enum Counted {
     Audio,
     /// A picture left out above the rate wanted.
     Thinned,
+    /// This many pictures dropped before they got here, or not there any more as they were to
+    /// be read, this input being behind.
+    Late(usize),
+    /// This many blocks of sound dropped before they got here, likewise.
+    SoundLate(usize),
 }
 
 /// The whole factor a `w` × `h` picture is cut down by to fit inside `max` (1: as it
@@ -246,20 +303,19 @@ fn whole_field_id(interlaced: bool) -> u32 {
 /// has it, or cut down.
 fn video_in(
     m: &MediaFrame,
-    bits: u8,
+    said: &crate::ext::ColorInfo,
     (width, height): (usize, usize),
     planes: Vec<Plane>,
     received: Instant,
 ) -> crate::input::VideoIn {
-    let mut color = crate::ext::ColorInfo {
-        bits,
-        ..Default::default()
-    };
+    // (Range, bits and alpha as the output says them; only the bits were taken, so a full
+    // range output of this program was read as limited.)
+    let mut color = said.clone();
     let named = color.apply_frame_metadata(m.metadata.as_deref());
     let rgb = crate::input::conversion_config(
         &crate::color::ColorConfig::default(),
         &color,
-        false,
+        true,
         named.then_some(color.matrix.as_str()),
     );
     crate::input::VideoIn {
@@ -294,6 +350,7 @@ fn video_in(
         rgb,
         via: "local",
         received,
+        ready: received,
         decode_cpu: Duration::ZERO,
         decoder: "",
         #[cfg(feature = "gpu")]
@@ -303,41 +360,68 @@ fn video_in(
     }
 }
 
-/// An output's frame as the input's events: its picture (unless `picture` is false),
-/// then its sound (the channels `want` asks for).
-/// `bits`: the bits a sample the output says, as a receiver on the network is told them.
-fn events(m: &MediaFrame, want: &Want, picture: bool, bits: u8) -> Vec<InputEvent> {
+/// A picture on the GPU, where there are any.
+#[cfg(feature = "gpu")]
+type OnGpu = crate::gpu::GpuPicture;
+#[cfg(not(feature = "gpu"))]
+type OnGpu = std::convert::Infallible;
+
+/// `m`'s picture on the GPU as an input that asks for `want` takes it: none for one that
+/// takes none there, with 16 bits a sample for one that takes more than 8, else in 8 as
+/// `eight` gives it.
+#[cfg(feature = "gpu")]
+fn on_gpu(
+    m: &Arc<MediaFrame>,
+    want: &Want,
+    eight: impl Fn(&Arc<MediaFrame>) -> Option<OnGpu>,
+) -> Option<OnGpu> {
+    if !want.gpu {
+        return None;
+    }
+    if want.precise {
+        return m.gpu.clone();
+    }
+    eight(m)
+}
+
+/// An output's frame as the input's events: its picture (unless `picture` is false), on the
+/// GPU when it is given there (`on_gpu`), then its sound (the channels `want` asks for).
+/// `said`: the colours the output says, as a receiver on the network is told them.
+fn events(
+    m: &MediaFrame,
+    want: &Want,
+    picture: bool,
+    said: &crate::ext::ColorInfo,
+    on_gpu: Option<OnGpu>,
+) -> Vec<InputEvent> {
     let mut ev = Vec::with_capacity(2);
     let received = Instant::now();
-    // On the GPU (§E.27): handed over as it is, at its size (no samples here to shrink).
+    // Above 8 bits, whether they are handed over or not.
     #[cfg(feature = "gpu")]
-    let on_gpu = m.gpu.as_ref();
+    let deep = |g: &OnGpu| g.desc.depth == crate::picture::Depth::Sixteen;
+    #[cfg(feature = "gpu")]
+    let deep = m.precise.is_some() || m.gpu.as_ref().is_some_and(deep);
     #[cfg(not(feature = "gpu"))]
-    let on_gpu: Option<()> = None;
-    if picture && on_gpu.is_some() {
-        let planes = m
-            .planes
-            .iter()
-            .map(|p| Plane {
-                width: p.width,
-                height: p.height,
-                data: Vec::new(),
-            })
-            .collect();
-        let v = video_in(m, bits, (m.width, m.height), planes, received);
+    let deep = m.precise.is_some();
+    // On the GPU (§E.27): handed over at its size (no samples here to shrink).
+    if picture && let Some(g) = on_gpu {
+        let planes = crate::picture::sizes_only(&m.planes.sizes());
+        let mut v = video_in(m, said, (m.width, m.height), planes, received);
+        v.picture.high_precision = deep;
         #[cfg(feature = "gpu")]
-        let v = crate::input::VideoIn {
-            gpu: on_gpu.cloned(),
-            ..v
-        };
+        {
+            v.gpu = Some(g.with_color(v.rgb));
+        }
+        #[cfg(not(feature = "gpu"))]
+        let _ = &g;
         ev.push(InputEvent::Video(v));
-    } else if picture && m.width > 0 && !m.planes.is_empty() {
+    } else if picture && m.width > 0 && m.planes.bring() {
         let k = factor(m.width, m.height, want.max_size);
         let cut = (k > 1)
             .then(|| shrink(&m.planes, m.width, m.height, k))
             .flatten();
         let mut v = match cut {
-            Some((planes, w, h)) => video_in(m, bits, (w, h), planes, received),
+            Some((planes, w, h)) => video_in(m, said, (w, h), planes, received),
             // The output keeps its own (a network receiver may still want them): copied
             // into memory pictures handed back (the switcher's frames give theirs back
             // when dropped), not fresh pages each picture (the one
@@ -356,7 +440,7 @@ fn events(m: &MediaFrame, want: &Want, picture: bool, bits: u8) -> Vec<InputEven
                         }
                     })
                     .collect();
-                let mut v = video_in(m, bits, (m.width, m.height), planes, received);
+                let mut v = video_in(m, said, (m.width, m.height), planes, received);
                 v.picture.precise = m
                     .precise
                     .as_ref()
@@ -365,7 +449,7 @@ fn events(m: &MediaFrame, want: &Want, picture: bool, bits: u8) -> Vec<InputEven
                 v
             }
         };
-        v.picture.high_precision = m.precise.is_some();
+        v.picture.high_precision = deep;
         ev.push(InputEvent::Video(v));
     }
     // The channels asked for, said in the block's metadata as an output says them to a
@@ -403,14 +487,19 @@ fn events(m: &MediaFrame, want: &Want, picture: bool, bits: u8) -> Vec<InputEven
     ev
 }
 
-/// Taps `s` for an input that takes pictures: on the GPU too for one given a GPU (§E.27).
+/// Taps `s` for an input that takes pictures: on the GPU too for one given a GPU (§E.27), else
+/// as one that reads samples left where the GPU wrote them itself ([`events`], on its own
+/// thread): a switcher's program went into memory on the thread that makes its frames for
+/// one such input.
 fn tap_pictures(s: &Sender, f: crate::sender::FrameTap, want: &Want) -> u64 {
     #[cfg(feature = "gpu")]
     if want.gpu {
         return s.tap_gpu(f);
     }
     let _ = want;
-    s.tap(f)
+    let id = s.tap(f);
+    s.tap_reads_later(id);
+    id
 }
 
 /// Takes output `port`'s frames until `stop`, handing each to `push` (on this thread),
@@ -428,11 +517,11 @@ pub(crate) fn run(
     stat: impl Fn(Counted),
 ) {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let waiting = Arc::new(Waiting::default());
+    let waiting = Arc::new(Waiting::new(want.sound_queue));
     let tap = sender.upgrade().map(|s| {
         let waiting = waiting.clone();
         let f: crate::sender::FrameTap =
-            Arc::new(move |m: &Arc<MediaFrame>| waiting.push(m.clone()));
+            Arc::new(move |m: &Arc<MediaFrame>| waiting.push(Instant::now(), m.clone()));
         if !want.video {
             // Sound only: the output's pictures need not be brought back from its GPU
             // for this input.
@@ -445,6 +534,9 @@ pub(crate) fn run(
         }
         (id, s.color())
     });
+    // (Not the output itself: it would never close.)
+    #[cfg(feature = "gpu")]
+    let eight = sender.upgrade().map(|s| s.gpu_in_eight());
     let Some((tap, color)) = tap else {
         return push(InputEvent::State(ConnectionState::Lost(
             "the output closed".into(),
@@ -464,6 +556,8 @@ pub(crate) fn run(
     let mut thin = want.picture_rate.and_then(crate::thin::Thin::new);
     // Pictures the output had for this input, for `every`.
     let mut offered = 0u64;
+    // Pictures and blocks of sound dropped on the way here, as last counted.
+    let mut dropped = (0u64, 0u64);
     while !stop.load(Ordering::Relaxed) {
         // Of the input's asks only its size and its channels matter here.
         while let Ok(c) = cmds.try_recv() {
@@ -480,6 +574,14 @@ pub(crate) fn run(
         }
         match waiting.pop(Duration::from_millis(50)) {
             Some(m) => {
+                let now_dropped = waiting.dropped();
+                if now_dropped.0 > dropped.0 && want.video {
+                    stat(Counted::Late((now_dropped.0 - dropped.0) as usize));
+                }
+                if now_dropped.1 > dropped.1 {
+                    stat(Counted::SoundLate((now_dropped.1 - dropped.1) as usize));
+                }
+                dropped = now_dropped;
                 let mut picture = want.video;
                 if picture && m.width > 0 && !m.planes.is_empty() {
                     // One picture in N, as an output sends them over the network
@@ -496,14 +598,28 @@ pub(crate) fn run(
                         }
                     }
                 }
-                let bits = color.lock_ok().bits;
-                for e in events(&m, &want, picture, bits) {
-                    stat(if matches!(e, InputEvent::Video(_)) {
+                let said = color.lock_ok().clone();
+                #[cfg(feature = "gpu")]
+                let there = picture
+                    .then(|| on_gpu(&m, &want, |m| eight.as_ref().and_then(|e| e(m))))
+                    .flatten();
+                #[cfg(not(feature = "gpu"))]
+                let there: Option<OnGpu> = None;
+                let mut came = false;
+                for e in events(&m, &want, picture, &said, there) {
+                    let video = matches!(e, InputEvent::Video(_));
+                    came |= video;
+                    stat(if video {
                         Counted::Video
                     } else {
                         Counted::Audio
                     });
                     push(e);
+                }
+                // Its samples were left where they were, and taken back for a newer picture
+                // before this input came to read them.
+                if picture && !came && m.planes.taken_back() {
+                    stat(Counted::Late(1));
                 }
             }
             // Its taps go with the output.
@@ -527,48 +643,105 @@ mod tests {
     use crate::shq::Fourcc;
 
     #[test]
-    fn behind_the_oldest_picture_goes_and_its_sound_stays() {
-        let frame = |n: i64| {
-            Arc::new(MediaFrame {
+    fn behind_the_oldest_picture_goes_and_the_sound_stays() {
+        // Picture `n`, or a block of sound.
+        let frame = |n: i64, picture: bool| {
+            let mut f = MediaFrame {
                 fourcc: Fourcc::Shq2,
-                width: 16,
-                height: 8,
-                planes: Arc::new(vec![Plane {
-                    width: 16,
-                    height: 8,
-                    data: vec![0; 128],
-                }]),
                 frame_rate: (30, 1),
-                audio: crate::samples::Samples::share(vec![vec![n as f32; 4]]),
                 sample_rate: 48_000,
                 timecode: n,
                 timestamp: n,
                 ..Default::default()
-            })
+            };
+            if picture {
+                (f.width, f.height) = (16, 8);
+                f.planes = vec![Plane {
+                    width: 16,
+                    height: 8,
+                    data: vec![0; 128],
+                }]
+                .into();
+            } else {
+                f.audio = crate::samples::Samples::share(vec![vec![n as f32; 4]]);
+            }
+            Arc::new(f)
         };
-        let w = Waiting::default();
+        let all = |w: &Waiting| -> Vec<(i64, bool)> {
+            std::iter::from_fn(|| w.pop(Duration::ZERO))
+                .map(|f| (f.timecode, f.width > 0))
+                .collect()
+        };
+        let w = Waiting::new(Some(Duration::from_millis(500)));
+        let t = Instant::now();
         for n in 0..6 {
-            w.push(frame(n));
+            w.push(t, frame(n, false));
+            w.push(t, frame(n, true));
         }
-        let got: Vec<(i64, bool, f32)> = std::iter::from_fn(|| w.pop(Duration::ZERO))
-            .map(|f| (f.timecode, f.width > 0, f.audio[0][0]))
+        let want: Vec<(i64, bool)> = (0..6)
+            .flat_map(|n| [(n, false), (n, true)])
+            .filter(|&(n, picture)| !picture || n >= 2)
             .collect();
-        assert_eq!(
-            got,
-            [
-                (0, false, 0.0),
-                (1, false, 1.0),
-                (2, true, 2.0),
-                (3, true, 3.0),
-                (4, true, 4.0),
-                (5, true, 5.0)
-            ],
-            "the two oldest pictures dropped, their sound kept, in order"
-        );
+        assert_eq!(all(&w), want, "the two oldest pictures dropped, no sound");
+        assert_eq!(w.dropped(), (2, 0));
+        // Few, but the oldest waited longer than any may.
+        w.push(t, frame(6, true));
+        w.push(t, frame(6, false));
+        w.push(t + Duration::from_secs(10), frame(7, true));
+        assert_eq!(all(&w), [(6, false), (7, true)]);
+        assert_eq!(w.dropped(), (3, 0));
     }
 
-    /// A block's account comes with it, all channels or some, and with the sound kept of a
-    /// frame whose picture was dropped.
+    /// A burst of small blocks waits whole, up to the time it may play: past that its oldest
+    /// go, and are counted, never the pictures among them.
+    #[test]
+    fn sound_waits_by_the_time_it_plays() {
+        // (32 samples: two thirds of a millisecond.)
+        let block = |n: i64| {
+            Arc::new(MediaFrame {
+                sample_rate: 48_000,
+                timecode: n,
+                audio: crate::samples::Samples::share(vec![vec![0.5; 32]]),
+                ..Default::default()
+            })
+        };
+        let picture = || {
+            let plane = Plane {
+                width: 16,
+                height: 8,
+                data: vec![0; 128],
+            };
+            Arc::new(MediaFrame {
+                width: 16,
+                height: 8,
+                timecode: -1,
+                planes: vec![plane].into(),
+                ..Default::default()
+            })
+        };
+        let t = Instant::now();
+        // After a picture and 200 blocks (133 ms): what waits, and what was dropped.
+        let burst = |most: Option<u64>| {
+            let w = Waiting::new(most.map(Duration::from_millis));
+            for _ in 0..2 {
+                w.push(t, picture());
+                (0..200).for_each(|n| w.push(t, block(n)));
+                let waits = std::iter::from_fn(|| w.pop(Duration::ZERO));
+                let waits: Vec<i64> = waits.map(|f| f.timecode).collect();
+                assert_eq!(waits[0], -1, "the picture stays");
+                assert!(waits[1..].iter().copied().eq(201 - waits.len() as i64..200));
+                // (Nothing of it is left for the next burst.)
+                assert_eq!(w.line.lock_ok().sound, Duration::ZERO);
+            }
+            w.dropped()
+        };
+        assert_eq!(burst(Some(500)), (0, 0));
+        assert_eq!(burst(None), (0, 0));
+        // (15 of them play just under 10 ms.)
+        assert_eq!(burst(Some(10)), (0, 2 * 185));
+    }
+
+    /// A block's account comes with it, all channels or some.
     #[test]
     fn a_blocks_account_comes_with_it() {
         use idn_sound::time::{Account, Clock, Trip};
@@ -581,6 +754,7 @@ mod tests {
             every: None,
             channels,
             takes_420: true,
+            sound_queue: None,
             #[cfg(feature = "gpu")]
             gpu: false,
         };
@@ -590,9 +764,8 @@ mod tests {
                 account,
                 ..Default::default()
             };
-            let kept = crate::sender::audio_part(&m).unwrap();
-            for (m, channels) in [(&m, None), (&m, Some(vec![1])), (&*kept, None)] {
-                let ev = events(m, &want(channels), false, 8);
+            for channels in [None, Some(vec![1])] {
+                let ev = events(&m, &want(channels), false, &Default::default(), None);
                 let [InputEvent::Audio(a)] = &ev[..] else {
                     panic!("one block of sound");
                 };
@@ -600,6 +773,96 @@ mod tests {
                 assert_eq!(a.trip, Some(Trip::HERE));
             }
         }
+    }
+
+    /// A picture on the GPU in 16 bits a sample goes so to an input that asked for more than
+    /// 8, rounded to one that didn't, and to one without a GPU from its samples, when it has
+    /// any.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn an_input_gets_the_depth_it_asked_for() {
+        use crate::gpu::{GpuPicture, PlaneNarrow, open_device, slot_layout};
+        use crate::picture::{Depth, Planes8, sizes_only};
+        let Some(hand) = open_device("test", true) else {
+            idn_common::testing::skip("gpu", "no GPU here");
+            return;
+        };
+        let (at, bytes) = slot_layout(&[(16, 8), (8, 8), (8, 8)], Depth::Sixteen);
+        let buffer = hand.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test"),
+            size: bytes,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let sample = 0x6480u16;
+        let data = sample.to_le_bytes().repeat(bytes as usize / 2);
+        hand.queue.write_buffer(&buffer, 0, &data);
+        let mut pic = GpuPicture::eight(Arc::new(buffer), at);
+        (pic.desc.depth, pic.desc.bits) = (Depth::Sixteen, 10);
+        let sixteen: Vec<crate::shq::Plane16> = [(16, 8), (8, 8), (8, 8)]
+            .into_iter()
+            .map(|(width, height)| crate::shq::Plane16 {
+                width,
+                height,
+                data: vec![sample; width * height],
+            })
+            .collect();
+        let sixteen = Arc::new(sixteen);
+        let narrow = PlaneNarrow::new(&hand.device);
+        let eight = |m: &Arc<MediaFrame>| narrow.run(&hand, m.gpu.as_ref()?).ok();
+        let got = |samples: bool, gpu: bool, precise: bool| {
+            let planes = if samples {
+                Planes8::from_sixteen(sixteen.clone())
+            } else {
+                sizes_only(&[(16, 8), (8, 8), (8, 8)]).into()
+            };
+            let m = Arc::new(MediaFrame {
+                fourcc: Fourcc::Shq2,
+                width: 16,
+                height: 8,
+                planes,
+                precise: samples.then(|| sixteen.clone()),
+                gpu: Some(pic.clone()),
+                frame_rate: (30, 1),
+                ..Default::default()
+            });
+            let want = Want {
+                video: true,
+                max_size: None,
+                precise,
+                picture_rate: None,
+                every: None,
+                channels: None,
+                takes_420: true,
+                sound_queue: None,
+                gpu,
+            };
+            let there = on_gpu(&m, &want, eight);
+            let mut ev = events(&m, &want, true, &Default::default(), there);
+            assert!(ev.len() < 2);
+            match ev.pop() {
+                Some(InputEvent::Video(v)) => {
+                    assert!(v.picture.high_precision);
+                    Some(v)
+                }
+                _ => None,
+            }
+        };
+        for samples in [false, true] {
+            let g = got(samples, true, true).and_then(|v| v.gpu).expect("there");
+            assert_eq!((g.desc.depth, g.desc.bits), (Depth::Sixteen, 10));
+            let g = got(samples, true, false)
+                .and_then(|v| v.gpu)
+                .expect("there");
+            assert_eq!((g.desc.depth, g.desc.bits), (Depth::Eight, 8));
+            assert_eq!(g.read_planes(&hand).expect("read back")[1], [0x65; 64]);
+        }
+        assert!(got(false, false, false).is_none(), "no samples to give");
+        let v = got(true, false, false).expect("from its samples");
+        assert!(v.gpu.is_none() && v.picture.precise.is_none());
+        assert_eq!(v.picture.planes[0].data, [0x65; 128]);
     }
 
     #[test]

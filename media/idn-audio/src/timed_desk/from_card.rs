@@ -9,7 +9,7 @@ use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::AudioBlock;
 use idn_sound::delay::{LearnSettings, Learned};
 use idn_sound::ring::{Reader, Writer, ring};
-use idn_sound::time::{Account, Clock, Ns, SampleNo};
+use idn_sound::time::{Account, Clock, Ns, SampleNo, length_ns};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 
@@ -20,6 +20,9 @@ pub(super) struct Latest {
     pub(super) end: SampleNo,
     /// What its account says was added since it was taken, in nanoseconds.
     pub(super) added_ns: i64,
+    /// How much of that is the length of the card's own block: its first sample waited
+    /// for its last.
+    pub(super) block_ns: i64,
     /// How late beyond that the card's blocks are handed over, as learned.
     pub(super) need_ns: i64,
     pub(super) clock: Clock,
@@ -29,7 +32,7 @@ pub(super) struct Latest {
     pub(super) channels: usize,
 }
 
-const WORDS: usize = 7;
+const WORDS: usize = 8;
 
 impl Latest {
     fn words(&self) -> [u64; WORDS] {
@@ -47,6 +50,7 @@ impl Latest {
             name,
             self.at_mono as u64,
             self.channels as u64,
+            self.block_ns as u64,
         ]
     }
 
@@ -54,6 +58,7 @@ impl Latest {
         Self {
             end: w[0] as i64,
             added_ns: w[1] as i64,
+            block_ns: w[7] as i64,
             need_ns: w[2] as i64,
             clock: match w[3] {
                 1 => Clock::Site(w[4]),
@@ -198,6 +203,7 @@ impl TakingEnd {
         self.newest.put(&Latest {
             end: account.first + len as i64,
             added_ns: i64::from(account.added_ns),
+            block_ns: length_ns(len as i64, account.rate),
             need_ns: self.learned.need(at.now),
             clock: account.clock,
             at_mono: at.mono,
@@ -226,6 +232,7 @@ mod tests {
         Latest {
             end: n,
             added_ns: -n,
+            block_ns: 7 * n,
             need_ns: 3 * n,
             clock: Clock::Site(n as u64),
             at_mono: 5 * n,

@@ -30,12 +30,14 @@
 //! | `POST` [`FEATURES`] | [`FeaturesAsk`] | [`Features`](crate::here::Features) |
 //! | `POST` [`ORIGINS`] | [`OriginsAsk`] | `{}` |
 //! | `GET` [`SESSIONS`] | | [`SessionsNow`] |
-//! | `POST` [`PUSH`] | [`PushAsk`] | [`Pushed`] |
+//! | `POST` [`PUSH`] | [`PushAsk`] | [`DataPushed`](idn_voice::DataPushed) |
+//! | `POST` [`PUSH_STATE`] | [`PushStateAsk`] | [`PushStateNow`] |
 //! | `POST` [`ANSWER`] | [`AnswerSaid`] | `{}` |
 //! | `POST` [`STORE`] | | [`Copied`] |
 //!
 //! A refusal is `{"ok": false, "error", "code"}` in both.
 
+use idn_voice::DataDelivery;
 use idn_voice::model::StartOptions;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -61,7 +63,7 @@ pub const HERE: &str = "/api/v1/voice/host/here";
 pub const FORGOT: &str = "/api/v1/voice/host/forgot";
 /// How Voice is, for the Site Manager's health.
 pub const STATE: &str = "/api/v1/voice/host/state";
-/// App data: requests of people's sessions, and what became of sessions.
+/// App data: requests of people's sessions, and what became of sessions and of pushes.
 pub const DATA: &str = "/api/v1/voice/host/data";
 
 /// Where the calls the other way are, at the Voice server.
@@ -76,6 +78,8 @@ pub const ORIGINS: &str = "/api/v1/voice/server/origins";
 pub const SESSIONS: &str = "/api/v1/voice/server/sessions";
 /// App data pushed to people's sessions.
 pub const PUSH: &str = "/api/v1/voice/server/data";
+/// What became of a push.
+pub const PUSH_STATE: &str = "/api/v1/voice/server/data_state";
 /// The site's program's answer to a request.
 pub const ANSWER: &str = "/api/v1/voice/server/answer";
 /// A consistent copy of Voice's open store made, for a backup.
@@ -357,6 +361,8 @@ pub enum SaidOne {
     },
     /// What became of a session: `started`, `resumed` or `ended`.
     Session { what: Became, who: SessionIs },
+    /// What became of a push for one session.
+    Delivery(DataDelivery),
 }
 
 /// Whose session it is ([`idn_voice::DataFrom`]).
@@ -412,10 +418,15 @@ pub struct PushAsk {
     pub payload: String,
 }
 
-/// How many sessions it was handed to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Pushed {
-    pub sessions: usize,
+/// What became of push `push` ([`idn_voice::Voice::data_state`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushStateAsk {
+    pub push: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushStateNow {
+    pub sessions: Vec<DataDelivery>,
 }
 
 /// The answer to one request, or why there is none.

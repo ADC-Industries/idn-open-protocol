@@ -112,7 +112,8 @@ impl Pace {
 
 /// LEDBAT (RFC 6817), a background congestion controller: it fills an idle path but
 /// backs off as soon as queueing delay grows, leaving the capacity to interactive and
-/// live traffic. The queueing delay is taken as the smoothed RTT above the minimum RTT.
+/// live traffic. The queueing delay is taken as the smoothed RTT above the lowest of the last
+/// few minutes ([`LowestRtt`]).
 #[derive(Debug, Clone)]
 pub(super) struct Ledbat {
     pub(super) window: u64,
@@ -120,24 +121,91 @@ pub(super) struct Ledbat {
     /// Slow start until the first sign of queueing or loss.
     pub(super) slow_start: bool,
     pub(super) recovery_start: Instant,
+    pub(super) lowest: LowestRtt,
 }
 
 /// Extra queueing delay LEDBAT aims at (RFC 6817 allows up to 100 ms; a LAN needs less).
 pub(super) const LEDBAT_TARGET: Duration = Duration::from_millis(25);
 
-impl Controller for Ledbat {
-    fn on_ack(
+/// How long a round trip counts for the lowest: for this period and the next one.
+pub(super) const LOWEST_PERIOD: Duration = Duration::from_secs(90);
+
+/// How many round trips a transfer pauses to measure the path without its own queue: the
+/// smoothed round trip follows over about as many acknowledgements.
+const MEASURE_TRIPS: u32 = 20;
+
+/// The lowest smoothed round trip of this [`LOWEST_PERIOD`] and the last: the path's own
+/// delay. (With the lowest of the whole connection, a path whose delay rose for good was taken
+/// for one long queue, and the transfer crept on with two packets a round trip.)
+///
+/// LEDBAT keeps a queue of its own, so after two periods none is left without it, and taken
+/// for the path's delay it would grow by [`LEDBAT_TARGET`] each time. Before the lowest rises
+/// the transfer therefore all but pauses for [`MEASURE_TRIPS`], and the queue drains.
+#[derive(Debug, Clone)]
+pub(super) struct LowestRtt {
+    this: Duration,
+    last: Duration,
+    since: Instant,
+    /// The lowest known to hold no queue of the transfer's own.
+    sure: Duration,
+    /// Measuring until then.
+    measuring: Option<Instant>,
+}
+
+impl LowestRtt {
+    pub(super) fn new(now: Instant) -> LowestRtt {
+        LowestRtt {
+            this: Duration::MAX,
+            last: Duration::MAX,
+            since: now,
+            sure: Duration::MAX,
+            measuring: None,
+        }
+    }
+
+    /// Takes the smoothed round trip at `now`: the lowest.
+    fn update(&mut self, rtt: Duration, now: Instant) -> Duration {
+        self.sure = self.sure.min(rtt);
+        self.this = self.this.min(rtt);
+        if now.saturating_duration_since(self.since) >= LOWEST_PERIOD {
+            (self.last, self.this, self.since) = (self.this, rtt, now);
+            if self.last > self.sure.saturating_add(LEDBAT_TARGET / 2) {
+                self.measuring = Some(now + rtt * MEASURE_TRIPS);
+            }
+        }
+        let lowest = self.this.min(self.last);
+        if self.measuring.is_some_and(|until| now >= until) {
+            self.measuring = None;
+            self.sure = lowest;
+        }
+        lowest
+    }
+}
+
+impl Ledbat {
+    pub(super) fn new(now: Instant, mtu: u64) -> Ledbat {
+        Ledbat {
+            window: 10 * mtu,
+            mtu,
+            slow_start: true,
+            recovery_start: now,
+            lowest: LowestRtt::new(now),
+        }
+    }
+
+    /// `bytes` sent at `sent` were acknowledged at `now`, with the smoothed round trip `rtt`.
+    pub(super) fn acked(
         &mut self,
-        _now: Instant,
+        now: Instant,
         sent: Instant,
         bytes: u64,
         app_limited: bool,
-        rtt: &quinn_proto::RttEstimator,
+        rtt: Duration,
     ) {
-        if app_limited || sent <= self.recovery_start {
+        let queueing = rtt.saturating_sub(self.lowest.update(rtt, now));
+        if app_limited || sent <= self.recovery_start || self.lowest.measuring.is_some() {
             return;
         }
-        let queueing = rtt.get().saturating_sub(rtt.min());
         let target = LEDBAT_TARGET.as_secs_f64();
         if self.slow_start {
             if queueing.as_secs_f64() < target / 2.0 {
@@ -151,6 +219,19 @@ impl Controller for Ledbat {
         let delta = off_target * bytes as f64 * self.mtu as f64 / self.window as f64;
         let w = (self.window as f64 + delta.min(bytes as f64)).max(2.0 * self.mtu as f64);
         self.window = w as u64;
+    }
+}
+
+impl Controller for Ledbat {
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        app_limited: bool,
+        rtt: &quinn_proto::RttEstimator,
+    ) {
+        self.acked(now, sent, bytes, app_limited, rtt.get());
     }
 
     fn on_congestion_event(
@@ -174,7 +255,11 @@ impl Controller for Ledbat {
     }
 
     fn window(&self) -> u64 {
-        self.window
+        if self.lowest.measuring.is_some() {
+            2 * self.mtu
+        } else {
+            self.window
+        }
     }
 
     fn clone_box(&self) -> Box<dyn Controller> {
@@ -194,12 +279,6 @@ pub(super) struct LedbatConfig;
 
 impl ControllerFactory for LedbatConfig {
     fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
-        let mtu = current_mtu as u64;
-        Box::new(Ledbat {
-            window: 10 * mtu,
-            mtu,
-            slow_start: true,
-            recovery_start: now,
-        })
+        Box::new(Ledbat::new(now, current_mtu as u64))
     }
 }

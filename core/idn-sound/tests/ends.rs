@@ -612,7 +612,7 @@ fn sound_older_than_a_ring_holds_is_left_out_at_every_rate() {
     };
     // 700 ms too old: where it would be written, nothing can be read any more.
     feed(&mut net, 100);
-    assert_eq!(net.left_out(), 100);
+    assert_eq!((net.left_out(), net.dropped()), (100, 100));
     assert!(!net.wrote());
     assert_eq!(net.taken_anew(), 0);
     // It lasts: played by its arrivals, where now is.
@@ -1145,6 +1145,7 @@ fn one_odd_block_is_no_set_clock() {
     assert!(there(1_507), "heard all the same");
     in_a_row(&mut net, begin + 1_508 * LEN, 500, |i| due(1_508 + i));
     assert_eq!((net.taken_anew(), net.left_out()), (0, 1));
+    assert_eq!(net.dropped(), 0, "its sound was not lost");
     assert_eq!(net.grade(), Some(Grade::Measured));
 }
 
@@ -1595,6 +1596,7 @@ fn one_odd_moment_of_the_clock_loses_no_sound() {
             let (off, missing) = in_place(&net, by_own(5 * 4_060));
             assert!(off < 1_000 && missing == 0, "{what}: {off} off, {missing}");
             assert_eq!((net.taken_anew(), net.left_out()), (0, 1), "{what}");
+            assert_eq!(net.dropped(), 0, "{what}");
         }
     }
 }

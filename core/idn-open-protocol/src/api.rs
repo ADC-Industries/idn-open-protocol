@@ -92,9 +92,8 @@ impl Drop for Tap {
 }
 
 struct Shared {
-    /// The next frame for the worker, with when it was handed over and how many of its
-    /// audio samples (per channel) came from frames it replaced.
-    slot: Mutex<Option<(VideoFrame, Instant, usize)>>,
+    /// The next picture for the worker, with its timecode. (Never its sound.)
+    slot: Mutex<Option<(VideoFrame, i64)>>,
     ready: Condvar,
     stop: AtomicBool,
     submitted: AtomicU64,
@@ -105,6 +104,9 @@ struct Shared {
     /// The layout the latest picture went out in (SHQ2, SHQ7, SHQ0 for P016, a
     /// `send_planes` frame's own), for monitoring; `None` before the first.
     layout: Mutex<Option<Fourcc>>,
+    /// The next picture's timecode if [`Output::send`] keeps being called at the frame
+    /// rate (see [`clock_tc`]).
+    picture_timecode: Mutex<Option<i64>>,
     /// The timecode following the last audio sent with [`Output::send_audio`].
     audio_timecode: Mutex<Option<AudioClock>>,
     /// The output's clock: video and audio timecodes both read it (see [`OutputClock`],
@@ -253,7 +255,7 @@ struct Last16 {
     width: usize,
     height: usize,
     layout: Fourcc,
-    planes: Arc<Vec<Plane>>,
+    planes: crate::picture::Planes8,
     precise: Arc<Vec<crate::shq::Plane16>>,
 }
 
@@ -268,8 +270,6 @@ struct AudioClock {
 /// What the output worker keeps from one frame to the next.
 #[derive(Default)]
 struct WorkerState {
-    /// The next timecode if frames keep coming at the frame rate (see `clock_tc`).
-    expected: Option<i64>,
     content_id: u64,
     /// The last frame sent, in the one or the other as its pixels were.
     last: Option<LastFrame>,

@@ -2195,6 +2195,38 @@ fn a_device_revoked_while_connected_is_served_nothing_more() {
     ending.join().unwrap();
 }
 
+/// A device's question whether the site is there is answered while a message of its is still
+/// being served, as an alert whose taker is slow.
+#[test]
+fn a_ping_is_answered_while_a_message_is_served() {
+    let dir = idn_common::testing::TempDir::new("auth-ping");
+    let a = authority_on(&dir, Arc::default());
+    let (took, taken) = std::sync::mpsc::channel();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    a.0.alerts.set(Arc::new(move |m: MachineAlert| {
+        took.send(m.at).unwrap();
+        let _ = wait.lock_ok().recv();
+    }));
+    let dev = KeyFile::generate().unwrap();
+    let (cert, _) = a.enrol_approved(&dev.spki(), "Booth", "app").unwrap();
+    let (mut tls, t) = device_tls(&a, &dev, &cert, "<idn_starttls/>");
+    let alert = Element::new("idn_node_alert").with_attr("at", "1");
+    proto::send(&mut tls, &alert.with_text("x").to_xml()).unwrap();
+    let wait_for = Duration::from_secs(10);
+    assert_eq!(taken.recv_timeout(wait_for).unwrap(), 1);
+    for _ in 0..2 {
+        proto::send(&mut tls, &Element::new(proto::PING).to_xml()).unwrap();
+        heard_named(&mut tls, proto::PING_ANSWERED);
+    }
+    // Served on afterwards, and ended as the device goes.
+    drop(go);
+    proto::send(&mut tls, "<idn_directory/>").unwrap();
+    heard_named(&mut tls, "idn_directory_result");
+    drop(tls);
+    idn_common::testing::wait_for("the session's end", wait_for, || t.is_finished());
+}
+
 /// A machine in the site over its trust connection alone brings back what a restored site
 /// lost: the machine revoked since is revoked again, told with where it came from. Lists that
 /// aren't the site's, cut short or none at all change nothing and don't end its session.

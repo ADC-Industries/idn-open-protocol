@@ -208,9 +208,10 @@ fn desktop_feed(monitor: Option<u32>, fps: u32, pointer: bool) -> io::Result<(Fe
             let (data, stride, bgr) = match shot {
                 wayland::Shot::Memory { data, stride, bgr } => (data, stride, bgr),
                 #[cfg(feature = "gpu")]
-                wayland::Shot::Gpu(_) => return,
+                wayland::Shot::Gpu(_) => return false,
             };
             let _ = tx.try_send((w, h, data, stride, bgr));
+            true
         }
     };
     let period = Duration::from_secs_f64(1.0 / fps.max(1) as f64);

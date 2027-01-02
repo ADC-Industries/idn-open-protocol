@@ -545,6 +545,34 @@ fn links_taken_out_of_the_offer_end_the_session() {
     }
 }
 
+/// With a source the site doesn't know, no credentials are used, also where it announces the
+/// same ones; where encryption is required it is refused.
+#[test]
+fn a_stranger_gets_no_credentials_and_what_is_refused_stays_refused() {
+    let cfg = SecureConfig::new("the words of a site").unwrap();
+    let plain = crate::ext::ndi_version_with(false, None);
+    let session = |cfg: &SecureConfig| {
+        let (sender, receiver) = pair();
+        let sc = SecureConfig::new("the words of a site").unwrap();
+        let tx = std::thread::spawn(move || negotiate_sender(sender, &sc, &sc.version(true)));
+        let rx = negotiate_stranger(receiver, cfg, &plain, "CAMERA (Main)");
+        let secure = rx.as_ref().is_ok_and(|n| n.secure || n.creds.is_some());
+        assert!(!secure);
+        let rx = rx.map(|_| ()).map_err(|e| e.to_string());
+        let tx = tx.join().unwrap();
+        assert!(!tx.is_ok_and(|n| n.secure));
+        rx
+    };
+    session(&cfg).unwrap();
+    let strict = SecureConfig {
+        require: true,
+        ..cfg.clone()
+    };
+    let why = session(&strict).unwrap_err();
+    assert!(why.contains("found on the local network"), "{why}");
+    assert!(why.contains("\"require encryption\" is on"), "{why}");
+}
+
 /// A sender that waits for its Node lets nobody in: not one that can't encrypt, nor one
 /// that can.
 #[test]

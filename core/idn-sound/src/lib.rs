@@ -7,7 +7,7 @@
 //!   others read, without a lock. The ring knows which samples have arrived.
 //! - **One decision** ([`delay`]): a sample is heard at its time plus the path's delay,
 //!   and that delay is what is known, plus what the network's jitter has taught, plus a
-//!   small safety.
+//!   small safety ([`safety`]): a share of what the path itself takes, and never less than a fixed least.
 //! - **One delay for what belongs together** ([`group`]): the sound and pictures of a
 //!   source, of a program or of a wall of screens are heard and shown at the same
 //!   moment. [`together`]: a received source's, wherever it is shown.
@@ -68,6 +68,7 @@ pub mod pass;
 pub mod pause;
 pub mod play;
 pub mod ring;
+pub mod safety;
 mod slide;
 pub mod still;
 pub mod take;

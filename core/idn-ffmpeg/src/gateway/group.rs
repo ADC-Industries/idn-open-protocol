@@ -1,7 +1,9 @@
 //! A group: one encode (video and audio) and the destinations it feeds.
 
+use super::deep::{self, Bits};
 use super::numbered::{self, Goes, Judged, Limits, Place};
 use super::*;
+use idn_open_protocol::color::{ColorConfig, Transfer};
 use idn_sound::time::{SampleNo, at_rate};
 use std::borrow::Cow;
 
@@ -31,10 +33,11 @@ struct Sound<'a> {
 
 /// `f` with its picture dropped and its sound kept (the encoder fell behind): changed in
 /// place when no other group shares it, else a frame of the sound alone in its place.
-fn drop_picture_keep_sound(f: &mut Arc<TappedFrame>) {
+fn drop_picture_keep_sound(f: &mut Arc<Picture>) {
     if let Some(only) = Arc::get_mut(f) {
-        only.planes = Arc::default();
-        only.width = 0;
+        only.f.planes = Default::default();
+        only.f.width = 0;
+        only.made = Arc::default();
     } else {
         let sound = TappedFrame::sound(
             f.audio.clone(),
@@ -44,12 +47,12 @@ fn drop_picture_keep_sound(f: &mut Arc<TappedFrame>) {
             f.timestamp,
         )
         .with_account(f.account);
-        *f = Arc::new(sound);
+        *f = Arc::new(sound.into());
     }
 }
 
 impl Group {
-    pub(super) fn push(&self, f: Arc<TappedFrame>) {
+    pub(super) fn push(&self, f: Arc<Picture>) {
         let mut q = self.input.lock_ok();
         if !f.planes.is_empty()
             && q.iter().filter(|x| !x.planes.is_empty()).count() >= MAX_WAITING_PICTURES
@@ -79,21 +82,73 @@ impl Group {
         }
     }
 
+    /// Ends the group: a recording that still waits for its encoder's pictures stops before
+    /// it does (one that sees only its group end takes it for a failure).
+    pub(super) fn end(&self) {
+        let mut leaving = self.leaving.lock_ok();
+        for d in leaving.drain(..) {
+            d.end();
+        }
+        self.stop.store(true, Ordering::Relaxed);
+        self.ready.notify_all();
+    }
+
+    /// Stops `d`, taken out of the group as its last destination ([`stop_dest`]). A recording
+    /// with an encoder of its own stops once the pictures that one holds are in it
+    /// ([`give_held`](Self::give_held)).
+    pub(super) fn stop_last(&self, d: &Arc<Dest>, stopped: &Mutex<Vec<Arc<Dest>>>) {
+        let mut leaving = self.leaving.lock_ok();
+        // (Under the lock `end` stops the group with: it takes this one, or is seen.)
+        if !self.at_leisure || d.ended() || self.stop.load(Ordering::Relaxed) {
+            drop(leaving);
+            return stop_dest(d, stopped);
+        }
+        keep_stopped(d, stopped);
+        leaving.push(d.clone());
+        self.ready.notify_all();
+    }
+
+    /// A recording with an encoder of its own was stopped: the pictures the encoder holds go
+    /// to it, and it ends. `true`: so does the group (an encoder takes no more after that).
+    fn give_held(&self, st: &mut EncodeState) -> bool {
+        let leaving = self.leaving.lock_ok().clone();
+        if leaving.is_empty() {
+            return false;
+        }
+        if let Some((e, _, _)) = st.venc.as_mut() {
+            match e.finish() {
+                Ok(out) => {
+                    for p in Self::video_packets(st, out) {
+                        let p = Arc::new(p);
+                        for d in &leaving {
+                            d.offer(p.clone());
+                        }
+                    }
+                }
+                Err(e) => log(&format!("gateway: a recording's last pictures: {e}")),
+            }
+        }
+        true
+    }
+
     /// Encodes until the gateway goes or no destination is left.
     pub(super) fn encode_loop(self: Arc<Self>, ff: Arc<Ffmpeg>) {
         // However this thread ends, a panic included, the group has ended: a destination
         // added later starts a new one (later recordings joined a group whose
         // thread had died, and were empty).
-        struct Ended<'a>(&'a AtomicBool);
+        struct Ended<'a>(&'a Group);
         impl Drop for Ended<'_> {
             fn drop(&mut self) {
-                self.0.store(true, Ordering::Relaxed);
+                self.0.end();
             }
         }
-        let _ended = Ended(&self.stop);
+        let _ended = Ended(&self);
         let mut st = EncodeState::new(self.settings.audio_tracks.clamp(1, 8) as usize);
         loop {
             if self.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            if self.give_held(&mut st) {
                 return;
             }
             let Some(live) = self.live_dests(&mut st.idle_since) else {
@@ -115,7 +170,7 @@ impl Group {
             let on_gpu = f.gpu.is_some();
             #[cfg(not(feature = "gpu"))]
             let on_gpu = false;
-            if !on_gpu && f.planes[0].data.is_empty() {
+            if !on_gpu && !f.planes.has_samples() {
                 continue;
             }
             // Video: the GPU, at the wanted size.
@@ -315,7 +370,7 @@ impl Group {
     }
 
     /// The next frame waiting, after up to 200 ms for one when none is.
-    fn next_frame(&self) -> Option<Arc<TappedFrame>> {
+    fn next_frame(&self) -> Option<Arc<Picture>> {
         let mut q = self.input.lock_ok();
         if q.is_empty() {
             // A poisoned lock waits on.
@@ -640,6 +695,15 @@ impl Group {
         }
     }
 
+    /// The time between key frames.
+    pub(super) fn key_every(&self) -> Duration {
+        if self.at_leisure {
+            self.settings.recording_keyframe
+        } else {
+            self.settings.keyframe_interval
+        }
+    }
+
     /// The video encoder (re)opened when there is none, the size changed or only the bit
     /// rate did. `false` when this frame goes no further.
     fn open_video(
@@ -650,11 +714,20 @@ impl Group {
         (w, h): (usize, usize),
     ) -> bool {
         let wanted = self.bitrate.load(Ordering::Relaxed);
-        // A 10-bit encoder takes only 16-bit planes: with pictures without them (the source
-        // stopped sending them) an 8-bit one, and back once they come again.
-        let ten_bits = !self.sdr_only && self.hdr.lock_ok().is_some();
+        let deep = deep::is_deep(f);
+        let ten_bits = !self.sdr_only.load(Ordering::Relaxed) && self.settings.bits != Bits::Eight;
         if st.venc.is_some() {
-            match st.enc.depth(f.precise.is_some(), ten_bits) {
+            // Of an HDR program a picture without 16 bits isn't one of its own (the source
+            // stopped sending them): not for the 10-bit encoder, but for an 8-bit one, and
+            // back once they come again. An SDR one is the same picture in 16 bits, and an
+            // SDR encode keeps the depth it began with.
+            let hdr = ten_bits && deep::hdr_of(f).is_some();
+            let by_depth = if st.ten_bit_sdr() {
+                Depth::Keep
+            } else {
+                st.enc.depth(deep, hdr)
+            };
+            match by_depth {
                 Depth::Keep => {}
                 Depth::Drop => return false,
                 Depth::Reopen => {
@@ -663,6 +736,19 @@ impl Group {
                     } else {
                         "gateway: 16-bit pictures again: the encoder opened again in 10 bits"
                     });
+                    st.venc = None;
+                }
+            }
+        }
+        // The video says its pictures' colours: others get an encoder of their own.
+        if let Some(open) = st.colour.filter(|_| st.venc.is_some()) {
+            let now = self.colour_for(f, deep, st.enc.open_is_hdr());
+            let same = deep::same_colours(&open, &now);
+            match st.enc.colours(same, open.transfer == now.transfer) {
+                Depth::Keep => {}
+                Depth::Drop => return false,
+                Depth::Reopen => {
+                    log("gateway: the pictures' colours changed: the encoder opened again in them");
                     st.venc = None;
                 }
             }
@@ -681,46 +767,65 @@ impl Group {
             return false;
         }
         let fps = f.frame_rate.0 as f64 / f.frame_rate.1.max(1) as f64;
+        // Pictures above 8 bits: 10 bits, in their own colours (HDR ones: BT.2100). At a new
+        // bit rate: as the stream is.
+        let ten = if rate_only {
+            st.enc.open_is_hdr()
+        } else {
+            let wants = deep || (self.settings.bits == Bits::Ten && deep::hdr_of(f).is_none());
+            ten_bits && wants && st.enc.ten_bit_allowed()
+        };
+        let colour = st
+            .colour
+            .filter(|_| rate_only)
+            .unwrap_or_else(|| self.colour_for(f, deep, ten));
         let cfg = EncoderConfig {
             codec: self.settings.codec,
             width: w,
             height: h,
             frame_rate: f.frame_rate,
             bitrate: wanted,
-            keyframe_interval: (fps * self.settings.keyframe_interval.as_secs_f64())
-                .round()
-                .max(1.0) as u32,
+            keyframe_interval: (fps * self.key_every().as_secs_f64()).round().max(1.0) as u32,
+            color: colour,
+            ..Default::default()
         };
-        // An HDR output's pictures (16-bit beside the 8-bit): 10 bits, BT.2100.
-        let hdr = (*self.hdr.lock_ok())
-            .filter(|_| f.precise.is_some() && !self.sdr_only && st.enc.ten_bit_allowed());
         // Pictures on the application's GPU: an encoder on that device where
         // there is one (Windows: Direct3D 12), else the usual one (§E.27).
         #[cfg(feature = "gpu")]
         let on_gpu = f
             .gpu
             .as_ref()
-            .filter(|_| st.enc.may_open_on_gpu(hdr.is_some()))
-            .and_then(|_| self.gpu.lock_ok().as_ref().and_then(|g| g()))
-            .and_then(|hand| crate::open_encoder_for_files_on_gpu(ff, &cfg, &hand));
+            .filter(|_| st.enc.may_open_on_gpu(ten))
+            .filter(|_| Encoding::may_draw_on_gpu(deep && deep::hdr_of(f).is_some()))
+            .and(f.gpu_hand.as_ref())
+            .and_then(|hand| crate::open_encoder_for_files_on_gpu(ff, &cfg, hand, self.at_leisure));
         #[cfg(not(feature = "gpu"))]
         let on_gpu = None;
         let side = st.enc.side(rate_only);
         let mut cpu = st.enc.on_cpu();
-        let opened = match (on_gpu, hdr) {
-            (_, Some(t)) => crate::open_encoder_for_files_hdr(ff, &cfg, t),
-            (Some(e), None) => {
+        let opened = match (on_gpu, ten) {
+            (_, true) => {
+                // (A running stream keeps its codec, which may not be the one asked for.)
+                let running = rate_only
+                    .then(|| self.params.lock_ok().as_ref().and_then(|s| s.video.codec()))
+                    .flatten();
+                let t = colour.transfer;
+                crate::open_encoder_for_files_hdr(ff, &cfg, t, self.at_leisure, running)
+            }
+            (Some(e), false) => {
                 cpu = false;
                 Ok(e)
             }
-            (None, None) => crate::open_encoder_for_files_on(ff, &cfg, side).map(|(e, c)| {
-                cpu = c;
-                e
-            }),
+            (None, false) => {
+                crate::open_encoder_for_files_on(ff, &cfg, side, self.at_leisure).map(|(e, c)| {
+                    cpu = c;
+                    e
+                })
+            }
         };
-        let opened_hdr = hdr.is_some();
         if opened.is_ok() {
-            st.enc.opened(opened_hdr, cpu);
+            st.enc.opened(ten, cpu);
+            st.colour = Some(colour);
         }
         match opened {
             Ok(e) if rate_only => {
@@ -731,7 +836,7 @@ impl Group {
                 let new = e.parameters().map(|p| p.extradata()).unwrap_or_default();
                 st.headers = (old.as_deref() != Some(&new[..]) && annex_b(&new)).then_some(new);
                 st.venc = Some((e.encoder, (w, h), wanted));
-                st.enc.installed(opened_hdr);
+                st.enc.installed(ten);
                 self.keyframe.store(true, Ordering::Relaxed);
                 st.pending_pts.clear();
             }
@@ -771,14 +876,14 @@ impl Group {
                     version: st.version,
                 }));
                 st.venc = Some((e.encoder, (w, h), wanted));
-                st.enc.installed(opened_hdr);
+                st.enc.installed(ten);
                 st.headers = None;
                 self.keyframe.store(true, Ordering::Relaxed);
                 st.pending_pts.clear();
             }
-            Err(e) if opened_hdr => {
+            Err(e) if ten => {
                 log(&format!(
-                    "gateway: no 10-bit encoder for the HDR program ({e}): {} in 8 bits, SDR",
+                    "gateway: no 10-bit encoder for these pictures ({e}): {} in 8 bits, SDR",
                     self.settings.codec.name()
                 ));
                 st.enc.ten_bit_open_failed();
@@ -794,6 +899,18 @@ impl Group {
             }
         }
         true
+    }
+
+    /// The colours an encoder says for `f`: the picture's own; SDR's where an HDR one goes to
+    /// an 8-bit encoder (`ten`: not one), brought to SDR ([`encode_sdr`](Self::encode_sdr)),
+    /// and where an HDR output's comes in 8 bits only (its 8-bit program is SDR).
+    fn colour_for(&self, f: &TappedFrame, deep: bool, ten: bool) -> ColorConfig {
+        let hdr = deep::hdr_of(f).is_some();
+        if !ten && hdr && (deep || self.hdr.lock_ok().is_some()) {
+            ColorConfig::default()
+        } else {
+            f.color
+        }
     }
 
     /// The video encoder failed: to open (`opening`), or on a picture. Several times in a
@@ -816,7 +933,7 @@ impl Group {
     fn encode_picture(
         &self,
         st: &mut EncodeState,
-        f: &TappedFrame,
+        f: &Picture,
         (w, h): (usize, usize),
         t0: i64,
         ff_cpu_fallback: bool,
@@ -832,40 +949,55 @@ impl Group {
         // Closed captions with the picture, into the video (switcher §S.29).
         e.captions_next(&f.captions);
         if st.enc.open_is_hdr() {
-            self.encode_hdr(st, f, pts, force, (w, h));
+            self.encode_ten(st, f, pts, force, (w, h));
             return;
         }
         self.encode_sdr(st, f, pts, force, (w, h), ff_cpu_fallback);
     }
 
-    /// 10 bits (R.24): the picture's 16-bit planes, scaled to the encoder's size when the
-    /// output has a size of its own. Three errors in a row and the output goes on in 8
-    /// bits; before that the encoder opens again.
-    fn encode_hdr(
+    /// 10 bits (R.24), in the colours the encoder was opened for (`open_video` sees to that:
+    /// they aren't converted here). On the application's GPU: drawn into the encoder there,
+    /// scaled on the way; else its samples in 16 bits ([`deep::planes16`]), scaled when the
+    /// output has a size of its own. Three errors in a row and the output goes on in 8 bits;
+    /// before that the encoder opens again.
+    fn encode_ten(
         &self,
         st: &mut EncodeState,
-        f: &TappedFrame,
+        f: &Picture,
         pts: i64,
         force: bool,
         (w, h): (usize, usize),
     ) {
         let (e, _, _) = st.venc.as_mut().unwrap();
-        let r = match &f.precise {
-            Some(p) if (f.width, f.height) == (w, h) => e.encode16(p, pts, force),
-            Some(p) => {
-                match crate::encode::scale_p216(p, (w, h), &mut st.scaler16, &mut st.scaled16) {
-                    Ok(sp) => e.encode16(&sp, pts, force),
-                    Err(err) => {
-                        log(&format!("gateway: scaling a 16-bit picture: {err}"));
+        #[cfg(feature = "gpu")]
+        let on_gpu = match (&f.gpu, &f.gpu_hand) {
+            (Some(pic), Some(hand)) => e.encode_gpu(pic, hand, pts, force),
+            _ => None,
+        };
+        #[cfg(not(feature = "gpu"))]
+        let on_gpu: Option<io::Result<Vec<idn_open_protocol::codec::Encoded>>> = None;
+        let r = match on_gpu {
+            Some(r) => r,
+            None => {
+                let kept = deep::Kept16 {
+                    scaler: &mut st.scaler16,
+                    scaled: &mut st.scaled16,
+                    #[cfg(feature = "gpu")]
+                    hand: f.gpu_hand.as_ref(),
+                    #[cfg(feature = "gpu")]
+                    down: &st.down,
+                };
+                match deep::planes16(f, (w, h), kept) {
+                    Some(Ok(p)) => e.encode16(&p, pts, force),
+                    // (`None`: on the GPU only, and on which isn't known any more.)
+                    no => {
+                        if let Some(Err(err)) = no {
+                            log(&format!("gateway: a picture's 16 bits: {err}"));
+                        }
                         self.drop_picture(&mut st.pending_pts, force);
                         return;
                     }
                 }
-            }
-            // (`open_video` opens an 8-bit encoder for such a picture: not reached.)
-            None => {
-                self.drop_picture(&mut st.pending_pts, force);
-                return;
             }
         };
         match r {
@@ -889,32 +1021,30 @@ impl Group {
     }
 
     /// 8 bits. On the application's GPU (§E.27): drawn into the encoder there, scaled on
-    /// the way; else its samples (read back once when it came without them), scaled here
-    /// when the output has a size of its own.
+    /// the way; else its samples (read back when it came without them), scaled here when
+    /// the output has a size of its own: each made once for all the gateway's encodes
+    /// ([`Made`]).
     fn encode_sdr(
         &self,
         st: &mut EncodeState,
-        f: &TappedFrame,
+        f: &Picture,
         pts: i64,
         force: bool,
         (w, h): (usize, usize),
         ff_cpu_fallback: bool,
     ) {
         let (e, _, _) = st.venc.as_mut().unwrap();
-        // An HDR output in 8 bits (an RTMP H.264 stream, no 10-bit encoder): its 8-bit
+        // An HDR picture in 8 bits (an RTMP H.264 stream, no 10-bit encoder): its 8-bit
         // planes are PQ/HLG-coded, so tone-mapped to SDR BT.709 first, as SDR screens
         // show it. Such a picture is never drawn into the encoder on the GPU
         // (`Encoding::may_draw_on_gpu`).
-        let hdr_now = (*self.hdr.lock_ok()).filter(|_| f.precise.is_some());
+        let hdr_now = deep::hdr_of(f).filter(|_| deep::is_deep(f));
         #[cfg(feature = "gpu")]
-        let hand = f
-            .gpu
-            .as_ref()
-            .and_then(|_| self.gpu.lock_ok().as_ref().and_then(|g| g()));
-        #[cfg(feature = "gpu")]
-        let on_gpu = match (&f.gpu, &hand) {
+        let on_gpu = match (&f.gpu, &f.gpu_hand) {
             (Some(pic), Some(hand)) if Encoding::may_draw_on_gpu(hdr_now.is_some()) => {
-                e.encode_gpu(pic, hand, pts, force)
+                // (Deeper than the encoder: rounded there first.)
+                let eight = st.rounder.eight(&f.made, pic, hand);
+                eight.and_then(|pic| e.encode_gpu(&pic, hand, pts, force))
             }
             _ => None,
         };
@@ -926,12 +1056,13 @@ impl Group {
                 // The picture's samples (only its planes are copied or made: the frame
                 // is shared with the gateway's other groups).
                 #[cfg(feature = "gpu")]
-                let planes = match (&f.gpu, &hand) {
-                    (Some(pic), Some(hand))
-                        if f.planes.first().is_some_and(|p| p.data.is_empty()) =>
-                    {
-                        match crate::gpu_planes::read_back(&f.planes, pic, hand, &st.down) {
-                            Ok(r) => Arc::new(r),
+                let planes = match (&f.gpu, &f.gpu_hand) {
+                    (Some(pic), Some(hand)) if !f.planes.has_samples() => {
+                        let read = f.made.eight.get((Step::Own, None), || {
+                            crate::gpu_planes::read_back(f.planes.made(), pic, hand, &st.down)
+                        });
+                        match read {
+                            Ok(r) => r,
                             Err(e) => {
                                 log(&format!("gateway: reading a picture back: {e}"));
                                 self.drop_picture(&mut st.pending_pts, force);
@@ -939,25 +1070,36 @@ impl Group {
                             }
                         }
                     }
-                    // On the GPU only, and the output gone with its GPU: nothing to
-                    // read it back with.
-                    (Some(_), None) if f.planes.first().is_some_and(|p| p.data.is_empty()) => {
+                    // On the GPU only, and on which isn't known any more: nothing to read
+                    // it back with.
+                    (Some(_), None) if !f.planes.has_samples() => {
                         self.drop_picture(&mut st.pending_pts, force);
                         return;
                     }
-                    _ => f.planes.clone(),
+                    _ => f.planes.made().clone(),
                 };
                 #[cfg(not(feature = "gpu"))]
-                let planes = f.planes.clone();
+                let planes = f.planes.made().clone();
+                let step = hdr_now.map_or(Step::Own, Step::Sdr);
                 let planes = match hdr_now {
-                    Some(t) => Arc::new(hdr_to_sdr(&planes, f.width, f.height, f.layout, t)),
+                    // (Making it can't fail.)
+                    Some(t) => f
+                        .made
+                        .eight
+                        .get((step, None), || {
+                            Ok(hdr_to_sdr(&planes, f.width, f.height, f.layout, t))
+                        })
+                        .unwrap_or_default(),
                     None => planes,
                 };
                 let planes = if (w, h) == (f.width, f.height) {
                     planes
                 } else {
-                    match scale_planes(&planes, f.layout, w, h, &mut st.scaler, &mut st.scaled) {
-                        Ok(p) => Arc::new(p),
+                    let scaled = f.made.eight.get((step, Some((w, h))), || {
+                        scale_planes(&planes, f.layout, w, h, &mut st.scaler, &mut st.scaled)
+                    });
+                    match scaled {
+                        Ok(p) => p,
                         Err(e) => {
                             log(&format!("gateway: scaling: {e}"));
                             // As the 16-bit path: this picture's pts out, and a
@@ -1007,6 +1149,17 @@ impl Group {
                 d.set_no_encoder(false);
             }
         }
+        for p in Self::video_packets(st, out) {
+            self.distribute(p);
+        }
+    }
+
+    /// The encoder's access units as packets, each with its picture's pts and stamp.
+    fn video_packets(
+        st: &mut EncodeState,
+        out: Vec<idn_open_protocol::codec::Encoded>,
+    ) -> Vec<Pkt> {
+        let mut made = Vec::with_capacity(out.len());
         for p in out {
             let mut stamp = st.last_picture_ts.unwrap_or(0);
             let pts = match p.pts {
@@ -1038,7 +1191,7 @@ impl Group {
                 }
                 None => p.data,
             };
-            self.distribute(Pkt {
+            made.push(Pkt {
                 made: Instant::now(),
                 video: true,
                 track: 0,
@@ -1048,6 +1201,7 @@ impl Group {
                 stamp,
             });
         }
+        made
     }
 }
 
@@ -1131,6 +1285,9 @@ struct EncodeState {
     /// Read-back buffers, for pictures on the GPU the encoder can't take there.
     #[cfg(feature = "gpu")]
     down: idn_open_protocol::gpu::ReadBuffers,
+    /// Rounds deeper pictures on the GPU for an encoder of 8 bits.
+    #[cfg(feature = "gpu")]
+    rounder: super::picture::Rounder,
     tracks: usize,
     /// The second and later tracks' encoders, fed in step with the first.
     extra: Vec<AacEncoder>,
@@ -1142,6 +1299,8 @@ struct EncodeState {
     headers: Option<Vec<u8>>,
     /// Which video encoder opens and how it falls back.
     enc: Encoding,
+    /// The colours the open encoder was opened for (its pictures').
+    colour: Option<ColorConfig>,
     /// After a failure: the video encoder isn't opened again before this.
     retry_at: Option<Instant>,
     venc: Option<OpenEncoder>,
@@ -1173,7 +1332,7 @@ const STEP_FORWARD: i64 = 5_000_000;
 /// Which video encoder a group opens and how it falls back: each change allowed is one
 /// of the methods below.
 ///
-/// - An HDR output's 16-bit pictures go to a 10-bit encoder ([`TenBit`]) until it fails
+/// - Pictures above 8 bits go to a 10-bit encoder ([`TenBit`]) until it fails
 ///   to open or fails [`ERRORS_IN_A_ROW`] encodes in a row; then 8 bits, SDR, for good.
 /// - 8 bits go to the GPU's encoder or the CPU's ([`EightBit`]). Once on the CPU it stays
 ///   there; the GPU's moves to the CPU's after [`ERRORS_IN_A_ROW`] encode errors in a
@@ -1181,18 +1340,21 @@ const STEP_FORWARD: i64 = 5_000_000;
 /// - Failures in a row, opens and 8-bit encodes, are counted until a picture comes out:
 ///   from [`ERRORS_IN_A_ROW`] the destinations show that no encoder works.
 ///
-/// An HDR picture never goes to the GPU encoder path ([`Encoding::may_open_on_gpu`],
-/// [`Encoding::may_draw_on_gpu`]).
+/// An HDR picture never goes to an 8-bit encoder on the GPU ([`Encoding::may_open_on_gpu`],
+/// [`Encoding::may_draw_on_gpu`]), nor a picture to an encoder of another transfer
+/// ([`Encoding::colours`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Encoding {
     ten_bit: TenBit,
     eight_bit: EightBit,
-    /// The encoder open is 10-bit (an HDR output's 16-bit pictures, R.24).
+    /// The encoder open is 10-bit (R.24).
     open_is_hdr: bool,
     /// Opens and 8-bit encodes failed since a picture last came out.
     failures: u32,
     /// Pictures in a row of the other depth than the encoder open.
     other_depth: u32,
+    /// Pictures in a row in other colours than the encoder was opened for.
+    other_colours: u32,
 }
 
 /// What a picture's depth means for the encoder open ([`Encoding::depth`]).
@@ -1205,10 +1367,10 @@ enum Depth {
     Reopen,
 }
 
-/// The 10-bit path of an HDR output.
+/// The 10-bit path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TenBit {
-    /// Used while the output is HDR; `errors`: 10-bit encode errors in a row (the
+    /// Used for pictures above 8 bits; `errors`: 10-bit encode errors in a row (the
     /// encoder opened again after each).
     Allowed { errors: u32 },
     /// No 10-bit encoder here, or it kept failing: the HDR output recorded or streamed in
@@ -1237,6 +1399,7 @@ impl Encoding {
             open_is_hdr: false,
             failures: 0,
             other_depth: 0,
+            other_colours: 0,
         }
     }
 
@@ -1267,7 +1430,27 @@ impl Encoding {
         Depth::Reopen
     }
 
-    /// Whether an HDR output's 16-bit pictures may still open a 10-bit encoder.
+    /// The next picture is in the colours the encoder was opened for (`same`), or in others: a
+    /// few of those are left out, or, where only their matrix, range or primaries differ
+    /// (`same_transfer`), encoded as if they weren't; more open the encoder again, in theirs.
+    /// (Never an SDR picture given to a PQ encoder, nor the other way round.)
+    fn colours(&mut self, same: bool, same_transfer: bool) -> Depth {
+        if same {
+            self.other_colours = 0;
+            return Depth::Keep;
+        }
+        self.other_colours += 1;
+        if self.other_colours > PLAIN_LEFT_OUT {
+            self.other_colours = 0;
+            Depth::Reopen
+        } else if same_transfer {
+            Depth::Keep
+        } else {
+            Depth::Drop
+        }
+    }
+
+    /// Whether pictures above 8 bits may still open a 10-bit encoder.
     fn ten_bit_allowed(&self) -> bool {
         matches!(self.ten_bit, TenBit::Allowed { .. })
     }
@@ -1429,15 +1612,24 @@ impl EncodeState {
             scaler: None,
             #[cfg(feature = "gpu")]
             down: Default::default(),
+            #[cfg(feature = "gpu")]
+            rounder: Default::default(),
             tracks,
             extra: Vec::new(),
             aenc: None,
             aac_said: idn_open_protocol::log::Throttle::new(Duration::from_secs(10)),
             headers: None,
             enc: Encoding::new(),
+            colour: None,
             retry_at: None,
             venc: None,
         }
+    }
+
+    /// The encoder open makes 10-bit video of SDR pictures: 8-bit ones are the same pictures
+    /// to it.
+    fn ten_bit_sdr(&self) -> bool {
+        self.enc.open_is_hdr() && self.colour.is_some_and(|c| c.transfer == Transfer::Sdr)
     }
 
     /// The output's time origin (100 ns) for `f`: the first frame's stamp, moved when the

@@ -161,7 +161,7 @@ fn is_sid_text(s: &str) -> bool {
 mod share {
     use crate::sync::LockOk as _;
     use std::collections::HashMap;
-    use std::io::{self, Read, Write};
+    use std::io::{self, Read};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::linux::net::SocketAddrExt;
     use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
@@ -411,7 +411,7 @@ mod share {
             // Missing, or this account's only (the plugin host's blocks).
             _ => {
                 drop(items);
-                c.write_all(b"no")
+                send_all(&c, b"no")
             }
         }
     }
@@ -441,16 +441,55 @@ mod share {
                 libc::CMSG_DATA(cm),
                 std::mem::size_of::<RawFd>(),
             );
-            if libc::sendmsg(c.as_raw_fd(), &msg, 0) < 0 {
-                return Err(io::Error::last_os_error());
+            // (MSG_NOSIGNAL: an asker that has gone meanwhile is an error here, not a
+            // SIGPIPE, which ends a host program that doesn't ignore it.)
+            loop {
+                if libc::sendmsg(c.as_raw_fd(), &msg, libc::MSG_NOSIGNAL) >= 0 {
+                    return Ok(());
+                }
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// All of `bytes` to `c`, without a SIGPIPE where the other end has gone: that is an
+    /// error here, and would end a host program that doesn't ignore the signal.
+    fn send_all(c: &UnixStream, bytes: &[u8]) -> io::Result<()> {
+        let mut sent = 0;
+        while sent < bytes.len() {
+            // SAFETY: `bytes[sent..]` is that long.
+            let n = unsafe {
+                libc::send(
+                    c.as_raw_fd(),
+                    bytes[sent..].as_ptr() as *const libc::c_void,
+                    bytes.len() - sent,
+                    libc::MSG_NOSIGNAL,
+                )
+            };
+            if n > 0 {
+                sent += n as usize;
+                continue;
+            }
+            let e = io::Error::last_os_error();
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
             }
         }
         Ok(())
     }
 
+    /// How long an asker waits for the server's answer.
+    const FETCH_WAIT: Duration = Duration::from_secs(2);
+
     /// Region `item` from server `id`: its descriptor.
     pub(super) fn fetch(id: &str, item: &str) -> io::Result<OwnedFd> {
-        let mut c = UnixStream::connect_addr(&address(id)?)?;
+        let c = UnixStream::connect_addr(&address(id)?)?;
         // A server of this account, or of the trusted group's: any other user's program
         // could serve the name once its maker ended, and hand over memory it then shrinks.
         if peer_trust(c.as_raw_fd()).is_none() {
@@ -459,8 +498,8 @@ mod share {
                 "the region's server isn't this account's or the trusted group's",
             ));
         }
-        c.set_read_timeout(Some(Duration::from_secs(2)))?;
-        c.write_all(format!("{item}\n").as_bytes())?;
+        c.set_read_timeout(Some(FETCH_WAIT))?;
+        send_all(&c, format!("{item}\n").as_bytes())?;
         let mut byte = [0u8; 1];
         let mut iov = libc::iovec {
             iov_base: byte.as_mut_ptr() as *mut libc::c_void,
@@ -475,8 +514,17 @@ mod share {
             msg.msg_iovlen = 1;
             msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
             msg.msg_controllen = space as _;
-            if libc::recvmsg(c.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) < 0 {
-                return Err(io::Error::last_os_error());
+            // (A signal in the host program ends the call early, also with a handler
+            // that asks for a restart, since a timeout is set: tried again within it.)
+            let until = Instant::now() + FETCH_WAIT;
+            loop {
+                if libc::recvmsg(c.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) >= 0 {
+                    break;
+                }
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::Interrupted || Instant::now() >= until {
+                    return Err(e);
+                }
             }
             let cm = libc::CMSG_FIRSTHDR(&msg);
             if cm.is_null()
@@ -495,6 +543,37 @@ mod share {
                 std::mem::size_of::<RawFd>(),
             );
             Ok(OwnedFd::from_raw_fd(fd))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        static PIPES: AtomicU32 = AtomicU32::new(0);
+
+        extern "C" fn count(_: libc::c_int) {
+            PIPES.fetch_add(1, Ordering::Relaxed);
+        }
+
+        /// An asker that has gone before its answer is an error to the one that answers,
+        /// not a SIGPIPE: in a host program that doesn't ignore the signal it was the end.
+        #[test]
+        fn an_asker_that_has_gone_raises_no_signal() {
+            // (Counted, not left at its default, which would end the test program.)
+            // SAFETY: a handler that only adds to a counter; put back below.
+            let before =
+                unsafe { libc::signal(libc::SIGPIPE, count as *const () as libc::sighandler_t) };
+            let (here, there) = UnixStream::pair().unwrap();
+            drop(there);
+            let e = send_fd(&here, here.as_raw_fd()).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::BrokenPipe, "{e}");
+            let e = send_all(&here, b"no").unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::BrokenPipe, "{e}");
+            // SAFETY: as it was.
+            unsafe { libc::signal(libc::SIGPIPE, before) };
+            assert_eq!(PIPES.load(Ordering::Relaxed), 0);
         }
     }
 }
@@ -921,7 +1000,7 @@ impl Region {
 
     /// As [`create`](Self::create), and for programs of other accounts in the trusted
     /// group too, to read and write (`IDN_SHM_GROUP`, default `idn`, off: this account
-    /// only): a `machine/1` ring (§E.26). Linux: handed to them by the share server.
+    /// only): a `machine/2` ring (§E.26). Linux: handed to them by the share server.
     /// Windows: made with an access list for SYSTEM, this account and the group when this
     /// program is in the group or is SYSTEM (else this account's, as `create`), in the
     /// global namespace when this program may (a service) or else in its session's

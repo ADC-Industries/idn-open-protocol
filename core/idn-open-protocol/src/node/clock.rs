@@ -668,12 +668,42 @@ pub fn on_our_clock(metadata: Option<&str>) -> bool {
         .is_some_and(|gm| usable_gm_mark() == Some(gm_mark(&gm)))
 }
 
+/// The clock a block's or frame's timestamp was taken on, as a number to hand on with the
+/// timestamp (to another machine, which asks [`is_our_clock`]); `None` when its metadata
+/// names no site clock.
+pub fn clock_number(metadata: Option<&str>) -> Option<u64> {
+    crate::ext::parse_clock_metadata(metadata).map(|gm| gm_mark(&gm))
+}
+
+/// Whether the clock numbered `clock` ([`clock_number`]) is the one this machine follows,
+/// while site time is usable here: as [`on_our_clock`] says of metadata.
+pub fn is_our_clock(clock: u64) -> bool {
+    usable_gm_mark() == Some(clock)
+}
+
 /// A received block's or frame's site time: its timestamp (100 ns since 1970, UTC) as
 /// site time, when its metadata says it was taken on the grandmaster this machine follows
 /// (`<x_idn_clock gm>`, idn-clock.md §C.3); else `None`.
 pub fn site_time(timestamp: i64, metadata: Option<&str>) -> Option<Ns> {
     on_our_clock(metadata)
         .then(|| timestamp as Ns * 100 + crate::ptp::UTC_OFFSET_S as Ns * 1_000_000_000)
+}
+
+/// How long ago the moment stamped `timestamp` was, a frame's age, while its clock is the
+/// one followed here ([`site_time`]); zero for one a little ahead of this machine's clock.
+/// `None` for one more than a minute old or a second ahead: a stamp that isn't the moment
+/// the frame was made (a recording's own times).
+pub fn stamped_ago(timestamp: i64, metadata: Option<&str>) -> Option<Duration> {
+    ago(site_time(timestamp, metadata)?, site_now()?)
+}
+
+/// From `then` to `now`, as [`stamped_ago`] says it.
+fn ago(then: Ns, now: Ns) -> Option<Duration> {
+    const S: Ns = 1_000_000_000;
+    let ns = now - then;
+    (-S..=60 * S)
+        .contains(&ns)
+        .then(|| Duration::from_nanos(ns.max(0) as u64))
 }
 
 /// For tests: this machine's site clock usable, master on grandmaster `gm`, in step with
@@ -718,6 +748,21 @@ fn ptp_leader(h: &Heard, now: i64) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A frame's age: from its stamp; none for a stamp that isn't when it was made.
+    #[test]
+    fn a_stamps_age_is_told_within_reason() {
+        const MS: Ns = 1_000_000;
+        for (then, now, ms) in [
+            (0, 40 * MS, Some(40)),
+            (5 * MS, 0, Some(0)),
+            (2_000 * MS, 0, None),
+            (0, 61_000 * MS, None),
+        ] {
+            let want = ms.map(Duration::from_millis);
+            assert_eq!(ago(then, now), want, "{then} to {now}");
+        }
+    }
 
     #[test]
     fn only_a_clock_that_has_one_to_follow_is_unlocked() {

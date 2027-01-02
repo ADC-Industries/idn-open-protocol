@@ -1,17 +1,21 @@
 //! A display with no desktop on Linux (§D.2): the connectors (HDMI-A-1, DP-2, …) through
 //! DRM/KMS, and wgpu drawing straight to one, at its preferred mode.
 
+use crate::genlock::{Aim, instant_at, mono_of};
 use crate::proto::{ScreenInfo, ScreenMode};
 use crate::receive;
 use crate::{App, Wake};
 use drm::Device as _;
 use drm::control::{Device as ControlDevice, connector, crtc, plane};
+use idn_open_protocol::ptp::mono_ns;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd as _, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
+
+mod vrr;
 
 struct Card(std::fs::File);
 
@@ -498,17 +502,30 @@ pub fn run_screen(app: &mut App, rx: Receiver<Wake>, fd: i32) -> Result<(), Stri
             ),
         }
     }
+    if app.paced.is_none() {
+        app.genlock.unread();
+    }
     let mut built = set_up(app, &card, connector)?;
     app.remode.set(false);
+    let mut adaptive = adaptive_of(app, &card, connector);
     let mut unplugged = false;
     // Plugged in again since, and steadily so for long enough to be set up again.
     let mut back = None::<std::time::Instant>;
     let mut replugged = false;
     loop {
+        // In step with the site clock: the refresh to draw for next, whatever comes.
+        tend_genlock(app, &card, &mut adaptive);
+        let aim = if unplugged || app.draw_errors.owed() {
+            None
+        } else {
+            app.genlock.plan(mono_ns())
+        };
         // Pictures by time while the refreshes aren't known yet: woken at the earliest
         // moment waiting (as before, each drawn at its moment).
         let due = if unplugged {
             None
+        } else if let Some(a) = &aim {
+            Some(instant_at(a.draw))
         } else {
             app.commands_due_at()
         };
@@ -525,7 +542,10 @@ pub fn run_screen(app: &mut App, rx: Receiver<Wake>, fd: i32) -> Result<(), Stri
         let (draw, refresh) = match rx.recv_timeout(wait) {
             Ok(Wake::Picture) => (true, false),
             // A refresh: the picture due by the next one, if there is a new one.
-            Ok(Wake::Refresh) => (false, true),
+            Ok(Wake::Refresh(at)) => {
+                app.genlock.refreshed(mono_of(at));
+                (false, true)
+            }
             Ok(Wake::Command(c)) => {
                 app.on_command(*c);
                 (false, false)
@@ -569,8 +589,17 @@ pub fn run_screen(app: &mut App, rx: Receiver<Wake>, fd: i32) -> Result<(), Stri
         if remode || std::mem::take(&mut replugged) {
             app.commands_end();
             app.renderer = None;
+            adaptive_off(&card, &mut adaptive);
             built = set_up(app, &card, connector)?;
             app.remode.set(false);
+            adaptive = adaptive_of(app, &card, connector);
+            continue;
+        }
+        // (Every refresh is drawn for, with a new picture or without: the screen waits for it.)
+        if let Some(a) = aim.filter(|_| !unplugged) {
+            if mono_ns() >= a.draw {
+                draw_for(app, &a)?;
+            }
             continue;
         }
         // (After a picture's draw something else changed is drawn at the next wake, as
@@ -607,7 +636,89 @@ pub fn run_screen(app: &mut App, rx: Receiver<Wake>, fd: i32) -> Result<(), Stri
         }
     }
     reader_stop.store(true, Ordering::Relaxed);
+    adaptive_off(&card, &mut adaptive);
     app.commands_end();
+    Ok(())
+}
+
+/// The variable refresh of the screen just set up, if it has it and its refreshes are read.
+fn adaptive_of(app: &mut App, card: &Card, connector: connector::Handle) -> Option<vrr::Adaptive> {
+    app.paced.as_ref()?;
+    let adaptive = vrr::Adaptive::of(card, connector);
+    app.genlock.can_adapt(adaptive.is_some());
+    // (On already where the program before this one couldn't switch it off.)
+    app.genlock
+        .switched(adaptive.as_ref().is_some_and(|a| a.is_on()));
+    adaptive
+}
+
+/// Variable refresh switched off, where it is on: the screen as whoever comes next expects it.
+fn adaptive_off(card: &Card, adaptive: &mut Option<vrr::Adaptive>) {
+    if let Some(a) = adaptive.as_mut().filter(|a| a.is_on())
+        && let Err(e) = a.switch(card, false)
+    {
+        idn_common::err_line!("idn-display: variable refresh can't be switched off ({e})");
+    }
+}
+
+/// The screen's lock to the site clock: told how things stand, and variable refresh switched
+/// on or off as it wants it.
+fn tend_genlock(app: &mut App, card: &Card, adaptive: &mut Option<vrr::Adaptive>) {
+    let set = app.commands_genlock();
+    let (shown, rate) = app.commands_rate();
+    // (Only the site's own clock: this machine's, in its place, is no other screen's.)
+    let heard = idn_open_protocol::node::clock::site_usable_mapping();
+    let want = app.genlock.look(&set, heard, shown, rate, mono_ns());
+    if let Some(a) = adaptive
+        && a.is_on() != want
+    {
+        match a.switch(card, want) {
+            Ok(()) => app.genlock.switched(want),
+            Err(e) => {
+                idn_common::err_line!(
+                    "idn-display: the screen isn't put in step with the site clock ({e})"
+                );
+                app.genlock.refuse(e.to_string());
+                *adaptive = None;
+            }
+        }
+    }
+    if let (Some(c), Some(p)) = (&app.paced, app.genlock.period()) {
+        c.expect(p);
+    }
+}
+
+/// Draws for the refresh `aim` and hands the frame over when it is time.
+fn draw_for(app: &mut App, aim: &Aim) -> Result<(), String> {
+    app.dirty.set(false);
+    let p = app.commands_picture_for(Some((instant_at(aim.at), aim.period)));
+    let Some(r) = &mut app.renderer else {
+        return Ok(());
+    };
+    if let Some(p) = p {
+        r.upload(&p);
+    }
+    let drawn = match r.prepare() {
+        Ok(ready) => {
+            let left = aim.show - mono_ns();
+            if left > 0 {
+                std::thread::sleep(Duration::from_nanos(left as u64));
+            }
+            let at = mono_ns();
+            r.show(ready);
+            app.genlock.handed(aim, at);
+            Ok(())
+        }
+        Err(e) => Err(e),
+    };
+    app.draw_errors.drawn(&drawn, std::time::Instant::now());
+    if let Err(e) = drawn
+        && app.draw_errors.give_up()
+    {
+        app.commands_end();
+        return Err(e.why);
+    }
+    app.commands_presented();
     Ok(())
 }
 
@@ -639,7 +750,7 @@ fn read_refreshes(
                     Ok(t) => {
                         failed = 0;
                         clock.reading(t);
-                        if waker.send_event(Wake::Refresh).is_err() {
+                        if waker.send_event(Wake::Refresh(t)).is_err() {
                             break;
                         }
                     }
@@ -774,6 +885,7 @@ fn set_up(
         && mhz > 0
     {
         c.set_nominal(Duration::from_secs_f64(1000.0 / mhz as f64));
+        app.genlock.screen(mhz);
     }
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = wgpu::Backends::VULKAN;

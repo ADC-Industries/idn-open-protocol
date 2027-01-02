@@ -34,8 +34,9 @@ fn answer(ask: &PictureAsk) -> Option<PictureAnswer> {
         return None;
     }
     assert!(stage.here.load(Ordering::Acquire), "it says it is there");
+    // (How often, not whether it decodes now: a picture refused is read once more.)
     assert!(
-        stage.read.load(Ordering::Acquire),
+        stage.begun.load(Ordering::Acquire) > 0,
         "and that the file is read"
     );
     Some(answer)

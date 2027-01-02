@@ -121,7 +121,7 @@ fn take_in(cx: &Ctx, pictures: &Pictures<VideoIn>, sound: &mut dyn SoundSink) {
         };
         match ev {
             InputEvent::Video(v) => {
-                if let Some(old) = pictures.put(v) {
+                for old in pictures.put(Instant::now(), v) {
                     // (Its memory back to the decoder.)
                     old.picture.recycle();
                 }
@@ -131,6 +131,7 @@ fn take_in(cx: &Ctx, pictures: &Pictures<VideoIn>, sound: &mut dyn SoundSink) {
                 pictures.session_lost();
             }
             InputEvent::Error(e) => warn(&format!("source {:?}: {e}", cfg.source)),
+            InputEvent::Networks { text, .. } => info(&format!("source {:?}: {text}", cfg.source)),
             InputEvent::Log(m) => info(&format!("source {:?}: {m}", cfg.source)),
             _ => {}
         }
@@ -152,6 +153,7 @@ fn open_input(
         receiver_name: cfg.receiver_name.clone(),
         low_bandwidth: cfg.low,
         discovery_server: net.server.clone(),
+        mdns_fallback: cfg.mdns_fallback.into(),
         secure: net.secure.clone(),
         link: net.link.clone(),
         reconnect: true,
@@ -201,7 +203,7 @@ struct ShqDecode {
     /// The measured choice between the GPU and the CPU decoder.
     choice: Choice,
     /// The GPU's reconstruction: a too-large picture on the CPU alone; every one
-    /// once the GPU fails.
+    /// once the GPU fails, until it is tried again.
     recon: idn_shq_gpu::OrCpu,
     /// The GPU (the plugin's one device, the host's GPU views' too), if one is used.
     gpu: Option<Arc<idn_shq_gpu::Gpu>>,
@@ -285,9 +287,15 @@ impl ShqDecode {
     /// Coefficients (SpeedHQ for the GPU): the samples, read back, in step (the GPU's
     /// time and this thread's CPU for it go to the choice). Pictures still on their way
     /// after a switch to the CPU decoder, and every picture once the GPU has failed, are
-    /// reconstructed on the CPU here; a GPU that fails is left for good (said in the log,
+    /// reconstructed on the CPU here; a GPU that fails is left for a while (said in the log,
     /// the input asked for samples), a picture too large for it goes to the CPU alone.
     fn rebuild(&mut self, cx: &Ctx, pic: &Picture) -> Remade {
+        // Failed earlier, and its wait is over: measured against the CPU's again, from this
+        // picture on (`step` asks for coefficients).
+        if self.recon.try_again() {
+            let to = self.choice.gpu_back().switch;
+            self.switch(cx, to);
+        }
         let (mut gpu_secs, mut cpu) = (None, Duration::ZERO);
         let picture = pic.coefficients.as_ref().map(|c| {
             let (t, c0) = (Instant::now(), idn_open_protocol::thread_cpu_time());
@@ -336,7 +344,12 @@ impl ShqDecode {
         if let Some(line) = step.log {
             info(&format!("source {:?}: {line}", cx.cfg.source));
         }
-        match step.switch {
+        self.switch(cx, step.switch);
+    }
+
+    /// The choice moved `to` another way, if it did.
+    fn switch(&mut self, cx: &Ctx, to: Option<Mode>) {
+        match to {
             Some(Mode::Gpu(p)) => {
                 if self.recon.reconstructor().map(|r| r.precision()) != Some(p) {
                     let r = self.new_recon(p);

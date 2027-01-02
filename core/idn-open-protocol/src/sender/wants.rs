@@ -19,12 +19,30 @@ impl ClientSlot {
         }
     }
 
+    /// Of those, the ones while it read this machine's memory, and while it took its pictures
+    /// on the GPU.
+    fn skipped_here(&self) -> (u64, u64) {
+        let sh = &self.shared;
+        if !sh.active.load(Ordering::Relaxed) {
+            return (0, 0);
+        }
+        (
+            sh.skipped_memory.load(Ordering::Relaxed),
+            sh.skipped_gpu.load(Ordering::Relaxed),
+        )
+    }
+
     /// It is taken off the sender's list: its skipped frames stay in the sender's total.
     pub(super) fn gone(&self) {
-        self.shared
-            .totals
-            .skipped_for_gone
-            .fetch_add(self.skipped(), Ordering::Relaxed);
+        let t = &self.shared.totals;
+        let (memory, gpu) = self.skipped_here();
+        for (total, n) in [
+            (&t.skipped_for_gone, self.skipped()),
+            (&t.skipped_for_gone_memory, memory),
+            (&t.skipped_for_gone_gpu, gpu),
+        ] {
+            total.fetch_add(n, Ordering::Relaxed);
+        }
     }
 
     /// A receiver taking pictures: its session runs, it asked for streams, video among them.
@@ -47,6 +65,46 @@ impl ClientSlot {
     fn starting(&self) -> bool {
         !self.tx.is_closed() && !self.shared.active.load(Ordering::Relaxed)
     }
+}
+
+impl ClientShared {
+    /// `n` pictures passed over for this receiver, which was behind: counted (§E.5
+    /// `v_skipped`), and by how it takes its pictures now.
+    pub(super) fn passed_over(&self, n: u64) {
+        if n == 0 {
+            return;
+        }
+        self.skipped.fetch_add(n, Ordering::Relaxed);
+        let on_gpu = match SmallWay::of(self) {
+            SmallWay::Samples => Some(false),
+            SmallWay::Gpu => Some(true),
+            _ if self.machine_ok.load(Ordering::Relaxed) != 0
+                && self.ring_pictures.load(Ordering::Relaxed) =>
+            {
+                Some(self.machine_gpu.load(Ordering::Relaxed))
+            }
+            _ => None,
+        };
+        match on_gpu {
+            Some(true) => self.skipped_gpu.fetch_add(n, Ordering::Relaxed),
+            Some(false) => self.skipped_memory.fetch_add(n, Ordering::Relaxed),
+            None => 0,
+        };
+    }
+}
+
+/// The receivers among `clients`: those counted ([`ClientSlot::counted`]), one that takes
+/// the output over two networks at once (a session on each, `x_idn_road`) only once.
+fn receivers_of(clients: &[ClientSlot]) -> Vec<&ClientSlot> {
+    let mut roads = std::collections::HashSet::<String>::new();
+    clients
+        .iter()
+        .filter(|c| c.counted())
+        .filter(|c| {
+            let road = c.shared.road.lock_ok();
+            road.is_empty() || roads.insert(road.clone())
+        })
+        .collect()
 }
 
 impl Sender {
@@ -74,11 +132,20 @@ impl Sender {
         self.taps_422.lock_ok().insert(id);
     }
 
+    /// Counts tap `id` as one that reads samples left where they are itself, on a thread of
+    /// its own (an input of this process), until [`untap`](Self::untap): it is given such
+    /// pictures too ([`Planes8::later`](crate::picture::Planes8::later)), and may find one
+    /// taken back.
+    pub(crate) fn tap_reads_later(&self, id: u64) {
+        self.taps_later.lock_ok().insert(id);
+    }
+
     /// Stops a [`tap`](Self::tap).
     pub fn untap(&self, id: u64) {
         self.taps.lock_ok().retain(|t| t.0 != id);
         self.tap_wanted.lock_ok().remove(&id);
         self.taps_422.lock_ok().remove(&id);
+        self.taps_later.lock_ok().remove(&id);
         #[cfg(feature = "gpu")]
         self.gpu_taps.lock_ok().remove(&id);
     }
@@ -106,12 +173,7 @@ impl Sender {
         if self.multicast_taken() {
             return true;
         }
-        // (Taps on the GPU take theirs there.)
-        #[cfg(feature = "gpu")]
-        let gpu = self.gpu_taps.lock_ok().clone();
-        #[cfg(not(feature = "gpu"))]
-        let gpu = std::collections::HashSet::<u64>::new();
-        if self.tap_wants_but(|id| gpu.contains(&id)) {
+        if self.taps_take_samples(true) {
             return true;
         }
         // (Receivers whose SpeedHQ the GPU encodes take pictures only there, §E.27.)
@@ -126,7 +188,15 @@ impl Sender {
             if !c.takes_video() {
                 return false;
             }
-            if sh.machine_ok.lock_ok().is_some() {
+            // One that asked for a smaller picture: as that comes to it (its sound may come
+            // through the full picture's rings all the while).
+            let way = SmallWay::of(sh);
+            match way {
+                SmallWay::Samples => return true,
+                SmallWay::Gpu => return false,
+                SmallWay::Full | SmallWay::Connection => {}
+            }
+            if way == SmallWay::Full && sh.machine_ok.load(Ordering::Relaxed) != 0 {
                 // A receiver that took the rings: on the GPU, it wants none here; else the
                 // picture ring is written from the samples. (Counted out while the GPU
                 // encoded SpeedHQ for it, a network receiver beside it kept the samples
@@ -148,6 +218,28 @@ impl Sender {
             let ready = gpu_shq || (gpu_made && !sh.ext.lock_ok().has("machine"));
             !(ready && sh.gpu_shq.load(Ordering::Relaxed))
         })
+    }
+
+    /// Whether a tap wants pictures that come with their samples now. (Taps on the GPU take
+    /// theirs there; [those that read them themselves](Self::tap_reads_later) take one
+    /// without.)
+    pub(crate) fn taps_want_samples(&self) -> bool {
+        self.taps_take_samples(false)
+    }
+
+    /// Whether a tap wants pictures' samples in this process's memory now; those that read
+    /// them themselves counted when `later` says so.
+    fn taps_take_samples(&self, later: bool) -> bool {
+        let mut not = match later {
+            true => std::collections::HashSet::new(),
+            false => self.taps_later.lock_ok().clone(),
+        };
+        #[cfg(feature = "gpu")]
+        not.extend(self.gpu_taps.lock_ok().iter().copied());
+        // (Written to only with the GPU.)
+        #[cfg(not(feature = "gpu"))]
+        let _ = &mut not;
+        self.tap_wants_but(|id| not.contains(&id))
     }
 
     /// A receiver is on the multicast stream. (Counted as its session serves its first
@@ -184,7 +276,7 @@ impl Sender {
     /// always does. The taps and what each wants are copied out and asked with no lock
     /// held: the `wanted` closures are a gateway's own (they were called under three of the
     /// output's locks, taken in another order than `gpu_only_why`'s).
-    fn tap_wants_but(&self, skip: impl Fn(u64) -> bool) -> bool {
+    pub(super) fn tap_wants_but(&self, skip: impl Fn(u64) -> bool) -> bool {
         let ids: Vec<_> = self.taps.lock_ok().iter().map(|t| t.0).collect();
         let wanted: Vec<_> = {
             let w = self.tap_wanted.lock_ok();
@@ -243,17 +335,45 @@ impl Sender {
         let mut st = SenderStatus::default();
         // (Looked at with the list let go: every block sent needs it. The total of those
         // that went is read with it: none is counted twice.)
-        let (gone, clients) = {
+        let (gone, mut memory, mut gpu, clients) = {
             let clients = self.clients.lock_ok();
-            let gone = self.totals.skipped_for_gone.load(Ordering::Relaxed);
-            (gone, clients.clone())
+            let t = &self.totals;
+            (
+                t.skipped_for_gone.load(Ordering::Relaxed),
+                t.skipped_for_gone_memory.load(Ordering::Relaxed),
+                t.skipped_for_gone_gpu.load(Ordering::Relaxed),
+                clients.clone(),
+            )
         };
+        for (m, g) in clients.iter().map(ClientSlot::skipped_here) {
+            memory += m;
+            gpu += g;
+        }
         st.skipped = gone + clients.iter().map(ClientSlot::skipped).sum::<u64>();
-        for c in clients.iter().filter(|c| c.counted()) {
+        st.skipped_by = SkippedBy {
+            connection: st.skipped.saturating_sub(memory + gpu),
+            memory,
+            gpu,
+        };
+        st.waited.dropped = st.skipped;
+        let now = Instant::now();
+        for c in receivers_of(&clients) {
             st.receivers += 1;
-            let on_ring = c.shared.machine_ok.lock_ok().is_some();
+            let w = c.tx.waited(now);
+            st.waited.waiting += w.waiting;
+            st.waited.oldest = st.waited.oldest.max(w.oldest);
+            let way = SmallWay::of(&c.shared);
+            let small = matches!(way, SmallWay::Samples | SmallWay::Gpu)
+                && c.shared.small_ok.lock_ok().is_some();
+            let on_ring = small || c.shared.machine_ok.load(Ordering::Relaxed) != 0;
+            let on_gpu = if small {
+                way == SmallWay::Gpu
+            } else {
+                c.shared.machine_gpu.load(Ordering::Relaxed)
+            };
             st.machine_readers += usize::from(on_ring);
-            st.gpu_readers += usize::from(on_ring && c.shared.machine_gpu.load(Ordering::Relaxed));
+            st.gpu_readers += usize::from(on_ring && on_gpu);
+            st.small_readers += usize::from(small);
             st.encrypted += usize::from(c.shared.encrypted.load(Ordering::Relaxed));
             let (p, v) = *c.shared.tally.lock_ok();
             st.on_program |= p;
@@ -279,6 +399,9 @@ impl Sender {
             t.metadata_frames.load(Ordering::Relaxed),
             t.metadata_bytes.load(Ordering::Relaxed),
         );
+        (st.sound_late_turns, st.sound_worst_turn) = self.sound.turns();
+        st.sound_threads = self.sound.threads();
+        st.sound_dropped = t.audio_dropped.load(Ordering::Relaxed);
         st.shq_encodes = self.cache.shq.encodes();
         if let Some(hub) = self.cache.codec.get() {
             st.codec_encoders = hub
@@ -310,10 +433,8 @@ impl Sender {
     /// The receivers [`receivers`](Self::receivers) counts, by name, each with its
     /// latest health report (`None` until the first arrives).
     pub fn listeners(&self) -> Vec<(String, Option<crate::ext::ReceiverReport>)> {
-        self.clients
-            .lock_ok()
-            .iter()
-            .filter(|c| c.counted())
+        receivers_of(&self.clients.lock_ok())
+            .into_iter()
             .map(|c| {
                 (
                     c.shared.name.lock_ok().clone(),
@@ -323,12 +444,10 @@ impl Sender {
             .collect()
     }
 
+    /// Receivers in an accepted session. Connections still negotiating, or being held
+    /// after a refusal (§E.8.5), are not counted.
     pub fn receivers(&self) -> usize {
-        self.clients
-            .lock_ok()
-            .iter()
-            .filter(|c| c.counted())
-            .count()
+        receivers_of(&self.clients.lock_ok()).len()
     }
 
     /// The receivers of SpeedHQ pictures that didn't say they take 4:2:0 ones (`x_idn_420`,
@@ -336,15 +455,12 @@ impl Sender {
     /// of this output that turned it off (taking its frames in-process, `InputConfig::local`).
     pub fn receivers_needing_422(&self) -> usize {
         let taps = self.taps_422.lock_ok().len();
-        taps + self
-            .clients
-            .lock_ok()
-            .iter()
+        taps + receivers_of(&self.clients.lock_ok())
+            .into_iter()
             .filter(|c| {
-                c.counted()
-                    // (One that takes no pictures, or takes them from a shared H.264/
-                    // HEVC/AV1 encoder, 4:2:0 anyway, has no say.)
-                    && c.shared.asked_video.load(Ordering::Relaxed)
+                // (One that takes no pictures, or takes them from a shared H.264/
+                // HEVC/AV1 encoder, 4:2:0 anyway, has no say.)
+                c.shared.asked_video.load(Ordering::Relaxed)
                     && !c.shared.coded.load(Ordering::Relaxed)
                     && !c.shared.takes_420.load(Ordering::Relaxed)
             })
@@ -385,7 +501,10 @@ impl Sender {
         self.clients.lock_ok().iter().any(|c| {
             c.takes_video()
                 && !c.shared.coded.load(Ordering::Relaxed)
-                && c.shared.machine_ok.lock_ok().is_none()
+                && match SmallWay::of(&c.shared) {
+                    SmallWay::Full => c.shared.machine_ok.load(Ordering::Relaxed) == 0,
+                    way => way == SmallWay::Connection,
+                }
         })
     }
 }

@@ -6,6 +6,8 @@ use super::*;
 /// What the reader shares with its session, and its own state.
 pub(super) struct Reader {
     w: Arc<Mutex<TcpStream>>,
+    /// Where the session waits for its pictures: told when there is something to act on.
+    frames: Arc<FrameQueue>,
     wants: Arc<Mutex<Option<Wants>>>,
     low: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
@@ -99,6 +101,7 @@ impl Reader {
         let cfg = cx.cfg.clone();
         Reader {
             w: cx.w.clone(),
+            frames: cx.frames.0.clone(),
             wants: heard.wants.clone(),
             low: heard.low.clone(),
             closed: heard.closed.clone(),
@@ -231,16 +234,36 @@ impl Reader {
             // From one that listed `sync/1`.
             "x_idn_sync" if self.said.peer_sync => self.on_sync(&e),
             // A receiver on this machine took the ring (§E.26), or couldn't.
+            // (Marked `size`: the rings of the smaller size it asked for.)
+            "x_idn_machine_ok" if self.ext_on("machine") && e.attr("size").is_some() => {
+                *self.client.small_ok.lock_ok() = e.attr("gen").map(str::to_owned);
+                self.client
+                    .small_gpu
+                    .store(e.attr("gpu") == Some("1"), Ordering::Relaxed);
+                self.client.small_refused.store(false, Ordering::Relaxed);
+            }
+            "x_idn_machine_no" if self.ext_on("machine") && e.attr("size").is_some() => {
+                *self.client.small_ok.lock_ok() = None;
+                self.client.small_refused.store(true, Ordering::Relaxed);
+            }
             "x_idn_machine_ok" if self.ext_on("machine") => {
-                *self.client.machine_ok.lock_ok() = e.attr("gen").map(str::to_owned);
                 self.client
                     .machine_gpu
                     .store(e.attr("gpu") == Some("1"), Ordering::Relaxed);
+                self.client.machine_gpu_sixteen.store(
+                    crate::machine::gpu_depth(&e) == crate::picture::Depth::Sixteen,
+                    Ordering::Relaxed,
+                );
                 self.client.machine_refused.store(false, Ordering::Relaxed);
+                // (Generations count from 1.)
+                let generation = e.attr("gen").and_then(|g| g.parse().ok()).unwrap_or(0);
+                self.client.machine_ok.store(generation, Ordering::Relaxed);
+                self.frames.poke();
             }
             "x_idn_machine_no" if self.ext_on("machine") => {
-                *self.client.machine_ok.lock_ok() = None;
+                self.client.machine_ok.store(0, Ordering::Relaxed);
                 self.client.machine_refused.store(true, Ordering::Relaxed);
+                self.frames.poke();
             }
             n if n.starts_with("x_idn_") => {}
             "ndi_identify" => return self.on_identify(&e),
@@ -289,6 +312,8 @@ impl Reader {
             .store(e.attr("x_idn_ext").is_none(), Ordering::Relaxed);
         let hevc = e.attr("sdk").is_some_and(|v| sdk_at_least(v, [4, 2]));
         self.client.hevc_ok.store(hevc, Ordering::Relaxed);
+        let roads = crate::ext::lists(e, crate::roads::TOKEN);
+        self.client.takes_roads.store(roads, Ordering::Relaxed);
         let color = active.has("color");
         let said = color.then(|| send_color(&self.w, &self.client.color));
         *self.client.ext.lock_ok() = active;
@@ -491,11 +516,15 @@ impl Reader {
         self.client
             .asked_video
             .store(asked.video, Ordering::Relaxed);
+        // (Before `active` too: its session on a second network isn't another receiver.)
+        let road = e.attr(crate::roads::ROAD).unwrap_or("");
+        *self.client.road.lock_ok() = road.chars().take(crate::roads::MOST_ROAD).collect();
         self.client.active.store(true, Ordering::Relaxed);
         self.client
             .no_text
             .store(e.attr("text") == Some("false"), Ordering::Relaxed);
         *self.wants.lock_ok() = Some(asked);
+        self.frames.poke();
     }
 
     /// Metadata, for the application. Bounded by count and by bytes: the newest are kept.

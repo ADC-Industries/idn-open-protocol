@@ -176,12 +176,66 @@ fn open_wait(set: Option<&str>) -> (u64, Option<String>) {
     (used, why)
 }
 
+/// How often a local playlist without an end is looked at again with nothing new in it before it
+/// is taken for ended (`IDN_MEDIA_PLAYLIST_LOOKS`): FFmpeg looks about each half part's length,
+/// a thousand times.
+fn playlist_looks() -> u32 {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let set = idn_common::switches::value("IDN_MEDIA_PLAYLIST_LOOKS");
+    let (looks, why) = looks(set.as_deref());
+    if let Some(why) = why {
+        SAID.call_once(|| idn_common::log::log_or_stderr(&why));
+    }
+    looks
+}
+
+/// The looks `IDN_MEDIA_PLAYLIST_LOOKS` set to `set` gives, and what to say of a value that isn't
+/// taken as it is.
+fn looks(set: Option<&str>) -> (u32, Option<String>) {
+    const DEFAULT: u32 = 20;
+    let Some(v) = set.map(str::trim).filter(|v| !v.is_empty()) else {
+        return (DEFAULT, None);
+    };
+    let given = v.parse::<u32>().ok();
+    let used = given.map_or(DEFAULT, |n| n.clamp(2, 1000));
+    let why = (given != Some(used))
+        .then(|| format!("media: IDN_MEDIA_PLAYLIST_LOOKS {v:?}: 2 to 1000; {used} used"));
+    (used, why)
+}
+
+/// Whether files of the format FFmpeg calls `name` are lists of others, which it reads by itself.
+fn names_files(name: &CStr) -> bool {
+    let mut names = name.to_bytes().split(|c| *c == b',');
+    names.any(|n| matches!(n, b"hls" | b"concat" | b"dash"))
+}
+
+/// What ends FFmpeg's waits once it is set.
+enum Ends {
+    /// All of them.
+    All(std::sync::Arc<std::sync::atomic::AtomicBool>),
+    /// Those of a playlist here, which may wait for parts that never come. Any other file here
+    /// is read to where its reader wants it.
+    List(std::sync::Arc<std::sync::atomic::AtomicBool>),
+}
+
+thread_local! {
+    /// The context this thread reads a packet of now, if how much it reads is limited. (FFmpeg
+    /// may ask from a thread of its own too, which must not look at it.)
+    static LIMITED: std::cell::Cell<*mut ff::AVFormatContext> =
+        const { std::cell::Cell::new(ptr::null_mut()) };
+}
+
 /// What interrupts FFmpeg's waits on a network stream: `stop`, or a read that waited past
 /// its deadline. FFmpeg asks before each piece it reads, of a file here too, so it also sees
 /// how far a read is.
 struct Interrupt {
-    /// `None`: a file here, whose reads nothing ends.
-    stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// `None`: nothing ends its waits.
+    stop: Option<Ends>,
+    /// It was seen to be a playlist of files here.
+    list: std::sync::atomic::AtomicBool,
+    /// The bytes read of it at most (0: as many as there are), and whether there were more.
+    most: std::sync::atomic::AtomicU64,
+    more: std::sync::atomic::AtomicBool,
     /// The context of a file here, to see where it reads (null: not a file, or it is closed).
     file: std::sync::atomic::AtomicPtr<ff::AVFormatContext>,
     epoch: std::time::Instant,
@@ -190,13 +244,49 @@ struct Interrupt {
 }
 
 impl Interrupt {
+    /// The flag that ends its waits, if one does.
+    fn flag(&self) -> Option<&std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        match self.stop.as_ref()? {
+            Ends::All(s) => Some(s),
+            Ends::List(s) => {
+                let list = self.list.load(std::sync::atomic::Ordering::Relaxed);
+                list.then_some(s)
+            }
+        }
+    }
+
     fn stopped(&self) -> bool {
-        self.stop
-            .as_ref()
+        self.flag()
             .is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))
     }
 
-    /// Says where a file here is being read ([`crate::steps::reaches`]).
+    /// Whether more was read of it than [`Demuxer::set_read_most`] lets.
+    fn too_large(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let most = self.most.load(Relaxed);
+        if most == 0 || self.more.load(Relaxed) {
+            return self.more.load(Relaxed);
+        }
+        let ic = LIMITED
+            .try_with(std::cell::Cell::get)
+            .unwrap_or(ptr::null_mut());
+        // SAFETY: set only while this very thread reads a packet of an open context, which
+        // closes nothing of its own meanwhile; its `pb` is null or live.
+        let at = unsafe {
+            match ic.is_null() || (*ic).pb.is_null() {
+                true => 0,
+                false => (*(*ic).pb).pos,
+            }
+        };
+        let more = u64::try_from(at).is_ok_and(|at| at > most);
+        if more {
+            self.more.store(true, Relaxed);
+        }
+        more
+    }
+
+    /// Says where a file here is being read ([`crate::steps::reaches`]). A playlist's own place
+    /// stands still while the files it names are read: each piece of those is a place more.
     ///
     /// # Safety
     /// Called by FFmpeg, on the thread that uses the context.
@@ -205,7 +295,17 @@ impl Interrupt {
         // SAFETY: a context that is set here is open, and used by this very thread now; its
         // `pb` is null or live.
         unsafe {
-            if !ic.is_null() && !(*ic).pb.is_null() {
+            if ic.is_null() {
+                return;
+            }
+            let format = (*ic).iformat;
+            if !format.is_null()
+                && !(*format).name.is_null()
+                && names_files(CStr::from_ptr((*format).name))
+            {
+                self.list.store(true, std::sync::atomic::Ordering::Relaxed);
+                crate::steps::reaches_more();
+            } else if !(*ic).pb.is_null() {
                 crate::steps::reaches((*(*ic).pb).pos);
             }
         }
@@ -237,7 +337,7 @@ unsafe extern "C" fn demux_interrupt(opaque: *mut std::ffi::c_void) -> c_int {
     let i = unsafe { &*(opaque as *const Interrupt) };
     // SAFETY: FFmpeg calls this as it reads, on the thread that reads.
     unsafe { i.says_place() };
-    c_int::from(i.stopped() || i.late())
+    c_int::from(i.stopped() || i.late() || i.too_large())
 }
 
 // SAFETY: the format context and packet are its own, used through &mut self; the stop
@@ -313,7 +413,10 @@ impl Demuxer {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
         }
         let limit = (address && !listens(path)).then_some(wait);
-        let stop = address.then_some(stop);
+        let stop = Some(match address {
+            true => Ends::All(stop),
+            false => Ends::List(stop),
+        });
         let mut d =
             Demuxer::open_with(path, ptr::null(), &[], stop, limit, limit).map_err(|e| {
                 if e.get_ref().is_some_and(|e| e.is::<NoCaller>()) {
@@ -341,18 +444,26 @@ impl Demuxer {
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> io::Result<Self> {
         let only_files = [("protocol_whitelist", "file")];
-        let mut d = Demuxer::open_with(path, ptr::null(), &only_files, Some(stop), None, None)?;
+        let mut d = Demuxer::open_with(
+            path,
+            ptr::null(),
+            &only_files,
+            Some(Ends::All(stop)),
+            None,
+            None,
+        )?;
         d.path = Some(path.to_owned());
         d.local = true;
         Ok(d)
     }
 
     /// What ends its waits on the network once set, for the thread that stops the one
-    /// reading (a file on this machine has no such waits: a flag nothing looks at).
+    /// reading; those of a playlist here for its parts too (any other file on this machine has
+    /// no such waits: a flag nothing looks at).
     pub fn stop_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
         self.interrupt
             .as_ref()
-            .and_then(|i| i.stop.clone())
+            .and_then(|i| i.flag().cloned())
             .unwrap_or_default()
     }
 
@@ -397,7 +508,14 @@ impl Demuxer {
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         probe_timeout: Option<std::time::Duration>,
     ) -> io::Result<Self> {
-        Demuxer::open_with(url, ptr::null(), options, Some(stop), None, probe_timeout)
+        Demuxer::open_with(
+            url,
+            ptr::null(),
+            options,
+            Some(Ends::All(stop)),
+            None,
+            probe_timeout,
+        )
     }
 
     /// A capture device (roadmap R.19): FFmpeg's input `format` (`x11grab`, `v4l2`,
@@ -420,26 +538,34 @@ impl Demuxer {
         path: &str,
         fmt: *const ff::AVInputFormat,
         options: &[(&str, &str)],
-        stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        stop: Option<Ends>,
         open_timeout: Option<std::time::Duration>,
         probe_timeout: Option<std::time::Duration>,
     ) -> io::Result<Self> {
         let _reads = crate::steps::reads();
         let p = CString::new(path).map_err(io::Error::other)?;
         // The options first: a NUL in one returns before anything is allocated.
+        // (Not a capture device, which is no file.)
+        let file = fmt.is_null() && !path.contains("://");
+        // (A format that doesn't know it leaves it.)
+        let looks = file.then(|| playlist_looks().to_string());
+        let looks = looks.as_deref().map(|n| ("m3u8_hold_counters", n));
         let opts = options
             .iter()
+            .copied()
+            .chain(looks)
             .map(|(k, v)| -> Result<(CString, CString), std::ffi::NulError> {
-                Ok((CString::new(*k)?, CString::new(*v)?))
+                Ok((CString::new(k)?, CString::new(v)?))
             })
             .collect::<Result<Vec<_>, _>>()
             .map_err(io::Error::other)?;
         let mut ic = ptr::null_mut();
-        // (Not a capture device, which is no file.)
-        let file = fmt.is_null() && !path.contains("://");
         let interrupt = (stop.is_some() || file).then(|| {
             std::sync::Arc::new(Interrupt {
                 stop,
+                list: Default::default(),
+                most: Default::default(),
+                more: Default::default(),
                 file: Default::default(),
                 epoch: std::time::Instant::now(),
                 deadline_ms: Default::default(),
@@ -663,12 +789,21 @@ impl Demuxer {
         self.read_timeout = t;
     }
 
+    /// No more than `bytes` are read of what a network address sends: past them
+    /// [`read`](Self::read) is an error, also in the middle of a packet. (What opening it read
+    /// counts.)
+    pub fn set_read_most(&mut self, bytes: u64) {
+        if let Some(i) = &self.interrupt {
+            i.most.store(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// The next packet; `None` at the end.
     pub fn read(&mut self) -> io::Result<Option<ReadPacket>> {
         self.fresh = false;
         // The read's deadline, for the interrupt callback; cleared after.
         let armed = match (&self.interrupt, self.read_timeout) {
-            (Some(i), Some(t)) if i.stop.is_some() => {
+            (Some(i), Some(t)) if matches!(i.stop, Some(Ends::All(_))) => {
                 let at = (i.epoch.elapsed() + t).as_millis().max(1) as u64;
                 i.deadline_ms
                     .store(at, std::sync::atomic::Ordering::Relaxed);
@@ -678,9 +813,24 @@ impl Demuxer {
         };
         let r = {
             let _reads = crate::steps::reads();
+            LIMITED.set(self.ic);
             // SAFETY: our open context and packet.
-            unsafe { ff::av_read_frame(self.ic, self.pkt.0) }
+            let r = unsafe { ff::av_read_frame(self.ic, self.pkt.0) };
+            LIMITED.set(ptr::null_mut());
+            r
         };
+        if let Some(i) = &self.interrupt
+            && i.more.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let most = i.most.load(std::sync::atomic::Ordering::Relaxed) >> 20;
+            i.deadline_ms.store(0, std::sync::atomic::Ordering::Relaxed);
+            // SAFETY: our packet, blank or read just now.
+            unsafe { ff::av_packet_unref(self.pkt.0) };
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                format!("more than {most} MB came"),
+            ));
+        }
         if let Some(i) = armed {
             let late = i.late();
             i.deadline_ms.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -752,6 +902,144 @@ impl Demuxer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Playlists are told from files that hold their pictures themselves.
+    #[test]
+    fn a_playlist_names_other_files() {
+        for name in [c"hls", c"concat", c"dash"] {
+            assert!(names_files(name), "{name:?}");
+        }
+        for name in [c"mov,mp4,m4a,3gp,3g2,mj2", c"mpegts", c""] {
+            assert!(!names_files(name), "{name:?}");
+        }
+    }
+
+    /// The looks at a playlist: a value out of range or unreadable says what is used instead.
+    #[test]
+    fn playlist_looks_not_taken_as_they_are_are_said() {
+        assert_eq!(looks(None), (20, None));
+        assert_eq!(looks(Some(" 50 ")), (50, None));
+        for (set, used) in [("0", 2), ("5000", 1000), ("often", 20)] {
+            let (n, said) = looks(Some(set));
+            assert_eq!(n, used, "{set}");
+            assert!(said.is_some_and(|s| s.contains(&format!("{used} used"))));
+        }
+    }
+
+    /// `seconds` of silence as a WAV file, mono at 8 kHz.
+    fn silence(seconds: u32) -> Vec<u8> {
+        let size = seconds * 16_000;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + size).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        // (16 bytes of format: PCM, mono, 8 kHz, 16 000 bytes a second, 2 a sample, 16 bits.)
+        for v in [16u32, 1 | 1 << 16, 8_000, 16_000, 2 | 16 << 16] {
+            wav.extend(v.to_le_bytes());
+        }
+        wav.extend(b"data");
+        wav.extend(size.to_le_bytes());
+        wav.resize(wav.len() + size as usize, 0);
+        wav
+    }
+
+    /// Reads a playlist here that has one part and never says that it ends, on a thread of its
+    /// own; its stop flag and what tells that the reading is over: the packets read up to the
+    /// end, or why it failed. `None`: the part can't be made here (said as skipped).
+    #[allow(clippy::type_complexity)]
+    fn read_endless(
+        dir: &std::path::Path,
+    ) -> Option<(
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::mpsc::Receiver<Result<usize, String>>,
+    )> {
+        // (Not a WAV file: newer FFmpegs refuse one as a playlist's part, whatever its name.)
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .args(["anullsrc=r=48000:cl=mono", "-t", "1", "-c:a", "aac"])
+            .args(["-f", "mpegts"])
+            .arg(dir.join("a.ts"))
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            idn_common::testing::skip("ffmpeg", "no ffmpeg with AAC here");
+            return None;
+        }
+        let list = dir.join("in.m3u8");
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\na.ts\n";
+        std::fs::write(&list, text).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (s, path) = (stop.clone(), list.to_string_lossy().into_owned());
+        std::thread::spawn(move || {
+            let read = || -> io::Result<usize> {
+                let mut d = Demuxer::open_until(&path, s)?;
+                let mut packets = 0;
+                while d.read()?.is_some() {
+                    packets += 1;
+                }
+                Ok(packets)
+            };
+            let _ = tx.send(read().map_err(|e| e.to_string()));
+        });
+        Some((stop, rx))
+    }
+
+    /// A playlist here that waits for a part that never comes has ended after so many looks.
+    #[test]
+    fn a_playlist_nobody_goes_on_with_ends() {
+        let dir = idn_common::testing::TempDir::new("demux-playlist-ends");
+        let Some((stop, over)) = read_endless(&dir) else {
+            return;
+        };
+        // (20 looks, half a second apart; FFmpeg's own 1000 take over 8 minutes.)
+        let ended = over.recv_timeout(std::time::Duration::from_secs(60));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let read = ended.expect("it still waits");
+        assert!(read.as_ref().is_ok_and(|n| *n > 0), "{read:?}");
+    }
+
+    /// Whoever reads such a playlist can be stopped while it waits.
+    #[test]
+    fn a_waiting_playlist_can_be_stopped() {
+        use std::time::{Duration, Instant};
+        let dir = idn_common::testing::TempDir::new("demux-playlist-stop");
+        let Some((stop, over)) = read_endless(&dir) else {
+            return;
+        };
+        // (Waiting for its next part.)
+        let early = over.recv_timeout(Duration::from_secs(2));
+        assert!(early.is_err(), "over: {early:?}");
+        let at = Instant::now();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(over.recv_timeout(Duration::from_secs(30)).is_ok());
+        assert!(at.elapsed() < Duration::from_secs(4), "{:?}", at.elapsed());
+    }
+
+    /// What an address sends is read up to the limit, and no further.
+    #[test]
+    fn an_address_sends_no_more_than_the_limit() {
+        use std::io::Write as _;
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("tcp://{}", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut c, _) = server.accept().unwrap();
+            // (Cut off by the reader.)
+            let _ = c.write_all(&silence(600));
+        });
+        let mut d = Demuxer::open(&url).unwrap();
+        d.set_read_most(2 << 20);
+        let mut got = 0;
+        let e = loop {
+            match d.read() {
+                Ok(Some(p)) => got += p.data.len(),
+                Ok(None) => panic!("all of it came: {got}"),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(e.to_string(), "more than 2 MB came");
+        // (Opening it read some of it ahead.)
+        assert!(got < 8 << 20, "{got}");
+    }
 
     /// The program's own wait goes before the variable's, within its limits. (Set to longer
     /// than any test here waits: they share it.)

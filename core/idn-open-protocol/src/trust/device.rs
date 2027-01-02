@@ -139,6 +139,13 @@ pub struct NodeMachine {
     pub interface: Option<std::net::Ipv4Addr>,
 }
 
+/// The [`TrustState::Error`] of a join with a typed code at a site that takes none. Nothing
+/// is asked of that site until the person asks again, without a code
+/// ([`Enrollment::retry_now`]), or types another.
+pub const CODE_NOT_TAKEN: &str = "this site takes no join codes, so it was not asked to let \
+    this device in: check that it is the right site; to join by approval instead, ask again \
+    without a code";
+
 /// Where a device stands with the site authority.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrustState {
@@ -190,7 +197,8 @@ pub enum TrustState {
     Denied,
     /// The authority revoked this device; it no longer has a certificate.
     Revoked,
-    /// Something went wrong (shown to the operator); retried.
+    /// Something went wrong (shown to the operator); retried, but for a join that only the
+    /// person may ask for again, as the text then says ([`CODE_NOT_TAKEN`]).
     Error(String),
 }
 
@@ -380,6 +388,9 @@ pub struct Enrollment {
     /// The code the join on the wire carries (`None`: a join without one). Another typed
     /// while it waits: that join gives way to one with it.
     code_in_use: Mutex<Option<String>>,
+    /// Started with a typed code ([`Enrollment::start_with_code`]), and the person hasn't asked
+    /// for a join without one since ([`Enrollment::retry_now`]): none is made by itself.
+    only_with_code: AtomicBool,
     /// The join under way answered a code challenge: the typed code was tried.
     code_tried: AtomicBool,
     /// The site's join mode as its authority said at the last hello (`None`: not known
@@ -415,6 +426,8 @@ enum JoinOutcome {
     CodeExpired,
     /// The site needs a typed code.
     CodeNeeded,
+    /// A code was typed, and the site takes none.
+    CodeNotTaken,
     /// Too many wrong codes from this address: seconds to wait.
     CodeLimited(u64),
 }
@@ -441,9 +454,16 @@ fn session_alive(t: &TcpStream) -> bool {
 /// join waits for the operator, an enrolled session for the next CRL), so TCP keepalive
 /// notices an authority host that vanished without closing (power loss, cable pull) and
 /// the device reconnects instead of waiting forever; a write timeout bounds a stalled one.
+/// The system sends no keepalive probes while something sent is unacknowledged, and a
+/// machine reports every few seconds: that has a limit of its own
+/// ([`UNACKNOWLEDGED`](crate::transport::UNACKNOWLEDGED)), where the system has one; an
+/// enrolled device's session also asks the authority itself ([`proto::PING`]), on every system.
+/// (The connection to an address the authority had left counted as up for a quarter of an
+/// hour, and the site was looked for nowhere else meanwhile.)
 fn trust_socket(server: SocketAddr) -> io::Result<TcpStream> {
     let s = crate::discovery::ds::connect_server(server, Duration::from_secs(2))?;
     crate::transport::keepalive(&s, Duration::from_secs(5));
+    crate::transport::user_timeout(&s, crate::transport::UNACKNOWLEDGED);
     s.set_write_timeout(Some(crate::transport::WRITE_TIMEOUT))?;
     Ok(s)
 }
@@ -491,6 +511,7 @@ impl Enrollment {
             confirmation: Default::default(),
             typed_code: Mutex::new(None),
             code_in_use: Mutex::new(None),
+            only_with_code: AtomicBool::new(false),
             code_tried: AtomicBool::new(false),
             site_mode: Mutex::new(None),
             lan: Default::default(),
@@ -526,7 +547,8 @@ fn pause(weak: &std::sync::Weak<Enrollment>, d: Duration) -> bool {
     while Instant::now() < end {
         match weak.upgrade() {
             Some(e) if !e.stop.load(Ordering::Relaxed) => {
-                if e.kick.swap(false, Ordering::Relaxed) {
+                // (With what was set before it: `typed_code`, `only_with_code`.)
+                if e.kick.swap(false, Ordering::Acquire) {
                     return true;
                 }
             }

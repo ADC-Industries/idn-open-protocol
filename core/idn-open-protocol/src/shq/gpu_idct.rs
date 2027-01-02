@@ -5,6 +5,7 @@
 //! (`IDN_GPU_IDCT=f32`), in f32.
 
 use super::{CoefPicture, idct_basis};
+use crate::picture::Depth;
 
 /// The arithmetic of the reconstruction (the CPU's too, [`super::idct_precision`]).
 pub use super::idct::Precision;
@@ -51,14 +52,15 @@ pub struct PlaneJob {
     /// Word offsets, in the coefficient buffer, of its block table and values.
     pub blocks: u32,
     pub values: u32,
-    /// Byte offset of its first sample in the picture buffer.
+    /// Byte offset of its first sample in the picture buffer (even for 16-bit samples).
     pub dst: u32,
     /// Each sample row written this many times, down to `out_height` rows: 2 puts a
     /// 4:2:0 picture's chroma into 4:2:2 planes (each row serving two picture rows, as
     /// the CPU's conversion does). [`pack`] gives 1 and the plane's height.
     pub rows: u32,
     pub out_height: u32,
-    /// Bytes from one sample row to the next in the picture buffer; 0: the plane's width.
+    /// Bytes from one sample row to the next in the picture buffer (even for 16-bit
+    /// samples); 0: no padding between rows.
     pub stride: u32,
 }
 
@@ -288,16 +290,29 @@ impl Upload {
 /// Bytes of one job's words (`Job` in `gpu_idct.wgsl`).
 const JOB_BYTES: u64 = 48;
 
-/// The reconstruction pipeline for one precision.
+/// The reconstruction pipeline for one precision and one depth of samples.
 pub struct Recon {
     pub precision: Precision,
+    /// What the samples are written in.
+    pub depth: Depth,
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     basis: wgpu::Buffer,
 }
 
 impl Recon {
+    /// For 8-bit samples, the ones [`super::reconstruct`] gives.
     pub fn new(device: &wgpu::Device, precision: Precision) -> Recon {
+        Recon::with_depth(device, precision, Depth::Eight)
+    }
+
+    /// For samples of `depth`. [`Depth::Sixteen`]: with 3 fraction bits, `value << 5`
+    /// (§3.9.5), the ones [`super::decode_precise`] gives ([`Picture::precise`]); any
+    /// picture's coefficients can be made so, whatever their own
+    /// [`depth`](CoefPicture::depth) asks.
+    ///
+    /// [`Picture::precise`]: super::Picture::precise
+    pub fn with_depth(device: &wgpu::Device, precision: Precision, depth: Depth) -> Recon {
         let scalar = match precision {
             Precision::F64 => "f64",
             Precision::F32 => "f32",
@@ -309,7 +324,9 @@ impl Recon {
         };
         let source = format!(
             "{enable}{}",
-            include_str!("gpu_idct.wgsl").replace("SCALAR", scalar)
+            include_str!("gpu_idct.wgsl")
+                .replace("SCALAR", scalar)
+                .replace("SAMPLE_BYTES", &format!("{}u", depth.bytes()))
         );
         use crate::gpu::Bind;
         let binds = [
@@ -343,6 +360,7 @@ impl Recon {
         basis.unmap();
         Recon {
             precision,
+            depth,
             pipeline,
             layout,
             basis,
@@ -350,7 +368,8 @@ impl Recon {
     }
 
     /// Records the jobs' reconstruction: coefficients from `coefs`, samples into `pics`,
-    /// whose planes' bytes must be zero beforehand (they are ORed in, four to a word).
+    /// whose planes' bytes must be zero beforehand (they are ORed in, four to a word, or two
+    /// of 16 bits).
     pub fn record(
         &self,
         device: &wgpu::Device,

@@ -11,6 +11,7 @@ use crate::d3d12_gpu::{device_of, frame_layout};
 use crate::ffi;
 use crate::gpu_convert::err;
 use idn_open_protocol::gpu::{GpuHandIn, GpuPicture};
+use idn_open_protocol::picture::Depth;
 use std::io;
 use std::mem::ManuallyDrop;
 use wgpu::hal::api::Dx12;
@@ -130,7 +131,7 @@ impl D3d12Writer {
                 hand: hand.clone(),
                 device,
                 queue,
-                draw: Nv12Draw::new(hand),
+                draw: Nv12Draw::new(hand, Depth::Eight),
                 staging: None,
                 alloc,
                 list,

@@ -363,9 +363,11 @@ struct Session {
     replays_audited: HashMap<u64, Instant>,
     /// Its app data's last requests: the site's `data_per_min` at most.
     asked: RateWindow,
-    /// The app data that waits for its connection (a new one at each resume: nothing is
-    /// kept over a lost link).
+    /// The app data that waits for its connection (a new one at each resume: of what
+    /// waited only the pushes kept in its stream are in it).
     data: Arc<crate::data::DataQueue>,
+    /// Its app's stream of pushes, where its client acknowledges them ([`State::pushes`]).
+    pushes: Option<u64>,
 }
 
 /// The times of a session's last events of one kind (messages, talk starts, calls), to
@@ -488,6 +490,8 @@ struct State {
     /// round). Who takes one out tells its `replay_end` ([`Hub::end_replay_locked`]): told
     /// once, however it ends.
     replaying: HashMap<Sid, Replay>,
+    /// App data pushed and not yet acknowledged, and what became of the last pushes.
+    pushes: crate::pushes::Pushes,
     /// The next replay's number ([`Replay::n`]).
     next_replay: u64,
     settings: Settings,

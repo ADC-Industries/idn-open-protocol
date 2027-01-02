@@ -405,6 +405,9 @@ fn settings_are_checked_and_kept() {
     ok(json!({"screen": "DP-1", "overscan": 2.5}));
     bad(json!({"screen": "DP-1", "audio": {"hold_pictures": true, "hold_max_ms": 300}}));
     bad(json!({"screen": "DP-1", "audio": {"net_wait": "never"}}));
+    bad(json!({"screen": "DP-1", "genlock": {"lock": "always"}}));
+    bad(json!({"screen": "DP-1", "genlock": {"most_ppm": 9000}}));
+    ok(json!({"screen": "DP-1", "genlock": {"offset_ms": -1.5}}));
     bad(json!({"screen": "DP-1", "audio": {"net_wait": "fixed", "net_wait_ms": 1001}}));
     ok(
         json!({"screen": "DP-1", "audio": {"device": "", "channels": [2, 3], "volume_db": -6,
@@ -429,6 +432,10 @@ fn settings_are_checked_and_kept() {
     assert_eq!(s0["audio"]["hold_pictures"], true);
     assert_eq!(s0["audio"]["hold_max_ms"], 60);
     assert_eq!(s0["audio"]["net_wait"], "fixed");
+    assert_eq!(
+        s0["genlock"],
+        json!({"lock": "auto", "offset_ms": -1.5, "most_ppm": 2000, "min_hz": 48.0})
+    );
     assert_eq!(s0["audio"]["net_wait_ms"], 15);
     assert_eq!(st["screens"][1]["settings"]["audio"]["net_wait"], "auto");
     assert_eq!(
@@ -1979,6 +1986,40 @@ fn a_source_whose_clock_is_wrong_is_a_problem_and_an_event() {
     assert_eq!(e[0].1["over"], true);
     let lost = events(&wrong, &status(State::Lost, None));
     assert!(lost.iter().all(|(e, _)| *e != "source_clock_wrong"));
+}
+
+/// A screen that comes in step with the site clock says so once, and once with why when it
+/// falls out of it; not when its feed is taken away.
+#[test]
+fn a_screens_lock_to_the_site_clock_is_told() {
+    use idn_display_proto::proto::{GenlockState, GenlockStats};
+    let status = |state, reason: &str| Status {
+        state: State::Playing,
+        stats: Stats {
+            genlock: Some(GenlockStats {
+                state,
+                locked: state == GenlockState::Locked,
+                reason: reason.into(),
+                hz: 59.94,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let pulling = status(GenlockState::Pulling, "on its way");
+    let locked = status(GenlockState::Locked, "");
+    let holding = status(GenlockState::Holding, "the site clock is gone");
+    let e = transitions(&pulling, &locked, "BOOTH (Program)");
+    assert_eq!((e.len(), e[0].0), (1, "refresh_locked"));
+    assert_eq!(e[0].1["hz"], 59.94);
+    assert!(transitions(&locked, &locked, "BOOTH (Program)").is_empty());
+    let e = transitions(&locked, &holding, "BOOTH (Program)");
+    assert_eq!((e.len(), e[0].0), (1, "refresh_unlocked"));
+    assert_eq!(e[0].1["state"], "holding");
+    assert_eq!(e[0].1["reason"], "the site clock is gone");
+    assert!(transitions(&locked, &holding, "").is_empty());
+    assert!(transitions(&holding, &pulling, "BOOTH (Program)").is_empty());
 }
 
 /// A screen whose process keeps stopping before its window is up waits 3 s, then twice as

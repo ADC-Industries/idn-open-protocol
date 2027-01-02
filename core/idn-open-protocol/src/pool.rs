@@ -224,25 +224,29 @@ impl Job {
             .as_ref()
             .filter(|_| std::thread::current().id() != self.caller)
         else {
-            return self.work_unmetered();
+            return self.work_on(None);
         };
         let before = METER.with(|m| m.borrow_mut().replace(meter.clone()));
-        let t0 = thread_cpu();
-        self.work_unmetered();
-        let spent = thread_cpu().saturating_sub(t0).as_nanos() as u64;
-        meter.fetch_add(spent, Ordering::Relaxed);
+        self.work_on(Some(meter));
         METER.with(|m| *m.borrow_mut() = before);
     }
 
-    fn work_unmetered(&self) {
+    /// With a meter, each index's CPU time is added before the index counts as done: the
+    /// caller reads the total as soon as the last one does.
+    fn work_on(&self, meter: Option<&AtomicU64>) {
         loop {
             let i = self.next.fetch_add(1, Ordering::Relaxed);
             if i >= self.n {
                 return;
             }
+            let t0 = meter.map(|_| thread_cpu());
             // SAFETY: index `i` is claimed and not yet counted done, so the caller is still
             // waiting and the closure is alive.
             let r = catch_unwind(AssertUnwindSafe(|| unsafe { (*self.f)(i) }));
+            if let (Some(meter), Some(t0)) = (meter, t0) {
+                let spent = thread_cpu().saturating_sub(t0).as_nanos() as u64;
+                meter.fetch_add(spent, Ordering::Relaxed);
+            }
             let mut d = self.done.lock_ok();
             d.0 += 1;
             if let Err(p) = r {
@@ -358,7 +362,12 @@ pub(crate) fn run(n: usize, f: &(dyn Fn(usize) + Sync)) {
     while d.0 < n {
         d = job.cv.wait(d).unwrap_or_else(|e| e.into_inner());
     }
-    if let Some(panic) = d.1.take() {
+    let panic = d.1.take();
+    drop(d);
+    // Taken out here too: the workers do it only as they look, and without one that
+    // could be started the queue would keep every job.
+    p.state.lock_ok().queue.retain(|j| !Arc::ptr_eq(j, &job));
+    if let Some(panic) = panic {
         resume_unwind(panic);
     }
 }

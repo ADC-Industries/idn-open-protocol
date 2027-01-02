@@ -38,16 +38,16 @@ pub fn keepalive_every(
     let _ = s.set_tcp_keepalive(&ka);
 }
 
-/// Gives a connection up once data sent on it has stayed unacknowledged for `t` (Linux
-/// `TCP_USER_TIMEOUT`, as channel/1 does): keepalive sends no probes while data is in
+/// Gives a connection up once data sent on it has stayed unacknowledged for `t` (Linux and
+/// Android `TCP_USER_TIMEOUT`, as channel/1 does): keepalive sends no probes while data is in
 /// flight, so a peer that vanished while this side kept writing small messages was noticed
 /// only when the send buffer filled, or after TCP's retransmissions (about 15 minutes).
 /// Elsewhere (Windows, macOS) nothing changes: keepalive and the write timeout only.
 #[doc(hidden)]
 pub fn user_timeout(s: &std::net::TcpStream, t: std::time::Duration) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let _ = socket2::SockRef::from(s).set_tcp_user_timeout(Some(t));
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let _ = (s, t);
 }
 
@@ -56,6 +56,12 @@ pub fn user_timeout(s: &std::net::TcpStream, t: std::time::Duration) {
 /// while data is in flight, so a peer that vanished was noticed only when the send buffer
 /// filled. About the 6 s keepalive gives an idle connection.
 pub(crate) const CONTROL_USER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// What was sent to a site's authority or a Discovery Server may stay unacknowledged this long
+/// before the connection is given up ([`user_timeout`]). Longer than their keepalive takes
+/// (5 s and three probes): where both are set, Linux ends an idle connection by this time and
+/// not by the count of probes, so it must leave room for all of them.
+pub(crate) const UNACKNOWLEDGED: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The full count of sequence number `seq`, which counts modulo `modulus` (a power of
 /// two): the one nearest `base`, the highest seen so far, at most half the range behind

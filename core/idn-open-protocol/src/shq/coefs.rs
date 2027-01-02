@@ -1,6 +1,7 @@
 //! Coefficients for reconstruction elsewhere (the switcher's GPU, perf queue 2b).
 
 use super::*;
+use crate::picture::Depth;
 use idn_common::sync::LockOk as _;
 
 /// A picture's blocks as the inverse DCT's input, from [`decode_coefficients`]: the
@@ -14,14 +15,27 @@ pub struct CoefPicture {
     pub height: usize,
     /// Y, Cb, Cr, and A for layouts with alpha.
     pub planes: Vec<CoefPlane>,
+    /// What its samples are asked for in: 16 bits from an input that wants more than 8 of
+    /// this source ([`InputConfig::precise_coefficients`]), and the reconstructions then
+    /// make them so. The coefficients are the same either way. [`Depth::Eight`] from
+    /// [`decode_coefficients`].
+    ///
+    /// [`InputConfig::precise_coefficients`]: crate::input::InputConfig::precise_coefficients
+    pub depth: Depth,
+    /// How many bits the source meant ([`PictureDesc::bits`]): from an input what its
+    /// colour description says, else 16 where the payload says it was above 8, and 8.
+    ///
+    /// [`PictureDesc::bits`]: crate::picture::PictureDesc::bits
+    pub bits: u8,
 }
 
 /// One plane's blocks. Block `i = by · bw + bx` (the 8 × 8 block at (8·bx, 8·by)) is
 /// three words, `blocks[3i..3i + 3]`: `start`, then a 64-bit mask (low word first) of its
 /// non-zero coefficients by raster index `8·v + u`. Their dequantised values (§3.8) are
 /// `values[start..]`, in increasing index. With a mask of 0 it is flat: `start` is its
-/// sample value. The plane is `width` × `height` samples; blocks at its right and bottom
-/// edges are partly outside it.
+/// sample value in 16 bits, its 3 fraction bits kept (§3.9.5); `start >> 8` is the 8-bit
+/// one. The plane is `width` × `height` samples; blocks at its right and bottom edges are
+/// partly outside it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CoefPlane {
     pub width: usize,
@@ -61,7 +75,7 @@ impl RowSink for CoefBand<'_> {
     }
 
     fn fill(&mut self, ctx: &BlockCtx, pl: usize, at: (usize, usize, usize, usize)) {
-        let v = ctx.fill(ctx.pred[pl]) as u32;
+        let v = ctx.fill_hi(ctx.pred[pl]) as u32;
         self.slot(pl, at).copy_from_slice(&[v, 0, 0]);
     }
 
@@ -94,7 +108,7 @@ impl RowSink for CoefBand<'_> {
                 (mask >> 32) as u32,
             ]
         } else {
-            [ctx.fill(ctx.pred[pl]) as u32, 0, 0]
+            [ctx.fill_hi(ctx.pred[pl]) as u32, 0, 0]
         };
         self.slot(pl, at).copy_from_slice(&words);
         Ok(())
@@ -121,7 +135,7 @@ pub fn decode_coefficients(
     }
     let (cols, rows) = mb_counts(w, h);
     let chunks = row_chunks(payload, rows)?;
-    let (short_dc, _) = header_flags(payload);
+    let (short_dc, high_precision) = header_flags(payload);
     // Each plane's blocks, covering whole MBs; block rows per MB row.
     let mb_rows = |pl: usize| fourcc.mb_size(pl).1 / 8;
     let mut planes: Vec<CoefPlane> = Canvas::crop_dims(fourcc, w, h)
@@ -216,6 +230,8 @@ pub fn decode_coefficients(
         width: w,
         height: h,
         planes,
+        depth: Depth::Eight,
+        bits: if high_precision { 16 } else { 8 },
     })
 }
 
@@ -236,7 +252,7 @@ pub fn reconstruct_half(c: &CoefPicture) -> Picture {
                     let mask = b[1] as u64 | (b[2] as u64) << 32;
                     let mut out = [0u8; 64];
                     if mask == 0 {
-                        out.fill(b[0] as u8);
+                        out.fill((b[0] >> 8) as u8);
                     } else {
                         let mut f = [0i32; 64];
                         let mut next = b[0] as usize;
@@ -273,7 +289,7 @@ pub fn reconstruct_half(c: &CoefPicture) -> Picture {
         format: Format::New,
         quality: 0,
         short_dc: false,
-        high_precision: false,
+        high_precision: c.bits > 8,
         planes,
         precise: None,
         coefficients: None,
@@ -290,7 +306,7 @@ impl Picture {
             format: Format::New,
             quality: 0,
             short_dc: false,
-            high_precision: false,
+            high_precision: c.bits > 8,
             planes: Vec::new(),
             precise: None,
             coefficients: Some(std::sync::Arc::new(c)),
@@ -299,10 +315,11 @@ impl Picture {
 }
 
 /// The samples of a [`CoefPicture`] reconstructed on the CPU, the reference the GPU's
-/// reconstruction is held to: the same planes [`decode`] gives. Large pictures in bands of
-/// block rows on the worker pool (one thread took about a frame's time at 2160p, so a
-/// switcher's virtual shot of a 4K camera kept only every other frame; not threads of its
-/// own per band per plane per picture), the planes from the scratch pool.
+/// reconstruction is held to: the same planes [`decode`] gives; asked for in 16 bits
+/// ([`CoefPicture::depth`]), those [`decode_precise`] gives, [`Picture::precise`] too. Large
+/// pictures in bands of block rows on the worker pool (one thread took about a frame's time
+/// at 2160p, so a switcher's virtual shot of a 4K camera kept only every other frame; not
+/// threads of its own per band per plane per picture), the planes from the scratch pool.
 pub fn reconstruct(c: &CoefPicture) -> Picture {
     let bands = if c.width * c.height > 1920 * 1080 {
         crate::pool::threads().clamp(1, 8)
@@ -320,21 +337,40 @@ pub fn reconstruct(c: &CoefPicture) -> Picture {
             data: scratch::BYTES.take(p.width * p.height, true),
         })
         .collect();
+    let mut precise: Option<Vec<Plane16>> = (c.depth == Depth::Sixteen).then(|| {
+        c.planes
+            .iter()
+            .map(|p| Plane16 {
+                width: p.width,
+                height: p.height,
+                data: Plane16::buffer(p.width * p.height),
+            })
+            .collect()
+    });
     // Each band writes its own block rows of its plane.
     let mut work = Vec::new();
+    let mut deep = precise.iter_mut().flatten();
     for (p, out) in c.planes.iter().zip(planes.iter_mut()) {
+        let hi = deep.next();
         if p.width == 0 || p.height == 0 {
             continue;
         }
         let per = p.bh.div_ceil(bands).max(1);
+        let mut hi = hi.map(|h| h.data.chunks_mut(8 * per * p.width));
         for (band, rows) in out.data.chunks_mut(8 * per * p.width).enumerate() {
-            work.push((p, band, per, rows));
+            work.push((p, band, per, rows, hi.as_mut().and_then(|h| h.next())));
         }
     }
-    crate::pool::for_each(work, |_, (p, band, per, rows)| {
+    crate::pool::for_each(work, |_, (p, band, per, rows, mut hi)| {
         // Block rows below the plane (padded) have nothing to write.
         for by in band * per..((band + 1) * per).min(p.bh).min(p.height.div_ceil(8)) {
-            reconstruct_row(p, by, &mut rows[8 * (by - band * per) * p.width..]);
+            let at = 8 * (by - band * per) * p.width;
+            reconstruct_row(
+                p,
+                by,
+                &mut rows[at..],
+                hi.as_deref_mut().map(|h| &mut h[at..]),
+            );
         }
     });
     Picture {
@@ -344,24 +380,31 @@ pub fn reconstruct(c: &CoefPicture) -> Picture {
         format: Format::New,
         quality: 0,
         short_dc: false,
-        high_precision: false,
+        high_precision: c.bits > 8,
         planes,
-        precise: None,
+        precise,
         coefficients: None,
     }
 }
 
 /// One row of 8 × 8 blocks of plane `p` reconstructed into `rows` (its rows from the
-/// block row's top).
-pub(super) fn reconstruct_row(p: &CoefPlane, by: usize, rows: &mut [u8]) {
+/// block row's top), and with 3 fraction bits into `hi` where it is given (as `rows`).
+pub(super) fn reconstruct_row(
+    p: &CoefPlane,
+    by: usize,
+    rows: &mut [u8],
+    mut hi: Option<&mut [u16]>,
+) {
     // Looked up once for the row, not for each block.
     let precision = idct::idct_precision();
+    let mut out_hi = [0u16; 64];
     for bx in 0..p.bw {
         let b = &p.blocks[3 * (by * p.bw + bx)..][..3];
         let mask = b[1] as u64 | (b[2] as u64) << 32;
         let mut out = [0u8; 64];
         if mask == 0 {
-            out.fill(b[0] as u8);
+            out.fill((b[0] >> 8) as u8);
+            out_hi.fill(b[0] as u16);
         } else {
             let mut f = [0i32; 64];
             let mut next = b[0] as usize;
@@ -371,7 +414,11 @@ pub(super) fn reconstruct_row(p: &CoefPlane, by: usize, rows: &mut [u8]) {
                     next += 1;
                 }
             }
-            idct::idct_8x8_in(&f, &mut out, precision);
+            if hi.is_some() {
+                idct::idct_8x8_hi(&f, &mut out, &mut out_hi);
+            } else {
+                idct::idct_8x8_in(&f, &mut out, precision);
+            }
         }
         for y in 0..8 {
             let (py, px) = (8 * by + y, 8 * bx);
@@ -379,7 +426,11 @@ pub(super) fn reconstruct_row(p: &CoefPlane, by: usize, rows: &mut [u8]) {
                 continue;
             }
             let n = 8.min(p.width - px);
-            rows[y * p.width + px..y * p.width + px + n].copy_from_slice(&out[8 * y..8 * y + n]);
+            let at = y * p.width + px;
+            rows[at..at + n].copy_from_slice(&out[8 * y..8 * y + n]);
+            if let Some(hi) = hi.as_deref_mut() {
+                hi[at..at + n].copy_from_slice(&out_hi[8 * y..8 * y + n]);
+            }
         }
     }
 }

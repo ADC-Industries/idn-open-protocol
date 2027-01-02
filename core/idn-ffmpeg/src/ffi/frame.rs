@@ -3,6 +3,10 @@
 use super::*;
 use idn_open_protocol::shq::{Plane, Plane16};
 
+/// Frames an encoder keeps beside the one it writes ([`Frame::write_anew`]), at most.
+/// Where more are held at a time, each picture gets a new one.
+const SPARE_FRAMES: usize = 4;
+
 /// An owned AVFrame.
 pub struct Frame(pub *mut ff::AVFrame);
 
@@ -21,15 +25,55 @@ impl Frame {
 
     /// A frame of `format` and size with its own buffers.
     pub fn alloc(w: usize, h: usize, format: ff::AVPixelFormat) -> io::Result<Self> {
+        Frame::with_buffers((w as c_int, h as c_int), format as c_int)
+    }
+
+    fn with_buffers((w, h): (c_int, c_int), format: c_int) -> io::Result<Self> {
         let f = Frame::new()?;
         // SAFETY: a new frame of ours, its buffers allocated by FFmpeg for the size and format set.
         unsafe {
-            (*f.0).format = format as c_int;
-            (*f.0).width = w as c_int;
-            (*f.0).height = h as c_int;
+            (*f.0).format = format;
+            (*f.0).width = w;
+            (*f.0).height = h;
             check(ff::av_frame_get_buffer(f.0, 0), "frame buffer")?;
         }
         Ok(f)
+    }
+
+    /// A new frame of this one's format and size, its samples not set.
+    fn another(&self) -> io::Result<Self> {
+        // SAFETY: plain fields of a frame of ours.
+        let (size, format) = unsafe {
+            let f = &*self.0;
+            ((f.width, f.height), f.format)
+        };
+        Frame::with_buffers(size, format)
+    }
+
+    /// Whether nobody else holds this frame's buffers: they may be written.
+    fn is_writable(&self) -> bool {
+        // SAFETY: a frame of ours.
+        unsafe { ff::av_frame_is_writable(self.0) > 0 }
+    }
+
+    /// Makes this a frame that may be written anew, whole: itself, or, while an encoder or an
+    /// upload still holds its buffers, one of `spare`, or a new one. Nothing is copied, as
+    /// [`make_writable`](Self::make_writable) does: what was in it is lost.
+    pub fn write_anew(&mut self, spare: &mut Vec<Frame>) -> io::Result<()> {
+        if self.is_writable() {
+            return Ok(());
+        }
+        if let Some(free) = spare.iter_mut().find(|f| f.is_writable()) {
+            std::mem::swap(self, free);
+            return Ok(());
+        }
+        let held = std::mem::replace(self, self.another()?);
+        // (One let go here lives on with whoever holds it.)
+        if spare.len() >= SPARE_FRAMES {
+            spare.remove(0);
+        }
+        spare.push(held);
+        Ok(())
     }
 
     /// An I420 frame (planar 4:2:0) in system memory.
@@ -241,6 +285,37 @@ pub fn ycbcr_colour(
     )
 }
 
+/// A picture's transfer function and primaries as IDN says them, from FFmpeg's. `None`: not
+/// said, or of a kind IDN has no name for (SD's primaries, a linear picture's light).
+pub fn light_of(
+    trc: ff::AVColorTransferCharacteristic,
+    primaries: ff::AVColorPrimaries,
+) -> (
+    Option<idn_open_protocol::color::Transfer>,
+    Option<idn_open_protocol::color::Primaries>,
+) {
+    use ff::AVColorPrimaries as P;
+    use ff::AVColorTransferCharacteristic as T;
+    use idn_open_protocol::color::{Primaries, Transfer};
+    (
+        match trc {
+            T::AVCOL_TRC_SMPTE2084 => Some(Transfer::Pq),
+            T::AVCOL_TRC_ARIB_STD_B67 => Some(Transfer::Hlg),
+            T::AVCOL_TRC_BT709
+            | T::AVCOL_TRC_SMPTE170M
+            | T::AVCOL_TRC_IEC61966_2_1
+            | T::AVCOL_TRC_BT2020_10
+            | T::AVCOL_TRC_BT2020_12 => Some(Transfer::Sdr),
+            _ => None,
+        },
+        match primaries {
+            P::AVCOL_PRI_BT709 => Some(Primaries::Bt709),
+            P::AVCOL_PRI_BT2020 => Some(Primaries::Bt2020),
+            _ => None,
+        },
+    )
+}
+
 /// How the samples of a format [`planes_of`] takes lie.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Samples420 {
@@ -281,7 +356,7 @@ fn samples_of(format: ff::AVPixelFormat) -> Option<Samples420> {
 }
 
 /// The rows of the chroma planes of a picture of `format`, `h` rows high (half of them for
-/// a format [`planes_of`] doesn't take).
+/// a format [`planes_of`] doesn't take; it takes all that [`planes16_of`] does).
 pub(super) fn chroma_rows(format: ff::AVPixelFormat, h: usize) -> usize {
     if samples_of(format).is_some_and(|s| s.tall) {
         h
@@ -489,7 +564,7 @@ impl Frame {
 
 /// What a decoded picture says of itself: its samples' pixel format (a GPU picture's: what
 /// a download of it gives) and its colour description.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Description {
     pub format: ff::AVPixelFormat,
     pub space: ff::AVColorSpace,
@@ -501,8 +576,15 @@ pub struct Description {
 impl Frame {
     /// This picture's [`Description`].
     pub fn description(&self) -> Description {
-        // SAFETY: a frame of ours; its frames context is checked for null and read while the
-        // frame holds it.
+        FrameRef(self.0).description()
+    }
+}
+
+impl FrameRef {
+    /// This picture's [`Description`].
+    pub fn description(&self) -> Description {
+        // SAFETY: a FrameRef points at a live frame (its contract: until its owner changes
+        // it); its frames context is checked for null and read while the frame holds it.
         unsafe {
             let f = &*self.0;
             let frames = f.hw_frames_ctx;
@@ -519,6 +601,18 @@ impl Frame {
                 height: f.height.max(0) as usize,
             }
         }
+    }
+
+    /// Two woven fields, as the picture says of itself: whether the top one is the first.
+    /// `None`: a whole picture.
+    pub fn fields(&self) -> Option<bool> {
+        /// `AV_FRAME_FLAG_INTERLACED` and `AV_FRAME_FLAG_TOP_FIELD_FIRST`.
+        const INTERLACED: c_int = 1 << 3;
+        const TOP_FIELD_FIRST: c_int = 1 << 4;
+        // SAFETY: a FrameRef points at a live frame (its contract: until its owner changes
+        // it).
+        let flags = unsafe { (*self.0).flags };
+        (flags & INTERLACED != 0).then_some(flags & TOP_FIELD_FIRST != 0)
     }
 }
 
@@ -756,7 +850,9 @@ impl FrameRef {
     /// The layout (4:2:0 or 4:2:2) [`FrameRef::planes_16`] gives this picture's planes in;
     /// `None` for a format it doesn't take.
     pub fn direct_16(&self) -> Option<idn_open_protocol::shq::Fourcc> {
-        deep_format(self.format()).map(|(layout, _)| layout)
+        deep_format(self.format())
+            .filter(|(_, _, wide)| !wide)
+            .map(|(layout, ..)| layout)
     }
 
     /// A 10-bit or 12-bit picture's planes as ours (Y, Cb, Cr, 16 bits a sample: a 10-bit
@@ -765,37 +861,10 @@ impl FrameRef {
     /// `None` for other formats ([`direct_16`](Self::direct_16)) and a picture whose
     /// planes are short.
     pub fn planes_16(&self, uncached: bool) -> Option<[Plane16; 3]> {
-        let (layout, value) = deep_format(self.format())?;
-        let (w, h) = self.size();
-        if w == 0 || h == 0 {
-            return None;
-        }
-        let [_, (cw, ch), _] = layout.plane_sizes(w, h)[..] else {
-            return None;
-        };
-        let pic = self.picture(ch, uncached);
-        // A row of a mapped surface is read here first, then worked on in cache.
-        let mut scratch = vec![0u8; if uncached { 2 * w.max(2 * cw) } else { 0 }];
-        let mut plane = |i: usize, pw: usize, ph: usize| -> io::Result<Plane16> {
-            let mut data = Vec::with_capacity(pw * ph);
-            for r in 0..ph {
-                value.append(row_of(&pic, i, r, 2 * pw, &mut scratch)?, &mut data);
-            }
-            Ok(Plane16::make(pw, ph, data))
-        };
-        let y = plane(0, w, h).ok()?;
-        if value != Deep::High {
-            return Some([y, plane(1, cw, ch).ok()?, plane(2, cw, ch).ok()?]);
-        }
-        // P010: Cb and Cr interleaved.
-        let (mut cb, mut cr) = (Vec::with_capacity(cw * ch), Vec::with_capacity(cw * ch));
-        for r in 0..ch {
-            let pairs = row_of(&pic, 1, r, 4 * cw, &mut scratch).ok()?;
-            let pairs = pairs.as_chunks::<4>().0;
-            cb.extend(pairs.iter().map(|p| u16::from_le_bytes([p[0], p[1]])));
-            cr.extend(pairs.iter().map(|p| u16::from_le_bytes([p[2], p[3]])));
-        }
-        Some([y, Plane16::make(cw, ch, cb), Plane16::make(cw, ch, cr)])
+        self.direct_16()?;
+        let rows = chroma_rows(self.format(), self.size().1);
+        let made = planes16_of(&self.picture(rows, uncached));
+        made.ok().flatten().map(|(_, planes)| planes)
     }
 }
 
@@ -826,19 +895,88 @@ impl Deep {
     }
 }
 
-/// The formats above 8 bits whose planes are copied as they are: their layout, and where
-/// the value is.
-fn deep_format(f: ff::AVPixelFormat) -> Option<(idn_open_protocol::shq::Fourcc, Deep)> {
+/// The formats above 8 bits [`planes16_of`] takes: the layout their planes come out in, where
+/// the value is, and whether the chroma has a sample for every column (4:4:4), halved then.
+/// The others' planes are copied as they are.
+fn deep_format(f: ff::AVPixelFormat) -> Option<(idn_open_protocol::shq::Fourcc, Deep, bool)> {
     use ff::AVPixelFormat::*;
     use idn_open_protocol::shq::Fourcc::{Shq0, Shq2};
     match f {
-        AV_PIX_FMT_P010LE => Some((Shq0, Deep::High)),
-        AV_PIX_FMT_YUV420P10LE => Some((Shq0, Deep::Low10)),
-        AV_PIX_FMT_YUV420P12LE => Some((Shq0, Deep::Low12)),
-        AV_PIX_FMT_YUV422P10LE => Some((Shq2, Deep::Low10)),
-        AV_PIX_FMT_YUV422P12LE => Some((Shq2, Deep::Low12)),
+        AV_PIX_FMT_P010LE => Some((Shq0, Deep::High, false)),
+        AV_PIX_FMT_YUV420P10LE => Some((Shq0, Deep::Low10, false)),
+        AV_PIX_FMT_YUV420P12LE => Some((Shq0, Deep::Low12, false)),
+        AV_PIX_FMT_YUV422P10LE => Some((Shq2, Deep::Low10, false)),
+        AV_PIX_FMT_YUV422P12LE => Some((Shq2, Deep::Low12, false)),
+        AV_PIX_FMT_YUV444P10LE => Some((Shq2, Deep::Low10, true)),
+        AV_PIX_FMT_YUV444P12LE => Some((Shq2, Deep::Low12, true)),
         _ => None,
     }
+}
+
+/// The planes of a picture above 8 bits as ours (Y, Cb, Cr, 16 bits a sample: a 10-bit value
+/// v as v × 64, a 12-bit one rounded to 10 bits first) and their layout: the picture's own,
+/// 4:2:0 or 4:2:2; 4:4:4 has its chroma averaged to 4:2:2. `None` for other formats, 8-bit
+/// ones among them ([`planes_of`]). The one converter for the network decoders and the file
+/// player.
+pub fn planes16_of(
+    p: &Picture,
+) -> io::Result<Option<(idn_open_protocol::shq::Fourcc, [Plane16; 3])>> {
+    let Some((layout, value, wide)) = deep_format(p.format) else {
+        return Ok(None);
+    };
+    let (w, h) = (p.width, p.height);
+    if w == 0 || h == 0 {
+        return Err(io::Error::other("an empty picture"));
+    }
+    let [_, (cw, ch), _] = layout.plane_sizes(w, h)[..] else {
+        return Ok(None);
+    };
+    // A row of a mapped surface is read here first, then worked on in cache.
+    let mut scratch = vec![0u8; if p.uncached { 2 * w.max(2 * cw) } else { 0 }];
+    let mut plane = |i: usize, pw: usize, ph: usize| -> io::Result<Plane16> {
+        let mut data = Vec::with_capacity(pw * ph);
+        for r in 0..ph {
+            value.append(row_of(p, i, r, 2 * pw, &mut scratch)?, &mut data);
+        }
+        Ok(Plane16::make(pw, ph, data))
+    };
+    let y = plane(0, w, h)?;
+    if value != Deep::High {
+        let planes = if wide {
+            [
+                y,
+                halve_columns(&plane(1, w, ch)?),
+                halve_columns(&plane(2, w, ch)?),
+            ]
+        } else {
+            [y, plane(1, cw, ch)?, plane(2, cw, ch)?]
+        };
+        return Ok(Some((layout, planes)));
+    }
+    // P010: Cb and Cr interleaved.
+    let (mut cb, mut cr) = (Vec::with_capacity(cw * ch), Vec::with_capacity(cw * ch));
+    for r in 0..ch {
+        let pairs = row_of(p, 1, r, 4 * cw, &mut scratch)?;
+        let pairs = pairs.as_chunks::<4>().0;
+        cb.extend(pairs.iter().map(|p| u16::from_le_bytes([p[0], p[1]])));
+        cr.extend(pairs.iter().map(|p| u16::from_le_bytes([p[2], p[3]])));
+    }
+    let planes = [y, Plane16::make(cw, ch, cb), Plane16::make(cw, ch, cr)];
+    Ok(Some((layout, planes)))
+}
+
+/// `p` with every two columns made one, rounded to the nearest (the last alone in an odd
+/// width).
+fn halve_columns(p: &Plane16) -> Plane16 {
+    let cw = p.width.div_ceil(2);
+    let mut data = Vec::with_capacity(cw * p.height);
+    for row in p.data.chunks(p.width.max(1)) {
+        data.extend(
+            row.chunks(2)
+                .map(|c| ((u32::from(c[0]) + u32::from(c[c.len() - 1]) + 1) >> 1) as u16),
+        );
+    }
+    Plane16::make(cw, p.height, data)
 }
 
 /// [`picture_row`], read into `scratch` with streaming loads when `p` is a mapped surface.

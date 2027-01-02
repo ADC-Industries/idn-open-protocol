@@ -11,7 +11,7 @@ use idn_open_protocol::api::{
 use idn_open_protocol::color::AlphaMode;
 use idn_open_protocol::ext::{Departure, Identify, IdentifyError};
 use idn_open_protocol::frame::{Frame, Limits, kind, read_frame};
-use idn_open_protocol::input::{ConnectionState, Input, InputConfig, InputEvent};
+use idn_open_protocol::input::{ConnectionState, Input, InputConfig, InputEvent, Transport};
 use std::io::Write;
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -77,9 +77,10 @@ fn stats_flow_both_ways_between_idn_peers() {
             "channels/1",
             "color/1",
             "link/1",
-            "machine/1",
+            "machine/2",
             "resume/1",
-            "stats/1"
+            "stats/1",
+            "udp-short/1"
         ]
     );
     assert_eq!(st.link_mode, Some("open"));
@@ -105,6 +106,59 @@ fn stats_flow_both_ways_between_idn_peers() {
     );
     stop.store(true, Ordering::Relaxed);
     f.join().unwrap();
+}
+
+/// Pictures and sound over plain UDP between two IDN ends, in the short form of its packets
+/// (`udp-short/1`, §E.33): both arrive whole.
+#[test]
+fn media_over_udp_between_idn_peers() {
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let port = free_port();
+    let out = Arc::new(
+        Output::new(
+            &publisher,
+            OutputConfig {
+                port,
+                ..OutputConfig::new("Short")
+            },
+        )
+        .unwrap(),
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let f = feed(out.clone(), stop.clone());
+    let input = Input::open(InputConfig {
+        machine: false,
+        transports: vec![Transport::Udp],
+        ..InputConfig::new(&format!("127.0.0.1:{port}"))
+    })
+    .unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    let (mut pictures, mut blocks) = (0, 0);
+    while (pictures < 10 || blocks < 100) && Instant::now() < end {
+        let sound = AudioBlock::new(48_000, vec![vec![0.1; 32]; 2]);
+        let _ = out.send_audio(sound, AudioOptions::default());
+        match input.recv(Duration::from_millis(5)) {
+            Some(InputEvent::Video(v)) if v.via == "udp" => pictures += 1,
+            Some(InputEvent::Audio(a)) if a.via == "udp" => {
+                assert!(a.channels.iter().flatten().all(|&s| s == 0.1));
+                blocks += 1;
+            }
+            _ => {}
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    f.join().unwrap();
+    assert!(pictures >= 10 && blocks >= 100, "{pictures}, {blocks}");
+    let st = input.stats();
+    assert!(
+        st.extensions.iter().any(|e| e == "udp-short/1"),
+        "{:?}",
+        st.extensions
+    );
 }
 
 /// `identify/1` (§E.29): a receiver asks its source, the source asks its receivers, and
@@ -400,31 +454,38 @@ fn lossless_audio_on_request_only() {
         })
     };
     for lossless in [true, false] {
+        // (Over the connection, as from another machine: this machine's shared memory has the
+        // source's own samples for everybody, and may have the first block already.)
         let input = Input::open(InputConfig {
             lossless_audio: lossless,
+            machine: false,
             ..InputConfig::new(&format!("127.0.0.1:{port}"))
         })
         .unwrap();
-        let end = Instant::now() + Duration::from_secs(3);
-        let mut got = None;
-        while Instant::now() < end && got.is_none() {
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut got = Vec::new();
+        while Instant::now() < end && got.len() < 5 {
             if let Some(InputEvent::Audio(a)) = input.recv(Duration::from_millis(100)) {
-                got = Some(a);
+                got.push(a);
             }
         }
-        let a = got.expect("audio");
-        if lossless {
-            assert_eq!(&a.header.fourcc, b"IDF3");
-            assert!(
-                a.channels[0]
-                    .iter()
-                    .zip(&samples)
-                    .all(|(x, y)| x.to_bits() == y.to_bits()),
-                "not bit-exact"
-            );
-            assert!(a.channels[1].iter().all(|x| *x == 0.0));
-        } else {
-            assert_eq!(&a.header.fourcc, b"fowt");
+        // From the first block on.
+        assert_eq!(got.len(), 5, "audio");
+        for a in &got {
+            assert_ne!(a.via, "machine");
+            if lossless {
+                assert_eq!(&a.header.fourcc, b"IDF3");
+                assert!(
+                    a.channels[0]
+                        .iter()
+                        .zip(&samples)
+                        .all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "not bit-exact"
+                );
+                assert!(a.channels[1].iter().all(|x| *x == 0.0));
+            } else {
+                assert_eq!(&a.header.fourcc, b"fowt");
+            }
         }
     }
     stop.store(true, Ordering::Relaxed);
@@ -674,8 +735,10 @@ fn receivers_say_whether_they_take_420() {
             planes: planes.clone(),
             timestamp: None,
             timecode: None,
+            own_clock: false,
             audio: None,
             coded: None,
+            color: None,
         });
     };
     let open_with = |accept_420: bool, receive_video: bool| {

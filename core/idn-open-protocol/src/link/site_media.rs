@@ -40,6 +40,9 @@ pub const MSG_OPUS: u8 = b'O';
 pub const MSG_AAC: u8 = b'C';
 /// Application metadata (XML) from the source; it rides the video stream.
 pub const MSG_META: u8 = b'M';
+/// The source's own time, then the message of a picture or a block of sound it is of, to a
+/// side whose hello said `times`.
+pub const MSG_TIMED: u8 = b'T';
 /// The version a `hello` carries.
 pub const VERSION: u32 = 1;
 /// A refused subscription is asked for again after this.
@@ -234,6 +237,60 @@ pub fn meta_message(xml: &str) -> Vec<u8> {
     m
 }
 
+/// When a source made a picture or the first sample of a block of sound, as the source
+/// itself stamped it: both of one source on one clock, so what is between them is kept
+/// across the link however long each took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceTime {
+    /// The source's timestamp, 100 ns units.
+    pub stamp: i64,
+    /// The site clock it was taken on
+    /// ([`clock_number`](crate::node::clock::clock_number)); 0: none that is known.
+    pub clock: u64,
+}
+
+impl SourceTime {
+    /// From a picture's or a block's header; `None` when the source gives no time.
+    pub fn of(timestamp: i64, metadata: Option<&str>) -> Option<SourceTime> {
+        idn_sound::counted::stamp_of(timestamp)?;
+        Some(SourceTime {
+            stamp: timestamp,
+            clock: crate::node::clock::clock_number(metadata).unwrap_or(0),
+        })
+    }
+}
+
+/// The length of what goes before a message with its source's time.
+const TIMED_HEAD: usize = 17;
+
+/// `T`, the source's timestamp, its clock, then `message` (`V`, `A`, `O` or `C`) as it is.
+pub fn timed_message(time: SourceTime, message: &[u8]) -> Vec<u8> {
+    let mut m = Vec::with_capacity(TIMED_HEAD + message.len());
+    m.push(MSG_TIMED);
+    m.extend_from_slice(&time.stamp.to_le_bytes());
+    m.extend_from_slice(&time.clock.to_le_bytes());
+    m.extend_from_slice(message);
+    m
+}
+
+/// The time a message came with, and the message without it; one that has none, or whose
+/// time is cut short, as it is.
+pub fn parse_timed(m: &[u8]) -> (Option<SourceTime>, &[u8]) {
+    let Some((head, message)) = m.split_first_chunk::<TIMED_HEAD>() else {
+        return (None, m);
+    };
+    let [MSG_TIMED, time @ ..] = head else {
+        return (None, m);
+    };
+    let (stamp, clock) = time.split_at(8);
+    let word = |b: &[u8]| b.iter().rev().fold(0u64, |w, &x| (w << 8) | u64::from(x));
+    let time = SourceTime {
+        stamp: word(stamp) as i64,
+        clock: word(clock),
+    };
+    (Some(time), message)
+}
+
 /// A source the far side offers, in its catalogue.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogueEntry {
@@ -269,6 +326,10 @@ pub enum Control {
         /// pictures.
         #[serde(default)]
         want: bool,
+        /// It takes pictures and sound with the source's own time (`T`) and keeps what is
+        /// between them.
+        #[serde(default)]
+        times: bool,
     },
     /// The sources this side offers (every 2 s when it changes).
     Catalogue {
@@ -343,6 +404,14 @@ pub enum Control {
         /// One picture in this many ([`EVERY`]); none: every picture.
         #[serde(default)]
         every: Option<u32>,
+        /// The most bits a sample of the video wanted (10: also pictures above 8 bits, in
+        /// their own colours); none: 8, SDR.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bits: Option<u8>,
+        /// The codecs it decodes ([`Codec::name`]), in those `bits` too (H.264 in 8); the far
+        /// side takes the best it encodes. None: H.264 or whatever the far side is set to.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        codecs: Vec<String>,
     },
     /// The answer to a `want`: what the source is sent as from now on.
     Serving {
@@ -534,6 +603,9 @@ impl Wants {
             source,
             size: self.ask.0,
             every: self.ask.1,
+            // (Its pictures go to a decoder of the machine's own: H.264, 8 bits.)
+            bits: None,
+            codecs: Vec::new(),
         })
     }
 }
@@ -561,8 +633,8 @@ pub struct Viewer {
 
 impl Viewer {
     /// Starts on `conn` (this end dialled it): the control stream opened, the `hello`
-    /// sent (no Opus, no AAC: sound comes as samples). `limit_mbps`: the bandwidth this
-    /// end takes.
+    /// sent (no Opus, no AAC: sound comes as samples; and without the source's times).
+    /// `limit_mbps`: the bandwidth this end takes.
     pub fn start(conn: SiteConn, limit_mbps: f64) -> io::Result<Viewer> {
         let (send, mut recv) = conn.open_bi()?;
         let inner = Arc::new(Inner {
@@ -580,6 +652,7 @@ impl Viewer {
             opus: false,
             aac: false,
             want: false,
+            times: false,
         });
         let viewer = Viewer {
             inner: inner.clone(),
@@ -678,6 +751,8 @@ impl Viewer {
                     source,
                     size: new.0,
                     every: new.1,
+                    bits: None,
+                    codecs: Vec::new(),
                 })
         };
         if let Some(m) = msg {

@@ -1,10 +1,16 @@
 //! Pictures the GPU decoded, converted there into planar Y'CbCr laid out as `gpu/1`'s
 //! slots are (spec/extensions/idn-extensions.md §E.27): the step VA-API's (`va_gpu`) and
 //! Direct3D 12's (`d3d12_gpu`) decoded surfaces share, once each surface's planes are
-//! textures on the application's device.
+//! textures on the application's device. Surfaces of bytes: [`Converter`]; of 16-bit samples:
+//! [`DeepConverter`].
 
 use idn_open_protocol::color::ColorConfig;
 use idn_open_protocol::gpu::{Bind, GpuHandIn, GpuPicture, compute_pipeline, slot_layout};
+use idn_open_protocol::picture::Depth;
+#[cfg(any(target_os = "linux", test))]
+use idn_open_protocol::picture::PictureDesc;
+#[cfg(any(target_os = "linux", test))]
+use idn_open_protocol::shq::Fourcc;
 use std::io;
 use std::sync::Arc;
 
@@ -91,6 +97,79 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
 }
 "#;
 
+/// As [`CONVERT_WGSL`], from a surface of 16-bit samples, the value in the upper bits (P010:
+/// Y, then Cb and Cr interleaved), read as whole numbers: into 16 bits as they are, or into
+/// bytes, each rounded as the CPU rounds it (`ffi::planes_of`).
+#[cfg(any(target_os = "linux", test))]
+const DEEP_WGSL: &str = r#"
+struct P { w: u32, h: u32, cw: u32, ch: u32, yrow: u32, crow: u32, cb: u32, cr: u32, sixteen: u32, p1: u32, p2: u32, p3: u32 };
+@group(0) @binding(0) var t0: texture_2d<u32>;
+@group(0) @binding(1) var t1: texture_2d<u32>;
+@group(0) @binding(2) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(3) var<uniform> p: P;
+
+// Plane `k` (Y, Cb, Cr) at (x, y).
+fn sample(k: u32, x: u32, y: u32) -> u32 {
+    let at = vec2<i32>(i32(x), i32(y));
+    if (k == 0u) { return textureLoad(t0, at, 0).r; }
+    let c = textureLoad(t1, at, 0);
+    return select(c.g, c.r, k == 1u);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) g: vec3<u32>) {
+    // Samples in a word: two of 16 bits, or four bytes.
+    let n = select(4u, 2u, p.sixteen == 1u);
+    let first = g.x * n;
+    var w = p.cw;
+    var h = p.ch;
+    var row = p.crow;
+    var start = select(p.cr, p.cb, g.z == 1u);
+    if (g.z == 0u) {
+        w = p.w;
+        h = p.h;
+        row = p.yrow;
+        start = 0u;
+    }
+    if (first >= w || g.y >= h) { return; }
+    var word = 0u;
+    for (var i = 0u; i < n; i = i + 1u) {
+        let v = sample(g.z, min(first + i, w - 1u), g.y);
+        if (p.sixteen == 1u) {
+            word = word | (v << (16u * i));
+        } else {
+            word = word | (min((v + 128u) >> 8u, 255u) << (8u * i));
+        }
+    }
+    dst[start + g.y * row + g.x] = word;
+}
+"#;
+
+/// `pipeline` run with `group` over `x` × `y` × `z` workgroups, the GPU done with it on
+/// return.
+fn run(
+    hand: &GpuHandIn,
+    pipeline: &wgpu::ComputePipeline,
+    group: &wgpu::BindGroup,
+    (x, y, z): (u32, u32, u32),
+) -> io::Result<()> {
+    let mut enc = hand.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = enc.begin_compute_pass(&Default::default());
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, group, &[]);
+        pass.dispatch_workgroups(x, y, z);
+    }
+    let sub = hand.queue.submit([enc.finish()]);
+    hand.device
+        .poll(wgpu::PollType::Wait {
+            submission_index: sub,
+            timeout: Some(std::time::Duration::from_secs(2)),
+        })
+        .map_err(err)?;
+    Ok(())
+}
+
 /// The compute pass from a surface's plane textures to a slot-shaped buffer.
 pub(crate) struct Converter {
     hand: GpuHandIn,
@@ -151,7 +230,7 @@ impl Converter {
         (w, h): (u32, u32),
         (cw, ch): (u32, u32),
     ) -> io::Result<GpuPicture> {
-        let (planes, bytes) = slot_layout(&[(w, h), (cw, ch), (cw, ch)]);
+        let (planes, bytes) = slot_layout(&[(w, h), (cw, ch), (cw, ch)], Depth::Eight);
         let out = self.buffer(bytes);
         let words = [
             w,
@@ -197,25 +276,126 @@ impl Converter {
                     },
                 ],
             });
-        let mut enc = self.hand.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(w.div_ceil(4).div_ceil(64), h.max(ch), 3);
+        let groups = (w.div_ceil(4).div_ceil(64), h.max(ch), 3);
+        run(&self.hand, &self.pipeline, &group, groups)?;
+        // (The matrix and range of a decoded picture are the stream's, said beside it:
+        // `colour_of`.)
+        Ok(GpuPicture::eight(out, planes))
+    }
+}
+
+/// As [`Converter`], for surfaces of 16-bit samples: made when the first one comes, few
+/// videos having them.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) struct DeepConverter {
+    hand: GpuHandIn,
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+    params: wgpu::Buffer,
+    /// Buffers handed out, taken back when no picture holds them.
+    pool: idn_open_protocol::gpu::Buffers,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl DeepConverter {
+    /// How many of a sample's 16 bits mean something.
+    const BITS: u8 = 10;
+
+    pub(crate) fn new(hand: &GpuHandIn) -> DeepConverter {
+        let d = &hand.device;
+        let label = "decoded above 8 bits to planes";
+        let (pipeline, layout) = compute_pipeline(
+            d,
+            label,
+            DEEP_WGSL,
+            &[
+                Bind::TexelsUint,
+                Bind::TexelsUint,
+                Bind::Write,
+                Bind::Uniform,
+            ],
+        );
+        let params = d.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: 12 * 4,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        DeepConverter {
+            hand: hand.clone(),
+            pipeline,
+            layout,
+            params,
+            pool: idn_open_protocol::gpu::Buffers::new(
+                "decoded on the GPU",
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                6,
+            ),
         }
-        let sub = q.submit([enc.finish()]);
-        self.hand
+    }
+
+    /// The 4:2:0 picture of `size` whose Y is in `y` (`R16Uint`) and Cb and Cr in `c`
+    /// (`Rg16Uint`), in samples of `depth`, the GPU done with it on return: 16 bits as they
+    /// are, or rounded to 8.
+    pub(crate) fn convert(
+        &mut self,
+        y: &wgpu::TextureView,
+        c: &wgpu::TextureView,
+        (w, h): (u32, u32),
+        depth: Depth,
+    ) -> io::Result<GpuPicture> {
+        let desc = match depth {
+            Depth::Eight => PictureDesc::eight(Fourcc::Shq0, w, h),
+            Depth::Sixteen => PictureDesc::sixteen(Fourcc::Shq0, w, h, Self::BITS),
+        };
+        let (planes, bytes) = slot_layout(&desc.plane_sizes(), depth);
+        let out = self.pool.get(&self.hand.device, bytes);
+        let (cw, ch) = (planes[1].width, planes[1].height);
+        let words = [
+            w,
+            h,
+            cw,
+            ch,
+            planes[0].row_bytes / 4,
+            planes[1].row_bytes / 4,
+            (planes[1].offset / 4) as u32,
+            (planes[2].offset / 4) as u32,
+            u32::from(depth == Depth::Sixteen),
+            0,
+            0,
+            0,
+        ];
+        let words: Vec<u8> = words.iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.hand.queue.write_buffer(&self.params, 0, &words);
+        let group = self
+            .hand
             .device
-            .poll(wgpu::PollType::Wait {
-                submission_index: sub,
-                timeout: Some(std::time::Duration::from_secs(2)),
-            })
-            .map_err(err)?;
-        Ok(GpuPicture {
-            buffer: out,
-            planes,
-        })
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(y),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(c),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: out.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: self.params.as_entire_binding(),
+                    },
+                ],
+            });
+        // (A word is four bytes, or two samples of 16 bits.)
+        let across = w.div_ceil(4 / depth.bytes()).div_ceil(64);
+        run(&self.hand, &self.pipeline, &group, (across, h.max(ch), 3))?;
+        Ok(GpuPicture::new(out, planes, desc))
     }
 }
 
@@ -364,6 +544,68 @@ mod tests {
                 &yuyv_planes(&packed, (w, h)),
                 &format!("YUYV {w}x{h}"),
             );
+        }
+    }
+
+    /// A surface of 16-bit samples (P010) comes out of the GPU as it comes through memory, to
+    /// the bit: in 16 bits, and rounded to 8 where nobody asked for more. Every bit pattern,
+    /// not only those of 10 bits; odd sizes too.
+    #[test]
+    fn p010_is_made_planar_on_the_gpu_as_on_the_cpu() {
+        let Some(hand) = idn_open_protocol::gpu::open_device("gpu_convert test", false) else {
+            idn_common::testing::skip("gpu", "no GPU here");
+            return;
+        };
+        use wgpu::TextureFormat::{R16Uint, Rg16Uint};
+        let mut conv = DeepConverter::new(&hand);
+        for (w, h) in SIZES {
+            let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+            let mut y = pattern(2 * w * h, 1);
+            // The ends of the range: rounding up at the top stays within a byte.
+            y[..4].copy_from_slice(&[0xff, 0xff, 0x80, 0xff]);
+            let cbcr = pattern(4 * cw * ch, 2);
+            let ty = texture(&hand, R16Uint, (w, h), 2, &y);
+            let tc = texture(&hand, Rg16Uint, (cw, ch), 4, &cbcr);
+            let cpu = |deep: bool| {
+                let pic = crate::ffi::Picture {
+                    format: AVPixelFormat::AV_PIX_FMT_P010LE,
+                    width: w,
+                    height: h,
+                    planes: [(&y[..], 2 * w), (&cbcr[..], 4 * cw), (&[][..], 0)],
+                    color_range: 1,
+                    colorspace: 1,
+                    uncached: false,
+                };
+                crate::decode::from_ffmpeg_at(pic, deep).unwrap()
+            };
+            let mut gpu = |depth| {
+                let size = (w as u32, h as u32);
+                conv.convert(&ty, &tc, size, depth).unwrap()
+            };
+            let eight = gpu(Depth::Eight);
+            assert_eq!(
+                eight.desc,
+                PictureDesc::eight(Fourcc::Shq0, w as u32, h as u32)
+            );
+            let want: Vec<Vec<u8>> = cpu(false).planes.into_iter().map(|p| p.data).collect();
+            same(
+                &eight.read_planes(&hand).unwrap(),
+                &want,
+                &format!("P010 {w}x{h} in 8 bits"),
+            );
+            let sixteen = gpu(Depth::Sixteen);
+            assert_eq!(
+                (sixteen.desc.depth, sixteen.desc.bits, sixteen.desc.layout),
+                (Depth::Sixteen, 10, Fourcc::Shq0)
+            );
+            let got = sixteen
+                .read_planes16_kept(&hand, &Default::default())
+                .unwrap();
+            let want = cpu(true).precise.unwrap();
+            assert_eq!(got.len(), want.len());
+            for (k, (g, c)) in got.iter().zip(&want).enumerate() {
+                assert!(*g == c.data, "P010 {w}x{h} in 16 bits: plane {k}");
+            }
         }
     }
 

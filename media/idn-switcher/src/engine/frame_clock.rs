@@ -17,6 +17,61 @@ pub(super) fn frame_clock(sh: &Arc<Shared>) {
     }
 }
 
+/// How the frame clock's thread runs, for the state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum Priority {
+    /// As the machine's ordinary work: the CPU composes (whole pictures, on every core).
+    Normal,
+    /// Ahead of it, behind the sound.
+    Raised,
+    /// As ordinary work: the system doesn't let it ahead.
+    Refused,
+    /// As ordinary work: set so.
+    Off,
+}
+
+impl Priority {
+    /// What the thread is to be: `Raised` is to be asked for.
+    fn wanted(set: bool, on_gpu: bool) -> Priority {
+        match (set, on_gpu) {
+            (false, _) => Priority::Off,
+            (true, false) => Priority::Normal,
+            (true, true) => Priority::Raised,
+        }
+    }
+
+    /// As the state says it, from the number kept.
+    pub(super) fn name(kept: u8) -> &'static str {
+        match kept {
+            k if k == Priority::Raised as u8 => "raised",
+            k if k == Priority::Refused as u8 => "refused",
+            k if k == Priority::Off as u8 => "off",
+            _ => "normal",
+        }
+    }
+}
+
+/// The stamps (timecode, timestamp) of the picture that goes out this frame, whose own are
+/// `now`. `pipelined`: the one that came out of the GPU is the last frame's, and so are its
+/// stamps, kept in `held` a frame (the first has nothing before it). `left_out`: nothing
+/// came out and nothing was begun, so those held stay for the frame still on the GPU.
+fn picture_stamps(
+    held: &mut Option<(i64, i64)>,
+    now: (i64, i64),
+    pipelined: bool,
+    left_out: bool,
+) -> (i64, i64) {
+    if left_out {
+        held.unwrap_or(now)
+    } else if pipelined {
+        held.replace(now).unwrap_or(now)
+    } else {
+        *held = None;
+        now
+    }
+}
+
 /// What the frame clock keeps from one frame to the next. Fields are dropped in the order
 /// they are declared: listed here in the reverse of the order they were made, so they are
 /// dropped as the loop's own variables were (the preview and mixes first, the GPU last).
@@ -42,9 +97,6 @@ struct Clock {
     chroma: (crate::frame::Sampling, bool),
     /// The program's planes as sent, used again once the library is done with them.
     pool: Vec<Arc<Vec<Plane>>>,
-    /// The pictures of the inputs recorded on their own, as this frame's compositor found
-    /// them ([`tapped_pictures`]): empty between frames, kept for its room.
-    tapped: Vec<(u32, Arc<Frame>)>,
     /// When the inputs' picture rates were last worked out, and each input's picture count
     /// then.
     fps_at: Instant,
@@ -61,19 +113,22 @@ struct Clock {
     black_420: Arc<Frame>,
     /// The multiview's thread's jobs (see [`spawn_multiview_worker`]).
     mv_jobs: std::sync::mpsc::SyncSender<MultiviewJob>,
+    /// Where pictures go that nothing holds any more ([`spawn_letting_go`]).
+    gone: std::sync::mpsc::SyncSender<Gone>,
     /// The multiview's output that has been drawn for once (its first is always drawn).
     mv_drawn: std::sync::Weak<Output>,
-    /// Draws the mixes' scenes (see [`Clock::start`]).
+    /// Draws the scenes of each frame, and the mixes' at their size (see [`Clock::start`]).
     scene_drawer: SceneDrawer,
+    /// The scenes and shots drawn as part of the frames, and what the program shows while a
+    /// scene isn't drawn yet.
+    scenes: ClockScenes,
+    on_program: OnProgram,
     /// The GPU compositor, if there is one (pipelined: each frame comes out a frame later).
     #[cfg(feature = "gpu")]
     gpu: Option<crate::gpu::Gpu>,
     /// What the program's sound and those beside it are made of, said each frame to the
     /// thread that makes them.
     timed: TimedPlan,
-    /// The time of each input's picture as this frame was begun (0: none yet): what its sound
-    /// is placed by.
-    pictures: BTreeMap<u32, i64>,
     /// `IDN_CLOCK_CRASH_TEST` (read once: a lookup in the environment every block or frame
     /// otherwise).
     crash_test: bool,
@@ -91,8 +146,33 @@ struct Clock {
     /// What the state says composites once the GPU, tried again, has given its first frame.
     #[cfg(feature = "gpu")]
     gpu_back: Option<String>,
+    /// What the program showed from the GPU as that failed.
+    #[cfg(feature = "gpu")]
+    after_loss: gpu_again::AfterLoss,
     /// The frame due next.
     k: u64,
+    /// This turn left its frame out: the GPU was busy with the one before.
+    left_out: bool,
+    /// The last frame was the GPU's.
+    pipelined: bool,
+    /// Its frames go out in the turn they are composed in, not with the next
+    /// ([`SwitcherConfig::same_frame`]): set at the start, for good.
+    same_frame: bool,
+    /// This turn's picture is this turn's frame, composed or passed through beside the GPU.
+    came_now: bool,
+    /// With `same_frame`: whether they do, or go out a turn late for now.
+    #[cfg(feature = "gpu")]
+    own_turn: crate::gpu::OwnTurn,
+    /// The GPU wasn't done with the last turn's frame in that turn, as it was to be.
+    #[cfg(feature = "gpu")]
+    out_late: bool,
+    /// How long a turn looks for the GPU to be done with the one before.
+    #[cfg(feature = "gpu")]
+    gpu_wait: Duration,
+    /// This thread may run ahead of ordinary work (the setting), and what was last asked
+    /// for it.
+    raise: bool,
+    asked: Option<Priority>,
     /// The program's size.
     w: usize,
     h: usize,
@@ -126,11 +206,13 @@ impl Clock {
         #[cfg(feature = "gpu")]
         let mut gpu = if sh.cfg.gpu { start_gpu(sh) } else { None };
         // Scenes drawn on the compositor's GPU when there is one (§S.12 stage 1e): those in
-        // use by their own thread, a mix's at its size here (each drawer's buffers grow only
-        // as it draws).
+        // use here ([`ClockScenes`]) or by their own thread, a mix's at its size here (each
+        // drawer's buffers grow only as it draws).
         #[allow(unused_mut)]
         let (mut scene_drawer, mut worker_drawer) =
             (SceneDrawer::default(), SceneDrawer::default());
+        // (Nothing is read back here.)
+        scene_drawer.keep_alpha = true;
         #[cfg(feature = "gpu")]
         if let Some(g) = gpu.as_ref()
             && !idn_common::switches::on("IDN_SWITCHER_SCENES_CPU")
@@ -168,6 +250,22 @@ impl Clock {
             Ycc::BLACK,
             crate::frame::Sampling::S420,
         ));
+        // How the program is mixed (§S.9): known before the first frame, as linear mixing is
+        // tried now, and so before the shaders it needs are made below.
+        #[cfg(feature = "gpu")]
+        let composes = match gpu.as_mut() {
+            Some(g) => {
+                mixing_choice::begin(sh, g);
+                true
+            }
+            None => false,
+        };
+        #[cfg(not(feature = "gpu"))]
+        let composes = false;
+        if !composes {
+            let s = sh.state.lock_ok().clone();
+            mixing_choice::without_gpu(sh, &s);
+        }
         #[cfg(feature = "gpu")]
         if let Some(g) = gpu.as_mut() {
             let _ = g.warm_up(w, h);
@@ -208,6 +306,19 @@ impl Clock {
             w,
             h,
             k,
+            left_out: false,
+            pipelined: false,
+            same_frame: sh.clock.same_frame,
+            came_now: false,
+            #[cfg(feature = "gpu")]
+            own_turn: own_turn_of(&sh.cfg),
+            #[cfg(feature = "gpu")]
+            out_late: false,
+            #[cfg(feature = "gpu")]
+            gpu_wait: gpu_wait_of(&sh.cfg, period),
+            raise: sh.cfg.picture_priority
+                && idn_common::switches::on("IDN_SWITCHER_PICTURE_PRIORITY"),
+            asked: None,
             crash_test,
             stall,
             #[cfg(feature = "gpu")]
@@ -218,12 +329,18 @@ impl Clock {
             said_too_large: false,
             #[cfg(feature = "gpu")]
             gpu_back: None,
+            #[cfg(feature = "gpu")]
+            after_loss: gpu_again::AfterLoss::default(),
             timed,
-            pictures: BTreeMap::new(),
             #[cfg(feature = "gpu")]
             gpu,
             scene_drawer,
+            scenes: ClockScenes::new(
+                sh.cfg.scenes_on_clock && idn_common::switches::on("IDN_SWITCHER_SCENES_ON_CLOCK"),
+            ),
+            on_program: OnProgram::default(),
             mv_jobs,
+            gone: spawn_letting_go(),
             mv_drawn: std::sync::Weak::new(),
             black,
             black_420,
@@ -233,7 +350,6 @@ impl Clock {
             fps_at,
             fps_seq,
             pool,
-            tapped: Vec::new(),
             shared_planes,
             chroma,
             mixes,
@@ -250,6 +366,7 @@ impl Clock {
         if self.gpu.is_none() {
             self.gpu_again(sh);
         }
+        self.set_priority(sh);
         let Some(due) = self.wait_for_frame(sh) else {
             return;
         };
@@ -262,88 +379,160 @@ impl Clock {
         let now = frame_stamps(sh, due, t0);
         let s = advance_state(sh, self.dt);
         let inputs = sh.inputs.lock_ok().clone();
-        release_held(&inputs);
-        note_pictures(&inputs, &mut self.pictures);
-        // (Scenes in use are drawn by their own thread: `scene_worker`; a mix's here.)
-        let scene_defs = effective_scenes(sh);
-        // (Before the pictures are made: the sound waits for this and for nothing else here.)
-        let frame = (due, self.period);
-        self.timed
-            .plan(sh, &s, &inputs, &scene_defs, &self.pictures, frame);
-        let rs = resolve_buses(&s, &scene_defs, &inputs);
-        // What is in use and on air this frame, by the one rule: for the chroma
-        // choice, the multiview and tally here, and kept for the virtual shots' workers.
+        // This frame's pictures, picked here and nowhere else: one that comes from now on is
+        // the next frame's, for all that is made below.
+        #[allow(unused_mut)]
+        let mut pics = Pictures::pick(&inputs, due, self.period);
+        note_followers(sh, &pics);
+        let scene_defs = effective_scenes(sh, due);
+        let on_gpu = self.on_gpu() && self.scene_drawer.on_gpu();
+        self.scenes.begin(sh, on_gpu);
+        // What is in use and on air this frame, by the one rule: for the scenes drawn here, the
+        // chroma choice, the multiview and tally, and kept for the virtual shots' workers.
         let usage = Arc::new(Usage::of(
             &s,
             &scene_defs,
             &facts_of(sh, &inputs),
-            &UsageViews::now(sh, &inputs),
+            &UsageViews::now(sh, &inputs, self.scenes.shots_cut()),
         ));
         *sh.clock.usage.lock_ok() = usage.clone();
+        // What the GPU will leave to the scenes' thread, and so what the program shows in this
+        // frame; how late each picture is, and the sound with them. (Before the pictures are
+        // made: the sound waits for this and for nothing else here. A scene that is waited for
+        // is heard once it is seen.)
+        #[cfg(feature = "gpu")]
+        if on_gpu {
+            let shown = (&*usage, &*scene_defs);
+            self.scenes
+                .foresee(shown, &pics, &self.scene_drawer, (w, h));
+        }
+        let there = |id: u32| inputs.contains_key(&id);
+        let wait = (due, sh.cfg.scene_wait);
+        let said = {
+            let scenes = &self.scenes;
+            let will = |id: u32| !scene_defs.contains_key(&id) || scenes.will_have(sh, id, &pics);
+            let resolve = |bus| resolve_bus(bus, &scene_defs, &inputs);
+            self.on_program.said(&s, resolve, there, will, wait)
+        };
+        let delays = self.delays_of(sh, &said, &scene_defs, &pics);
+        *sh.clock.planned.lock_ok() = delays.planned();
+        self.timed
+            .plan(sh, &said, &inputs, &scene_defs, &delays, due);
+        // The scenes and shots shown, on the GPU, for all that is made below; not while that is
+        // busy with the frame before (this one is left out).
+        #[cfg(feature = "gpu")]
+        let look = Instant::now();
+        #[cfg(feature = "gpu")]
+        let behind = self.gpu.as_ref().map(|g| g.behind(self.gpu_wait));
+        // (What is left of it for this frame, where that goes out in this turn.)
+        #[cfg(feature = "gpu")]
+        let wait_left = self.gpu_wait.saturating_sub(look.elapsed());
+        #[cfg(feature = "gpu")]
+        if on_gpu && behind == Some(Ok(false)) {
+            let shown = (&*usage, &*scene_defs);
+            let frame = (due, self.period);
+            let drawer = &mut self.scene_drawer;
+            self.scenes
+                .draw(sh, shown, &mut pics, drawer, (w, h), frame);
+        } else if on_gpu {
+            self.scenes.left_out(&mut pics);
+        }
+        let (scenes, on_program) = (&self.scenes, &mut self.on_program);
+        let has = |id: u32| !scene_defs.contains_key(&id) || scenes.has(sh, id, &pics);
+        let rs = resolve_buses(&s, &scene_defs, &inputs, |r| {
+            on_program.hold(r, s.program, there, has, wait);
+        });
         // The compositor's chroma this frame (§S.2a), chosen before it is composed.
         let mode = choose_chroma(sh, &rs, &inputs, &usage);
         self.chroma = (mode, feed_420(sh, mode));
         let cpu_chroma = self.cpu_chroma(sh, mode);
-        // Taken here, beside the compositor's read: an input's own recording has the picture
-        // the program has at this stamp, not one that came while the frame was made.
-        tapped_pictures(&inputs, &mut self.tapped);
         // On the GPU: this frame starts, the one before comes out.
         #[cfg(feature = "gpu")]
-        let composed = self.compose_on_gpu(sh, &rs, &inputs, due);
+        let had_gpu = self.gpu.is_some();
+        #[cfg(feature = "gpu")]
+        let composed = self.compose_on_gpu(sh, &rs, &pics, due, behind, wait_left);
+        #[cfg(feature = "gpu")]
+        sh.clock.own_turn_late.store(
+            self.same_frame && self.gpu.is_some() && self.own_turn.late(),
+            Ordering::Relaxed,
+        );
+        #[cfg(feature = "gpu")]
+        if had_gpu && self.gpu.is_none() {
+            let until = due + sh.cfg.scene_wait;
+            (self.after_loss).lost(&usage.on_air, &pics, until, gpu_again::on_gpu);
+        }
         #[cfg(not(feature = "gpu"))]
         let composed: Option<Option<Composed>> = None;
         let stamps = self.stamps_of_picture(now, composed.is_some());
-        note_sound_held(&inputs, self.dt * 1000.0);
+        // (The GPU has failed: nothing is made of pictures that went with it.)
+        #[cfg(feature = "gpu")]
+        let composed = composed.or_else(|| self.hold_after_loss(sh, &usage, &pics, due));
+        note_sound_held(&delays, &inputs, self.dt * 1000.0);
         let t_compose = Instant::now();
         let out = match composed {
             Some(f) => f,
             None => Some(cpu_compose(
                 &rs,
-                &inputs,
+                &pics,
                 w,
                 h,
-                &picker(&inputs, self.black_of(cpu_chroma), w, h, cpu_chroma),
+                &picker(&pics, self.black_of(cpu_chroma), w, h, cpu_chroma),
             )),
         };
         let t_mv = Instant::now();
-        self.send_multiview(sh, out.as_ref(), &s, &inputs, &scene_defs, &usage);
+        self.send_multiview(sh, out.as_ref(), &s, (&inputs, &pics), &scene_defs, &usage);
         let t_send = Instant::now();
         // The program, its planes moved (not copied) into a set the pool keeps for again.
         if let Some(out) = out {
             self.send_program(sh, out, stamps);
         }
-        // A program read back straight into shared memory was read just now, after the
-        // GPU's parts were noted: its read counted in them too (it showed 0).
+        // What its receivers' threads take to read it, which is no part of the frame (0: none
+        // does).
         #[cfg(feature = "gpu")]
-        if let Some(g) = self.gpu.as_ref() {
-            let late = g.take_late_read();
-            if late > 0.0 {
-                sh.clock.gpu_parts[2]
-                    .store(((g.timing.2 + late) * 1000.0) as u64, Ordering::Relaxed);
-            }
+        {
+            let took = self.gpu.as_ref().and_then(|g| g.read_later_took());
+            let us = took.map_or(0, |t| t.as_micros() as u64);
+            sh.clock.read_apart.store(us, Ordering::Relaxed);
         }
         // The preview's picture goes to its own thread: whatever it waits for there (the GPU
         // too), no frame does. This frame's stamps, as the mixes'.
-        self.send_preview(sh, &rs, &inputs, now);
+        self.send_preview(sh, &rs, &pics, now);
         // The mixes and the ISO taps are made from this frame's pictures: this frame's
         // stamps, not the held program's (a frame early on the GPU).
         self.mixes.frame(
             sh,
             &rs,
-            &inputs,
+            &pics,
             &scene_defs,
             &mut self.scene_drawer,
             (due, now),
         );
-        iso_frame(&inputs, &self.tapped, now);
-        self.tapped.clear();
+        pics.no_more(self.mixes.over());
+        iso_frame(&pics, now);
         tally(&inputs, &usage);
+        // (With all its places taken, they are dropped here after all.)
+        let gone = pics.over();
+        if !gone.is_empty() {
+            let _ = self.gone.try_send(gone);
+        }
         let took = note_frame_parts(sh, t0, t_compose, t_mv, t_send);
         self.note_input_rates(&inputs);
         sh.clock
             .worst
             .lock_ok()
             .note(took, t0.saturating_duration_since(due).as_micros() as u64);
+        // What this frame left over, for the reading of kept pictures: begun now, it is behind
+        // all this frame had to do on the GPU.
+        #[cfg(feature = "gpu")]
+        {
+            let went_up = Frame::gone_up();
+            sh.comp.kept_on_gpu.left.turn(
+                Instant::now(),
+                Duration::from_micros(took),
+                sh.clock.late.load(Ordering::Relaxed),
+                self.gpu.is_some().then_some(went_up),
+            );
+        }
         sh.clock.frame_beat.beat();
         // For trying the restart (lab): one panic about 5 s in, with `IDN_CLOCK_CRASH_TEST`.
         if self.crash_test
@@ -356,16 +545,97 @@ impl Clock {
     }
 
     /// The stamps (timecode, timestamp) of the picture that goes out this frame, whose own are
-    /// `now`. Pipelined, the one that came out of the GPU is the last frame's: so are its
-    /// stamps, held a frame (the first has nothing before it).
+    /// `now`. Pipelined, the one that came out of the GPU is the last frame's, unless it came in
+    /// its own turn: so are its stamps, held a frame ([`picture_stamps`]).
     fn stamps_of_picture(&mut self, now: (i64, i64), pipelined: bool) -> (i64, i64) {
-        self.timed.set_pipelined(pipelined);
-        if pipelined {
-            self.held_stamps.replace(now).unwrap_or(now)
-        } else {
-            self.held_stamps = None;
-            now
+        self.pipelined = pipelined;
+        let of_last = pipelined && !self.came_now;
+        picture_stamps(&mut self.held_stamps, now, of_last, self.left_out)
+    }
+
+    /// Whether the GPU composes the program.
+    fn on_gpu(&self) -> bool {
+        #[cfg(feature = "gpu")]
+        return self.gpu.is_some();
+        #[cfg(not(feature = "gpu"))]
+        false
+    }
+
+    /// How late the pictures of the frame of `pics` are, in the state `s` as it is shown.
+    fn delays_of(
+        &self,
+        sh: &Shared,
+        s: &State,
+        scene_defs: &BTreeMap<u32, Vec<crate::scene::Item>>,
+        pics: &Pictures,
+    ) -> Delays {
+        let leaves = leaves_after(self.pipelined, self.same_frame, self.period);
+        let plain = |scene: u32| {
+            let slot = pics.slot(scene);
+            slot.is_some_and(|slot| slot.pics.filters.lock_ok().is_none())
+        };
+        let shows = |bus| resolve_with(bus, scene_defs, |id| pics.slot(id).is_some(), plain);
+        let buses = [shows(s.program), shows(s.preview)];
+        Delays::of(pics, leaves, buses, |id| {
+            if scene_defs.contains_key(&id) {
+                return if self.scenes.draws(id) {
+                    MadeOf::ThisFrame
+                } else if self.scenes.has(sh, id, pics) {
+                    MadeOf::Before
+                } else {
+                    MadeOf::NotYet
+                };
+            }
+            // A virtual shot: cut out of its camera's picture of the frame on the GPU, else by
+            // its worker.
+            let Some(slot) = pics.slot(id) else {
+                return MadeOf::ThisFrame;
+            };
+            match slot.source() {
+                Source::Virtual { input, .. } if !self.cuts_shot(slot, *input, pics) => {
+                    MadeOf::Before
+                }
+                _ => MadeOf::ThisFrame,
+            }
+        })
+    }
+
+    /// Whether the virtual shot `slot` of input `camera` is cut out on the GPU as the program is
+    /// composed.
+    fn cuts_shot(&self, slot: &Slot, camera: u32, pics: &Pictures) -> bool {
+        #[cfg(feature = "gpu")]
+        if self.on_gpu() {
+            let plain = slot.pics.filters.lock_ok().is_none();
+            let pic = pics.picture(camera);
+            return pic.is_none_or(|p| crate::gpu::Gpu::fits(&p))
+                && (plain || self.scenes.cuts(slot.id));
         }
+        let _ = (slot, camera, pics);
+        false
+    }
+
+    /// This thread ahead of ordinary work while it only hands pictures to the GPU and on,
+    /// back as it was when the CPU composes (asked for once each time that changes).
+    fn set_priority(&mut self, sh: &Shared) {
+        let wanted = Priority::wanted(self.raise, self.on_gpu());
+        if self.asked == Some(wanted) {
+            return;
+        }
+        let is = if wanted == Priority::Raised {
+            if idn_common::rt::picture_thread() {
+                Priority::Raised
+            } else {
+                Priority::Refused
+            }
+        } else {
+            // (Never asked for: as the thread was made.)
+            if self.asked.is_some() || sh.clock.frame_beat.restarts() > 0 {
+                idn_common::rt::normal_this_thread();
+            }
+            wanted
+        };
+        self.asked = Some(wanted);
+        sh.clock.priority.store(is as u8, Ordering::Relaxed);
     }
 
     /// The CPU compositor's chroma this frame (§S.2a): the mode's while there is no GPU
@@ -375,11 +645,7 @@ impl Clock {
     /// are kept 4:2:0 where they come so (decoded SpeedHQ, decoded H.264 and HEVC) only
     /// then: composed in 4:2:0 on the CPU, none is made 4:2:2 first.
     fn cpu_chroma(&self, sh: &Shared, mode: crate::frame::Sampling) -> crate::frame::Sampling {
-        #[cfg(feature = "gpu")]
-        let on_cpu = self.gpu.is_none();
-        #[cfg(not(feature = "gpu"))]
-        let on_cpu = true;
-        let s = if on_cpu && sh.outs.program_hdr.is_none() {
+        let s = if !self.on_gpu() && sh.outs.program_hdr.is_none() {
             mode
         } else {
             crate::frame::Sampling::S422
@@ -461,13 +727,18 @@ impl Clock {
             }
         };
         let NewGpu {
-            gpu,
+            mut gpu,
             scenes,
             filters,
+            tried,
         } = new;
+        mixing_choice::again(sh, &mut gpu, tried);
         self.gpu_back = Some(gpu_label(&gpu, scenes.is_some()));
         // (A clock started again after a panic composes on this one.)
         *sh.comp.gpu_seed.lock_ok() = Some(Ok(gpu.seed()));
+        // (The inputs' SpeedHQ is made there again from their next pictures on, and an input
+        // that connects from now on keeps its pictures there.)
+        *sh.comp.gpu_hand.lock_ok() = Some(gpu.hand_in());
         sh.comp.gpu_filters.install(filters);
         if let Some((own, workers)) = scenes {
             self.scene_drawer.gpu = Some(own);
@@ -479,67 +750,109 @@ impl Clock {
             spawn_scene_worker(sh, drawer);
         }
         self.held_direct = None;
+        self.own_turn = own_turn_of(&sh.cfg);
         self.gpu = Some(gpu);
     }
 
     /// The program composed on the GPU: this frame goes in, the one before comes out
     /// (`Some`: the GPU's answer, a frame or none yet). `None` without a GPU, or when it
-    /// failed this frame: then it is given up for the CPU.
+    /// failed this frame: then it is given up for the CPU. With the GPU still busy with
+    /// the one before (`behind`, as it was asked before the frame's scenes were drawn), this
+    /// frame is left out (`left_out`): the thread never waits for it. With `same_frame` this
+    /// frame comes out itself (`came_now`), looked for up to `wait`, unless the GPU was late a
+    /// short while ago ([`OwnTurn`](crate::gpu::OwnTurn)).
     #[cfg(feature = "gpu")]
     fn compose_on_gpu(
         &mut self,
         sh: &Shared,
         rs: &State,
-        inputs: &BTreeMap<u32, Arc<Slot>>,
+        pics: &Pictures,
         due: Instant,
+        behind: Option<Result<bool, String>>,
+        wait: Duration,
     ) -> Option<Option<Composed>> {
+        use crate::gpu::Came;
         let (w, h) = (self.w, self.h);
-        let g = self.gpu.as_mut()?;
+        (self.left_out, self.came_now) = (false, false);
+        let out_late = std::mem::take(&mut self.out_late);
+        let (g, behind) = (self.gpu.as_mut()?, behind?);
+        if behind == Ok(true) {
+            // (Late, as a frame the clock itself was late for: what watches the load goes
+            // by that count.)
+            self.left_out = true;
+            self.own_turn.busy();
+            sh.clock.late.fetch_add(1, Ordering::Relaxed);
+            sh.clock.gpu_late.fetch_add(1, Ordering::Relaxed);
+            mixing_choice::choose_mixing(sh, rs, g, true);
+            return Some(None);
+        }
         sh.comp.views_on_gpu.store(true, Ordering::Relaxed);
-        // On a GPU of its own memory, the program is kept for receivers on this machine
-        // only while they take it there (§E.27).
-        g.share_program = sh.outs.program_out.wants_gpu_pictures();
+        // On its coded samples or in linear light (§S.9): never another while anyone sees it.
+        mixing_choice::choose_mixing(sh, rs, g, out_late);
+        let linear = mixing_choice::mixes_light(sh);
+        mixing_choice::hdr_output(sh, g);
+        let hdr = sh.outs.program_hdr.is_some();
         // Not read back while nothing here or elsewhere wants its samples in memory
         // (no receiver over the network or reading memory, no recording or stream, no
         // multiview): §E.27.
         let multiview_idle = sh.mv.multiview_out.lock_ok().is_none()
             && Instant::now() >= *sh.mv.multiview_wanted.lock_ok();
-        // (An HDR program always: it is made HDR from its samples.)
+        // (An HDR program mixed on its coded samples always: where its 16-bit pass doesn't
+        // run, it is made HDR from them.)
         // (And always once the GPU has failed: the output has no GPU then, and what would
         // take pictures there takes them from memory.)
         let in_memory = sh.comp.gpu_lost.load(Ordering::Relaxed);
-        let wanted =
-            in_memory || sh.outs.program_out.samples_wanted() || sh.outs.program_hdr.is_some();
+        let taken_here = in_memory || sh.outs.program_out.samples_wanted();
+        let wanted = match hdr {
+            true => !linear,
+            false => taken_here,
+        };
+        // On a GPU of its own memory, the program is kept for receivers on this machine
+        // only while they take it there (§E.27); and an HDR program's 8-bit picture, which
+        // isn't read back, for the multiview to shrink.
+        g.share_program = match hdr {
+            true => !multiview_idle,
+            false => sh.outs.program_out.wants_gpu_pictures(),
+        };
+        // An HDR program stays on the GPU at 16 bits too, unless something takes its samples
+        // here. (A recorder or a stream takes it there, with all its bits; an encoder that
+        // can't has it read back on its own thread.) Mixed on its coded samples it takes a pass
+        // more to be a picture there: only while something takes it so.
+        g.hdr_gpu_only = !taken_here;
+        g.hdr_on_gpu = hdr && !linear && sh.outs.program_out.wants_gpu_pictures();
+        // One that nothing takes at all isn't read back either.
+        g.hdr_unwanted = hdr && !sh.outs.program_out.pictures_taken();
         // (Not only while it is shared there: with nothing taking it at all, a 2160p
         // program was read back each frame for nobody, 6-12 ms of the frame.)
         // The multiview takes its program tile shrunk on the GPU (`program_small_on_gpu`):
         // it needs none of it here either.
         g.gpu_only = !wanted;
         // An HDR program composed in HDR there goes out from its 16-bit picture: its
-        // 8-bit one is read back only for the multiview (scaled here when the GPU can't
-        // shrink it), else not at all. A frame too large for the 16-bit pass is
-        // still read, to be made HDR here.
-        g.hdr_skips_8bit = sh.outs.program_hdr.is_some() && multiview_idle;
-        // Wanted only by receivers reading this machine's shared memory: read back
-        // straight into it, not into this memory first (§E.26).
-        // `IDN_SWITCHER_RING_READ=0`: into this memory as before (to compare).
-        // Not while a recorder takes the program on the GPU: read into the ring on one
-        // memory, the program is neither there nor in this memory for it.
-        let ring_only = wanted
+        // 8-bit one is read back only for a multiview that can't have it shrunk there. A
+        // frame too large for the 16-bit pass is still read, to be made HDR here.
+        g.hdr_skips_8bit = hdr && eight_bits_stay(multiview_idle, g.small_without_samples());
+        // Wanted only by receivers: each frame goes to them where the GPU wrote it, and is read
+        // on their own threads, straight into shared memory where only that wants it (§E.26). On
+        // this one, reading a 2160p program took longer than a frame, and one such receiver
+        // halved the program. Not while a recorder or a stream takes samples (none of its
+        // pictures may be passed over), nor while the multiview needs them here to scale.
+        // `IDN_SWITCHER_RING_READ=0`: into this memory on this thread, to compare.
+        let read_later = wanted
             && !in_memory
-            && sh.outs.program_hdr.is_none()
-            && multiview_idle
-            && !sh.outs.program_out.samples_wanted_off_ring()
-            && !sh.outs.program_out.gpu_taps_wanting()
+            && !hdr
+            && eight_bits_stay(multiview_idle, g.small_without_samples())
+            && !sh.outs.program_out.taps_want_samples()
             && self.ring_read;
-        if ring_only != g.ring_only {
-            idn_open_protocol::log::log(if ring_only {
-                "switcher: the program read back straight into shared memory (only receivers on this machine want it in memory)"
+        g.read_wait = self.period * READ_WAIT_FRAMES;
+        if read_later != g.read_later {
+            g.read_later_anew();
+            idn_open_protocol::log::log(if read_later {
+                "switcher: the program read back by its receivers' threads (only receivers want it in memory)"
             } else {
-                "switcher: the program read back into this memory again"
+                "switcher: the program read back on the frame clock again, or not at all"
             });
         }
-        g.ring_only = ring_only;
+        g.read_later = read_later;
         g.out_chroma = out_chroma_of(self.chroma);
         // An HDR program's 16-bit pass writes 4:2:0 (P016) when the output takes it
         // (§S.2a); its 8-bit pass stays 4:2:2, for the lifts and the CPU's HDR fallback.
@@ -549,16 +862,33 @@ impl Clock {
         // compositor's are, the compositor's last frame read out first. Composed, a
         // 2160p scene went up and the program came back: 15 ms of the frame and
         // 50 MB of copies.
-        // (Not for an HDR program: it is composed, to be composed in HDR too.)
-        let direct = (bare(rs) && sh.outs.program_hdr.is_none())
-            .then(|| rs.program.and_then(|i| inputs.get(&i)))
+        // (Not for an HDR program: it is composed, to be composed in HDR too. Nor, in linear
+        // light, a picture of more bits or other colours than the program's: composed from
+        // those, as it is in a transition.)
+        let direct = (bare(rs) && !hdr)
+            .then(|| rs.program.and_then(|i| pics.picture(i)))
             .flatten()
-            .and_then(|sl| sl.pics.latest.lock_ok().clone())
-            .filter(|p| (p.width, p.height) == (w, h) && p.a.is_none() && !p.deferred());
+            .filter(|p| (p.width, p.height) == (w, h) && p.a.is_none() && !p.deferred())
+            .filter(|p| !linear || p.original.is_none());
         let mut f = recycled(&mut self.pool);
         let held_direct = &mut self.held_direct;
+        let own_turn = &mut self.own_turn;
+        // (A picture passed through is always done in time.)
+        let waits = g.waits() || held_direct.is_some();
+        let passed = self.same_frame && direct.is_some() && own_turn.now(true, waits);
+        let mut came = Came::This;
         let made = match direct {
+            _ if behind.is_err() => behind.map(|_| None),
+            Some(p) if passed => g.let_go(0, &mut f).map(|()| {
+                *held_direct = None;
+                sh.clock
+                    .gpu_parts
+                    .iter()
+                    .for_each(|t| t.store(0, Ordering::Relaxed));
+                Some(Composed::Shared(p))
+            }),
             Some(p) => g.take_last(&mut f).map(|got| {
+                came = Came::Before;
                 let last = if got {
                     Some(Composed::Owned(f))
                 } else {
@@ -573,8 +903,15 @@ impl Clock {
             }),
             None => {
                 let views = sh.cams.views.lock_ok().clone();
-                let scene = gpu_scene(rs, inputs, w, h, &self.black, &views, due);
-                g.compose_next(&scene, &mut f).map(|ready| {
+                let scene = gpu_scene(rs, pics, w, h, &self.black, &views, due);
+                let out = if self.same_frame {
+                    g.compose_now(&scene, &mut f, wait, own_turn, held_direct.is_some())
+                } else {
+                    let ready = g.compose_next(&scene, &mut f);
+                    ready.map(|r| if r { Came::Before } else { Came::Nothing })
+                };
+                out.map(|out| {
+                    came = out;
                     for (slot, ms) in sh
                         .clock
                         .gpu_parts
@@ -585,10 +922,9 @@ impl Clock {
                     }
                     // The first composed after direct ones: the last of those.
                     let last = held_direct.take();
-                    if ready {
-                        Some(Composed::Owned(f))
-                    } else {
-                        last
+                    match out {
+                        Came::Nothing => last,
+                        Came::This | Came::Before => Some(Composed::Owned(f)),
                     }
                 })
             }
@@ -599,6 +935,16 @@ impl Clock {
         } else {
             made
         };
+        let too_large = matches!(&made, Err(e) if e.starts_with(crate::TOO_LARGE));
+        sh.comp.too_large.store(too_large, Ordering::Relaxed);
+        self.came_now = self.same_frame && came == Came::This;
+        if self.same_frame && made.is_ok() && !own_turn.in_time() {
+            // (Late as one left out is. One that is done but still goes out a turn late says
+            // nothing of the load.)
+            self.out_late = true;
+            sh.clock.late.fetch_add(1, Ordering::Relaxed);
+            sh.clock.gpu_late.fetch_add(1, Ordering::Relaxed);
+        }
         match made {
             Ok(out) => {
                 // Tried again after a failure, and its first frame is here.
@@ -616,14 +962,28 @@ impl Clock {
             // on the CPU, the GPU kept (off it for good), said once.
             Err(e) if e.starts_with(crate::TOO_LARGE) => {
                 if !std::mem::replace(&mut self.said_too_large, true) {
+                    let other = if linear {
+                        ", which mixes their coded samples: a transition looks different in them"
+                    } else {
+                        ""
+                    };
                     idn_open_protocol::log::log(&format!(
-                        "switcher: {e}; such frames composed on the CPU"
+                        "switcher: {e}; such frames composed on the CPU{other}"
                     ));
                 }
+                // (Counted in the state.)
+                sh.comp.mixing.lock_ok().chooser.on_cpu_once();
                 // In the pipeline's order, as a direct picture is (the
                 // GPU's last frame came out after this one): its last frame read out
                 // now, this one composed on the CPU and held for the next.
                 let mut last = recycled(&mut self.pool);
+                if self.same_frame && !own_turn.late() {
+                    // (Its own turn's, as all are.)
+                    let _ = g.let_go(0, &mut last);
+                    let pic = picker(pics, &self.black, w, h, crate::frame::Sampling::S422);
+                    return Some(Some(cpu_compose(rs, pics, w, h, &pic)));
+                }
+                self.came_now = false;
                 let got = g.take_last(&mut last).unwrap_or(false);
                 let prev = if got {
                     Some(Composed::Owned(last))
@@ -632,10 +992,10 @@ impl Clock {
                 };
                 *held_direct = Some(cpu_compose(
                     rs,
-                    inputs,
+                    pics,
                     w,
                     h,
-                    &picker(inputs, &self.black, w, h, crate::frame::Sampling::S422),
+                    &picker(pics, &self.black, w, h, crate::frame::Sampling::S422),
                 ));
                 Some(prev)
             }
@@ -648,6 +1008,8 @@ impl Clock {
                 );
                 self.gpu_back = None;
                 *sh.comp.compositor.lock_ok() = format!("CPU (the GPU failed: {e})");
+                // (Coded from this frame on, on air or not: said in the state.)
+                mixing_choice::gpu_failed(sh, rs);
                 sh.outs.program_out.use_gpu(None);
                 for o in sh.outs.mix_outs.lock_ok().values() {
                     o.use_gpu(None);
@@ -682,12 +1044,29 @@ impl Clock {
         }
     }
 
+    /// The CPU composes: whether it leaves this frame out (`Some(None)`), what the program shows
+    /// having gone with the GPU ([`gpu_again::AfterLoss`]). `usage`: what is on air.
+    #[cfg(feature = "gpu")]
+    fn hold_after_loss(
+        &mut self,
+        sh: &Shared,
+        usage: &Usage,
+        pics: &Pictures,
+        due: Instant,
+    ) -> Option<Option<Composed>> {
+        let holds = (self.after_loss).holds(&usage.on_air, pics, due, gpu_again::on_gpu);
+        if holds {
+            sh.clock.late.fetch_add(1, Ordering::Relaxed);
+        }
+        holds.then_some(None)
+    }
+
     /// The inputs' picture rates, once a second.
     fn note_input_rates(&mut self, inputs: &BTreeMap<u32, Arc<Slot>>) {
         if self.fps_at.elapsed() >= Duration::from_secs(1) {
             let secs = self.fps_at.elapsed().as_secs_f64();
             for (id, slot) in inputs {
-                // (The pictures that came: not `pics.seq`, which redraws count too.)
+                // (The pictures that came: not their numbers, which redraws have too.)
                 let seq = slot.status.arrived.load(Ordering::Relaxed);
                 let before = self.fps_seq.insert(*id, seq).unwrap_or(seq);
                 slot.status.fps.store(
@@ -718,7 +1097,8 @@ fn start_gpu(sh: &Shared) -> Option<crate::gpu::Gpu> {
             }
             // The program's pictures shared GPU to GPU with receivers on this machine
             // on the same GPU (the monitor, display outputs: §E.27).
-            // (Not an HDR program: it is made HDR from its samples, in memory.)
+            // (An HDR program's output gets it as the mixing is chosen, `mixing_choice`: not
+            // while the CPU makes it HDR.)
             // (Nor on a GPU made after one failed: the outputs stay in memory then.)
             if sh.outs.program_hdr.is_none() && !sh.comp.gpu_lost.load(Ordering::Relaxed) {
                 sh.outs.program_out.use_gpu(Some(g.hand_in()));
@@ -758,18 +1138,32 @@ fn spawn_scene_worker(sh: &Arc<Shared>, drawer: SceneDrawer) {
     }
 }
 
-/// Each bus's picture: its input's newest, fitted to the program (`w` × `h`) in chroma
-/// `s` (§S.2a), or black (`black`, in that chroma).
-fn picker<'a>(
-    inputs: &'a BTreeMap<u32, Arc<Slot>>,
+/// A thread that drops the pictures a frame was the last to hold: a large one's memory, or its
+/// buffer on the GPU, takes a moment to free.
+fn spawn_letting_go() -> std::sync::mpsc::SyncSender<Gone> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Gone>(8);
+    let _ = std::thread::Builder::new()
+        .name("idn-switcher-gone".into())
+        .spawn(move || {
+            while let Ok(gone) = rx.recv() {
+                drop(gone);
+            }
+        });
+    tx
+}
+
+/// Each bus's picture: its input's for this frame, fitted to the program (`w` × `h`) in
+/// chroma `s` (§S.2a), or black (`black`, in that chroma).
+pub(super) fn picker<'a>(
+    pics: &'a Pictures,
     black: &'a Arc<Frame>,
     w: usize,
     h: usize,
     s: crate::frame::Sampling,
 ) -> impl Fn(Option<u32>) -> Arc<Frame> + 'a {
     move |id: Option<u32>| -> Arc<Frame> {
-        id.and_then(|i| inputs.get(&i))
-            .and_then(|slot| fitted_as(slot, w, h, s))
+        id.and_then(|i| pics.get(i))
+            .and_then(|p| fitted_as(p, w, h, s))
             .unwrap_or_else(|| black.clone())
     }
 }
@@ -782,17 +1176,6 @@ fn frame_stamps(sh: &Shared, due: Instant, t0: Instant) -> (i64, i64) {
         sh.outs.program_out.timecode_now() - lag,
         idn_open_protocol::api::timestamp_now() - lag,
     )
-}
-
-/// Into `into` (emptied first), by input, the time of its picture now (0: none yet): the
-/// frame begun is made of these.
-fn note_pictures(inputs: &BTreeMap<u32, Arc<Slot>>, into: &mut BTreeMap<u32, i64>) {
-    into.clear();
-    into.extend(
-        inputs
-            .iter()
-            .map(|(&id, slot)| (id, slot.sound.picture_ts.load(Ordering::Relaxed))),
-    );
 }
 
 /// The state moved on a frame (`dt` seconds): the transition, a stinger's cut, the mixes'
@@ -853,16 +1236,25 @@ fn advance_state(sh: &Shared, dt: f32) -> State {
     s.clone()
 }
 
+/// How many frames long a receiver's thread waits at most for the GPU to give it a program to
+/// read: it is done with the program by then, and the other receivers wait behind that thread.
+#[cfg(feature = "gpu")]
+const READ_WAIT_FRAMES: u32 = 4;
+
 /// The buses as composed: a scene that passes one input through is that input (§S.12);
-/// the state `s` keeps the scenes (tally, sound, triggers).
+/// the state `s` keeps the scenes (tally, sound, triggers). `held` is told the program's as they
+/// are to be shown, before the mixes that follow it take them, and may hold them back
+/// ([`OnProgram`]).
 fn resolve_buses(
     s: &State,
     scene_defs: &BTreeMap<u32, Vec<crate::scene::Item>>,
     inputs: &BTreeMap<u32, Arc<Slot>>,
+    held: impl FnOnce(&mut State),
 ) -> State {
     let mut r = s.clone();
     r.program = resolve_bus(r.program, scene_defs, inputs);
     r.preview = resolve_bus(r.preview, scene_defs, inputs);
+    held(&mut r);
     for m in r.mixes.values_mut() {
         if m.follow {
             // The program's buses and transition, as they are this frame.
@@ -881,7 +1273,7 @@ fn resolve_buses(
 /// the program output takes 4:2:0 as it is (`chroma`): 4:2:0 written as 4:2:0 then, else
 /// written as 4:2:2 (the one up-conversion, made in the same pass and shared by all that
 /// take the program). Read straight into shared memory too: its readers then all take
-/// 4:2:0 (§E.16.4; else the feed is 4:2:2), and `read_into` writes the 4:2:0 layout.
+/// 4:2:0 (§E.16.4; else the feed is 4:2:2), and it is read in the 4:2:0 layout.
 #[cfg(feature = "gpu")]
 pub(super) fn out_chroma_of(chroma: (crate::frame::Sampling, bool)) -> crate::gpu::OutChroma {
     use crate::gpu::OutChroma;
@@ -935,7 +1327,7 @@ pub(super) fn recycled(pool: &mut Vec<Arc<Vec<Plane>>>) -> Frame {
 
 pub(super) fn cpu_compose(
     s: &State,
-    inputs: &BTreeMap<u32, Arc<Slot>>,
+    pics: &Pictures,
     w: usize,
     h: usize,
     pic: &dyn Fn(Option<u32>) -> Arc<Frame>,
@@ -943,8 +1335,8 @@ pub(super) fn cpu_compose(
     let program = pic(s.program);
     // A stinger's clip over the bus while it runs (§S.14).
     let stinger = clip_of(s)
-        .and_then(|clip| inputs.get(&clip))
-        .and_then(|sl| fitted(sl, w, h));
+        .and_then(|clip| pics.get(clip))
+        .and_then(|p| fitted(p, w, h));
     let mixing = blending(s);
     // Nothing on it: the program's picture as it is (a cut copied the whole picture every
     // frame: 8 ms at 2160p).
@@ -958,9 +1350,9 @@ pub(super) fn cpu_compose(
                 pattern,
                 soft,
                 invert,
-            } => inputs
-                .get(&pattern)
-                .and_then(|sl| fitted(sl, w, h))
+            } => pics
+                .get(pattern)
+                .and_then(|p| fitted(p, w, h))
                 .map(|p| (p, soft, invert)),
             _ => None,
         };
@@ -984,7 +1376,7 @@ pub(super) fn cpu_compose(
 #[cfg(feature = "gpu")]
 pub(super) fn gpu_scene(
     s: &State,
-    inputs: &BTreeMap<u32, Arc<Slot>>,
+    pics: &Pictures,
     w: usize,
     h: usize,
     black: &Arc<Frame>,
@@ -994,23 +1386,31 @@ pub(super) fn gpu_scene(
     use crate::gpu::{Layer, Scene};
     // As it arrived, unless it is too large for the GPU: then fitted to the program here.
     let raw = |id: Option<u32>| {
-        let slot = inputs.get(&id?)?;
-        let pic = shown(slot)?;
+        let picked = pics.get(id?)?;
+        let pic = picked.pic.clone()?;
         if crate::gpu::Gpu::fits(&pic) {
             Some(pic)
         } else {
-            fitted(slot, w, h)
+            fitted(picked, w, h)
         }
     };
     // A virtual shot on a bus: its camera's picture as it arrived, cropped to the view at
     // this frame's time by the GPU (its worker cut and scaled a whole picture on the CPU
-    // each frame: about three cores at 2160p).
+    // each frame: about three cores at 2160p). One with filters of its own as it was cut out
+    // whole and filtered for this frame; its worker's picture, which has them too, where that
+    // couldn't be.
     let shot = |id: Option<u32>| -> Option<Layer> {
-        let slot = inputs.get(&id?)?;
+        let slot = pics.slot(id?)?;
         let Source::Virtual { input: cam, .. } = *slot.source() else {
             return None;
         };
-        let pic = shown(inputs.get(&cam)?)?;
+        if let Some(whole) = pics.whole_shot(slot.id) {
+            return Some(Layer::fitted(whole.clone(), w, h));
+        }
+        if slot.pics.filters.lock_ok().is_some() {
+            return None;
+        }
+        let pic = pics.picture(cam)?;
         if !crate::gpu::Gpu::fits(&pic) {
             return None;
         }
@@ -1052,6 +1452,24 @@ pub(super) fn bare(s: &State) -> bool {
     !blending(s) && clip_of(s).is_none() && s.ftb_level <= 0.0
 }
 
+/// Whether a program composed on the GPU goes out without the extra frame: as `cfg` says, or
+/// `IDN_SWITCHER_SAME_FRAME`. Asked once, at the start.
+pub(super) fn same_frame_set(cfg: &SwitcherConfig) -> bool {
+    cfg.same_frame || idn_common::switches::on("IDN_SWITCHER_SAME_FRAME")
+}
+
+/// When the program's frames go out in their own turn, and when a turn late, by `cfg`.
+#[cfg(feature = "gpu")]
+fn own_turn_of(cfg: &SwitcherConfig) -> crate::gpu::OwnTurn {
+    crate::gpu::OwnTurn::new(cfg.same_frame_after, cfg.same_frame_after_most)
+}
+
+/// How long a turn looks for the GPU, frames being `period` apart ([`SwitcherConfig::gpu_wait`]).
+#[cfg(feature = "gpu")]
+pub(super) fn gpu_wait_of(cfg: &SwitcherConfig, period: Duration) -> Duration {
+    cfg.gpu_wait.unwrap_or(period / 2).min(period)
+}
+
 /// Whether the frame clock was asked to stay on this machine's own clock
 /// (`IDN_SWITCHER_CLOCK=own`); otherwise it follows the site's time while that is usable.
 /// Read once, at the start (`ClockParts::own_forced`).
@@ -1081,4 +1499,81 @@ pub(super) fn next_frame(
     let n = since / p.as_nanos() as u64 + 1;
     let due = start + Duration::from_nanos(p.as_nanos() as u64 * n);
     (due, due - lead, k + n)
+}
+
+/// Whether the multiview leaves the program's 8-bit samples on the GPU: it shows nothing now, or
+/// has its tile shrunk there (`small_there`).
+#[cfg(feature = "gpu")]
+fn eight_bits_stay(multiview_idle: bool, small_there: bool) -> bool {
+    multiview_idle || small_there
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The program's 8-bit samples are read back for the multiview only where the GPU can't give
+    /// it its tile.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn an_open_multiview_needs_no_samples_with_its_tile_from_the_gpu() {
+        assert!(eight_bits_stay(true, false));
+        assert!(eight_bits_stay(false, true));
+        assert!(eight_bits_stay(true, true));
+        assert!(!eight_bits_stay(false, false));
+    }
+
+    /// A frame left out keeps the stamps held for the one still on the GPU: that one goes
+    /// out with its own when it comes, not with the left out one's.
+    #[test]
+    fn a_frame_left_out_moves_no_stamps() {
+        let at = |k: i64| (k, 100 + k);
+        let mut held = None;
+        assert_eq!(picture_stamps(&mut held, at(1), true, false), at(1));
+        assert_eq!(picture_stamps(&mut held, at(2), true, false), at(1));
+        // The GPU is still busy with frame 2 for two turns.
+        assert_eq!(picture_stamps(&mut held, at(3), true, true), at(2));
+        assert_eq!(picture_stamps(&mut held, at(4), true, true), at(2));
+        assert_eq!(picture_stamps(&mut held, at(5), true, false), at(2));
+        assert_eq!(picture_stamps(&mut held, at(6), true, false), at(5));
+        // The CPU composes: this frame's own, and nothing held after.
+        assert_eq!(picture_stamps(&mut held, at(7), false, false), at(7));
+        assert_eq!(held, None);
+    }
+
+    /// Without the extra frame each picture has its own turn's stamps. One the GPU was late with
+    /// keeps its own and goes out the turn after; one overtaken takes its stamps with it.
+    #[test]
+    fn a_frame_out_in_its_own_turn_has_its_own_stamps() {
+        let at = |k: i64| (k, 100 + k);
+        let mut held = None;
+        // (Out this turn: not the last one's.)
+        assert_eq!(picture_stamps(&mut held, at(1), false, false), at(1));
+        // Frame 2 isn't done in its turn (nothing goes out), then comes with frame 3's.
+        picture_stamps(&mut held, at(2), true, false);
+        assert_eq!(picture_stamps(&mut held, at(3), true, false), at(2));
+        // Still busy with 3: 4 is left out, and 3 comes with 5's turn.
+        assert_eq!(picture_stamps(&mut held, at(4), true, true), at(3));
+        assert_eq!(picture_stamps(&mut held, at(5), true, false), at(3));
+        // Quick again: 6 overtakes 5.
+        assert_eq!(picture_stamps(&mut held, at(6), false, false), at(6));
+        assert_eq!(held, None);
+    }
+
+    /// Ahead of ordinary work only while the GPU composes, and never when set off; the
+    /// state's words for what became of it.
+    #[test]
+    fn the_priority_is_for_composing_on_the_gpu() {
+        assert_eq!(Priority::wanted(true, true), Priority::Raised);
+        assert_eq!(Priority::wanted(true, false), Priority::Normal);
+        assert_eq!(Priority::wanted(false, true), Priority::Off);
+        let names = [
+            Priority::Normal,
+            Priority::Raised,
+            Priority::Refused,
+            Priority::Off,
+        ]
+        .map(|p| Priority::name(p as u8));
+        assert_eq!(names, ["normal", "raised", "refused", "off"]);
+    }
 }

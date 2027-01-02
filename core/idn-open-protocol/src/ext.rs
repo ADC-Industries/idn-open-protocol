@@ -11,6 +11,7 @@
 //! | Place of sound | Each block of sound may say where on the sample timeline it was taken | [`AudioIn::account`](crate::input::AudioIn::account) |
 //! | Colour and precision | Colour space, range, bit depth; 10-bit/HDR | [`ColorInfo`] |
 //! | Encryption | With a shared passphrase | [`secure`](crate::secure) |
+//! | Fewer packets | Over UDP, a message goes out in as many packets as it needs (sound: 2, not 16) | — |
 //! | Identify | A source or receiver asked to show where it is | [`Identify`] |
 //!
 //! [`InputStats::extensions`](crate::input::InputStats::extensions) lists what a
@@ -33,8 +34,11 @@ pub const SUPPORTED: &[(&str, u32)] = &[
     ("channels", 1),
     // A device asked to identify itself, either way along a connection (§E.29).
     ("identify", 1),
-    // Pictures through shared memory between programs on one machine (§E.26).
-    ("machine", 1),
+    // Pictures and sound through shared memory between programs on one machine (§E.26). 2:
+    // the offer says how many slots the sound ring has.
+    ("machine", 2),
+    // Messages in as few UDP packets as they need (§E.33).
+    ("udp-short", 1),
 ];
 
 /// `identify/1` (§E.29): announced only by an output or input whose program handles the
@@ -463,6 +467,10 @@ pub struct ReceiverReport {
     pub v_held: u64,
     /// Video frames dropped because the receiving application didn't keep up.
     pub v_late: u64,
+    /// Of those, the pictures of this machine's shared memory or GPU that were written over
+    /// before the receiver had copied them (`machine/2`, `gpu/1`). One that says it receives
+    /// none and whose count goes on shows nothing.
+    pub v_gone: u64,
     /// Video frames that failed to decode.
     pub v_dec_err: u64,
     /// Audio blocks received.
@@ -490,6 +498,7 @@ impl ReceiverReport {
         let v_lost = self.v_lost.to_string();
         let v_held = self.v_held.to_string();
         let v_late = self.v_late.to_string();
+        let v_gone = self.v_gone.to_string();
         let v_dec_err = self.v_dec_err.to_string();
         let a_rx = self.a_rx.to_string();
         let a_lost = self.a_lost.to_string();
@@ -507,6 +516,10 @@ impl ReceiverReport {
             ("dec_ms", dec_ms.as_str()),
             ("transport", self.transport.as_str()),
         ];
+        // (Only a receiver on the source's own machine has any.)
+        if self.v_gone > 0 {
+            a.push(("v_gone", v_gone.as_str()));
+        }
         if !self.kind.is_empty() {
             a.push(("kind", self.kind.as_str()));
         }
@@ -521,6 +534,7 @@ impl ReceiverReport {
             v_lost: n("v_lost"),
             v_held: n("v_held"),
             v_late: n("v_late"),
+            v_gone: n("v_gone"),
             v_dec_err: n("v_dec_err"),
             a_rx: n("a_rx"),
             a_lost: n("a_lost"),
@@ -559,6 +573,9 @@ pub struct SenderReport {
     /// While this receiver is on the multicast stream (§6.4): the quality the stream's
     /// pictures are encoded at, which is what it gets (`group_q`; left out otherwise).
     pub group_q: Option<u8>,
+    /// While this receiver is on the multicast stream: the messages of sound the stream sent
+    /// to it since the connection started (`group_a_tx`; left out otherwise).
+    pub group_a_tx: Option<u64>,
     /// The current video bit rate to this receiver, in Mbit/s.
     pub mbps: f64,
     /// SpeedHQ pictures the source encoded since it started, for all its receivers (as
@@ -586,6 +603,10 @@ impl SenderReport {
         if let Some(g) = &group_q {
             attrs.push(("group_q", g.as_str()));
         }
+        let group_a_tx = self.group_a_tx.map(|n| n.to_string());
+        if let Some(n) = &group_a_tx {
+            attrs.push(("group_a_tx", n.as_str()));
+        }
         attrs.push(("mbps", mbps.as_str()));
         let encodes = self.shq_encodes.map(|n| n.to_string());
         if let Some(n) = &encodes {
@@ -609,6 +630,7 @@ impl SenderReport {
                 .attr("group_q")
                 .and_then(|v| v.parse::<u8>().ok())
                 .filter(|&g| g > 0),
+            group_a_tx: e.attr("group_a_tx").and_then(|v| v.parse().ok()),
             mbps: f("mbps"),
             shq_encodes: e.attr("shq_encodes").and_then(|v| v.parse().ok()),
         }
@@ -867,6 +889,8 @@ mod tests {
         assert!(!Active::negotiate(Some("audio-f32/1")).has("audio-account"));
         assert!(!Active::negotiate(Some("audio-account/2")).has("audio-account"));
         assert!(!Active::negotiate(Some("stats/2")).has("stats"));
+        // (Its sound rings don't say how many slots they have.)
+        assert!(!Active::negotiate(Some("machine/1")).has("machine"));
         assert!(!Active::negotiate(None).has("resume"));
         assert!(!Active::negotiate(Some("resume stats/x /1 resume/0")).has("resume"));
         assert_eq!(
@@ -882,9 +906,9 @@ mod tests {
         assert_eq!(
             v.attr("x_idn_ext"),
             Some(if machine_off() {
-                "resume/1 stats/1 audio-f32/1 audio-account/1 color/1 channels/1"
+                "resume/1 stats/1 audio-f32/1 audio-account/1 color/1 channels/1 udp-short/1"
             } else {
-                "resume/1 stats/1 audio-f32/1 audio-account/1 color/1 channels/1 machine/1"
+                "resume/1 stats/1 audio-f32/1 audio-account/1 color/1 channels/1 machine/2 udp-short/1"
             })
         );
         assert_eq!(v.attr("x_idn_instance"), Some(instance_id()));
@@ -921,6 +945,8 @@ mod tests {
         assert!(parse_element(&r.to_xml()).unwrap().attr("kind").is_none());
         let k = ReceiverReport {
             kind: "sound_card".into(),
+            v_late: 9,
+            v_gone: 7,
             ..r.clone()
         };
         assert_eq!(
@@ -948,12 +974,13 @@ mod tests {
             enc_ms: 8.1,
             q: 92,
             group_q: None,
+            group_a_tx: None,
             mbps: 9.4,
             shq_encodes: None,
         };
         assert_eq!(SenderReport::parse(&parse_element(&s.to_xml()).unwrap()), s);
         assert!(
-            !s.to_xml().contains("group_q"),
+            !s.to_xml().contains("group_"),
             "left out off the multicast stream"
         );
         assert!(
@@ -973,6 +1000,7 @@ mod tests {
         let on_group = SenderReport {
             q: 70,
             group_q: Some(92),
+            group_a_tx: Some(0),
             ..s.clone()
         };
         let back = SenderReport::parse(&parse_element(&on_group.to_xml()).unwrap());
@@ -1110,6 +1138,26 @@ impl ColorInfo {
                 "straight"
             }
             .into(),
+            ..Default::default()
+        }
+    }
+
+    /// The colours it names, as the conversions take them (what a picture carries:
+    /// [`PictureDesc::color`](crate::picture::PictureDesc::color)): the other way from the
+    /// words an output says for its own. A name not known is BT.709, or SDR; the bits and
+    /// the chroma's place have no part in it.
+    pub fn to_config(&self) -> crate::color::ColorConfig {
+        use crate::color::{AlphaMode, ColorConfig, Matrix, Primaries, Transfer};
+        ColorConfig {
+            matrix: Matrix::from_name(&self.matrix).unwrap_or(Matrix::Bt709),
+            limited: self.range != "full",
+            wire_alpha: if self.alpha == "premultiplied" {
+                AlphaMode::Premultiplied
+            } else {
+                AlphaMode::Straight
+            },
+            transfer: Transfer::from_name(&self.transfer),
+            primaries: Primaries::from_name(&self.primaries),
             ..Default::default()
         }
     }

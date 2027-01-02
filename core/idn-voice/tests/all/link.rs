@@ -451,7 +451,8 @@ async fn app_data_has_its_own_stream() {
     send.write_all(&ask(much)).await.unwrap();
     let e = read(&mut recv).await.unwrap();
     assert_eq!((&e["code"], &e["ref"]), (&json!("too_large"), &json!(3)));
-    assert_eq!(v.send_data(std::slice::from_ref(&key), "t", "p"), Ok(1));
+    let sent = v.send_data(std::slice::from_ref(&key), "t", "p");
+    assert_eq!(sent.unwrap().sessions, 1);
     assert_eq!(read(&mut recv).await.unwrap()["t"], "data");
     c.send(json!({"t": "ping"})).await;
     c.wait("pong").await;
@@ -459,7 +460,7 @@ async fn app_data_has_its_own_stream() {
 
     send.finish().unwrap();
     assert!(read(&mut recv).await.is_none());
-    assert_eq!(v.send_data(&[key], "t", "again"), Ok(1));
+    assert_eq!(v.send_data(&[key], "t", "again").unwrap().sessions, 1);
     assert_eq!(c.wait("data").await["payload"], "again");
 }
 

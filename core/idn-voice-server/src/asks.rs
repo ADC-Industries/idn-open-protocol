@@ -4,12 +4,13 @@
 
 use crate::here::Features;
 use crate::wire::{
-    self, Answer, AnswerSaid, Copied, FeaturesAsk, OriginsAsk, PushAsk, Pushed, SessionsNow, Wire,
+    self, Answer, AnswerSaid, Copied, FeaturesAsk, OriginsAsk, PushAsk, PushStateAsk, PushStateNow,
+    SessionsNow, Wire,
 };
 use idn_common::code::{Code, Refusal};
 use idn_common::sync::LockOk as _;
 use idn_voice::Voice;
-use idn_voice::data::DataAnswer;
+use idn_voice::data::{DataAnswer, DataDelivery, DataPushed};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -92,6 +93,14 @@ pub fn sessions(v: &Voice) -> Vec<VoiceSession> {
         .collect()
 }
 
+/// What became of push `push` of `v` for each session it was for; `not_found`: no such push,
+/// or too long ago.
+pub fn data_state(v: &Voice, push: u64) -> Result<Vec<DataDelivery>, Refusal> {
+    v.data_state(push).ok_or_else(|| {
+        Code::NotFound.why(format!("push {push} isn't known (any more: data_state_s)"))
+    })
+}
+
 /// The start of a store's copy's name in Voice's folder, and its end: never in a backup
 /// itself.
 const COPY: (&str, &str) = ("voice-backup-", ".redb.part");
@@ -152,14 +161,20 @@ impl<'a> Server<'a> {
     }
 
     /// [`Voice::send_data`].
-    pub fn push(&self, keys: &[String], topic: &str, payload: &str) -> Result<usize, Refusal> {
+    pub fn push(&self, keys: &[String], topic: &str, payload: &str) -> Result<DataPushed, Refusal> {
         let ask = PushAsk {
             keys: keys.to_vec(),
             topic: topic.to_owned(),
             payload: payload.to_owned(),
         };
-        self.call::<_, Pushed>("POST", wire::PUSH, Some(&ask))
-            .map(|p| p.sessions)
+        self.call("POST", wire::PUSH, Some(&ask))
+    }
+
+    /// [`data_state`].
+    pub fn data_state(&self, push: u64) -> Result<Vec<DataDelivery>, Refusal> {
+        let ask = PushStateAsk { push };
+        self.call::<_, PushStateNow>("POST", wire::PUSH_STATE, Some(&ask))
+            .map(|s| s.sessions)
     }
 
     /// The answer to a request of app data, or why there is none.
@@ -278,9 +293,13 @@ mod tests {
             .unwrap_err();
         assert_eq!((e.code, e.text.as_str()), (Code::Conflict, "not now"));
         // What is sent, and an answer that isn't one.
-        let odd = says(Some((200, serde_json::json!({"sessions": 3}))));
+        let odd = says(Some((
+            200,
+            serde_json::json!({"sessions": 3, "push": 9, "kept": 1}),
+        )));
         let keys = ["ann".to_owned()];
-        assert_eq!(Server::new(&odd, within).push(&keys, "t", "p").unwrap(), 3);
+        let pushed = Server::new(&odd, within).push(&keys, "t", "p").unwrap();
+        assert_eq!((pushed.sessions, pushed.push, pushed.kept), (3, 9, 1));
         let asked = odd.asked.lock_ok().clone();
         assert_eq!(asked[0].0, "POST /api/v1/voice/server/data");
         assert_eq!(
@@ -289,6 +308,26 @@ mod tests {
         );
         let e = Server::new(&odd, within).sessions().unwrap_err();
         assert_eq!(e.code, Code::OutsideFailed);
+    }
+
+    /// What became of a push comes as Voice has it; one not known is `not_found` there too.
+    #[test]
+    fn a_push_s_state_is_asked_by_its_id() {
+        let within = Duration::from_secs(1);
+        let one = serde_json::json!({"push": 9, "key": "ann", "session": 2, "state": "delivered"});
+        let s = says(Some((200, serde_json::json!({"sessions": [one]}))));
+        let got = Server::new(&s, within).data_state(9).unwrap();
+        assert_eq!(got[0].state, idn_voice::PushState::Delivered);
+        assert_eq!((got[0].push, got[0].session), (9, 2));
+        let asked = s.asked.lock_ok().clone();
+        assert_eq!(asked[0].0, "POST /api/v1/voice/server/data_state");
+        assert_eq!(asked[0].1, serde_json::json!({"push": 9}));
+        let no = says(Some((
+            404,
+            serde_json::json!({"ok": false, "error": "gone", "code": "not_found"}),
+        )));
+        let e = Server::new(&no, within).data_state(9).unwrap_err();
+        assert_eq!(e.code, Code::NotFound);
     }
 
     /// A copy's name is a file of Voice's folder with a copy's name, nothing else.

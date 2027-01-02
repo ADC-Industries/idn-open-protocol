@@ -29,8 +29,10 @@ use std::time::{Duration, Instant};
 mod releases;
 mod rollout;
 mod sending;
+mod since;
 mod to;
 use sending::*;
+use since::AtOffer;
 pub use to::To;
 
 /// How long the first machine has (installing, then its check-in) before a staged rollout
@@ -40,6 +42,8 @@ const FIRST_RESTART: Duration = Duration::from_secs(24 * 3600);
 /// A staged rollout's state while the rest are sent (each still in `waiting` until its
 /// result is in): kept so, a stop in the middle goes on at the next start.
 const SENDING: &str = "sending";
+/// A rollout's state when no machine it is for needed it: each that could take it has it.
+const NOTHING_TO_DO: &str = "nothing to do: the machines it is for have it already";
 /// How long a LAN machine may fetch the pieces with an update's token: a day ("at the
 /// next restart" fetches now).
 const TOKEN_FOR: Duration = Duration::from_secs(24 * 3600);
@@ -124,6 +128,11 @@ pub struct UpdateFacts {
     pub carrier: String,
     /// The update its carrier reports now: (state, version), e.g. `("installing", "2.0.0")`.
     pub update: Option<(String, String)>,
+    /// Why that update failed, as reported; empty: it didn't, or not said.
+    pub error: String,
+    /// When that report came (ms since 1970), on a way where the machine reports again and
+    /// again (the LAN); `None`: only what changed is said there (the link).
+    pub heard_ms: Option<i64>,
     /// Its tags (the link's record; none from a report on the LAN: the census adds those
     /// a machine with no record was given, §SM.4.5).
     pub tags: BTreeMap<String, String>,
@@ -214,6 +223,9 @@ struct Job {
     state: String,
     /// Each machine sent to, and whether it took it.
     sent: Vec<SendResult>,
+    /// What the first machine reported as it was offered it.
+    #[serde(default)]
+    at_offer: AtOffer,
 }
 
 impl Job {
@@ -263,9 +275,9 @@ pub struct Updates {
     pins_lock: Mutex<()>,
     /// When it was made: for [`SEEN_WAIT`].
     made: Instant,
-    /// Machines sent a release with no answer in time ([`Via::Unanswered`]): its version
-    /// and since when, until what they report settles it ([`Updates::tick`]).
-    unanswered: Mutex<HashMap<String, (String, Instant)>>,
+    /// Machines sent a release with no answer in time ([`Via::Unanswered`]): its version,
+    /// since when and what each reported before, until what they report settles it ([`Updates::tick`]).
+    unanswered: Mutex<HashMap<String, (String, Instant, AtOffer)>>,
     /// The name its log lines start with (the link server's `Config::log_name`), when it
     /// has one.
     log_name: Option<String>,
@@ -488,6 +500,8 @@ fn facts_of_report(report: &Element) -> UpdateFacts {
                 u.attr("version").unwrap_or("").to_owned(),
             )
         }),
+        error: u.and_then(|u| u.attr("error")).unwrap_or("").to_owned(),
+        heard_ms: None,
         tags: BTreeMap::new(),
     }
 }
@@ -504,7 +518,11 @@ impl UpdateWay for LanWay {
             .node_reports()
             .into_iter()
             .filter(|r| r.age <= silent && r.report.child("update").is_some())
-            .map(|r| (r.fingerprint.clone(), facts_of_report(&r.report)))
+            .map(|r| {
+                let mut facts = facts_of_report(&r.report);
+                facts.heard_ms = Some(now_ms() - r.age.as_millis() as i64);
+                (r.fingerprint, facts)
+            })
             .collect()
     }
 

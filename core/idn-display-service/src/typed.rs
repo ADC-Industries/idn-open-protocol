@@ -3,7 +3,7 @@
 //! switcher's and the desk's. [`super::Service::command`] parses the JSON into one, so the
 //! JSON API and the typed one cannot drift apart.
 
-use idn_display_proto::proto::{Audio, Fallback, Idle, ScreenMode};
+use idn_display_proto::proto::{Audio, Fallback, Genlock, Idle, ScreenMode};
 use idn_display_proto::view::{Fit, Wall};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -49,8 +49,8 @@ pub enum Command {
     /// (the screen goes back to the desktop). The picture on the screen stays until the
     /// new feed's first one: no black between.
     Feed { screen: ScreenRef, source: String },
-    /// Changes a screen's settings: the fields given; `audio`, `fallback` and `wall` each
-    /// as a whole (send every field, as read from the state's `settings`); `wall: null`
+    /// Changes a screen's settings: the fields given; `audio`, `fallback`, `wall` and
+    /// `genlock` each as a whole (send every field, as read from the state's `settings`); `wall: null`
     /// takes the screen out of a wall.
     Settings {
         screen: ScreenRef,
@@ -93,6 +93,9 @@ pub enum Command {
         /// empty: the app's own choice. Desktop displays ignore it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         decode_limit: Option<String>,
+        /// Its refreshes in step with the site clock.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        genlock: Option<Genlock>,
     },
     /// The screen's number and name (and feed), large over its picture, for `seconds`
     /// (default 5, 0.5 to 600): one screen, or `"all"`. A screen with no feed shows it on

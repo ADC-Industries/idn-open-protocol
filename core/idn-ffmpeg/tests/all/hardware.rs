@@ -87,6 +87,7 @@ fn encode_and_decode_1080p_on_the_gpu() {
                 frame_rate: (30, 1),
                 bitrate: 8_000_000,
                 keyframe_interval: 60,
+                ..Default::default()
             },
         )
         .unwrap();

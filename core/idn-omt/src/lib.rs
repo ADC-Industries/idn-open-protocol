@@ -8,6 +8,7 @@
 //! Parts derived from libomtnet and libvmx: Copyright (c) 2025 Open Media Transport
 //! Contributors, MIT licence (vendor/libvmx/LICENSE.txt).
 
+mod line;
 pub mod program;
 pub mod receiver;
 pub mod sender;

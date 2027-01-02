@@ -51,11 +51,13 @@ impl SiteManager {
 pub(crate) struct VoiceNotice {
     pub msg: &'static str,
     /// `voice.sos`, `voice.sos_realert`, `voice.sos_ack`, `voice.talk_start`,
-    /// `voice.talk_end`, `voice.message`, `voice.presence`; `voice.data`, `voice.session`.
+    /// `voice.talk_end`, `voice.message`, `voice.presence`; `voice.data`, `voice.session`,
+    /// `voice.data_delivered`.
     #[serde(rename = "type")]
     pub kind: String,
-    /// Exactly what Voice publishes on the site's broker for it; the last two are on the
-    /// stream alone ([`app_data::DataNotice`], [`app_data::SessionNotice`]).
+    /// Exactly what Voice publishes on the site's broker for it; the last three are on the
+    /// stream alone ([`app_data::DataNotice`], [`app_data::SessionNotice`],
+    /// [`app_data::DeliveryNotice`]).
     pub body: serde_json::Value,
 }
 

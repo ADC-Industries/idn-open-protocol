@@ -45,27 +45,83 @@ pub struct SwitcherState {
     /// Triggers (an event and the action it runs).
     pub triggers: Vec<Value>,
     /// Sources on the network an input can take.
-    pub network_sources: Vec<Value>,
+    pub network_sources: Vec<NetworkSource>,
     /// IDN Data's feeds, for a title's data (§S.20).
     pub data_feeds: Vec<Value>,
     /// The desks' feeds taken (§S.26), by this switcher's output.
     pub feeds: Vec<Feed>,
     pub receivers: u64,
+    /// The program's pictures its receivers passed over, being behind, since the start.
+    #[serde(default)]
+    pub receivers_passed_over: PassedOver,
+    /// Blocks of the program's sound that its receivers didn't get, since the start, counted for
+    /// each receiver: it was behind, or this machine can't send to all of them in time.
+    #[serde(default)]
+    pub receivers_sound_lost: u64,
+    /// How many threads send the program's sound now: one, and more while that has too much to do.
+    #[serde(default)]
+    pub sound_threads: u64,
+    /// Those of the program's receivers that had no time for some of its pictures, by their own
+    /// reports (about once a second).
+    #[serde(default)]
+    pub receivers_late: Vec<ReceiverLate>,
     /// The program announced on the network (§S.2).
     pub published: bool,
     /// How frames are composed: `gpu` or `cpu`.
     pub compositor: String,
     /// The HDR path in use.
     pub hdr_path: String,
+    /// An HDR program's pictures left out on the way to its outputs.
+    #[serde(default)]
+    pub hdr_left_out: HdrLeftOut,
     /// The compositor's chroma (§S.2a): its setting, the mode in use and why.
     pub chroma: Chroma,
-    /// A frame's time, and its worst over 10 s, ms; its parts; the GPU's.
+    /// How the program is mixed (§S.9): its settings, the mode in use and why.
+    pub mixing: Mixing,
+    /// A frame's time, and its worst over 10 s, ms; its parts; the GPU's (there `read_apart`:
+    /// how long a receiver's thread took to read the program, no part of the frame;
+    /// null while none reads it).
     pub frame_ms: f64,
     pub frame_ms_worst_10s: f64,
     pub frame_parts_ms: Value,
     pub gpu_ms: Value,
     pub scene_gpu_ms: Value,
+    /// The scenes in use are drawn on the GPU as part of the frames that show them; and those
+    /// (their ids) left all the same to the thread that draws them ahead of the frames, the GPU
+    /// not taking them. Off: that thread draws all of them.
+    #[serde(default)]
+    pub scenes_on_clock: bool,
+    #[serde(default)]
+    pub scenes_left: Vec<u32>,
+    /// How late the program's pictures are by the switcher's own plan.
+    #[serde(default)]
+    pub program_delay: ProgramDelay,
+    /// A frame composed on the GPU goes out in the turn it was composed in, not with the next
+    /// (`SwitcherConfig::same_frame`, for the whole run).
+    #[serde(default)]
+    pub same_frame: bool,
+    /// With that: the frames go out a turn late for now, the GPU not having been done with one in
+    /// its own turn; back once it has been in time for a while
+    /// (`SwitcherConfig::same_frame_after`).
+    #[serde(default)]
+    pub same_frame_late: bool,
+    /// What the inputs keep on the GPU; null: a build without a GPU's code.
+    #[serde(default)]
+    pub gpu_kept: Option<GpuKept>,
+    /// How much memory delayed pictures may take, and who pays where it isn't enough
+    /// (`delay_memory`).
+    #[serde(default)]
+    pub delay_memory: DelayMemory,
     pub late_frames: u64,
+    /// Of those, the frames left out because the GPU was still busy with the one before
+    /// (receivers keep the last picture); with `same_frame` those too that it wasn't done with
+    /// in their own turn.
+    #[serde(default)]
+    pub gpu_late_frames: u64,
+    /// The thread that makes the program's pictures ahead of the machine's ordinary work:
+    /// `raised`, `refused` (no right to it), `normal` (the CPU composes) or `off` (set so).
+    #[serde(default)]
+    pub picture_priority: String,
     /// The preview output's frames not sent since the start: the one before was still being
     /// made.
     #[serde(default)]
@@ -94,6 +150,10 @@ pub struct SwitcherState {
     /// receiver until the Node answers.
     #[serde(default)]
     pub waiting_for_node: bool,
+    /// Whether a source the site's Discovery Server doesn't have is looked for on the local
+    /// network (`mdns_fallback`), as it holds now.
+    #[serde(default)]
+    pub mdns_fallback: bool,
     /// Streams and recordings.
     pub streams: Vec<Stream>,
     /// Where recordings go (the `recordings` command): `library` or `folder`.
@@ -120,12 +180,19 @@ pub struct SwitcherState {
     /// Encoders running for the streams and recordings (with FFmpeg).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encodes: Option<u64>,
+    /// Those encoders, each with the streams and recordings that share it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoders: Option<Vec<Encoder>>,
     /// The starters built in.
     pub starters: Vec<Value>,
     /// What is wrong now (§S.37).
     pub problems: Vec<Problem>,
     /// Media players.
     pub media: Value,
+    /// What a clip's player does that starts while the machine's IDN Node is away
+    /// (`--clip-node-away`): `unencrypted` or `wait`.
+    #[serde(default)]
+    pub clip_node_away: String,
     /// Screens this machine shows outputs on (the display service's).
     pub screens: Vec<Value>,
     /// Saved setups and the current one.
@@ -145,6 +212,16 @@ pub struct Format {
     pub fps: (u32, u32),
 }
 
+/// A source on the network an input can take.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct NetworkSource {
+    /// Its full name, `HOST (name)`.
+    pub name: String,
+    /// Where it was found: `site` (the Discovery Server's list) or `local_network` (mDNS; in a
+    /// site, as the list doesn't have the name: it gets none of the site's encryption).
+    pub found_by: String,
+}
+
 /// An input.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Input {
@@ -156,6 +233,12 @@ pub struct Input {
     /// Receiving now: in use, kept active, or still connected while the machine's Node or the
     /// site's list of sources is away.
     pub active: bool,
+    /// Where its source's name was found: `site` (the Discovery Server's list) or
+    /// `local_network` (mDNS; in a site, as the list doesn't have it: it gets none of the
+    /// site's encryption). Null until it was found, for a source given by its address, while
+    /// it isn't receiving, and for an input that is no source on the network.
+    #[serde(default)]
+    pub found_by: Option<String>,
     pub keep_active: bool,
     /// A scene's desk snapshot recalled as it goes live: `{desk, snapshot}`.
     pub on_air_snapshot: Option<Value>,
@@ -191,6 +274,15 @@ pub struct Input {
     /// never reach the switcher: `fps` counts the others.
     #[serde(default)]
     pub thinned: u64,
+    /// Its pictures in the program's frames, when its rate is another than the program's.
+    #[serde(default)]
+    pub rate: InputRate,
+    /// Its interlaced pictures (`input_fields`).
+    #[serde(default)]
+    pub fields: InputFields,
+    /// The colours its pictures come in; null before the first.
+    #[serde(default)]
+    pub colours: Option<InputColours>,
     /// Its delays, for lip sync.
     pub delay: InputDelay,
     /// A PTZ camera's control, last preset and error; a VISCA camera's `reply` (`{state:
@@ -217,6 +309,11 @@ pub struct Input {
     pub data: Option<Value>,
     /// Its filters, in order.
     pub filters: Vec<Value>,
+    /// How long they take, ms, while that is too long to run them for every frame (those of a
+    /// preset or delay input, and those that move): it is shown then with fewer pictures a
+    /// second than the program has. Else null.
+    #[serde(default)]
+    pub filters_slow_ms: Option<f64>,
     /// Tally: shown on program (on air) or on preview, itself or in a scene.
     pub program: bool,
     pub preview: bool,
@@ -228,9 +325,168 @@ pub struct Input {
     pub summary: Option<String>,
 }
 
+/// How late the program's pictures are by the switcher's own plan, ms: not what sending them
+/// takes, which is measured apart.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ProgramDelay {
+    /// From the moment a frame is due, with which its picture and its sound are stamped, until
+    /// it is handed to the output: a frame while the GPU composes, 0 with `same_frame`.
+    pub planned_ms: f64,
+    /// How much older a camera's picture is in the scene on the program than the camera's own of
+    /// that frame: 0 but for a scene drawn ahead of the frames. The sound goes with it.
+    pub scene_ms: f64,
+}
+
+/// What the inputs together keep on the GPU beside the pictures they show (for their picture
+/// delays and the delay inputs that show them), MiB.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GpuKept {
+    pub mb: f64,
+    /// The most of it (`SwitcherConfig::kept_gpu_total_mb`, else
+    /// `IDN_SWITCHER_KEPT_GPU_TOTAL_MB`, else a quarter of the GPU's memory): past it the inputs
+    /// that keep most there keep less.
+    pub mb_most: f64,
+    /// What of it the independent mixes keep of scenes with a picture delay, each at its mix's
+    /// size.
+    #[serde(default)]
+    pub mixes: Vec<MixKept>,
+}
+
+/// What one mix keeps on the GPU of one scene with a picture delay, as an input's `delay` has it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MixKept {
+    /// The mix's id, and the scene's.
+    pub mix: u32,
+    pub scene: u32,
+    /// MiB, and the most that may stay there.
+    pub mb: f64,
+    pub mb_most: f64,
+    /// Those past it that can't be read and stay.
+    pub stuck: u32,
+    /// How long it has kept more there than it may, s; null: it doesn't. A problem
+    /// (`delay_fills_gpu`, with the mix) once it has lasted a few seconds.
+    pub over_s: Option<f64>,
+    /// Of so many of its pictures one is kept (1: all; more is a `delay_thinned` problem), and how
+    /// many weren't so far.
+    pub one_in: u32,
+    pub left_out: u64,
+}
+
+/// How much memory delayed pictures may take, MiB, and who pays where it isn't enough.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct DelayMemory {
+    /// Every delayed picture is kept and shown, and the program's frames may be late for it (but
+    /// for those of an input whose pictures can't be read from the GPU: fewer, as without this);
+    /// else the program keeps its frames, and a delay shows fewer pictures
+    /// (`inputs[].delay.one_in`).
+    pub whole: bool,
+    /// In force: the most each input's pictures held for its own picture delay take; that of those
+    /// kept for its delay inputs in all (null: no limit); the most of an input's delayed pictures
+    /// that stays on the GPU, and that of all inputs together (null: a build without a GPU's code).
+    pub held_mb: u32,
+    pub delay_mb: Option<u32>,
+    pub gpu_mb: Option<u32>,
+    pub gpu_total_mb: Option<u32>,
+    /// What of them was set with the command.
+    pub set: DelayMemorySet,
+    /// What may be set: the lowest of each, the highest `held_mb` and `delay_mb`, and the highest
+    /// of the GPU's two.
+    pub lowest_mb: u32,
+    pub highest_mb: u32,
+    pub gpu_highest_mb: Option<u32>,
+    /// The program's frames that were late for delayed pictures being read from the GPU or going
+    /// up there again, and how long ago the last one was, s (null: none). A problem
+    /// (`delay_costs_program`) for a while after each where `whole` is on.
+    pub late_frames: u64,
+    pub late_ago_s: Option<f64>,
+}
+
+/// The figures of [`DelayMemory`] set with the command; null: as the switcher was started.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct DelayMemorySet {
+    pub held_mb: Option<u32>,
+    pub delay_mb: Option<u32>,
+    pub gpu_mb: Option<u32>,
+    pub gpu_total_mb: Option<u32>,
+}
+
+/// Pictures passed over for the program's receivers, by how they take them: over a
+/// connection, from this machine's shared memory, or GPU to GPU.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PassedOver {
+    pub connection: u64,
+    pub memory: u64,
+    pub gpu: u64,
+}
+
+/// Pictures of an HDR program left out for a newer one since the start, as the thread that makes
+/// them HDR and sends them couldn't keep up: no receiver got them, nor a recording or stream.
+/// (Zeros for a program that isn't HDR.)
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct HdrLeftOut {
+    pub pictures: u64,
+    /// Those while the program was recorded or streamed, and how long ago the last was, s (null:
+    /// none): a problem (`hdr_pictures_missing`) for a while after each.
+    pub recorded: u64,
+    pub recorded_ago_s: Option<f64>,
+}
+
+/// A receiver of the program that had no time for some of its pictures, counted since it
+/// connected.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ReceiverLate {
+    pub name: String,
+    /// The pictures that came to it, those it then left out as late with them.
+    pub received: u64,
+    /// Those it didn't show for want of time.
+    pub late: u64,
+    /// Of those, the ones in this machine's memory or on its GPU that the switcher wrote over
+    /// before the receiver had copied them. Where this grows and `received` doesn't, it shows
+    /// nothing.
+    pub gone: u64,
+}
+
 /// On when the state doesn't say (a state from before the field).
 fn yes() -> bool {
     true
+}
+
+/// An input's pictures in the program's frames when its rate is another (59.94 in 60, 24 in
+/// 60): repeated or passed over evenly, by their times.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct InputRate {
+    /// Its pictures are placed so now.
+    pub placed: bool,
+    /// Frames so far that showed one of its pictures again, and pictures no frame showed.
+    pub repeated: u64,
+    pub dropped: u64,
+}
+
+/// How an input's interlaced pictures are taken (`input_fields`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct InputFields {
+    /// `auto` (when its source says they are interlaced), `off` or `on`.
+    pub deinterlace: String,
+    /// The field taken first: `auto` (top), `top` or `bottom`.
+    pub order: String,
+    /// Its source says its pictures are interlaced.
+    pub interlaced: bool,
+    /// Its pictures deinterlaced so far.
+    pub deinterlaced: u64,
+}
+
+/// The colours an input's pictures come in, as its source says them.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct InputColours {
+    /// `bt_601`, `bt_709` or `bt_2020`.
+    pub matrix: String,
+    /// `limited` or `full`.
+    pub range: String,
+    pub primaries: String,
+    /// `bt_709` (SDR), `bt_2100_pq` or `bt_2100_hlg`.
+    pub transfer: String,
+    /// They aren't the program's: each picture is converted as it comes.
+    pub converted: bool,
 }
 
 /// An input's delays (`input_delay`).
@@ -249,16 +505,20 @@ pub struct InputDelay {
     /// stamped that much earlier.
     #[serde(default)]
     pub desk_short_ms: f64,
-    /// The pictures it holds back now, and their memory in MiB (here and on the GPU, as
-    /// allocated).
+    /// The pictures it holds back now or keeps for the delay inputs that show it, and their
+    /// memory in MiB (here and on the GPU, as allocated).
     pub held: u32,
     pub held_mb: f64,
-    /// The most memory its held pictures may take, MiB (`SwitcherConfig::held_mb`, else
-    /// `IDN_SWITCHER_HELD_MB`; each input's own).
+    /// The most memory its held pictures may take, MiB (`delay_memory`'s `held_mb`, else
+    /// `SwitcherConfig::held_mb`, else `IDN_SWITCHER_HELD_MB`; each input's own).
     #[serde(default)]
     pub held_mb_most: f64,
+    /// The most memory its pictures kept for the delay inputs that show it may take, MiB
+    /// (`SwitcherConfig::delay_mb`, else `IDN_SWITCHER_DELAY_MB`); null: no limit.
+    #[serde(default)]
+    pub delay_mb_most: Option<f64>,
     /// How long its pictures are held as asked, ms: `picture_ms`, and `sound_ms` below
-    /// zero added.
+    /// zero added; a delay input's delay too.
     #[serde(default)]
     pub hold_ms: u32,
     /// How long the picture shown last was really held, ms: `hold_ms`, or less while the
@@ -266,10 +526,55 @@ pub struct InputDelay {
     #[serde(default)]
     pub reached_ms: u32,
     /// While its hold is cut short (its oldest held pictures shown early), what cuts it:
-    /// `pictures` (the most held, 300) or `memory` (`held_mb_most`); else null. A problem
+    /// `pictures` (the most held, 300) or `memory` (`held_mb_most`), a delay input's delay
+    /// `delay_memory` (`delay_mb_most`); else null. A problem
     /// (`delay_short`) while it lasts.
     #[serde(default)]
     pub cut_short: Option<String>,
+    /// The memory its delays as they are set need, MiB (its own picture delay, and the longest
+    /// delay input that shows it), by the size of its pictures now and how many come; 0
+    /// without a delay, or while no picture comes.
+    #[serde(default)]
+    pub needs_mb: f64,
+    /// What of that this machine hasn't got free, beside what is held already, MiB; null: it
+    /// has it all, or that isn't known. Nothing is cut for it. A problem
+    /// (`delay_needs_memory`) while it lasts.
+    #[serde(default)]
+    pub needs_short_mb: Option<f64>,
+    /// What of `held_mb` is on the GPU, MiB, and the most that stays there
+    /// (`SwitcherConfig::kept_gpu_mb`, else `IDN_SWITCHER_KEPT_GPU_MB`; null: a build without
+    /// a GPU's code): past it the newest are read into this memory, as far as the program's
+    /// frames leave time for it (`SwitcherConfig::kept_gpu_read`).
+    #[serde(default)]
+    pub gpu_mb: f64,
+    #[serde(default)]
+    pub gpu_mb_most: Option<f64>,
+    /// The pictures read into this memory for that so far, and those past it that couldn't be
+    /// at the last look (they stay on the GPU and are tried again; 2, the most tried at a look:
+    /// none can be, until one is read).
+    #[serde(default)]
+    pub brought_down: u64,
+    #[serde(default)]
+    pub gpu_stuck: u32,
+    /// How long it has kept more there than it may (`gpu_mb_most`, or its part of `gpu_kept`'s
+    /// `mb_most`), s: its pictures come faster than they are read, or can't be read; null: it
+    /// doesn't. A problem (`delay_fills_gpu`) once it has lasted a few seconds.
+    #[serde(default)]
+    pub gpu_over_s: Option<f64>,
+    /// Of so many of its delayed pictures it keeps one, the others aren't shown late: 1, all of
+    /// them, or more while they need more of the GPU's memory than they may take and reading them
+    /// from there would hold up the program's frames, or they can't be read. All
+    /// of them again only once those of that time have been shown. A problem (`delay_thinned`)
+    /// while it lasts.
+    #[serde(default)]
+    pub one_in: u32,
+    /// The pictures left out for that so far.
+    #[serde(default)]
+    pub left_out: u64,
+    /// The frames so far in which this input showed the picture before once more: the next one
+    /// had been read from the GPU, and there was no time in the frame for it to go up again.
+    #[serde(default)]
+    pub shown_again: u64,
 }
 
 /// What an input is: exactly one of these.
@@ -460,6 +765,35 @@ pub struct Chroma {
     pub program_out: String,
 }
 
+/// How the program is mixed (§S.9): on its coded samples or in linear light.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Mixing {
+    /// The setting: `auto`, `linear` or `coded`.
+    pub setting: String,
+    /// The SDR white's part up to which light stays as it is (0–1), where brighter light is
+    /// brought under it.
+    pub knee: f64,
+    /// The nits that become the SDR white there.
+    pub peak_nits: f64,
+    /// The mode in use: `coded` or `linear`.
+    pub mode: String,
+    /// Why, e.g. `the GPU keeps up: 3.1 ms a frame of 10.0 ms allowed`.
+    pub why: String,
+    /// The mode that is taken once nothing is on the program; null: none waits.
+    pub waiting: Option<String>,
+    /// What a dissolve took in linear light when this GPU was tried, and the most it may take
+    /// for `auto` to use it, ms; null: not measured.
+    pub trial_ms: Option<f64>,
+    pub limit_ms: Option<f64>,
+    /// Times the mode changed since the start; of those, with something on the program (the
+    /// GPU failed).
+    pub switches: u64,
+    pub changed_on_air: u64,
+    /// Frames too large for the GPU, mixed by the CPU on their coded samples while the mode
+    /// was linear.
+    pub cpu_frames: u64,
+}
+
 /// The operator's monitor.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Monitor {
@@ -523,6 +857,10 @@ pub struct RecordingSettings {
     pub iso_gives_way_after_s: f64,
     /// How long all has to be well for a step back, seconds.
     pub iso_back_after_s: f64,
+    /// A recording has an encoder of its own with settings made for a file, not the streams'
+    /// encode made for live viewers. `null`: as the site says (`gateway.recording_own_encoder`,
+    /// false without it).
+    pub own_encoder: Option<bool>,
     /// The streams and recordings that ran start again by themselves after a crash, a
     /// recording in a new file.
     pub start_again: bool,
@@ -541,6 +879,7 @@ impl Default for RecordingSettings {
             iso_gives_way: true,
             iso_gives_way_after_s: 2.0,
             iso_back_after_s: 20.0,
+            own_encoder: None,
             start_again: true,
             back_on_air: true,
         }
@@ -646,6 +985,10 @@ pub struct Stream {
     pub error: String,
     /// The platform's answer typed (`auth_expired`, …).
     pub reason: Option<String>,
+    /// The encoder it is fed from (`encoders[].id`): the same for those that share one; 0:
+    /// none any more.
+    #[serde(default)]
+    pub encode: u64,
     /// The encoder not keeping up.
     pub overloaded: bool,
     pub bytes: u64,
@@ -714,6 +1057,23 @@ pub struct Stream {
     /// The sent rate, recent: `{at, kbps}`.
     #[serde(default)]
     pub sent_history: Vec<Value>,
+}
+
+/// An encoder running for streams and recordings.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Encoder {
+    pub id: u64,
+    /// `h264`, `hevc` or `av1`.
+    pub codec: String,
+    /// The size it fits the picture into (`1280x720`); null: the program's own.
+    pub size: Option<String>,
+    /// The video bit rate it encodes at now.
+    pub video_kbps: f64,
+    /// For one alone (an adaptive stream, a recording with an encoder of its own), and
+    /// recordings of what that is sent.
+    pub own: bool,
+    /// The streams and recordings it feeds (`streams[].id`).
+    pub streams: Vec<u64>,
 }
 
 /// Something wrong now.

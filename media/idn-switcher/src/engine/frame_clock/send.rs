@@ -10,11 +10,11 @@ impl Clock {
         &mut self,
         sh: &Shared,
         rs: &State,
-        inputs: &BTreeMap<u32, Arc<Slot>>,
+        pics: &Pictures,
         stamps: (i64, i64),
     ) {
         if let Some(po) = &sh.outs.preview_out {
-            self.preview.frame(po, sh, rs, inputs, &self.black, stamps);
+            self.preview.frame(po, sh, rs, pics, &self.black, stamps);
         }
     }
 
@@ -22,29 +22,36 @@ impl Clock {
     /// its closed captions.
     pub(super) fn send_program(&mut self, sh: &Shared, out: Composed, stamps: (i64, i64)) {
         let (w, h) = (self.w, self.h);
-        // An HDR program composed on the GPU (P216, or P016 when written 4:2:0), taken
-        // before the program's 8-bit planes borrow the GPU below.
+        // An HDR program composed on the GPU (read back, there, or both), taken before the
+        // program's 8-bit planes borrow the GPU below.
         #[cfg(feature = "gpu")]
         let hdr_from_gpu = if sh.outs.program_hdr.is_some() {
-            self.gpu.as_mut().and_then(|g| g.take_hdr())
+            self.gpu
+                .as_mut()
+                .and_then(|g| g.take_hdr_program())
+                .map(hdr_sender::Sixteen::from)
         } else {
             None
         };
         #[cfg(not(feature = "gpu"))]
-        let hdr_from_gpu: Option<(Vec<u16>, bool)> = None;
+        let hdr_from_gpu: Option<hdr_sender::Sixteen> = None;
         // Composed on the GPU and still there: shared from there too (§E.27). Passed
         // through as it came: uploaded once, while a receiver here takes it on the GPU.
-        // Left for the shared memory to read straight from the GPU's mapped memory.
+        // One left for its receivers to read goes with what reads it.
         #[cfg(feature = "gpu")]
-        let (on_gpu, ring) = match (&out, self.gpu.as_mut()) {
+        let later = self.gpu.as_mut().and_then(|g| g.take_read_later());
+        #[cfg(feature = "gpu")]
+        let on_gpu = match (&out, self.gpu.as_mut()) {
             (Composed::Owned(_), Some(g)) => {
                 let g: &crate::gpu::Gpu = g;
-                (g.program_on_gpu(), g.read_pending().then_some(g))
+                g.program_on_gpu()
             }
-            (Composed::Shared(p), Some(g)) if sh.outs.program_out.wants_gpu_pictures() => {
-                (g.upload_program(p), None)
+            (Composed::Shared(p), Some(g))
+                if sh.outs.program_hdr.is_none() && sh.outs.program_out.wants_gpu_pictures() =>
+            {
+                g.upload_program(p)
             }
-            _ => (None, None),
+            _ => None,
         };
         // An HDR program's 8-bit planes stay 4:2:2 (made HDR from them on the CPU, when
         // they are): its own chroma is the HDR picture's, taken down in 16 bits.
@@ -85,10 +92,39 @@ impl Clock {
         caption_next(sh, self.num, self.den);
         let hdr = (hdr_from_gpu, hdr_420 == Some(true));
         #[cfg(feature = "gpu")]
-        send_program_picture(sh, f, (w, h), hdr, on_gpu, ring);
+        let later = later.filter(|from| {
+            // (A recorder came since the frame was started: read here, this once.)
+            let here = reads_here(&sh.outs.program_out, hdr_420.is_some(), on_gpu.is_some());
+            if here {
+                let sizes = f.planes.iter().map(|p| (p.width, p.height)).collect();
+                let read = idn_open_protocol::picture::Planes8::later(sizes, from.clone(), false);
+                f.planes = read.made().clone();
+            }
+            !here
+        });
+        #[cfg(feature = "gpu")]
+        send_program_picture(sh, f, (w, h), hdr, on_gpu, later);
         #[cfg(not(feature = "gpu"))]
         send_program_picture(sh, f, (w, h), hdr);
     }
+}
+
+/// Whether a frame left for its receivers to read is read on this thread after all: for an
+/// HDR program (`hdr`), made from the samples, and for a recorder or stream that takes them, or
+/// that takes the picture on the GPU where it isn't there (`on_gpu`).
+#[cfg(feature = "gpu")]
+fn reads_here(out: &Output, hdr: bool, on_gpu: bool) -> bool {
+    hdr || out.taps_want_samples() || (!on_gpu && out.gpu_taps_wanting())
+}
+
+/// Whether something in this process takes each of `out`'s pictures, none to be left out: a
+/// recording, a stream.
+fn every_picture_taken(out: &Output) -> bool {
+    #[cfg(feature = "gpu")]
+    if out.gpu_taps_wanting() {
+        return true;
+    }
+    out.taps_want_samples()
 }
 
 /// The planes made from the last shared picture of the program (or of a mix), with their
@@ -182,61 +218,42 @@ fn caption_next(sh: &Shared, num: u64, den: u64) {
 }
 
 /// The program's picture `f` (`size`) sent: an HDR program made HDR on its own thread
-/// (from the GPU's 16-bit picture in `hdr`, P216 or P016 (`true`), when there is one) and
-/// sent 4:2:0 when `hdr.1` says so; else sent from the GPU (`on_gpu`) or read back from it
-/// (`ring`) where it is still there, or from memory.
+/// (or as the GPU composed it in HDR, in `hdr`, when it did) and sent 4:2:0 when `hdr.1` says
+/// so; else sent from the GPU (`on_gpu`) where it is still there, for its receivers to read from
+/// there (`later`), or from memory.
 fn send_program_picture(
     sh: &Shared,
     f: PlanarFrame,
     size: (usize, usize),
-    (hdr_from_gpu, hdr_420): (Option<(Vec<u16>, bool)>, bool),
+    (hdr_from_gpu, hdr_420): (Option<hdr_sender::Sixteen>, bool),
     #[cfg(feature = "gpu")] on_gpu: Option<(&wgpu::Buffer, [idn_open_protocol::gpu::PlaneAt; 3])>,
-    #[cfg(feature = "gpu")] ring: Option<&crate::gpu::Gpu>,
+    #[cfg(feature = "gpu")] later: Option<Arc<crate::gpu::ReadLater>>,
 ) {
     let (w, h) = size;
     // An HDR program: made HDR and sent on its own thread (the frame clock never
     // waits for the conversion).
     if let Some(hdr) = &sh.outs.program_hdr {
-        // Composed in HDR on the GPU: sent as it came back (P216 or P016), in the other
-        // layout only for the frame after the feed changed (pipelined).
-        if let Some((data, is_420)) = hdr_from_gpu {
+        let recorded = every_picture_taken(&sh.outs.program_out);
+        // Composed in HDR on the GPU: sent as it is, in the other layout only for the frame
+        // after the feed changed (pipelined).
+        if let Some(picture) = hdr_from_gpu {
             sh.comp.hdr_path.store(1, Ordering::Relaxed);
-            hdr.send_hdr16(data, is_420, (w, h), (f.timecode, f.timestamp), hdr_420);
+            let stamps = (f.timecode, f.timestamp);
+            hdr.send_hdr16(picture, (w, h), stamps, hdr_420, recorded);
         } else {
             sh.comp.hdr_path.store(2, Ordering::Relaxed);
             #[cfg(feature = "gpu")]
-            let f = match ring {
-                Some(g) if f.planes.first().is_some_and(|p| p.data.is_empty()) => {
-                    let mut f = f;
-                    let mut planes: Vec<Plane> = (*f.planes).clone();
-                    for p in &mut planes {
-                        p.data = vec![0; p.width * p.height];
-                    }
-                    let mut bufs: Vec<&mut [u8]> =
-                        planes.iter_mut().map(|p| &mut p.data[..]).collect();
-                    g.read_into(&mut bufs);
-                    f.planes = Arc::new(planes);
-                    f
-                }
-                _ => f,
-            };
-            #[cfg(feature = "gpu")]
-            let _ = on_gpu;
-            hdr.send(f, hdr_420);
+            let _ = (on_gpu, later);
+            hdr.send(f, hdr_420, recorded);
         }
     } else {
         // (A frame left on the GPU has planes with sizes only: sent so, or not at all.)
         #[cfg(feature = "gpu")]
-        let _ = match (on_gpu, ring) {
-            (Some((buffer, from)), Some(g)) => {
-                sh.outs
-                    .program_out
-                    .send_planes_gpu_filled(f, buffer, &from, &mut |p| g.read_into(p))
+        let _ = match (on_gpu, later) {
+            (Some((buffer, at)), Some(from)) => {
+                (sh.outs.program_out).send_planes_gpu_later(f, buffer, &at, from)
             }
-            (None, Some(g)) => sh
-                .outs
-                .program_out
-                .send_planes_filled(f, &mut |p| g.read_into(p)),
+            (None, Some(from)) => sh.outs.program_out.send_planes_later(f, from),
             (on_gpu, None) => match on_gpu {
                 Some((buffer, from)) if f.planes.first().is_some_and(|p| p.data.is_empty()) => {
                     sh.outs.program_out.send_planes_gpu_sizes(f, buffer, &from)
@@ -251,39 +268,17 @@ fn send_program_picture(
     }
 }
 
-/// Into `into` (emptied first), by input, the newest picture of each input recorded on its
-/// own: shared, not copied, for [`iso_frame`].
-pub(in crate::engine) fn tapped_pictures(
-    inputs: &BTreeMap<u32, Arc<Slot>>,
-    into: &mut Vec<(u32, Arc<Frame>)>,
-) {
-    into.clear();
-    for (&id, slot) in inputs {
-        if slot.rec.iso.lock_ok().is_empty() {
-            continue;
-        }
-        if let Some(pic) = slot.pics.latest.lock_ok().clone() {
-            into.push((id, pic));
-        }
-    }
-}
-
-/// ISO recording: each tapped input's picture in `pictures`, stamped as this program frame
+/// ISO recording: each tapped input's picture of this frame (the one the program has at this
+/// stamp, not one that came while the frame was made), stamped as this program frame
 /// (`stamps`: its files line up with the program's). Its sound goes by itself
 /// ([`iso_stretch`]).
-pub(in crate::engine) fn iso_frame(
-    inputs: &BTreeMap<u32, Arc<Slot>>,
-    pictures: &[(u32, Arc<Frame>)],
-    stamps: (i64, i64),
-) {
-    for (&id, slot) in inputs {
-        let mut iso = slot.rec.iso.lock_ok();
-        if iso.is_empty() {
+pub(in crate::engine) fn iso_frame(pics: &Pictures, stamps: (i64, i64)) {
+    for p in pics.all() {
+        let Some(pic) = &p.pic else {
             continue;
-        }
-        if let Some((_, pic)) = pictures.iter().find(|p| p.0 == id) {
-            iso.retain(|(_, tx, _, state)| iso_picture(tx, state, pic, stamps));
-        }
+        };
+        let mut iso = p.slot.rec.iso.lock_ok();
+        iso.retain(|(_, tx, _, state)| iso_picture(tx, state, pic, stamps));
     }
 }
 
@@ -344,7 +339,9 @@ pub(in crate::engine) fn planar(planes: Arc<Vec<Plane>>, w: usize, h: usize) -> 
         planes,
         timestamp: None,
         timecode: None,
+        own_clock: false,
         audio: None,
         coded: None,
+        color: None,
     }
 }

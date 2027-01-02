@@ -61,20 +61,30 @@ impl Service {
         s["format_next"] = json!(self.format_next());
         // Saved destinations, without their keys ("Go live" with the ticked ones).
         s["destinations"] = self.destinations_state();
-        // Encoders running for the streams and recordings (each ISO and mix has its own).
+        // Encoders running for the streams and recordings (each ISO and mix has its own), and
+        // who shares which.
         #[cfg(feature = "ffmpeg")]
         {
-            s["encodes"] = json!(
-                self.streams
-                    .gateways()
-                    .iter()
-                    .map(|g| g.encodes())
-                    .sum::<usize>()
-            );
+            let encoders = self.streams.encoders();
+            s["encodes"] = json!(encoders.len());
+            s["encoders"] = json!(encoders);
         }
         s["starters"] = starters_list(STARTERS);
         // (Before the problems: a file that can't be read is one.)
         s["media"] = self.media.state();
+        #[cfg(feature = "ffmpeg")]
+        {
+            s["clip_node_away"] = json!(self.media.files.clips.when_node_away().name());
+            // Those whose player's pictures come unencrypted now.
+            for (id, entry) in s["media"].as_object_mut().into_iter().flatten() {
+                if id
+                    .parse::<u32>()
+                    .is_ok_and(|id| self.sw.taken_unencrypted(id))
+                {
+                    entry["unencrypted"] = json!(true);
+                }
+            }
+        }
         // What is wrong now (§S.37).
         s["problems"] = Value::Array(self.problems_of(&s));
         s["screens"] = self.displays.status();
@@ -126,7 +136,8 @@ impl Service {
                 self.sw
                     .network_sources()
                     .into_iter()
-                    .filter(|n| !rules::own_source(n, &own))
+                    .filter(|(n, _)| !rules::own_source(n, &own))
+                    .map(|(n, by)| json!({"name": n, "found_by": by.name()}))
                     .collect::<Vec<_>>()
             );
             // The show's version, for `show_set`'s and the cue edits' `if_version`.

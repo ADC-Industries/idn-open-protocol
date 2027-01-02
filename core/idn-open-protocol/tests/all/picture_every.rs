@@ -37,8 +37,10 @@ fn a_preview_gets_one_picture_in_n() {
                     planes: Arc::new(vec![plane(w, 120), plane(w / 2, 128), plane(w / 2, 128)]),
                     timestamp: None,
                     timecode: None,
+                    own_clock: false,
                     audio: None,
                     coded: None,
+                    color: None,
                 });
                 sent.fetch_add(1, Ordering::Relaxed);
                 std::thread::sleep(Duration::from_millis(10));

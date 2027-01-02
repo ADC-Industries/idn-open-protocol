@@ -28,8 +28,39 @@ pub(super) enum Ready {
     #[cfg(feature = "ffmpeg")]
     List(Value, Vec<idn_ffmpeg::player::ListItem>),
     Slideshow(Slideshow),
-    /// A title, with its pictures from an address or the library read.
+    /// A title, with its pictures read.
     Title(Box<crate::title::Title>, TitlePictures),
+}
+
+/// The titles' pictures read lately, for as long as a title shows them: one that many titles
+/// show is read once.
+#[derive(Default)]
+pub(super) struct TitlesRead {
+    /// Those being read now, by name.
+    now: Arc<UnderWay<String>>,
+    known: Mutex<std::collections::BTreeMap<String, KnownPicture>>,
+}
+
+/// A picture read, and its file's stamp then.
+type KnownPicture = (std::sync::Weak<crate::title::Picture>, crate::FileStamp);
+
+impl TitlesRead {
+    /// The picture `file` as it was read, if it is still shown and its file is `stamp` still.
+    fn get(&self, file: &str, stamp: Option<crate::FileStamp>) -> Option<TitlePicture> {
+        let known = self.known.lock_ok();
+        let (picture, then) = known.get(file)?;
+        let picture = picture.upgrade().filter(|_| stamp == Some(*then))?;
+        Some(TitlePicture { picture, stamp })
+    }
+
+    /// `p` was read as `file`. (One without a stamp may have changed since: not kept.)
+    fn put(&self, file: &str, p: &TitlePicture) {
+        let mut known = self.known.lock_ok();
+        known.retain(|_, k| k.0.strong_count() > 0);
+        if let Some(stamp) = p.stamp {
+            known.insert(file.to_owned(), (Arc::downgrade(&p.picture), stamp));
+        }
+    }
 }
 
 /// Why a saved input's files aren't waited for any more.
@@ -375,27 +406,7 @@ impl MediaFiles {
         }
         if x["title"].is_object() {
             let title = crate::title::Title::from_json(&x["title"])?;
-            let mut pictures = TitlePictures::new();
-            // (A file of this machine is read once for all its titles, as they are set.)
-            let far = |n: &str| n.contains("://") || n.starts_with("library:");
-            for file in title.pictures() {
-                if !far(file) {
-                    // (Its disk answers: the titles' own read of it, which others wait for,
-                    // doesn't hang.)
-                    let read = self.resolve(file).ok().map(std::fs::File::open);
-                    let mut first = [0u8];
-                    if let Some(Ok(mut f)) = read {
-                        let _ = std::io::Read::read(&mut f, &mut first);
-                    }
-                    continue;
-                }
-                if !pictures.contains_key(file) {
-                    go_on()?;
-                    if let Some(p) = self.title_picture(file, gone)? {
-                        pictures.insert(file.to_owned(), p);
-                    }
-                }
-            }
+            let pictures = self.title_pictures(&title.pictures(), gone)?;
             return Ok(Ready::Title(Box::new(title), pictures));
         }
         if x["slideshow"].is_object() {
@@ -441,6 +452,37 @@ impl MediaFiles {
         Ok(OpenFile::Played(Box::new(opened)))
     }
 
+    /// The pictures `names` of titles read, each file opened once; one that a title shows
+    /// already isn't read again unless its file changed. `gone` is asked before each.
+    pub(super) fn title_pictures(
+        &self,
+        names: &[&str],
+        gone: &(dyn Fn() -> bool + Sync),
+    ) -> Result<TitlePictures, String> {
+        let mut pictures = TitlePictures::new();
+        for file in names.iter().copied() {
+            if pictures.contains_key(file) {
+                continue;
+            }
+            // (Read for another title meanwhile: once is enough.)
+            let one = self.titles_read.now.wait(file.to_owned(), usize::MAX, gone);
+            let _one = one.ok_or(NOT_WAITED_FOR)?;
+            if file.starts_with("library:") {
+                self.resolve_until(file, gone)?;
+            }
+            let p = match self.titles_read.get(file, self.stamp(file)) {
+                Some(p) => p,
+                None => match self.title_picture(file, gone)? {
+                    Some(p) => p,
+                    None => continue,
+                },
+            };
+            self.titles_read.put(file, &p);
+            pictures.insert(file.to_owned(), p);
+        }
+        Ok(pictures)
+    }
+
     /// A title's picture `file` read, as the titles' own loader reads it (`None`: this
     /// build has none).
     #[cfg(feature = "ffmpeg")]
@@ -465,6 +507,15 @@ impl MediaFiles {
         _gone: &(dyn Fn() -> bool + Sync),
     ) -> Result<Option<TitlePicture>, String> {
         Ok(None)
+    }
+
+    /// Whether any file is marked bad, so that [`ask_again`](Self::ask_again) may ask a disk.
+    pub(super) fn any_bad(&self) -> bool {
+        #[cfg(feature = "ffmpeg")]
+        let bad = self.clips.any_bad();
+        #[cfg(not(feature = "ffmpeg"))]
+        let bad = false;
+        bad
     }
 
     /// Someone asks for the pictures `names` by hand: those marked bad are tried anew.
@@ -954,6 +1005,7 @@ mod tests {
             trying: Arc::default(),
             asking: Arc::default(),
             opening: Arc::default(),
+            titles_read: Default::default(),
             held: Default::default(),
             #[cfg(feature = "ffmpeg")]
             clips: Arc::default(),

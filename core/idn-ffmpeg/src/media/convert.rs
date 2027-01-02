@@ -15,6 +15,7 @@ use super::*;
 use crate::encode::FfEncoder;
 use crate::mux::{AacEncoder, About, Muxer, StreamSpec};
 use idn_open_protocol::codec::{Codec, EncoderConfig, VideoEncoder};
+use idn_open_protocol::fields::Deinterlacer;
 use idn_open_protocol::scale::fit_within;
 use idn_open_protocol::shq::{Fourcc, Plane};
 use std::sync::Arc;
@@ -249,7 +250,7 @@ struct VideoOut {
     /// The second scaler's output, kept between pictures.
     scaled2: Option<Frame>,
     /// The previous picture as decoded (for the deinterlacer's motion test).
-    prev: Option<Vec<Vec<u8>>>,
+    fields: Deinterlacer,
     /// The last picture placed and the next output frame's number.
     last: Option<Vec<Plane>>,
     n: u64,
@@ -402,6 +403,7 @@ impl Job<'_> {
                 frame_rate: rate,
                 bitrate: 0,
                 keyframe_interval: 0,
+                ..Default::default()
             };
             let enc = match make {
                 Make::Asked(cfg, ffmpeg) => {
@@ -442,7 +444,7 @@ impl Job<'_> {
                 scaler: None,
                 scaler2: None,
                 scaled2: None,
-                prev: None,
+                fields: Deinterlacer::default(),
                 last: None,
                 n: 0,
                 written: 0,
@@ -834,14 +836,8 @@ impl VideoOut {
     /// A decoded picture as the output's: 4:2:0, deinterlaced, upright, its size, limited
     /// range.
     fn ready(&mut self, f: FrameRef) -> io::Result<Vec<Plane>> {
-        // SAFETY: a FrameRef points at a live frame (its contract).
-        let flags = unsafe { (*f.0).flags };
-        let frame_interlaced = flags & FLAG_INTERLACED != 0;
-        let tff = if frame_interlaced {
-            flags & FLAG_TOP_FIELD_FIRST != 0
-        } else {
-            self.file_tff
-        };
+        let frame_interlaced = f.fields().is_some();
+        let tff = f.fields().unwrap_or(self.file_tff);
         let deint = match self.deinterlace {
             Deinterlace::On => true,
             Deinterlace::Off => false,
@@ -872,12 +868,9 @@ impl VideoOut {
             )?;
             let mut p = i420_planes(vf);
             if deint {
-                let now: Vec<Vec<u8>> = p.iter().map(|x| x.data.clone()).collect();
                 for (k, pl) in p.iter_mut().enumerate() {
-                    let prev = self.prev.as_ref().map(|v| v[k].as_slice());
-                    deinterlace_plane(&mut pl.data, prev, pl.width, pl.height, tff);
+                    self.fields.plane(k, &mut pl.data, pl.width, pl.height, tff);
                 }
-                self.prev = Some(now);
                 self.deinterlaced += 1;
             }
             if quarters != 0 {
@@ -934,10 +927,6 @@ fn i420_planes(f: VideoFrame) -> Vec<Plane> {
         .collect()
 }
 
-/// `AV_FRAME_FLAG_INTERLACED` and `AV_FRAME_FLAG_TOP_FIELD_FIRST` (FFmpeg's frame flags).
-const FLAG_INTERLACED: c_int = 1 << 3;
-const FLAG_TOP_FIELD_FIRST: c_int = 1 << 4;
-
 /// The encoder for `ec`, opened as every encoder is
 /// ([`crate::encode::open_video_encoder`]): with `gpu` the GPU's for its codec where it
 /// opens (the CPU's first on a machine set to the CPU), else the CPU's.
@@ -954,6 +943,7 @@ fn open_video(
     let need = crate::encode::Need {
         global_header: true,
         must_have: true,
+        at_leisure: false,
     };
     let (e, b, _) = crate::encode::open_video_encoder(ff, ec, side, need)?;
     Ok((e, b.label()))
@@ -1027,57 +1017,6 @@ fn pick_rate(want: Option<(u32, u32)>, avg: f64, base: f64) -> (u32, u32) {
 fn default_bitrate(codec: Codec, (w, h): (usize, usize), fps: f64) -> u64 {
     let k = if codec == Codec::H264 { 0.12 } else { 0.072 };
     ((w * h) as f64 * fps * k).clamp(1e6, 60e6) as u64
-}
-
-/// One plane deinterlaced in place, one picture a frame: the first field's lines kept
-/// (`tff`: the top's, even lines), the other's rebuilt. A sample of the other field that
-/// hasn't changed since `prev` (nor its neighbours above and below) is kept as it is (a
-/// still part keeps its full detail); one that moved is made from the lines above and
-/// below along the direction they match best (an edge kept sharp), a little moved: half
-/// of each.
-fn deinterlace_plane(data: &mut [u8], prev: Option<&[u8]>, w: usize, h: usize, tff: bool) {
-    if h < 3 || w == 0 || data.len() < w * h {
-        return;
-    }
-    let src = data.to_vec();
-    let at =
-        |y: usize, x: isize| -> i32 { i32::from(src[y * w + x.clamp(0, w as isize - 1) as usize]) };
-    let first = if tff { 1 } else { 0 };
-    for y in (first..h).step_by(2) {
-        // The kept lines around it (both of the kept field).
-        let up = if y == 0 { 1 } else { y - 1 };
-        let dn = if y + 1 < h { y + 1 } else { y - 1 };
-        for x in 0..w {
-            let xi = x as isize;
-            let (a0, b0) = (at(up, xi), at(dn, xi));
-            let mut best = ((a0 - b0).abs(), (a0 + b0 + 1) / 2);
-            for d in [-1isize, 1] {
-                let (a, b) = (at(up, xi + d), at(dn, xi - d));
-                // (Straight up and down unless a slant matches clearly better.)
-                if (a - b).abs() + 8 < best.0 {
-                    best = ((a - b).abs(), (a + b + 1) / 2);
-                }
-            }
-            let spatial = best.1;
-            let i = y * w + x;
-            let own = i32::from(src[i]);
-            let v = match prev {
-                Some(p) if p.len() >= w * h => {
-                    let d = |k: usize| (i32::from(src[k]) - i32::from(p[k])).abs();
-                    let moved = d(i).max(d(up * w + x)).max(d(dn * w + x));
-                    if moved < 10 {
-                        own
-                    } else if moved < 24 {
-                        (own + spatial + 1) / 2
-                    } else {
-                        spatial
-                    }
-                }
-                _ => spatial,
-            };
-            data[i] = v.clamp(0, 255) as u8;
-        }
-    }
 }
 
 /// Runs `job` on a thread of its own at a low priority, which ends with it: the caller's
@@ -1241,28 +1180,6 @@ mod tests {
         assert!(
             rates_differ(29.6, 30.0) && !rates_differ(29.97, 29.97) && !rates_differ(0.0, 30.0)
         );
-    }
-
-    #[test]
-    fn deinterlacing_rebuilds_the_other_field_where_it_moved() {
-        // Combing: even lines 200, odd lines 50 (the second field elsewhere).
-        let (w, h) = (8, 8);
-        let mut d: Vec<u8> = (0..h)
-            .flat_map(|y| vec![if y % 2 == 0 { 200 } else { 50 }; w])
-            .collect();
-        deinterlace_plane(&mut d, None, w, h, true);
-        assert!(d.iter().all(|&v| v == 200), "{d:?}");
-        // Still since the last picture: kept as it is.
-        let still: Vec<u8> = (0..w * h).map(|i| (i * 3 % 256) as u8).collect();
-        let mut s = still.clone();
-        deinterlace_plane(&mut s, Some(&still), w, h, true);
-        assert_eq!(s, still);
-        // Bottom field first: the odd lines kept.
-        let mut b: Vec<u8> = (0..h)
-            .flat_map(|y| vec![if y % 2 == 0 { 200 } else { 50 }; w])
-            .collect();
-        deinterlace_plane(&mut b, None, w, h, false);
-        assert!(b.iter().all(|&v| v == 50), "{b:?}");
     }
 
     #[test]

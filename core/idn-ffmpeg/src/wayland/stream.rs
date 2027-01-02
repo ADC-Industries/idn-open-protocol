@@ -450,12 +450,13 @@ impl ScreenStream {
     /// that imports the desktop's DMA-BUF pictures, planar on that GPU (nothing through
     /// this memory), shared memory again if a picture can't be read there. With each new
     /// picture its timestamp: the moment the desktop captured it (its buffer's header,
-    /// else when it came); `None` with a repeat.
+    /// else when it came); `None` with a repeat. `sink` says whether it still takes such
+    /// pictures: `false` for one on the GPU, and they come through shared memory from then on.
     pub fn start(
         grant: Grant,
         period: std::time::Duration,
         gpu: Option<ShareDevice>,
-        mut sink: impl FnMut(usize, usize, Shot, Option<i64>) + Send + 'static,
+        mut sink: impl FnMut(usize, usize, Shot, Option<i64>) -> bool + Send + 'static,
     ) -> io::Result<ScreenStream> {
         let lib = lib()?;
         let pictures = Arc::new(AtomicU64::new(0));
@@ -603,7 +604,12 @@ impl ScreenStream {
                     // A new picture stamped when it was captured, a repeat when sent.
                     if let Some((w, h, shot)) = &last {
                         let taken = fresh.take().map(idn_open_protocol::api::timestamp_at);
-                        sink(*w, *h, shot.clone(), taken);
+                        if !sink(*w, *h, shot.clone(), taken) {
+                            last = None;
+                            if !nd.swap(true, Ordering::Relaxed) {
+                                memory_only(&rq);
+                            }
+                        }
                     }
                     next = (next + period).max(clock.elapsed());
                 }

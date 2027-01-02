@@ -1,5 +1,5 @@
 //! `idn-node group-setup` and `group-remove` (Windows, as administrator; the installer
-//! runs them): the local group `idn`, whose members' programs share `machine/1` rings
+//! runs them): the local group `idn`, whose members' programs share `machine/2` rings
 //! through memory (idn-extensions.md §E.26), made when missing with the user signed in at
 //! the console added, and removed on uninstall only when made here. Linux: `idn-node
 //! install` makes the group (it is the Node's socket group too).

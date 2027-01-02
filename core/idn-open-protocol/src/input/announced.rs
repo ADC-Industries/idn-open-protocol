@@ -20,6 +20,9 @@ pub(super) struct Announced {
     pub(super) run: Option<String>,
     /// Whether it offers the IDN link.
     pub(super) link: bool,
+    /// The Discovery Server's list has it; else it was heard by mDNS. (Both can be while there is
+    /// a list: what was heard before it was there is still passed on for a while.)
+    pub(super) listed: bool,
     /// It left the list, or wasn't in it for [`SETTLED`]: announced just now, not left over
     /// from a program that died.
     pub(super) fresh: bool,
@@ -48,6 +51,7 @@ impl Watch {
             interface: cfg.interface,
             discovery_server: cfg.discovery_server.clone(),
             secure: cfg.secure.clone(),
+            mdns_fallback: None,
         };
         // (Without the thread, the usual looks find the source, a second or two later.)
         let _ = std::thread::Builder::new()
@@ -62,17 +66,18 @@ impl Watch {
                 let mut runs: Vec<(Option<String>, bool)> = Vec::new();
                 while !ended.load(Ordering::Relaxed) {
                     // (Not the browser's events: they are for the program that shares it.)
-                    let now = browser.named(&source).and_then(|s| {
+                    let now = browser.named(&source).and_then(|(s, listed)| {
                         Some((
                             s.socket_addr()?,
                             crate::ext::run_announced(&s).map(str::to_owned),
                             s.offers("link"),
+                            listed,
                         ))
                     });
                     match now {
                         None => (told, left) = (None, left || told.is_some()),
                         now if now == told => {}
-                        Some((addr, run, link)) => {
+                        Some((addr, run, link, listed)) => {
                             let settled = started.elapsed() >= SETTLED;
                             let new = match runs.iter().find(|(r, _)| *r == run) {
                                 Some((_, new)) => *new,
@@ -85,13 +90,14 @@ impl Watch {
                                 addr,
                                 run: run.clone(),
                                 link,
+                                listed,
                                 fresh: told.is_none() && (left || settled),
                                 new,
                             };
                             if tx.send(Incoming::Announced(news)).is_err() {
                                 return;
                             }
-                            (told, left) = (Some((addr, run, link)), false);
+                            (told, left) = (Some((addr, run, link, listed)), false);
                         }
                     }
                     std::thread::sleep(EVERY);

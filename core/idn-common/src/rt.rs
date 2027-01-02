@@ -188,6 +188,11 @@ const SOUND: libc::c_int = 60;
 #[cfg(target_os = "linux")]
 const CARD: libc::c_int = SOUND + 1;
 
+/// The real-time priority of a picture thread ([`picture_thread`]): well below the sound's
+/// threads and the kernel's own interrupt threads (50).
+#[cfg(target_os = "linux")]
+const PICTURE: libc::c_int = SOUND - 20;
+
 /// [`fifo_this_thread`] at `priority`.
 #[cfg(target_os = "linux")]
 fn fifo_at(priority: libc::c_int) -> bool {
@@ -332,6 +337,47 @@ pub fn sound_thread(ask: Ask) -> bool {
     }
 }
 
+/// The calling thread, which hands on pictures at their time, ahead of the machine's
+/// ordinary work and behind its sound; whether it is. For a thread that mostly sleeps and
+/// waits: one that computes whole pictures would take a CPU from everything else. Given
+/// back with [`normal_this_thread`].
+///
+/// Linux: real-time below the sound threads, and only where an rtprio limit gives the
+/// sound its own at once. Never through RealtimeKit: its limit on real-time work counts
+/// for the whole process, so that a picture that took long would cost the sound threads
+/// their priority. Windows: the highest of the ordinary priorities. Elsewhere, and where
+/// it is refused, the thread stays as it is; not counted in [`asks`], which are the
+/// sound's.
+pub fn picture_thread() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: a plain call with a struct of our own (zeroed is valid).
+        let unlimited = unsafe {
+            let mut lim: libc::rlimit = std::mem::zeroed();
+            libc::getrlimit(libc::RLIMIT_RTTIME, &mut lim) == 0
+                && lim.rlim_cur == libc::RLIM_INFINITY
+        };
+        // (The sound's first: where that is refused, the sound goes through RealtimeKit.)
+        if unlimited && fifo_at(SOUND) {
+            if fifo_at(PICTURE) {
+                return true;
+            }
+            normal_this_thread();
+        }
+        false
+    }
+    #[cfg(windows)]
+    // SAFETY: the current thread's pseudo-handle; no other preconditions.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        };
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) != 0
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    false
+}
+
 /// Starts a thread named `name` that is a sound thread ([`sound_thread`], asked with
 /// `ask`) before `work` runs on it.
 pub fn spawn_sound_thread<T: Send + 'static>(
@@ -431,6 +477,9 @@ pub fn limit_reached() -> bool {
 /// the whole process. Only calls that are safe in a signal handler.
 #[cfg(target_os = "linux")]
 extern "C" fn over_limit(_: libc::c_int) {
+    // The thread interrupted may be between a call and its look at `errno`.
+    // SAFETY: the thread's own `errno`.
+    let errno = unsafe { *libc::__errno_location() };
     for t in &LISTED {
         let tid = t.load(Ordering::Relaxed);
         if tid > 0 {
@@ -442,6 +491,8 @@ extern "C" fn over_limit(_: libc::c_int) {
         }
     }
     OVER.store(true, Ordering::Relaxed);
+    // SAFETY: as above.
+    unsafe { *libc::__errno_location() = errno };
 }
 
 /// A thread's place in [`LISTED`], freed when the thread ends.
@@ -685,6 +736,27 @@ mod tests {
         std::thread::spawn(|| assert!(normal_this_thread()))
             .join()
             .unwrap();
+    }
+
+    /// A picture thread is below the sound's where the system gives it anything, and as it
+    /// was where not; back to normal either way, and not counted as a sound thread.
+    #[test]
+    fn a_picture_thread_is_below_the_sounds() {
+        std::thread::spawn(|| {
+            let got = picture_thread();
+            #[cfg(target_os = "linux")]
+            // SAFETY: plain calls about this thread, with a struct of our own.
+            unsafe {
+                let mut p = sched_param(0);
+                assert_eq!(libc::sched_getparam(0, &mut p), 0);
+                assert_eq!(p.sched_priority, if got { PICTURE } else { 0 });
+                assert!(p.sched_priority < SOUND);
+            }
+            let _ = got;
+            assert!(normal_this_thread());
+        })
+        .join()
+        .unwrap();
     }
 
     /// Floats too small for a normal number are zero as a result and as an input on the

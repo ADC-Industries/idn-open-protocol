@@ -39,6 +39,8 @@
 //! 96 kHz, whatever the sound. It is done at most once in a fade's length
 //! ([`ConcealSettings::fade_ms`]): a gap that starts sooner uses the lag already known.
 
+use crate::ring::Reader;
+use crate::time::SampleNo;
 use std::f64::consts::PI;
 use std::ops::Range;
 
@@ -238,9 +240,19 @@ impl Conceal {
         self.stats
     }
 
-    /// Whether any sound has arrived yet.
-    pub(crate) fn heard(&self) -> bool {
-        self.heard
+    /// How many of the `len` samples from number `first` on were never to come, for
+    /// [`process_due`](Self::process_due): those before the first sound that `reader`'s ring
+    /// was ever given, all of them while it has none.
+    ///
+    /// No delay goes back further before the beginning than the ring is long. Once sound was
+    /// heard, that is a place by another clock: nothing is heard there, and that counts.
+    pub fn never_due(&self, reader: &Reader, first: SampleNo, len: usize) -> usize {
+        let held = reader.len() as i64;
+        let far = (reader.first()).is_some_and(|n| n.saturating_sub(first) > held);
+        match far && self.heard {
+            true => 0,
+            false => before(reader, first, len),
+        }
     }
 
     /// Back to the start: the past and the counts are forgotten.
@@ -701,6 +713,14 @@ fn mean(buf: &[f32]) -> f32 {
 fn smooth(done: usize, whole: usize) -> f32 {
     let t = done as f32 / whole as f32;
     t * t * (3.0 - 2.0 * t)
+}
+
+/// How many of the `len` samples from number `first` on lie before the first sound that
+/// ever arrived: all of them while none has.
+pub(crate) fn before(reader: &Reader, first: SampleNo, len: usize) -> usize {
+    reader.first().map_or(len, |n| {
+        n.saturating_sub(first).clamp(0, len as i64) as usize
+    })
 }
 
 #[cfg(test)]

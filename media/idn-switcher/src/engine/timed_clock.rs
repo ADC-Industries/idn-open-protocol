@@ -15,6 +15,10 @@
 //!   ([`super::timed_sound::SourceIn`]).
 //! - What leaves is numbered by the machine's clock again ([`Moment::outer`]). There a change
 //!   of the clock is a step in the numbers: one, at the same sample for all outputs.
+//! - The machine's clock may be wrong by a millisecond or so for a second, after one bad
+//!   measurement of its leader's. That is no change: the timeline goes on by the steady clock
+//!   until it is right again. Who numbers sound by it meanwhile is told by how much
+//!   ([`Kept::aside`]).
 
 use super::timed_sound::TimedSettings;
 use super::*;
@@ -26,6 +30,11 @@ pub(super) const INNER: Counts = Counts::Own(0);
 
 /// How many clocks are known at a time: the one in force and those before it.
 const ERAS: usize = 4;
+
+/// The same clock, off by a little, is on its way back where it came nearer by more than one in
+/// this many nanoseconds: a clock that is turned back goes twice as fast, and two machines'
+/// steady clocks differ by less.
+const COMES_BACK: i64 = 10_000;
 
 /// A pair of readings taken further apart than this, in nanoseconds, is taken again.
 const APART_NS: i64 = 50_000;
@@ -39,6 +48,14 @@ pub(super) struct FollowSettings {
     /// Another clock, or one that was set, is taken up once it has been so for this long: a
     /// single odd reading changes nothing.
     pub(super) lasts_ns: i64,
+    /// The clock in force, off by less than this, may only have measured its leader badly once:
+    /// it is given longer to come back.
+    pub(super) small_ns: i64,
+    /// It is taken up as it is once it has been off for this long and doesn't come nearer.
+    /// Until then the timeline goes on by the steady clock. Not so long that the two come
+    /// apart by [`step_ns`](Self::step_ns) meanwhile: the clock back in its place must be
+    /// known for the same. (In 3 s that takes 333 millionths; real ones differ by less.)
+    pub(super) small_lasts_ns: i64,
     /// How long a source is still placed by a clock that is no longer this machine's, or by
     /// its count of samples where its clock is not known here. After that it is a source on a
     /// clock of its own.
@@ -66,6 +83,8 @@ impl Default for FollowSettings {
         Self {
             step_ns: 1_000_000,
             lasts_ns: 20_000_000,
+            small_ns: 5_000_000,
+            small_lasts_ns: 3_000_000_000,
             carry_ns: 30_000_000_000,
             unlike_ns: 500_000_000,
             beside_ns: 3_000_000_000,
@@ -101,6 +120,8 @@ pub(super) struct Moment {
     pub(super) held_ns: i64,
     /// The one in force first.
     eras: [Option<Era>; ERAS],
+    /// As [`Kept::aside`].
+    aside: Option<Era>,
 }
 
 impl Moment {
@@ -111,15 +132,17 @@ impl Moment {
             now,
             held_ns: 0,
             eras: Kept::first(0, now as i64, clock).eras,
+            aside: None,
         }
     }
 
     /// What numbers of `clock` at `rate` are more than those of the mixes' timeline, in
-    /// samples: for each time it was the machine's clock, the last first. None: it is not
-    /// known here.
+    /// samples: for each time it was the machine's clock, the last first, and then for the
+    /// time it was off for a moment. None: it is not known here.
     pub(super) fn shifts(&self, clock: Counts, rate: u32) -> impl Iterator<Item = i64> {
         self.eras
             .into_iter()
+            .chain([self.aside])
             .flatten()
             .filter(move |e| e.clock.same_as(&clock))
             .map(move |e| nearest(e.shift_ns, rate))
@@ -152,13 +175,17 @@ struct Kept {
     mono: i64,
     inner: i64,
     eras: [Option<Era>; ERAS],
+    /// The clock in force as it is, or was, off by a little without having been taken up;
+    /// `from` is when it was last seen so. A source on this machine numbers its sound by it
+    /// too, and that sound keeps its place.
+    aside: Option<Era>,
     /// How often the clock was another, or was set, and by how much its time moved the last
     /// time, in nanoseconds.
     changes: u64,
     step_ns: i64,
 }
 
-const WORDS: usize = 4 + 4 * ERAS;
+const WORDS: usize = 4 + 4 * (ERAS + 1);
 
 impl Kept {
     /// The clock first read: the mixes' numbers are its own.
@@ -173,6 +200,7 @@ impl Kept {
             mono,
             inner: now,
             eras,
+            aside: None,
             changes: 0,
             step_ns: 0,
         }
@@ -187,7 +215,8 @@ impl Kept {
             self.changes,
             self.step_ns as u64,
         ]);
-        for (to, era) in eras.as_chunks_mut::<4>().0.iter_mut().zip(&self.eras) {
+        let all = self.eras.iter().chain([&self.aside]);
+        for (to, era) in eras.as_chunks_mut::<4>().0.iter_mut().zip(all) {
             if let Some(e) = era {
                 let (kind, word) = match e.clock {
                     Counts::Unlocked => (1, 0),
@@ -203,8 +232,9 @@ impl Kept {
 
     fn from_words(w: &[u64; WORDS]) -> Kept {
         let (own, all) = w.split_at(4);
-        let mut eras = [None; ERAS];
-        for (era, &[kind, word, shift, from]) in eras.iter_mut().zip(all.as_chunks::<4>().0) {
+        let (mut eras, mut aside) = ([None; ERAS], None);
+        let each = eras.iter_mut().chain([&mut aside]);
+        for (era, &[kind, word, shift, from]) in each.zip(all.as_chunks::<4>().0) {
             let clock = match kind {
                 0 => continue,
                 1 => Counts::Unlocked,
@@ -224,6 +254,7 @@ impl Kept {
             changes: own[2],
             step_ns: own[3] as i64,
             eras,
+            aside,
         }
     }
 }
@@ -296,6 +327,7 @@ impl Shown {
             now: Ns::from(kept.inner) + Ns::from(mono) - Ns::from(kept.mono),
             held_ns: 0,
             eras: kept.eras,
+            aside: kept.aside,
         }
     }
 
@@ -357,14 +389,45 @@ fn mono_by(at: Instant, mut read: impl FnMut() -> (i64, Instant, i64)) -> i64 {
     best.1
 }
 
+/// Another clock than the one in force, or that one set, as last read.
+#[derive(Clone, Copy, Debug)]
+struct Other {
+    clock: Counts,
+    /// Its time less the mixes', in nanoseconds.
+    shift_ns: i64,
+    /// Since when it has been so, on the steady clock.
+    since: i64,
+    /// Where it is the clock in force and off by a little: the wait for it to come back.
+    small: Option<Small>,
+}
+
+/// The wait for a clock that is off by a little.
+#[derive(Clone, Copy, Debug)]
+struct Small {
+    /// Since when, on the steady clock, and how far off the clock was then.
+    from: i64,
+    off_ns: i64,
+}
+
+impl Small {
+    /// The wait as the clock is off by `off_ns` at `mono`. It goes on whatever the clock shows
+    /// meanwhile. One that is over begins again where the clock has come nearer: it is turned
+    /// back slowly. (Not for ever: each time it must be nearer still.)
+    fn at(self, mono: i64, off_ns: i64, lasts_ns: i64) -> Small {
+        let waited = mono - self.from;
+        if waited >= lasts_ns && self.off_ns - off_ns > waited / COMES_BACK {
+            return Small { from: mono, off_ns };
+        }
+        self
+    }
+}
+
 /// The machine's clock as the sound thread follows it.
 pub(super) struct Follow {
     rate: u32,
     settings: FollowSettings,
     kept: Kept,
-    /// Another clock than the one in force, as last read: which, its time less the mixes', and
-    /// since when on the steady clock.
-    other: Option<(Counts, i64, i64)>,
+    other: Option<Other>,
     shown: Arc<Shown>,
 }
 
@@ -407,13 +470,43 @@ impl Follow {
                 self.kept.inner = now - e.shift_ns;
                 self.other = None;
             }
-            _ => {
-                let since = match self.other {
-                    Some((of, by, since)) if same(of, by) => since,
-                    _ => mono,
-                };
-                self.other = Some((clock, shift, since));
-                if mono - since >= s.lasts_ns {
+            era => {
+                let before = self.other;
+                let since = before
+                    .filter(|o| same(o.clock, o.shift_ns))
+                    .map_or(mono, |o| o.since);
+                let small = era
+                    .filter(|e| e.clock == clock)
+                    .map(|e| shift.saturating_sub(e.shift_ns).saturating_abs())
+                    .filter(|off| *off < s.small_ns)
+                    .map(|off_ns| match before.and_then(|o| o.small) {
+                        Some(wait) => wait.at(mono, off_ns, s.small_lasts_ns),
+                        None => Small { from: mono, off_ns },
+                    });
+                self.other = Some(Other {
+                    clock,
+                    shift_ns: shift,
+                    since,
+                    small,
+                });
+                let lasted = mono - since >= s.lasts_ns;
+                if let Some(wait) = small {
+                    // (Its figure stays as it was first seen: sources go by it, and what the
+                    // steady clock is off by after the wait is no part of the clock's step.)
+                    let aside = match self.kept.aside {
+                        Some(a) if same(a.clock, a.shift_ns) => a.shift_ns,
+                        _ => length_ns(nearest(shift, self.rate), self.rate),
+                    };
+                    self.kept.aside = Some(Era {
+                        clock,
+                        shift_ns: aside,
+                        from: on,
+                    });
+                    if lasted && mono - wait.from >= s.small_lasts_ns {
+                        self.change(clock, aside);
+                        self.kept.aside = None;
+                    }
+                } else if lasted {
                     self.change(clock, shift);
                 }
             }
@@ -426,6 +519,10 @@ impl Follow {
                 self.kept.eras[i] = None;
             }
         }
+        let inner = self.kept.inner;
+        self.kept
+            .aside
+            .take_if(|a| inner.saturating_sub(a.from) >= s.carry_ns);
         self.shown.put(&self.kept);
         Ns::from(self.kept.inner)
     }
@@ -489,7 +586,7 @@ mod tests {
             (TWO, -2_000 * MS),
             (TWO, far),
             (ONE, 2_000 * MS),
-            (ONE, -3 * MS),
+            (ONE, -7 * MS),
         ] {
             let mut f = follow();
             read(&mut f, (1, 100), |_| (ONE, 0));
@@ -533,6 +630,129 @@ mod tests {
         });
         assert_eq!(f.kept.changes, 0);
         assert_eq!(f.shown().now().shifts(TWO, RATE).count(), 0);
+    }
+
+    /// The clock read each millisecond of the steady clock from `from` to `to`, being `ahead`
+    /// nanoseconds ahead of the steady one's line by then. Gives the mixes' time at each.
+    fn lines(
+        f: &mut Follow,
+        (from, to): (i64, i64),
+        ahead: impl Fn(i64) -> i64,
+    ) -> Vec<(i64, i64)> {
+        (from..=to)
+            .map(|ms| {
+                let now = T0 + ms * MS + ahead(ms);
+                (ms, f.read((ms * MS, Ns::from(now), ONE)) as i64)
+            })
+            .collect()
+    }
+
+    /// The clock is off by a little over a millisecond, for a second or nearly three, and back:
+    /// one bad measurement. The mixes' time goes on by the steady clock to the nanosecond, then
+    /// follows the clock again, and nothing has changed. So too where the two clocks come apart
+    /// meanwhile, by 200 millionths.
+    #[test]
+    fn a_short_small_step_of_the_clock_is_no_change() {
+        for (step, last, ppm) in [
+            (1_200_000, 1_100, 0),
+            (-1_190_000, 1_100, 0),
+            (1_200_000, 3_000, 200),
+            (-1_200_000, 3_000, -200),
+        ] {
+            let mut f = follow();
+            let runs = |ms: i64| ms * ppm;
+            lines(&mut f, (1, 100), runs);
+            let was = T0 + 100 * MS + runs(100);
+            for (ms, inner) in lines(&mut f, (101, last), |ms| runs(ms) + step) {
+                assert_eq!(inner, was + (ms - 100) * MS, "{step}, {ppm}: at {ms} ms");
+            }
+            assert_eq!(f.shown.get(), f.kept);
+            for (ms, inner) in lines(&mut f, (last + 1, 10_000), runs) {
+                assert_eq!(inner, T0 + ms * MS + runs(ms), "{step}, {ppm}: at {ms} ms");
+            }
+            assert_eq!((f.kept.changes, f.kept.step_ns), (0, 0));
+            assert_eq!(f.kept.eras.iter().flatten().count(), 1);
+            assert!(f.other.is_none());
+        }
+    }
+
+    /// A clock off by a little that stays so is taken up after the longer wait, once; one off
+    /// by more, and another clock whatever its time, after the short one.
+    #[test]
+    fn how_long_a_step_must_last_goes_by_its_size() {
+        for (clock, ahead, taken) in [
+            (ONE, 1_200_000, 3_101),
+            (ONE, -4_900_000, 3_101),
+            (ONE, 6 * MS, 121),
+            (TWO, 1_200_000, 121),
+            (TWO, 0, 121),
+        ] {
+            let mut f = follow();
+            read(&mut f, (1, 100), |_| (ONE, 0));
+            read(&mut f, (101, taken - 1), |_| (clock, ahead));
+            assert_eq!(f.kept.changes, 0, "{clock:?} {ahead}: too soon");
+            read(&mut f, (taken, 10_000), |_| (clock, ahead));
+            assert_eq!(f.kept.changes, 1, "{clock:?} {ahead}");
+            let samples = nearest(ahead, RATE);
+            let era = Era {
+                clock,
+                shift_ns: length_ns(samples, RATE),
+                from: T0 + taken * MS,
+            };
+            assert_eq!(f.kept.eras[0], Some(era));
+            assert_eq!(f.kept.step_ns, era.shift_ns);
+            let m = f.shown().at(10_000 * MS);
+            assert_eq!(m.shifts(clock, RATE).next(), Some(samples));
+            assert_eq!(m.shifts(ONE, RATE).last(), Some(0));
+        }
+    }
+
+    /// A clock that was put 2 ms off and is turned back at 200 millionths is on its way back
+    /// for as long as that takes, and no change; the wait for it is not over in between.
+    #[test]
+    fn a_clock_on_its_way_back_is_waited_for() {
+        let mut f = follow();
+        lines(&mut f, (1, 100), |_| 0);
+        let off = |ms: i64| (2 * MS - (ms - 101) * 200).max(0);
+        let inner = lines(&mut f, (101, 12_000), off);
+        assert_eq!((f.kept.changes, f.kept.step_ns), (0, 0));
+        // By the steady clock until the clock is as near as one that is followed (5 s), then
+        // with the clock.
+        for (ms, inner) in inner {
+            let even = T0 + ms * MS;
+            let waits = off(ms) > f.settings.step_ns + MS / 1_000;
+            assert_eq!(inner, even + if waits { 0 } else { off(ms) }, "at {ms} ms");
+        }
+    }
+
+    /// A clock that is off by a little, each half second by another figure, is taken up after
+    /// the wait all the same: that doesn't begin again with each.
+    #[test]
+    fn a_wait_is_not_begun_again_by_another_small_step() {
+        let mut f = follow();
+        lines(&mut f, (1, 100), |_| 0);
+        let off = |ms: i64| [1_200_000, 3 * MS][((ms - 101) / 500 % 2) as usize];
+        lines(&mut f, (101, 3_100), off);
+        assert_eq!(f.kept.changes, 0);
+        // (At the end of the wait it has just become another: that must last a little too.)
+        lines(&mut f, (3_101, 3_121), off);
+        assert_eq!(f.kept.changes, 1);
+    }
+
+    /// The time a clock showed while it was off is known to the sources for as long as they
+    /// may still go by it, and then forgotten.
+    #[test]
+    fn what_a_clock_was_off_by_is_known_for_a_while() {
+        let mut f = follow();
+        lines(&mut f, (1, 100), |_| 0);
+        lines(&mut f, (101, 1_100), |_| 3 * MS);
+        let known = |f: &Follow| f.shown().now().shifts(ONE, RATE).collect::<Vec<_>>();
+        assert_eq!(known(&f), [0, 144]);
+        let carry = f.settings.carry_ns / MS;
+        lines(&mut f, (1_101, 1_099 + carry), |_| 0);
+        assert_eq!(known(&f), [0, 144]);
+        lines(&mut f, (1_100 + carry, 1_100 + carry), |_| 0);
+        assert_eq!(known(&f), [0]);
     }
 
     /// A clock that runs a little faster than the steady one is followed and is no change; the

@@ -743,7 +743,8 @@ export interface ErrorMessage {
 /** Voice's notices on the stream (`VoiceMessage.type`). */
 export type VoiceNoticeType =
   | 'voice.sos' | 'voice.sos_realert' | 'voice.sos_ack' | 'voice.talk_start' | 'voice.talk_end'
-  | 'voice.message' | 'voice.presence' | 'voice.data' | 'voice.session' | 'voice.transcript';
+  | 'voice.message' | 'voice.presence' | 'voice.data' | 'voice.session' | 'voice.data_delivered'
+  | 'voice.transcript';
 
 /**
  * One of Voice's live notices (with `voice`): an SOS, its re-alert and acknowledgement, a
@@ -756,8 +757,8 @@ export type VoiceNoticeType =
  * its re-alert and acknowledgement have as much room of their own, so talk never pushes one
  * out.
  *
- * `voice.data` and `voice.session` (app data) are on this stream alone, not on MQTT; their
- * bodies are `VoiceDataBody` and `VoiceSessionBody`.
+ * `voice.data`, `voice.session` and `voice.data_delivered` (app data) are on this stream alone,
+ * not on MQTT; their bodies are `VoiceDataBody`, `VoiceSessionBody` and `VoiceDeliveredBody`.
  */
 export interface VoiceMessage {
   msg: 'voice';
@@ -811,6 +812,29 @@ export interface VoiceSessionBody {
   key: string;
   session: number;
   name: string;
+}
+
+/**
+ * `voice.data_delivered`'s body: what became of a push (`sendData()`) for one session, told
+ * once for each; and one of `dataState()`'s. With half the room for notices
+ * (`inbox.voice_notices`) unread these are left out: ask dataState() then.
+ */
+export interface VoiceDeliveredBody {
+  /** sendData()'s `push`. */
+  push: number;
+  key: string;
+  /**
+   * The session it was handed to, or whose app it was kept for. An app that came back on a new
+   * session may have had it there: this is still the first one.
+   */
+  session: number;
+  /**
+   * `delivered`: the app has it. `not_in_time`: not acknowledged within the site's `data_keep_s`
+   * (60 s), or dropped before (past the limits kept, or signed out); it may have arrived all the
+   * same. `no_ack`: handed to the connection of a client that doesn't acknowledge, and no more
+   * is known. `waiting` (dataState() alone): kept, not acknowledged yet.
+   */
+  state: 'delivered' | 'not_in_time' | 'no_ack' | 'waiting';
 }
 
 export type StreamMessage =
@@ -1854,13 +1878,23 @@ export declare class Endpoint {
   answerData(request: number, status: string, payload?: string): Promise<void>;
   /**
    * Pushes `payload` under `topic` (1 to 64 of A-Z, a-z, 0-9, `.`, `_`, `/`, `-`) to every
-   * session of the people `keys` that is connected now; `sessions`: how many it was handed to.
-   * At most once: nothing is stored for people who aren't there, and 0 is no error. For more,
-   * send again with an id of the application's own in the payload. Refused: `turned_off`,
+   * session of the people `keys` that is connected now; `sessions`: how many it was handed to,
+   * `push`: its id, `kept`: how many apps away now it is kept for. At most once. An app whose
+   * client acknowledges has it kept until it does, the site's `data_keep_s` at most (60 s), and
+   * sent again when it is back after a lost link; nothing is stored for people who weren't there
+   * so lately, and 0 is no error. What became of it: `voice.data_delivered` notices
+   * (`VoiceDeliveredBody`), or dataState(). Refused: `turned_off`,
    * `too_large`, `bad_request`, `not_running` when Voice doesn't run, `not_reached` when its
    * server doesn't answer now.
    */
-  sendData(keys: string[], topic: string, payload: string): Promise<{ sessions: number }>;
+  sendData(keys: string[], topic: string, payload: string): Promise<{ sessions: number; push: number; kept: number }>;
+  /**
+   * What became of a push (`sendData()`'s `push`) for each session it was for, those still
+   * waiting too. Refused: `not_found` when there is none, or it was longer ago than the site's
+   * `data_state_s` (300 s), `not_running` when Voice doesn't run, `not_reached` when its server
+   * doesn't answer now.
+   */
+  dataState(push: number): Promise<VoiceDeliveredBody[]>;
   /**
    * Voice's sessions now, for an application that starts: read after its stream's hello
    * (`voice.session` tells the changes from then on). `not_running` when Voice doesn't run,

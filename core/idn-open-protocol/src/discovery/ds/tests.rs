@@ -17,6 +17,32 @@ fn server_names_are_looked_up_again_on_connect() {
     assert!(connect_server(addr, Duration::from_secs(2)).is_ok());
 }
 
+/// A server that vanishes is noticed on a registration and on a source list's connection, on
+/// a quiet one and on one with something on its way.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_server_that_vanishes_is_noticed() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let noticed = |s: &TcpStream| {
+        let s = socket2::SockRef::from(s);
+        assert!(s.keepalive().unwrap());
+        assert_eq!(
+            s.tcp_user_timeout().unwrap(),
+            Some(crate::transport::UNACKNOWLEDGED)
+        );
+    };
+    let p = Published {
+        name: "HOST (Test)".into(),
+        port: 5961,
+        groups: vec!["public".into()],
+        routing: false,
+        idn_ext: None,
+    };
+    noticed(&register_source(addr, &p).unwrap());
+    noticed(SourceWatcher::connect(addr).unwrap().r.r.get_ref());
+}
+
 /// A reader that delivers its data in pieces, with a timeout after each piece.
 struct Stutter(Vec<Vec<u8>>);
 impl io::Read for Stutter {

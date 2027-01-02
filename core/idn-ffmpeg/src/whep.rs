@@ -317,6 +317,7 @@ impl Viewer {
             interface: None,
             discovery_server: cfg.discovery_server.clone(),
             secure: cfg.secure.clone(),
+            mdns_fallback: None,
         })
         .ok();
         let stop = Arc::new(AtomicBool::new(false));

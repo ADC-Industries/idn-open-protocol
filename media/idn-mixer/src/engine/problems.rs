@@ -384,6 +384,9 @@ pub struct MissingLook {
     /// Where the desk's `net_wait` is set to less than the source's network needs: what is
     /// waited and what it needs, ms.
     pub wait_too_short: Option<(f64, f64)>,
+    /// That was set by the program the source is a feed of ([`Console::feed_room`]), and not
+    /// by the desk's `net_wait`.
+    pub own_room: bool,
 }
 
 /// A source's missing sound as the watch keeps it.
@@ -1662,8 +1665,13 @@ fn missing_words(source: &str, m: &MissingLook, all: u64, over: bool) -> (String
     let mut text = format!("sound from {source} was missing: {all} samples ({ms:.1} ms)");
     // (Why, where that is known.)
     if let Some((set, needs)) = m.wait_too_short.filter(|_| !over) {
+        let what = if m.own_room {
+            "The room its program gives this feed"
+        } else {
+            "The wait for the network (net_wait)"
+        };
         text.push_str(&format!(
-            ". The wait for the network (net_wait) is set to {set} ms, this source needs {needs} ms"
+            ". {what} is set to {set} ms, this source needs {needs} ms"
         ));
         f["wait_set_ms"] = json!(set);
         f["wait_needs_ms"] = json!(needs);
@@ -1680,6 +1688,7 @@ fn missing_in(sources: &[NetState], rate: u32, wait: NetWait) -> BTreeMap<String
             away: s.away,
             rate,
             wait_too_short: s.wait_too_short(wait),
+            own_room: matches!(s.room, FeedRoom::Fixed(_)),
         };
         (s.source.clone(), look)
     };

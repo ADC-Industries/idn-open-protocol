@@ -172,7 +172,8 @@ retained `presence` on MQTT stays as it was before until the new one has written
 exchange small texts of their own on the connection the app has to Voice. The engine doesn't
 read, log or store them. It works while Voice runs, with voice and messaging both switched off
 too; the site's switch is `data_on`, the limits are Voice settings (`data_max_bytes`,
-`data_per_min`, `data_timeout_s`).
+`data_per_min`, `data_timeout_s`, `data_keep_s`, `data_keep_count`, `data_keep_bytes`,
+`data_state_s`: VOICE-CLIENT.md §11).
 
 - **A request of the app** comes on the endpoint's event stream (the binding's `stream()`,
   `SiteManager::event_pump` in Rust) as `{"msg": "voice", "type": "voice.data", "body":
@@ -183,23 +184,33 @@ too; the site's switch is `data_on`, the limits are Voice settings (`data_max_by
   `not_running` at once when no stream is open; `too_many` when 4096 requests wait or the
   reader has left half its room for notices (`inbox.voice_notices`) unread.
 - **A push of the program**: `sendData(keys, topic, payload)` (`send_data`) to every session
-  of those people connected now. It answers how many sessions it was handed to, not that it
-  arrived.
+  of those people connected now. It answers `sessions`, how many it was handed to, `push`, its id,
+  and `kept`, for how many apps away now it is kept. An app on one of IDN's client libraries
+  acknowledges each push; until it does the push is kept in memory, 60 s at most (`data_keep_s`),
+  and sent again once the app is back after a lost link.
+- **What became of a push**: a `voice.data_delivered` notice `{push, key, session, state}` for
+  each session it was for, `state` `delivered`, `not_in_time` or `no_ack` (a client that doesn't
+  acknowledge); or asked for, `dataState(push)` (`data_state`), for five minutes
+  (`data_state_s`), `waiting` among them. Notices are left out while half the reader's room is
+  unread: ask then.
 - **Who is there**: `voiceSessions()` (`voice_sessions`), then `voice.session` notices
   `{what, key, session, name}`, `what` `started`, `resumed` or `ended`. A program that starts
   opens its stream first and reads the sessions after the stream's hello.
 - **Over HTTP**: an application that reads the endpoint's stream there (`GET /api/stream`)
-  answers with `POST /api/voice/data/{request}/answer`, pushes with `POST /api/voice/data` and
-  lists the sessions with `GET /api/voice/sessions`, with the API key: the same checks and
+  answers with `POST /api/voice/data/{request}/answer`, pushes with `POST /api/voice/data`, asks
+  what became of a push with `GET /api/voice/push/{push}` and lists the sessions with
+  `GET /api/voice/sessions`, with the API key: the same checks and
   refusals (MEDIA-API.md §5, "App data on Voice's connection"). The stream takes no answers.
 
-Everything is at most once and nothing is stored: neither notice is journaled, sent again to a
+Everything is at most once and nothing is stored: no such notice is journaled, sent again to a
 stream that connects later, audited, published on the broker or in a backup. An app told
 `timeout` can't know whether its request was handled. It asks again with the same `id`; the
-engine doesn't remove repeats, so the program does, by that id. A push that must arrive has an
-id of the program's own in its payload, and is sent again until the app says it has it.
+engine doesn't remove repeats, so the program does, by that id. A push `not_in_time` may have
+arrived all the same, and pushes kept are gone when Voice is started again: one that must arrive
+has an id of the program's own in its payload, and is sent again until it is `delivered` or the
+app says it has it.
 
-A whole Site Manager (`Handle`) has `send_data`, `voice_sessions` and `answer_data` too; its
+A whole Site Manager (`Handle`) has `send_data`, `data_state`, `voice_sessions` and `answer_data` too; its
 requests come to a reader of its link component (`Handle::link()`, `event_pump`).
 
 **The store in the health.** `GET /api/health` is answered within about half a second
@@ -512,7 +523,7 @@ the site; the log says it too.
 | `voice_port()`, `voice_info()` | IDN Voice's HTTPS port, and the answer of `GET /api/v1/voice` for this machine, with or without the API. |
 | `set_voice_features(voice, messaging, data, by)` | IDN Voice's three switches for the site changed while it runs ("Voice and messaging" above). |
 | `set_voice_origins(origins, by)` | The other origins whose web pages may use Voice, in place of those listed until now (an endpoint's `SiteManager::set_voice_origins`, the binding's `setVoiceOrigins(origins)`). Until Voice stops: its next start takes `IDN_VOICE_ORIGINS`'s again. Audited as `voice.origins`; `bad_request` for one that isn't an origin, nothing changed. |
-| `send_data(keys, topic, payload)`, `answer_data(request, status, payload)`, `voice_sessions()` | App data on Voice's connection ("Voice and messaging" above). `not_running` while Voice isn't running. |
+| `send_data(keys, topic, payload)`, `data_state(push)`, `answer_data(request, status, payload)`, `voice_sessions()` | App data on Voice's connection ("Voice and messaging" above). `not_running` while Voice isn't running. |
 | `log(line)` | A line for the Site Manager's log: the process's logger (`idn_open_protocol::log::set_logger`), after its `log_name`, and the last 200 lines its API gives (`log` in `GET /api/v1/status`). |
 | `backup(passphrase)`, `stage_restore(…)` | See "Backup and restore". |
 | `stop()` | Stops it and waits for its database to close. |
@@ -1388,6 +1399,10 @@ them before you start the part that reads them. The ones a host most likely meet
 | `IDN_VOICE_SERVER_AWAY_S` | With `voice_elsewhere`: after how many seconds without a word from the Voice server the health and an event say so (default 30). |
 | `IDN_VOICE_LINK`, `IDN_VOICE_LINK_PUBLIC`, `IDN_VOICE_LOCAL_PORT`, `IDN_VOICE_SITE_AWAY_S`, `IDN_VOICE_SITE_REFRESH_S`, `IDN_VOICE_SITE_RECORD_TRIES`, `IDN_VOICE_START_TOLD_S` | `idn-voice-server`'s ([its README](../core/idn-voice-server/README.md)). |
 | `IDN_LOG_QUEUE` | How many log lines may wait for the process's logger, in every program, and as many for its standard output (default 2000; 1 to 100000). More are left out, and the log says how many. The logger runs on a thread of its own: before ending the process other than by returning from `main`, call `log::before_exit()`. |
+| `IDN_PICTURE_WAIT_MS` | How long an uncompressed picture may wait in one queue on its way, in ms, before the oldest goes when a newer comes, in every program (default 100; 20 to 5000; 0: limited by the queue's number of pictures only). What an input keeps for your program has its own, `InputConfig::queue_wait`. |
+| `IDN_SOUND_SAFETY_PCT` | How much is waited on top of the delay a source's connection itself needs, in percent of that, never less than 0.3 ms, where your program plays received sound on a card (`idn-audio`'s `timed` and receivers), on displays, in plug-ins and in `idn audio recv` (default 5; 0 to 50; 0: the 0.3 ms alone; anything else counts as not set). A desk, a switcher and in-ears have `net_safety_pct` of their own. Read once. |
+| `IDN_SOUND_THREADS` | The most threads one output's sound is sent by, in every program (default half the machine's cores, 8 at most; 1 to 32). One does it until it is busy for more than half the time its blocks play; then receivers go to further ones (`idn-sound-out-2` and on), and back once there is time enough again. Read once. |
+| `IDN_SOUND_WAIT_MS` | How long an output's sound may wait for a receiver that is slow to take it, in ms, before the oldest is left out, in every program (default 500; 50 to 5000). Pictures go long before that. |
 | `IDN_LOGIN_HOURS` | How long a login lasts, in hours, in every program and on Voice's page (default 12; 1 to 720). |
 | `IDN_VOICE_HTTPS` | IDN Voice's HTTPS listener. |
 | `IDN_DISCOVERY_PUBLIC` | The program's `discovery_public` (a host gives it in `Config`): `address[:port]` in numbers, comma separated, at most 8 (no port: 5959). Anything else stops the start. |
@@ -1403,12 +1418,17 @@ them before you start the part that reads them. The ones a host most likely meet
 | `IDN_STOP_WORD` | Set by IDN itself for each program it runs, not by you: the file it makes before it stops one for good. A program told to end without it was not stopped by anybody (the one that ran it ended, or is updated): a switcher goes back on air at its next start then. |
 | `IDN_STOP_WAIT_MS` | How long a program of IDN's that is stopped may take to end cleanly before it is ended, in ms (default 2000, 100 to 60000). |
 | `IDN_NODE` | The Node's endpoint that IDN's programs and `running_node()` look at. |
+| `IDN_MDNS_FALLBACK` | A source whose name the site's Discovery Server doesn't have is looked for on the local network (mDNS) too, by every IDN program, and received without the site's encryption (default on; INTEGRATION.md §2, "A source the site doesn't know"). `off` for a site that takes only what its list has. Where a program is told by its own setting, that counts: the host's `SwitcherConfig::mdns_fallback` and `ConsoleConfig::mdns_fallback`, and over those what was set in the running program and kept (the switcher's `mdns_fallback`, the desk's `desk {"mdns_fallback": …}`). |
 | `IDN_MALLOC_TUNE`, `IDN_MALLOC_ARENAS`, `IDN_MALLOC_MMAP_KB` | What `idn_common::memory::tune()` sets on Linux ("Memory over days" below): `off` leaves glibc's own behaviour; the most arenas (default 4, 1 to 64); the mmap threshold in KiB (default 256, 16 to 32768). |
 | `IDN_VAAPI_DEVICE` | The render node VA-API uses, on a machine with more than one GPU. |
 | `IDN_SWITCHER_SOFTWARE_GPU` | On: the switcher may use a software GPU. |
 | `IDN_ROUTING_LOG` | On: each audio route's notes in the log. |
 | `IDN_LINK_CC` | The site link's congestion control. |
+| `IDN_SITE_LINK_SLEW_PPM` | `idn link`: how fast the times of a far source's pictures and sound are moved here, both together, to follow the source's clock and the way, in parts per million (default 500, 10 to 10000). |
+| `IDN_MULTICAST_INTERFACE` | Every output that chose none itself (`McConfig::interface`): the network its multicast stream goes out on, as this machine's IPv4 address there. Without it: the program's own interface where it was given one, else as the system chooses. INTEGRATION.md, "Multicast". |
+| `IDN_NETWORKS` | Every output that chose nothing itself: over how many networks at once it sends, `one` (default), `both` or `auto`, then, after a colon, the interfaces by name or address (`both:eth0,eth1`). INTEGRATION.md, "Two networks at once". |
 | `IDN_SOURCE_ASK_MS`, `IDN_SOURCE_GONE_MS` | Every input on an IDN link: how long it may hear nothing, in ms, before the source is asked for a sign of life (default 500, 100 to 2000), and before it counts as lost although it was asked (default 3000, 1000 to 6000). INTEGRATION.md, "Reconnects". |
+| `IDN_QUALITY_STEP` | Every output with adaptive quality (`adapt/1`): the qualities receivers are given lie this far apart, so that receivers in trouble share encodes (default 4, 1 to 20; 1 gives each its own). |
 
 On/off switches take `0`, `off`, `false` or `no` (any case) as off.
 

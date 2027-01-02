@@ -38,7 +38,7 @@ impl Service {
 
     /// The show (§S.27): the next cue fired.
     pub(super) fn cmd_cue_go(&self, c: &Call<'_>) -> Result<Value, String> {
-        // (From the follow-on: only if that cue is still the next.)
+        // (`if_next`: only if that cue is still the next.)
         let if_next = c.v["if_next"].as_u64().map(|n| n as usize);
         let fired = self.fire_chosen(|r| match (r.next, if_next) {
             (next, Some(want)) if next != Some(want) => Ok(None),

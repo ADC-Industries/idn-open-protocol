@@ -21,7 +21,7 @@
 //! and for as long as it sees fit.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 /// A change on its way, with room for the answer.
 struct Letter<M, R> {
@@ -184,9 +184,12 @@ impl<M, R> Mail<M, R> {
         if !takes || kept.0.is_some() {
             return false;
         }
+        // (A lock left poisoned is taken all the same: "held by another" for ever
+        // would mean that no change is put in force again.)
         let letter = match self.posted.try_lock() {
             Ok(mut slot) => slot.take(),
-            Err(_) => None,
+            Err(TryLockError::Poisoned(p)) => p.into_inner().take(),
+            Err(TryLockError::WouldBlock) => None,
         };
         let Some(mut letter) = letter else {
             return false;
@@ -216,7 +219,12 @@ impl<M, R> Mail<M, R> {
         if kept.0.is_none() {
             return;
         }
-        if let Ok(mut slot) = self.done.try_lock()
+        let slot = match self.done.try_lock() {
+            Ok(slot) => Some(slot),
+            Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        if let Some(mut slot) = slot
             && slot.len() < ANSWERS
             && let Some(letter) = kept.0.take()
         {

@@ -2,6 +2,9 @@
 //! the pictures are), and handing pictures in.
 
 use super::*;
+use idn_open_protocol::color::{ColorConfig, Matrix, Primaries, Transfer};
+use idn_open_protocol::picture::Depth;
+use idn_open_protocol::shq::Plane16;
 
 #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
 pub(crate) mod gpu;
@@ -16,6 +19,7 @@ pub(super) fn test_config(codec: Codec) -> EncoderConfig {
         frame_rate: (30, 1),
         bitrate: 1_000_000,
         keyframe_interval: 60,
+        ..Default::default()
     }
 }
 
@@ -26,6 +30,38 @@ pub(super) fn test_picture() -> Vec<Plane> {
         data: vec![v; w * h],
     };
     vec![p(256, 144, 64), p(128, 144, 128), p(128, 144, 128)]
+}
+
+/// An 8-bit plane as 16-bit samples of the same values.
+pub(super) fn sixteen(p: &Plane) -> Plane16 {
+    Plane16 {
+        width: p.width,
+        height: p.height,
+        data: p.data.iter().map(|&v| u16::from(v) << 8).collect(),
+    }
+}
+
+/// Whether `backend` encodes `codec` in 10 bits here: a test picture put in and video
+/// got out (up to four pictures: an encoder with one in flight gives the first later).
+pub(super) fn encodes_ten(
+    device: &Option<Arc<ffi::BufferRef>>,
+    backend: Backend,
+    codec: Codec,
+) -> bool {
+    if !backend.may_do_ten(codec) {
+        return false;
+    }
+    let cfg = EncoderConfig {
+        depth: Depth::Sixteen,
+        ..test_config(codec)
+    };
+    let picture: Vec<Plane16> = test_picture().iter().map(sixteen).collect();
+    open_encoder(device, backend, &cfg).is_ok_and(|mut e| {
+        (0..4).any(|i| {
+            e.encode16(&picture, i, i == 0)
+                .is_ok_and(|out| !out.is_empty())
+        })
+    })
 }
 
 pub(super) fn open_encoder(
@@ -51,32 +87,66 @@ impl MuxEncoder {
     }
 }
 
-/// An encoder for files and streams of an HDR program (R.24): 10 bits, HEVC (or AV1,
-/// where that is the codec: H.264's GPU encoders have no 10 bits, so HEVC instead),
-/// tagged BT.2100 with `transfer`.
+/// The codecs to try in 10 bits for an output that asks for `asked`, in this order: that
+/// one, then HEVC, which most GPUs have in 10 bits (H.264's 10 bits hardly anything plays).
+fn ten_bit_codecs(asked: Codec) -> &'static [Codec] {
+    match asked {
+        Codec::Av1 => &[Codec::Av1, Codec::Hevc],
+        Codec::H264 | Codec::Hevc => &[Codec::Hevc],
+    }
+}
+
+/// An encoder for files and streams of an HDR program (R.24): 10 bits, described as BT.2100
+/// with `transfer`; the codec asked for, else HEVC ([`ten_bit_codecs`]). `running`: the
+/// codec of the stream it is to go on with, and then no other.
 pub(crate) fn open_encoder_for_files_hdr(
     ff: &Ffmpeg,
     cfg: &EncoderConfig,
-    transfer: idn_open_protocol::color::Transfer,
+    transfer: Transfer,
+    at_leisure: bool,
+    running: Option<Codec>,
 ) -> io::Result<MuxEncoder> {
-    let mut cfg = cfg.clone();
-    if cfg.codec == Codec::H264 {
-        cfg.codec = Codec::Hevc;
+    let color = match transfer {
+        Transfer::Sdr => cfg.color,
+        Transfer::Pq | Transfer::Hlg => ColorConfig {
+            matrix: Matrix::Bt2020,
+            primaries: Primaries::Bt2020,
+            transfer,
+            limited: true,
+            ..cfg.color
+        },
+    };
+    let need = Need {
+        at_leisure,
+        ..FOR_FILES
+    };
+    let codecs = match &running {
+        Some(c) => std::slice::from_ref(c),
+        None => ten_bit_codecs(cfg.codec),
+    };
+    let mut failed: Vec<String> = Vec::new();
+    for &codec in codecs {
+        let cfg = EncoderConfig {
+            codec,
+            color,
+            depth: Depth::Sixteen,
+            ..cfg.clone()
+        };
+        match open_video_encoder(ff, &cfg, Side::Any, need).and_then(|(e, _, _)| mux_encoder(e)) {
+            Ok(e) => {
+                if !failed.is_empty() {
+                    idn_open_protocol::log::log(&format!(
+                        "encoder: 10-bit {} instead: {}",
+                        codec.name(),
+                        failed.join("; ")
+                    ));
+                }
+                return Ok(e);
+            }
+            Err(e) => failed.push(e.to_string()),
+        }
     }
-    let b = ff
-        .encoders
-        .iter()
-        .find(|e| e.0 == cfg.codec)
-        .map(|e| e.1)
-        .ok_or_else(|| io::Error::other(format!("no hardware {} encoder", cfg.codec.name())))?;
-    let e = open_ff_encoder_bits(&ff.device_for(b), b, &cfg, true, Some(transfer));
-    ff.opened_on(b, e.is_ok());
-    let e = e?;
-    let params = e.enc.parameters()?;
-    Ok(MuxEncoder {
-        encoder: Box::new(e),
-        params: Some(params),
-    })
+    Err(io::Error::other(failed.join("; ")))
 }
 
 /// Where a file or stream output's encoder may be opened.
@@ -94,7 +164,7 @@ pub(crate) enum Side {
 /// [`open_encoder_for_files_on`] on [`Side::Any`].
 #[cfg(test)]
 pub(crate) fn open_encoder_for_files(ff: &Ffmpeg, cfg: &EncoderConfig) -> io::Result<MuxEncoder> {
-    open_encoder_for_files_on(ff, cfg, Side::Any).map(|(e, _)| e)
+    open_encoder_for_files_on(ff, cfg, Side::Any, false).map(|(e, _)| e)
 }
 
 /// What an encoder is opened for.
@@ -106,20 +176,44 @@ pub(crate) struct Need {
     /// (site links, browser viewing, remote support: idn-node.md §N.13; a conversion a
     /// person asked for).
     pub must_have: bool,
+    /// For a recording's own encoder: settings made for a file ([`Backend::file_options`]),
+    /// nobody waiting for its pictures. Where they don't open, the live ones.
+    pub at_leisure: bool,
 }
 
-/// The CPU's encoder for `codec`, where one may be used for `need`; not the backend `gpu`
-/// itself.
-fn cpu_encoder(ff: &Ffmpeg, codec: Codec, gpu: Option<Backend>, need: Need) -> Option<Backend> {
-    ff.cpu_encoders
-        .iter()
-        .find(|e| e.0 == codec && Some(e.1) != gpu)
+/// The CPU's encoder for `codec` with pictures of `depth`, where one may be used for `need`.
+pub(super) fn cpu_encoder(
+    ff: &Ffmpeg,
+    (codec, depth): (Codec, Depth),
+    need: Need,
+) -> Option<Backend> {
+    let list = match depth {
+        Depth::Eight => &ff.cpu_encoders,
+        Depth::Sixteen => &ff.ten,
+    };
+    list.iter()
+        .find(|e| e.0 == codec && e.1.on_cpu())
         .map(|e| e.1)
         .filter(|_| ff.cpu_fallback || need.must_have)
 }
 
+/// The encoders to try on `side`, in this order: the GPU's (`gpus`, as they are preferred),
+/// then the CPU's; the CPU's before them with `cpu_first`.
+fn to_try(gpus: &[Backend], cpu: Option<Backend>, side: Side, cpu_first: bool) -> Vec<Backend> {
+    let cpu = cpu.filter(|_| side != Side::Gpu);
+    let gpus = gpus
+        .iter()
+        .copied()
+        .filter(|b| side != Side::Cpu && Some(*b) != cpu);
+    if cpu_first {
+        cpu.into_iter().chain(gpus).collect()
+    } else {
+        gpus.chain(cpu).collect()
+    }
+}
+
 /// Whether the machine is set to encode on the CPU (§N.13).
-fn set_to_cpu() -> bool {
+pub(super) fn set_to_cpu() -> bool {
     idn_open_protocol::node::video::machine().processor
         == Some(idn_open_protocol::node::video::Processor::Cpu)
 }
@@ -130,119 +224,108 @@ fn cpu_comes_first(set_to_cpu: bool, cpu: Option<Backend>) -> bool {
     set_to_cpu && cpu.is_some()
 }
 
-/// The one way every video encoder is opened (files and streams, site links, browser
-/// viewing, remote support, conversions): the machine's for the codec (the GPU's), else,
-/// where it has none or it won't open, the CPU's (OpenH264 or libx264, Kvazaar,
-/// SVT-AV1), the CPU's only where the machine isn't set to the GPU
+/// The one way every video encoder is opened (outputs, files and streams, site links,
+/// browser viewing, remote support, conversions), for pictures of `cfg.depth` in the
+/// colours `cfg.color`: the machine's for the codec (the GPU's), then its other GPU
+/// encoders that work here ([`Ffmpeg::gpu_encoders`]: the ones that keep up first, where
+/// they were measured), then, where none opens, the CPU's (OpenH264 or libx264, Kvazaar,
+/// SVT-AV1; in 10 bits SVT-AV1 only), that only where the machine isn't set to the GPU
 /// ([`Ffmpeg::cpu_fallback`]) or `need.must_have`. A machine set to the CPU (§N.13)
 /// takes the CPU's first where there is one. Only on `side`; returns the encoder, its
-/// backend and whether it is the CPU's. The move to the CPU is logged only for
-/// [`Side::Any`].
+/// backend and whether it is the CPU's. One taken after another failed is logged with why,
+/// and the move to the CPU, that only for [`Side::Any`].
 pub(crate) fn open_video_encoder(
     ff: &Ffmpeg,
     cfg: &EncoderConfig,
     side: Side,
     need: Need,
 ) -> io::Result<(FfEncoder, Backend, bool)> {
-    let gpu = ff.encoders.iter().find(|e| e.0 == cfg.codec).map(|e| e.1);
-    let cpu = cpu_encoder(ff, cfg.codec, gpu, need);
-    let cpu_first = side == Side::Cpu || (side == Side::Any && cpu_comes_first(set_to_cpu(), cpu));
-    let mut failed = None;
-    if !cpu_first && let Some(b) = gpu {
-        let opened = open_ff_encoder(&ff.device_for(b), b, cfg, need.global_header);
+    let gpus = ff.gpu_encoders(cfg);
+    let cpu = cpu_encoder(ff, (cfg.codec, cfg.depth), need);
+    let cpu_first = side == Side::Any && cpu_comes_first(set_to_cpu(), cpu);
+    let name = match cfg.depth {
+        Depth::Eight => cfg.codec.name().to_owned(),
+        Depth::Sixteen => format!("10-bit {}", cfg.codec.name()),
+    };
+    let place = |b: Backend| {
+        let on = if b.on_cpu() { "CPU" } else { "GPU" };
+        format!("on the {on} ({})", b.label())
+    };
+    let mut failed: Vec<String> = Vec::new();
+    for b in to_try(&gpus, cpu, side, cpu_first) {
+        let opened = open_ff_encoder_for(&ff.device_for(b), b, cfg, need);
         ff.opened_on(b, opened.is_ok());
-        match opened {
-            Ok(e) => return Ok((e, b, false)),
-            Err(e) => failed = Some((b, e)),
+        let e = match opened {
+            Ok(e) => e,
+            Err(e) => {
+                failed.push(format!("{}: {e}", place(b)));
+                continue;
+            }
+        };
+        if !failed.is_empty() || (b.on_cpu() && side == Side::Any) {
+            let why = if !failed.is_empty() {
+                format!("didn't open {}", failed.join("; "))
+            } else if cpu_first {
+                "the machine is set to the CPU".to_owned()
+            } else {
+                "no GPU encoder for it here".to_owned()
+            };
+            idn_open_protocol::log::log(&format!(
+                "encoder: {name} {} {}x{}: {why}",
+                place(b),
+                cfg.width,
+                cfg.height
+            ));
         }
+        if !b.on_cpu() {
+            ff.try_encoders_later(cfg);
+        }
+        return Ok((e, b, b.on_cpu()));
     }
-    let name = cfg.codec.name();
-    if side == Side::Gpu {
-        return Err(failed
-            .map(|f| f.1)
-            .unwrap_or_else(|| io::Error::other(format!("no GPU {name} encoder here"))));
+    let mut why = failed;
+    if side != Side::Cpu && gpus.is_empty() {
+        why.push("no GPU one".to_owned());
     }
-    let Some(b) = cpu else {
-        let none = if ff.cpu_fallback || need.must_have {
+    if side != Side::Gpu && cpu.is_none() {
+        why.push(if ff.cpu_fallback || need.must_have {
             "none on the CPU".to_owned()
         } else {
             "the machine is set to the GPU".to_owned()
-        };
-        return Err(io::Error::other(match failed {
-            Some((g, e)) => format!("{name} on the GPU ({}): {e}; {none}", g.label()),
-            None => format!("no {name} encoder here (no GPU one; {none})"),
-        }));
-    };
-    match open_ff_encoder(&None, b, cfg, need.global_header) {
-        Ok(e) => {
-            if side == Side::Any {
-                let why = match &failed {
-                    Some((g, e)) => format!("the GPU's ({}) didn't open: {e}", g.label()),
-                    None if cpu_first => "the machine is set to the CPU".to_owned(),
-                    None => "no GPU encoder for it here".to_owned(),
-                };
-                idn_open_protocol::log::log(&format!(
-                    "encoder: {name} on the CPU ({}) {}x{}: {why}",
-                    b.label(),
-                    cfg.width,
-                    cfg.height
-                ));
-            }
-            Ok((e, b, true))
-        }
-        Err(e) => {
-            // A machine set to the CPU takes the CPU's first, not only: one that won't
-            // open moves to the GPU's.
-            if side == Side::Any
-                && cpu_first
-                && let Some(g) = gpu
-            {
-                let opened = open_ff_encoder(&ff.device_for(g), g, cfg, need.global_header);
-                ff.opened_on(g, opened.is_ok());
-                return match opened {
-                    Ok(ge) => {
-                        idn_open_protocol::log::log(&format!(
-                            "encoder: {name} on the GPU ({}) {}x{}: the CPU's ({}) failed: {e}",
-                            g.label(),
-                            cfg.width,
-                            cfg.height,
-                            b.label()
-                        ));
-                        Ok((ge, g, false))
-                    }
-                    Err(ge) => Err(io::Error::other(format!(
-                        "{name} on the CPU ({}): {e}; on the GPU ({}): {ge}",
-                        b.label(),
-                        g.label()
-                    ))),
-                };
-            }
-            Err(io::Error::other(match failed {
-                Some((g, ge)) => format!(
-                    "{name} on the GPU ({}): {ge}; on the CPU ({}): {e}",
-                    g.label(),
-                    b.label()
-                ),
-                None => format!("{name} on the CPU ({}): {e}", b.label()),
-            }))
-        }
+        });
     }
+    Err(io::Error::other(format!(
+        "no {name} encoder: {}",
+        why.join("; ")
+    )))
 }
 
+/// What an output to receivers needs of its encoder: each picture sent as it comes out.
+pub(super) const LIVE: Need = Need {
+    global_header: false,
+    must_have: false,
+    at_leisure: false,
+};
+
 /// What a file or stream output needs of its encoder.
-const FOR_FILES: Need = Need {
+pub(super) const FOR_FILES: Need = Need {
     global_header: true,
     must_have: false,
+    at_leisure: false,
 };
 
 /// A file or stream output's encoder ([`open_video_encoder`] for a muxer): the encoder
-/// and whether it is the CPU's.
+/// and whether it is the CPU's. `at_leisure`: a recording's own ([`Need::at_leisure`]).
 pub(crate) fn open_encoder_for_files_on(
     ff: &Ffmpeg,
     cfg: &EncoderConfig,
     side: Side,
+    at_leisure: bool,
 ) -> io::Result<(MuxEncoder, bool)> {
-    let (e, _, cpu) = open_video_encoder(ff, cfg, side, FOR_FILES)?;
+    let need = Need {
+        at_leisure,
+        ..FOR_FILES
+    };
+    let (e, _, cpu) = open_video_encoder(ff, cfg, side, need)?;
     Ok((mux_encoder(e)?, cpu))
 }
 
@@ -263,9 +346,14 @@ pub(crate) fn open_encoder_for_files_on_gpu(
     ff: &Ffmpeg,
     cfg: &EncoderConfig,
     hand: &idn_open_protocol::gpu::GpuHandIn,
+    at_leisure: bool,
 ) -> Option<MuxEncoder> {
     #[cfg(windows)]
     {
+        // (10 bits go in from this memory.)
+        if cfg.depth != Depth::Eight {
+            return None;
+        }
         let name = match cfg.codec {
             Codec::H264 => "h264_d3d12va",
             Codec::Hevc => "hevc_d3d12va",
@@ -273,8 +361,7 @@ pub(crate) fn open_encoder_for_files_on_gpu(
             #[allow(unreachable_patterns)]
             _ => return None,
         };
-        let gpu = ff.encoders.iter().find(|e| e.0 == cfg.codec).map(|e| e.1);
-        let cpu = cpu_encoder(ff, cfg.codec, gpu, FOR_FILES);
+        let cpu = cpu_encoder(ff, (cfg.codec, cfg.depth), FOR_FILES);
         if cpu_comes_first(set_to_cpu(), cpu) {
             return None;
         }
@@ -290,8 +377,10 @@ pub(crate) fn open_encoder_for_files_on_gpu(
             options: &[],
             global_header: true,
             planar: false,
-            ten_bit: None,
+            ten_bit: false,
+            color: cfg.color,
             file: None,
+            leisure: at_leisure.then(|| ffi::Leisure::of(cfg.bitrate)),
             d3d12: Some(&hw.dev),
         });
         let enc = match opened {
@@ -310,7 +399,8 @@ pub(crate) fn open_encoder_for_files_on_gpu(
             cfg.codec.name()
         ));
         let device = Some(Arc::new(ffi::BufferRef(hw.dev.new_ref())));
-        let e = FfEncoder::new(enc, cfg, device, false, false).ok()?;
+        let mut e = FfEncoder::new(enc, cfg, device, false).ok()?;
+        e.opened_on = idn_open_protocol::gpu::device_key(&hand.device);
         Some(MuxEncoder {
             encoder: Box::new(e),
             params: Some(params),
@@ -318,7 +408,7 @@ pub(crate) fn open_encoder_for_files_on_gpu(
     }
     #[cfg(not(windows))]
     {
-        let _ = (ff, cfg, hand);
+        let _ = (ff, cfg, hand, at_leisure);
         None
     }
 }
@@ -329,21 +419,62 @@ pub(super) fn open_ff_encoder(
     cfg: &EncoderConfig,
     global_header: bool,
 ) -> io::Result<FfEncoder> {
-    open_ff_encoder_bits(device, backend, cfg, global_header, None)
+    let need = Need {
+        global_header,
+        ..LIVE
+    };
+    open_ff_encoder_for(device, backend, cfg, need)
 }
 
-/// [`open_ff_encoder`], for 10-bit HDR pictures with `ten_bit` (R.24).
-pub(super) fn open_ff_encoder_bits(
+/// [`open_ff_encoder`] for `need`. For a recording's own encoder (`need.at_leisure`) the
+/// settings made for a file first; a driver or a card that doesn't take them gets the live
+/// ones.
+fn open_ff_encoder_for(
     device: &Option<Arc<ffi::BufferRef>>,
     backend: Backend,
     cfg: &EncoderConfig,
-    global_header: bool,
-    ten_bit: Option<idn_open_protocol::color::Transfer>,
+    need: Need,
 ) -> io::Result<FfEncoder> {
+    if need.at_leisure {
+        match open_ff_encoder_as(device, backend, cfg, need) {
+            Ok(e) => return Ok(e),
+            Err(e) => idn_open_protocol::log::log(&format!(
+                "encoder: {} ({}) with a recording's settings: {e}; with the live ones",
+                cfg.codec.name(),
+                backend.label()
+            )),
+        }
+    }
+    let live = Need {
+        at_leisure: false,
+        ..need
+    };
+    open_ff_encoder_as(device, backend, cfg, live)
+}
+
+/// `backend`'s encoder with the settings `need` asks for, and no others.
+fn open_ff_encoder_as(
+    device: &Option<Arc<ffi::BufferRef>>,
+    backend: Backend,
+    cfg: &EncoderConfig,
+    need: Need,
+) -> io::Result<FfEncoder> {
+    let ten_bit = cfg.depth == Depth::Sixteen;
+    if ten_bit && !backend.may_do_ten(cfg.codec) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("{} has no 10-bit {}", backend.label(), cfg.codec.name()),
+        ));
+    }
     // FFmpeg's Kvazaar wrapper doesn't pass on the group-of-pictures size: its intra
     // period set in its own parameters.
     let kvazaar: String;
-    let mut options: Vec<(&str, &str)> = backend.options(cfg.codec, cfg.width * cfg.height);
+    let pixels = cfg.width * cfg.height;
+    let mut options: Vec<(&str, &str)> = if need.at_leisure {
+        backend.file_options(cfg.codec, pixels)
+    } else {
+        backend.options(cfg.codec, pixels)
+    };
     if let Some(o) = options.iter_mut().find(|o| o.0 == "kvazaar-params") {
         kvazaar = format!("{},period={}", o.1, cfg.keyframe_interval.max(1));
         o.1 = &kvazaar;
@@ -367,21 +498,17 @@ pub(super) fn open_ff_encoder_bits(
             | Backend::SvtAv1 => None,
         },
         options: &options,
-        global_header,
+        global_header: need.global_header,
         // OpenH264, Kvazaar and SVT-AV1 take planar 4:2:0 only.
         planar: backend.planar(),
         ten_bit,
+        color: cfg.color,
         file: None,
+        leisure: need.at_leisure.then(|| ffi::Leisure::of(cfg.bitrate)),
         #[cfg(all(windows, feature = "gpu"))]
         d3d12: None,
     })?;
-    FfEncoder::new(
-        enc,
-        cfg,
-        device.clone(),
-        ten_bit.is_some(),
-        backend.planar(),
-    )
+    FfEncoder::new(enc, cfg, device.clone(), backend.planar())
 }
 
 /// The H.264 encoders [`open_file_encoder`] takes, the first there is: libx264, else
@@ -408,6 +535,12 @@ pub(crate) fn open_file_encoder(
     file: ffi::FileEncode,
 ) -> io::Result<FfEncoder> {
     let backend = file_h264().ok_or_else(|| io::Error::other("no H.264 encoder in this FFmpeg"))?;
+    if cfg.depth != Depth::Eight {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "a file made at leisure takes 8-bit pictures",
+        ));
+    }
     let options: &[(&str, &str)] = match backend {
         Backend::X264 => &[("preset", "veryfast"), ("profile", "main")],
         _ => &[("profile", "main")],
@@ -423,12 +556,14 @@ pub(crate) fn open_file_encoder(
         options,
         global_header: true,
         planar: backend.planar(),
-        ten_bit: None,
+        ten_bit: false,
+        color: cfg.color,
         file: Some(file),
+        leisure: None,
         #[cfg(all(windows, feature = "gpu"))]
         d3d12: None,
     })?;
-    FfEncoder::new(enc, cfg, None, false, backend.planar())
+    FfEncoder::new(enc, cfg, None, backend.planar())
 }
 
 impl EncoderFactory for Ffmpeg {
@@ -436,16 +571,19 @@ impl EncoderFactory for Ffmpeg {
         self.encoders.iter().map(|e| e.0).collect()
     }
 
+    /// The machine's encoder for the codec, then its other GPU ones ([`open_video_encoder`]).
     fn open(&self, cfg: &EncoderConfig) -> io::Result<Box<dyn VideoEncoder>> {
-        let b = self
-            .encoders
-            .iter()
-            .find(|e| e.0 == cfg.codec)
-            .map(|e| e.1)
-            .ok_or_else(|| io::Error::other(format!("no hardware {} encoder", cfg.codec.name())))?;
-        let opened = open_encoder(&self.device_for(b), b, cfg);
-        self.opened_on(b, opened.is_ok());
-        opened
+        let (e, _, _) = open_video_encoder(self, cfg, Side::Gpu, LIVE)?;
+        Ok(Box::new(e))
+    }
+
+    /// Whether [`open`](Self::open) has an encoder of `codec` for 16-bit pictures: what the
+    /// probe found (asked for every picture).
+    fn encodes_ten_bits(&self, codec: Codec) -> bool {
+        self.encoders.iter().any(|e| e.0 == codec)
+            && self.ten.iter().any(|t| {
+                t.0 == codec && (self.encoders.contains(t) || self.gpu_alternatives.contains(t))
+            })
     }
 
     /// The CPU's codecs (OpenH264 or libx264, Kvazaar, SVT-AV1) where the machine may use
@@ -458,22 +596,18 @@ impl EncoderFactory for Ffmpeg {
         }
     }
 
+    fn cpu_encodes_ten_bits(&self, codec: Codec) -> bool {
+        cpu_encoder(self, (codec, Depth::Sixteen), LIVE).is_some()
+    }
+
     fn open_cpu(&self, cfg: &EncoderConfig) -> io::Result<Box<dyn VideoEncoder>> {
-        let b = self
-            .cpu_fallback
-            .then(|| {
-                self.cpu_encoders
-                    .iter()
-                    .find(|e| e.0 == cfg.codec)
-                    .map(|e| e.1)
-            })
-            .flatten()
+        let b = cpu_encoder(self, (cfg.codec, cfg.depth), LIVE)
             .ok_or_else(|| io::Error::other(format!("no CPU {} encoder", cfg.codec.name())))?;
         idn_open_protocol::log::log(&format!(
             "{} for a receiver that takes compressed video only: on the CPU ({b:?})",
             cfg.codec.name()
         ));
-        open_encoder(&self.device_for(b), b, cfg)
+        open_encoder(&None, b, cfg)
     }
 }
 
@@ -484,19 +618,40 @@ pub(super) struct FfEncoder {
     /// `enc` and `_device` hold the last references to that device.
     #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
     pub(super) gpu_writer: Option<Result<GpuWriter, ()>>,
+    /// The key of the GPU that one is for (`idn_open_protocol::gpu::device_key`): another is
+    /// made, or tried, for another.
+    #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
+    pub(super) gpu_writer_on: Option<u64>,
+    /// Opened on the application's GPU itself ([`open_encoder_for_files_on_gpu`]): its key.
+    /// Another's pictures don't go into it.
+    #[cfg(all(feature = "gpu", windows))]
+    pub(super) opened_on: Option<u64>,
     pub(super) enc: ffi::Encoder,
     pub(super) nv12: ffi::Frame,
     /// Opened for 10 bits (R.24): its P010 picture.
     pub(super) p010: Option<ffi::Frame>,
+    /// Opened for 10 bits, planar 4:2:0 (SVT-AV1): its picture, 10 bits in the low ones.
+    pub(super) i420p10: Option<ffi::Frame>,
     /// For encoders that take planar 4:2:0 (OpenH264): the picture again, deinterleaved.
     pub(super) i420: Option<ffi::Frame>,
+    /// More of the frame it is given, for while it still holds the last ones
+    /// ([`write_anew`](ffi::Frame::write_anew)).
+    pub(super) spare: Vec<ffi::Frame>,
     pub(super) codec: Codec,
     pub(super) size: (usize, usize),
     /// Seconds converting, seconds uploading and encoding, pictures: logged every 10 s.
     pub(super) timing: (f64, f64, u32),
+    /// Of the seconds converting, those getting a frame to write.
+    pub(super) timing_frame: f64,
     pub(super) timing_since: std::time::Instant,
     /// Pictures have been drawn into it on the GPU (said once).
     pub(super) drawn_on_gpu: bool,
+    /// Why pictures came to it through memory, each reason said once.
+    #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
+    pub(super) memory_said: Vec<FromMemory>,
+    /// The picture that comes through memory next was refused on the GPU (and why, said).
+    #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
+    pub(super) refused_on_gpu: bool,
     /// The pictures in the encoder's pipeline: (its index in the encoder, the pts it was
     /// given), so that an access unit given out later goes with its own picture's time.
     pub(super) in_pipeline: std::collections::VecDeque<(i64, i64)>,
@@ -506,40 +661,100 @@ pub(super) struct FfEncoder {
     pub(super) captions: Vec<u8>,
 }
 
+/// Why an encoder's pictures come through memory and aren't drawn into it on the GPU.
+#[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FromMemory {
+    /// Switched off (`IDN_GPU_ENCODE=0`).
+    SwitchedOff,
+    /// It takes planar pictures: one on the CPU.
+    Planar,
+    /// It is of 8 bits and the picture of 16.
+    Deeper,
+    /// It gave no surface to draw into: it takes pictures from memory, or has none free.
+    NoSurface,
+    /// The pictures aren't on the GPU, or the one they are on isn't known.
+    NotThere,
+}
+
+#[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
+impl FromMemory {
+    /// Why an encoder (`planar`: of planar pictures; `ten`: of 10 bits) isn't given a picture
+    /// of `depth` on the GPU; `None`: it is, if it has a surface for it. (One of 10 bits takes
+    /// both depths.)
+    fn of(planar: bool, ten: bool, depth: Depth, off: bool) -> Option<FromMemory> {
+        if off {
+            Some(FromMemory::SwitchedOff)
+        } else if planar {
+            Some(FromMemory::Planar)
+        } else if depth == Depth::Sixteen && !ten {
+            Some(FromMemory::Deeper)
+        } else {
+            None
+        }
+    }
+
+    fn why(self) -> &'static str {
+        match self {
+            FromMemory::SwitchedOff => "drawing on the GPU is switched off (IDN_GPU_ENCODE=0)",
+            FromMemory::Planar => "it takes planar pictures, from memory only",
+            FromMemory::Deeper => "pictures of 16 bits on the GPU, and it is of 8",
+            FromMemory::NoSurface => "it has no surface on the GPU to draw into",
+            FromMemory::NotThere => "one came that isn't on the GPU",
+        }
+    }
+}
+
 /// The longest an encoder's pipeline is taken to be: pictures in it longer than that are
 /// forgotten (an encoder that dropped them gives nothing for them).
 const PIPELINE_MAX: usize = 64;
 
 impl FfEncoder {
     /// An encoder opened for `cfg`, with its pictures: NV12, P010 for 10 bits (R.24),
-    /// I420 for one that takes planar 4:2:0 (`planar`). `device` is kept open as long as
+    /// planar 4:2:0 in 8 or 10 bits for one that takes that (`planar`). `device` is kept open as long as
     /// the encoder.
     pub(super) fn new(
         enc: ffi::Encoder,
         cfg: &EncoderConfig,
         device: Option<Arc<ffi::BufferRef>>,
-        ten_bit: bool,
         planar: bool,
     ) -> io::Result<FfEncoder> {
+        let ten = cfg.depth == Depth::Sixteen;
         Ok(FfEncoder {
             enc,
             nv12: ffi::Frame::nv12(cfg.width, cfg.height)?,
-            p010: ten_bit
+            p010: (ten && !planar)
                 .then(|| ffi::Frame::p010(cfg.width, cfg.height))
                 .transpose()?,
-            i420: planar
+            i420p10: (ten && planar)
+                .then(|| {
+                    let format = ff::AVPixelFormat::AV_PIX_FMT_YUV420P10LE;
+                    ffi::Frame::alloc(cfg.width, cfg.height, format)
+                })
+                .transpose()?,
+            i420: (planar && !ten)
                 .then(|| ffi::Frame::i420(cfg.width, cfg.height))
                 .transpose()?,
+            spare: Vec::new(),
             codec: cfg.codec,
             size: (cfg.width, cfg.height),
             timing: (0.0, 0.0, 0),
+            timing_frame: 0.0,
             timing_since: std::time::Instant::now(),
             drawn_on_gpu: false,
+            #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
+            memory_said: Vec::new(),
+            #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
+            refused_on_gpu: false,
             in_pipeline: std::collections::VecDeque::new(),
             _device: device,
             captions: Vec::new(),
             #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
             gpu_writer: None,
+            #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
+            gpu_writer_on: None,
+            #[cfg(all(feature = "gpu", windows))]
+            opened_on: None,
         })
     }
 
@@ -552,6 +767,39 @@ impl FfEncoder {
     /// Its stream's parameters, for a muxer.
     pub(crate) fn parameters(&self) -> io::Result<ffi::Params> {
         self.enc.parameters()
+    }
+
+    /// A picture comes through memory for `why`: said the first time.
+    #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
+    fn say_memory(&mut self, why: FromMemory) {
+        if self.memory_said.contains(&why) {
+            return;
+        }
+        self.memory_said.push(why);
+        idn_open_protocol::log::log(&format!(
+            "{} encoder {}x{}: pictures taken from memory, not drawn into it on the GPU: {}",
+            self.codec.name(),
+            self.size.0,
+            self.size.1,
+            why.why()
+        ));
+    }
+
+    /// The picture on the GPU isn't drawn into it, for `why` (`None`: said already).
+    #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
+    fn refuse_on_gpu(&mut self, why: Option<FromMemory>) {
+        self.refused_on_gpu = true;
+        if let Some(why) = why {
+            self.say_memory(why);
+        }
+    }
+
+    /// A picture came through memory: where none on the GPU was refused for it, none came.
+    #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
+    fn came_through_memory(&mut self) {
+        if !std::mem::take(&mut self.refused_on_gpu) {
+            self.say_memory(FromMemory::NotThere);
+        }
     }
 
     /// The next picture, given `pts`, goes into the encoder: noted, for its access unit.
@@ -592,15 +840,17 @@ impl FfEncoder {
         if self.timing_since.elapsed() >= std::time::Duration::from_secs(10) {
             let n = self.timing.2.max(1) as f64;
             idn_open_protocol::log::log(&format!(
-                "{} encoder {}x{}: {:.1} pictures/s, per picture convert {:.1} ms, upload + encode {:.1} ms",
+                "{} encoder {}x{}: {:.1} pictures/s, per picture convert {:.1} ms, upload + encode {:.1} ms (of the converting, getting a frame {:.1} ms)",
                 self.codec.name(),
                 self.size.0,
                 self.size.1,
                 n / self.timing_since.elapsed().as_secs_f64(),
                 self.timing.0 * 1e3 / n,
-                self.timing.1 * 1e3 / n
+                self.timing.1 * 1e3 / n,
+                self.timing_frame * 1e3 / n
             ));
             self.timing = (0.0, 0.0, 0);
+            self.timing_frame = 0.0;
             self.timing_since = std::time::Instant::now();
         }
     }
@@ -649,10 +899,7 @@ pub(super) fn check_planes(planes: &[Plane], (w, h): (usize, usize)) -> io::Resu
 /// A 16-bit picture fits a `w` × `h` encoder: Y `w` wide, Cb and Cr half as wide, 4:2:2
 /// or 4:2:0 rows, the data as long as that (rows are read at those widths: a picture of
 /// another width was encoded sheared). The chroma rows taken.
-pub(super) fn check_planes16(
-    planes: &[idn_open_protocol::shq::Plane16],
-    (w, h): (usize, usize),
-) -> io::Result<usize> {
+pub(super) fn check_planes16(planes: &[Plane16], (w, h): (usize, usize)) -> io::Result<usize> {
     let cw = w.div_ceil(2);
     // 4:2:2 (P216's planes), or 4:2:0 (an HDR program composed so: its chroma rows
     // taken as they are).
@@ -676,6 +923,11 @@ pub(super) fn check_planes16(
 }
 
 impl VideoEncoder for FfEncoder {
+    fn finish(&mut self) -> io::Result<Vec<Encoded>> {
+        // (Its own, above.)
+        FfEncoder::finish(self)
+    }
+
     #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
     fn encode_gpu(
         &mut self,
@@ -684,14 +936,36 @@ impl VideoEncoder for FfEncoder {
         pts: i64,
         force_keyframe: bool,
     ) -> Option<io::Result<Vec<Encoded>>> {
-        // (`IDN_GPU_ENCODE=0`: read back as before, to compare.)
-        if self.i420.is_some()
-            || matches!(self.gpu_writer, Some(Err(())))
-            || idn_common::switches::off("IDN_GPU_ENCODE")
-        {
+        // (The application opened its GPU again, say: a writer of the old device can't take
+        // the new one's pictures, and what the old one couldn't do the new one may.)
+        let on = idn_open_protocol::gpu::device_key(&hand.device);
+        // (Its own surfaces are the old device's: an error, and it is opened again.)
+        #[cfg(windows)]
+        if self.opened_on.is_some() && self.opened_on != on {
+            return Some(Err(io::Error::other(
+                "the encoder is on a GPU the application no longer gives",
+            )));
+        }
+        if self.gpu_writer_on != on {
+            self.gpu_writer = None;
+            self.gpu_writer_on = on;
+        }
+        if matches!(self.gpu_writer, Some(Err(()))) {
+            self.refuse_on_gpu(None);
             return None;
         }
-        let hw = self.enc.hw_surface()?;
+        // (`IDN_GPU_ENCODE=0`: read back as before, to compare.)
+        let planar = self.i420.is_some() || self.i420p10.is_some();
+        let off = idn_common::switches::off("IDN_GPU_ENCODE");
+        let why = FromMemory::of(planar, self.p010.is_some(), picture.desc.depth, off);
+        if why.is_some() {
+            self.refuse_on_gpu(why);
+            return None;
+        }
+        let Some(hw) = self.enc.hw_surface() else {
+            self.refuse_on_gpu(Some(FromMemory::NoSurface));
+            return None;
+        };
         if self.gpu_writer.is_none() {
             self.gpu_writer = Some(GpuWriter::new(hand, &hw).map_err(|e| {
                 idn_open_protocol::log::log(&format!(
@@ -701,8 +975,12 @@ impl VideoEncoder for FfEncoder {
             }));
         }
         let t0 = std::time::Instant::now();
-        let w = self.gpu_writer.as_mut()?.as_mut().ok()?;
+        let Some(Ok(w)) = self.gpu_writer.as_mut() else {
+            self.refuse_on_gpu(None);
+            return None;
+        };
         if let Err(e) = w.write(&hw, picture, self.size) {
+            self.refused_on_gpu = true;
             idn_open_protocol::log::log(&format!(
                 "{} encoder: {e}; pictures read back to encode",
                 self.codec.name()
@@ -734,23 +1012,32 @@ impl VideoEncoder for FfEncoder {
 
     fn encode16(
         &mut self,
-        planes: &[idn_open_protocol::shq::Plane16],
+        planes: &[Plane16],
         pts: i64,
         force_keyframe: bool,
     ) -> io::Result<Vec<Encoded>> {
         let size = self.size;
-        if self.p010.is_none() {
+        if self.p010.is_none() && self.i420p10.is_none() {
             return Err(io::Error::other("an encoder for 8 bits"));
         }
         let ch = check_planes16(planes, size)?;
+        #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
+        self.came_through_memory();
         let t0 = std::time::Instant::now();
-        let f = self.p010.as_mut().expect("checked above");
-        f.make_writable()?;
-        p216_to_p010(planes, ch, f, size);
+        if let Some(f) = self.i420p10.as_mut() {
+            f.write_anew(&mut self.spare)?;
+            self.timing_frame += t0.elapsed().as_secs_f64();
+            p216_to_i420p10(planes, ch, f, size);
+        } else if let Some(f) = self.p010.as_mut() {
+            f.write_anew(&mut self.spare)?;
+            self.timing_frame += t0.elapsed().as_secs_f64();
+            p216_to_p010(planes, ch, f, size);
+        }
         let t1 = std::time::Instant::now();
         let cc = std::mem::take(&mut self.captions);
         self.going_in(pts);
-        let f = self.p010.as_ref().expect("checked above");
+        let f = self.i420p10.as_ref().or(self.p010.as_ref());
+        let f = f.expect("checked above");
         let out = self.enc.encode(f, force_keyframe, &cc)?;
         self.timed(t0, t1);
         Ok(self.encoded(out))
@@ -763,7 +1050,13 @@ impl VideoEncoder for FfEncoder {
         pts: i64,
         force_keyframe: bool,
     ) -> io::Result<Vec<Encoded>> {
+        // (Its surfaces are P010: bytes written into them as NV12 made a broken picture.)
+        if self.p010.is_some() || self.i420p10.is_some() {
+            return Err(io::Error::other("an encoder for 10 bits"));
+        }
         check_planes(planes, self.size)?;
+        #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
+        self.came_through_memory();
         let t0 = std::time::Instant::now();
         let cc = std::mem::take(&mut self.captions);
         // VA-API: the picture written straight into a mapped surface (one pass, not
@@ -782,10 +1075,12 @@ impl VideoEncoder for FfEncoder {
         } else {
             // Planar encoders (OpenH264): I420 written at once, not NV12 then I420.
             if let Some(f) = self.i420.as_mut() {
-                f.make_writable()?;
+                f.write_anew(&mut self.spare)?;
+                self.timing_frame += t0.elapsed().as_secs_f64();
                 to_i420(&planes[..3], f);
             } else {
-                self.nv12.make_writable()?;
+                self.nv12.write_anew(&mut self.spare)?;
+                self.timing_frame += t0.elapsed().as_secs_f64();
                 to_nv12(&planes[..3], &self.nv12);
             }
             let t1 = std::time::Instant::now();
@@ -850,11 +1145,11 @@ pub(super) fn av1_sequence_header(mut d: &[u8]) -> Option<Vec<u8>> {
 /// recording or stream has a size of its own. The scaler and its frame are kept between
 /// pictures.
 pub(crate) fn scale_p216(
-    src: &[idn_open_protocol::shq::Plane16],
+    src: &[Plane16],
     (w, h): (usize, usize),
     scaler: &mut Option<crate::ffi::Scaler>,
     scaled: &mut Option<crate::ffi::Frame>,
-) -> io::Result<Vec<idn_open_protocol::shq::Plane16>> {
+) -> io::Result<Vec<Plane16>> {
     use ffmpeg_sys_next as ff;
     // 4:2:0 planes (half the chroma rows) are scaled as 4:2:0 and stay so.
     let s420 = src.len() >= 3 && src[0].height > 1 && src[1].height < src[0].height;
@@ -883,12 +1178,7 @@ pub(crate) fn scale_p216(
 /// 16-bit Y'CbCr planes (checked: [`check_planes16`]; `ch` chroma rows, 4:2:2 or 4:2:0)
 /// into a P010 frame: luma as it is (P010 keeps the top 10 bits), chroma brought to 4:2:0
 /// ([`chroma_420_row`]) and interleaved.
-pub(super) fn p216_to_p010(
-    src: &[idn_open_protocol::shq::Plane16],
-    ch: usize,
-    f: &ffi::Frame,
-    (w, h): (usize, usize),
-) {
+pub(super) fn p216_to_p010(src: &[Plane16], ch: usize, f: &ffi::Frame, (w, h): (usize, usize)) {
     let cw = w.div_ceil(2);
     let (y, ys) = f.plane(0);
     let (uv, uvs) = f.plane(1);
@@ -904,6 +1194,35 @@ pub(super) fn p216_to_p010(
             chroma_420_row(&src[2].data, (cw, ch), (w, h), r, &mut cr);
             let row = std::slice::from_raw_parts_mut(uv.add(r * uvs) as *mut u16, 2 * cw);
             interleave(&cb, &cr, row);
+        }
+    }
+}
+
+/// As [`p216_to_p010`], into a planar 4:2:0 frame of 10-bit samples in the low bits
+/// (SVT-AV1's): the same ten bits of the same picture.
+pub(super) fn p216_to_i420p10(src: &[Plane16], ch: usize, f: &ffi::Frame, (w, h): (usize, usize)) {
+    let low = |from: &[u16], out: &mut [u16]| {
+        for (o, &v) in out.iter_mut().zip(from) {
+            *o = v >> 6;
+        }
+    };
+    let cw = w.div_ceil(2);
+    let (y, ys) = f.plane(0);
+    for r in 0..h {
+        // SAFETY: luma row r of the frame, w samples of two bytes (allocated w × h, rows
+        // of `ys` bytes).
+        let row = unsafe { std::slice::from_raw_parts_mut(y.add(r * ys) as *mut u16, w) };
+        low(&src[0].data[r * w..r * w + w], row);
+    }
+    let mut c = vec![0u16; cw];
+    for (k, plane) in src.iter().enumerate().take(3).skip(1) {
+        let (p, ps) = f.plane(k);
+        for r in 0..h.div_ceil(2) {
+            chroma_420_row(&plane.data, (cw, ch), (w, h), r, &mut c);
+            // SAFETY: row r of the frame's plane k, cw samples of two bytes (rows of `ps`
+            // bytes).
+            let row = unsafe { std::slice::from_raw_parts_mut(p.add(r * ps) as *mut u16, cw) };
+            low(&c, row);
         }
     }
 }
@@ -936,7 +1255,7 @@ impl Sample for u16 {
 /// `w` × `h` picture, into `out` (`w.div_ceil(2)` samples): 4:2:2 rows averaged in pairs,
 /// rounded up (as the switcher's 4:2:0 program is made, idn-switcher.md §S.2a: the same
 /// picture either way); 4:2:0 rows as they are; any other layout (4:4:4) 2×2, rounded
-/// to the nearest. The one rule for every encoder's chroma (NV12, I420, P010).
+/// to the nearest. The one rule for every encoder's chroma (NV12, I420, P010, 10-bit planar).
 pub(super) fn chroma_420_row<T: Sample>(
     data: &[T],
     (pw, ph): (usize, usize),
@@ -1211,11 +1530,329 @@ mod fallback_tests {
         let mut ff = Ffmpeg::probe();
         ff.cpu_encoders = vec![(Codec::H264, Backend::OpenH264)];
         ff.cpu_fallback = true;
-        let cpu = |ff: &Ffmpeg, codec| cpu_encoder(ff, codec, Some(Backend::Amf), FOR_FILES);
+        let cpu = |ff: &Ffmpeg, codec| cpu_encoder(ff, (codec, Depth::Eight), FOR_FILES);
         assert!(cpu_comes_first(true, cpu(&ff, Codec::H264)));
         assert!(!cpu_comes_first(false, cpu(&ff, Codec::H264)));
         assert!(!cpu_comes_first(true, cpu(&ff, Codec::Hevc)));
         ff.cpu_fallback = false;
         assert!(!cpu_comes_first(true, cpu(&ff, Codec::H264)));
+    }
+
+    /// The GPU's encoders in their order, then the CPU's; the CPU's first on a machine set
+    /// to it, and never on the other side than asked for.
+    #[test]
+    fn the_encoders_are_tried_in_order() {
+        use Backend::*;
+        let gpus = [Vaapi, Vulkan];
+        for (gpus, cpu, side, cpu_first, want) in [
+            (
+                &gpus[..],
+                Some(X264),
+                Side::Any,
+                false,
+                &[Vaapi, Vulkan, X264][..],
+            ),
+            (
+                &gpus[..],
+                Some(X264),
+                Side::Any,
+                true,
+                &[X264, Vaapi, Vulkan][..],
+            ),
+            (
+                &gpus[..],
+                Some(X264),
+                Side::Gpu,
+                false,
+                &[Vaapi, Vulkan][..],
+            ),
+            (&gpus[..], Some(X264), Side::Cpu, false, &[X264][..]),
+            (&gpus[..], None, Side::Any, false, &[Vaapi, Vulkan][..]),
+            (&gpus[..], None, Side::Cpu, false, &[][..]),
+            (&[][..], Some(X264), Side::Any, false, &[X264][..]),
+            (&[][..], Some(X264), Side::Gpu, false, &[][..]),
+            // (An output set to the CPU has the CPU's as its own.)
+            (&[X264][..], Some(X264), Side::Any, false, &[X264][..]),
+        ] {
+            assert_eq!(
+                to_try(gpus, cpu, side, cpu_first),
+                want,
+                "{side:?} {cpu_first}"
+            );
+        }
+    }
+
+    /// 10 bits: the codec asked for where it has them, then HEVC; never H.264.
+    #[test]
+    fn ten_bits_fall_back_to_hevc() {
+        assert_eq!(ten_bit_codecs(Codec::H264), [Codec::Hevc]);
+        assert_eq!(ten_bit_codecs(Codec::Hevc), [Codec::Hevc]);
+        assert_eq!(ten_bit_codecs(Codec::Av1), [Codec::Av1, Codec::Hevc]);
+    }
+}
+
+#[cfg(test)]
+mod ten_bit_tests {
+    use super::*;
+
+    /// A test picture of `w` × `h`, chroma rows for 4:2:2 or 4:2:0.
+    fn picture((w, h): (usize, usize), ch: usize) -> Vec<Plane16> {
+        let mut seed = 11u32;
+        let mut plane = |w: usize, h: usize| Plane16 {
+            width: w,
+            height: h,
+            data: (0..w * h)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    seed as u16
+                })
+                .collect(),
+        };
+        let cw = w.div_ceil(2);
+        vec![plane(w, h), plane(cw, ch), plane(cw, ch)]
+    }
+
+    /// The planar 10-bit picture (SVT-AV1's) holds the ten bits of the P010 one, at odd
+    /// sizes and from 4:2:2 or 4:2:0.
+    #[test]
+    fn ten_bits_planar_are_p010s() {
+        for (size, ch) in [
+            ((64usize, 36usize), 36usize),
+            ((64, 36), 18),
+            ((63, 35), 35),
+            ((63, 35), 18),
+        ] {
+            let (w, h) = size;
+            let src = picture(size, ch);
+            assert_eq!(check_planes16(&src, size).unwrap(), ch);
+            let p010 = ffi::Frame::p010(w, h).unwrap();
+            let format = ff::AVPixelFormat::AV_PIX_FMT_YUV420P10LE;
+            let planar = ffi::Frame::alloc(w, h, format).unwrap();
+            p216_to_p010(&src, ch, &p010, size);
+            p216_to_i420p10(&src, ch, &planar, size);
+            let row = |f: &ffi::Frame, k: usize, r: usize, n: usize| -> Vec<u16> {
+                let (p, stride) = f.plane(k);
+                // SAFETY: n samples of row r of plane k, all inside the frame.
+                unsafe { std::slice::from_raw_parts(p.add(r * stride) as *const u16, n) }.to_vec()
+            };
+            let ten = |v: &[u16]| -> Vec<u16> { v.iter().map(|v| v >> 6).collect() };
+            for r in 0..h {
+                assert_eq!(row(&planar, 0, r, w), ten(&row(&p010, 0, r, w)));
+            }
+            let cw = w.div_ceil(2);
+            for r in 0..h.div_ceil(2) {
+                let both = ten(&row(&p010, 1, r, 2 * cw));
+                for k in 0..2 {
+                    let one: Vec<u16> = both.iter().skip(k).step_by(2).copied().collect();
+                    assert_eq!(row(&planar, 1 + k, r, cw), one, "{w}x{h} plane {k} row {r}");
+                }
+            }
+        }
+    }
+
+    /// A picture still held by an upload is left as it is, and the next one written into another
+    /// frame; a held one that is let go is written again, and no more are made.
+    #[test]
+    fn a_held_picture_is_left_alone_and_its_frame_used_again() {
+        let mut f = ffi::Frame::p010(64, 36).unwrap();
+        let mut spare = Vec::new();
+        let at = |f: &ffi::Frame| f.plane(0).0 as usize;
+        // SAFETY: the first sample of plane 0 of a frame of 64 × 36, alive.
+        let first = |f: &ffi::Frame| unsafe { *(f.plane(0).0 as *const u16) };
+        let fill = |f: &ffi::Frame, v: u16| {
+            let src = [(64, 36), (32, 18), (32, 18)].map(|(width, height)| Plane16 {
+                width,
+                height,
+                data: vec![v; width * height],
+            });
+            p216_to_p010(&src, 18, f, (64, 36));
+        };
+        f.write_anew(&mut spare).unwrap();
+        fill(&f, 1000);
+        let one = at(&f);
+        f.write_anew(&mut spare).unwrap();
+        assert_eq!((at(&f), spare.len()), (one, 0), "nobody holds it");
+        let held = ffi::Frame::new().unwrap();
+        // SAFETY: both frames live; `held` takes references to `f`'s buffers.
+        assert!(unsafe { ff::av_frame_ref(held.0, f.0) } >= 0);
+        f.write_anew(&mut spare).unwrap();
+        let two = at(&f);
+        assert_ne!(two, one);
+        fill(&f, 2000);
+        assert_eq!((first(&held), first(&f)), (1000, 2000));
+        drop(held);
+        let held = ffi::Frame::new().unwrap();
+        // SAFETY: as above.
+        assert!(unsafe { ff::av_frame_ref(held.0, f.0) } >= 0);
+        f.write_anew(&mut spare).unwrap();
+        assert_eq!((at(&f), spare.len()), (one, 1), "the one let go");
+        assert_eq!(first(&held), 2000);
+    }
+
+    /// An encoder of 10 bits takes pictures of 16 and of 8 on the GPU, one of 8 those of 8; and
+    /// every picture that isn't drawn there has its reason.
+    #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
+    #[test]
+    fn what_is_not_drawn_on_the_gpu_has_a_reason() {
+        let why = |planar, ten, depth| FromMemory::of(planar, ten, depth, false);
+        assert_eq!(why(false, true, Depth::Sixteen), None);
+        assert_eq!(why(false, true, Depth::Eight), None);
+        assert_eq!(why(false, false, Depth::Eight), None);
+        let deeper = Some(FromMemory::Deeper);
+        assert_eq!(why(false, false, Depth::Sixteen), deeper);
+        for (ten, depth) in [(false, Depth::Eight), (true, Depth::Sixteen)] {
+            assert_eq!(why(true, ten, depth), Some(FromMemory::Planar));
+            let off = FromMemory::of(false, ten, depth, true);
+            assert_eq!(off, Some(FromMemory::SwitchedOff));
+        }
+    }
+
+    /// Why pictures come through memory is said once an encoder, not for each picture; one
+    /// refused on the GPU isn't said to be missing there too.
+    #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
+    #[test]
+    fn the_reason_is_said_once_an_encoder() {
+        let ff = Ffmpeg::probe();
+        let Some(b) = ff.cpu_h264() else {
+            idn_common::testing::skip("h264", "no H.264 encoder on the CPU here");
+            return;
+        };
+        let mut e = open_ff_encoder(&None, b, &test_config(Codec::H264), false).unwrap();
+        for k in 0..3 {
+            e.refuse_on_gpu(Some(FromMemory::Planar));
+            e.encode(&test_picture(), Fourcc::Shq2, k, false).unwrap();
+        }
+        assert_eq!(e.memory_said, [FromMemory::Planar]);
+        for k in 3..6 {
+            e.encode(&test_picture(), Fourcc::Shq2, k, false).unwrap();
+        }
+        assert_eq!(e.memory_said, [FromMemory::Planar, FromMemory::NotThere]);
+    }
+
+    /// An encoder takes pictures of the depth it was opened for and refuses the others,
+    /// and still works afterwards.
+    #[test]
+    fn an_encoder_refuses_pictures_of_another_depth() {
+        let ff = Ffmpeg::probe();
+        let deep: Vec<Plane16> = test_picture().iter().map(sixteen).collect();
+        if let Some(b) = ff.cpu_h264() {
+            let mut e = open_encoder(&None, b, &test_config(Codec::H264)).unwrap();
+            assert!(e.encode16(&deep, 0, true).is_err());
+            assert!(e.encode(&test_picture(), Fourcc::Shq2, 0, true).is_ok());
+            let ten = EncoderConfig {
+                depth: Depth::Sixteen,
+                ..test_config(Codec::H264)
+            };
+            assert!(open_encoder(&None, b, &ten).is_err(), "no 10-bit H.264");
+        }
+        let Some(&(codec, b)) = ff.ten.first() else {
+            idn_common::testing::skip("gpu-encoder", "no 10-bit encoder here");
+            return;
+        };
+        let cfg = EncoderConfig {
+            depth: Depth::Sixteen,
+            ..test_config(codec)
+        };
+        let mut e = open_encoder(&ff.device_for(b), b, &cfg).unwrap();
+        assert!(e.encode(&test_picture(), Fourcc::Shq2, 0, true).is_err());
+        assert!(e.encode16(&deep, 0, true).is_ok());
+    }
+
+    /// What a 10-bit video says of its colours is what the encoder was told, SDR as well as
+    /// HDR, and its samples are the ones put in: read back from the video itself, for every
+    /// 10-bit encoder here.
+    #[test]
+    fn ten_bit_video_says_its_colours() {
+        let ff = Ffmpeg::probe();
+        if ff.ten.is_empty() {
+            idn_common::testing::skip("gpu-encoder", "no 10-bit encoder here");
+            return;
+        }
+        let deep: Vec<Plane16> = test_picture().iter().map(sixteen).collect();
+        let hdr = |transfer| ColorConfig {
+            matrix: Matrix::Bt2020,
+            primaries: Primaries::Bt2020,
+            transfer,
+            ..Default::default()
+        };
+        let mut read = 0;
+        for &(codec, b) in &ff.ten {
+            for color in [
+                ColorConfig::default(),
+                hdr(Transfer::Pq),
+                hdr(Transfer::Hlg),
+            ] {
+                let cfg = EncoderConfig {
+                    depth: Depth::Sixteen,
+                    color,
+                    ..test_config(codec)
+                };
+                let what = format!("{} {} {color:?}", codec.name(), b.label());
+                let mut e = open_ff_encoder(&ff.device_for(b), b, &cfg, false).unwrap();
+                let mut units = Vec::new();
+                for i in 0..6 {
+                    units.extend(e.encode16(&deep, i, i == 0).unwrap());
+                }
+                units.extend(e.finish().unwrap());
+                assert!(!units.is_empty(), "{what}");
+                // (FFmpeg's own AV1 decoder only drives a GPU's: no picture from it here.)
+                let Ok(mut d) = ffi::Decoder::open(codec_id(codec), None) else {
+                    continue;
+                };
+                let picture = units
+                    .iter()
+                    .zip(0..)
+                    .find_map(|(u, i)| d.decode_frame(&u.data, i).ok().flatten());
+                let Some((f, _)) = picture else {
+                    assert_eq!(codec, Codec::Av1, "{what}: no picture");
+                    continue;
+                };
+                let (_, space, primaries, trc) = ffi::color_words(&color);
+                let d = f.description();
+                assert!(
+                    d.format == ff::AVPixelFormat::AV_PIX_FMT_YUV420P10LE,
+                    "{what}"
+                );
+                assert!(
+                    d.space == space && d.primaries == primaries && d.trc == trc,
+                    "{what}: {d:?}"
+                );
+                let (y, stride) = f.plane(0);
+                // SAFETY: the sample in the middle of the 256 × 144 picture's luma.
+                let v = unsafe { *(y.add(72 * stride) as *const u16).add(128) };
+                assert!(v.abs_diff(64 << 2) <= 8, "{what}: {v}");
+                read += 1;
+            }
+        }
+        if read == 0 {
+            idn_common::testing::skip("ffmpeg", "nothing here decodes what it encodes");
+        }
+    }
+
+    /// The HDR opening: a running stream keeps its codec, one that asks for H.264 gets HEVC,
+    /// and without any 10-bit encoder it is an error (the caller goes on in 8 bits).
+    #[test]
+    fn an_hdr_output_opens_in_ten_bits() {
+        let mut ff = Ffmpeg::probe();
+        let open = |ff: &Ffmpeg, codec, running| {
+            let cfg = test_config(codec);
+            open_encoder_for_files_hdr(ff, &cfg, Transfer::Pq, false, running)
+                .map(|e| e.parameters().unwrap().codec())
+        };
+        let hevc = !ff.works_on_gpu(Codec::Hevc, Depth::Sixteen).is_empty();
+        if hevc {
+            assert_eq!(open(&ff, Codec::H264, None).unwrap(), Some(Codec::Hevc));
+            let on = Some(Codec::Hevc);
+            assert_eq!(open(&ff, Codec::Av1, on).unwrap(), on);
+        } else {
+            idn_common::testing::skip("gpu-encoder", "no 10-bit HEVC encoder here");
+        }
+        ff.ten.clear();
+        for codec in Codec::BEST_FIRST {
+            assert!(open(&ff, codec, None).is_err());
+        }
+        assert!(!Codec::BEST_FIRST.iter().any(|&c| ff.encodes_ten_bits(c)));
     }
 }

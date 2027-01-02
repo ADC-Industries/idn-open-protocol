@@ -47,6 +47,7 @@ use idn_sound::moment::{Moment, Moments};
 use idn_sound::needs::Needs;
 use idn_sound::play::{Edge, PlaySettings, Player};
 use idn_sound::ring::{Reader, ring};
+use idn_sound::safety::Safety;
 use idn_sound::still::Still;
 use idn_sound::take::TakeSettings;
 use idn_sound::time::{Account, Clock, Ns, Trip, length_ns};
@@ -75,9 +76,10 @@ pub struct ReceiveSettings {
     /// On top of what a path needs in [`DelayMode::Auto`], in nanoseconds
     /// (`crate::card_margin`).
     pub margin_ns: i64,
-    /// Allowed on top of what a path is known and found to need, in every mode, in
-    /// nanoseconds.
-    pub safety_ns: i64,
+    /// Allowed on top of what a path is known and found to need: a share of that, and
+    /// at least a fixed room ([`crate::timed::usual_safety`]). With a delay set by hand that
+    /// least alone, so what the path needs is told without the share.
+    pub safety: Safety,
     /// How long a voice takes to fade out, in nanoseconds. (A new one fades in over the
     /// engine's own time, `ConcealSettings::fade_ms`: the same by default.)
     pub fade_ns: i64,
@@ -100,7 +102,7 @@ impl Default for ReceiveSettings {
     fn default() -> Self {
         Self {
             margin_ns: crate::card_margin::MarginSettings::default().first_ns,
-            safety_ns: 300_000,
+            safety: crate::timed::usual_safety(),
             fade_ns: 2_500_000,
             away_ns: 200_000_000,
             set_off_ns: 1_000_000,
@@ -396,14 +398,14 @@ impl Receiver {
             rx.playing = None;
         }
         // (A delay set by hand is all of it: what its path needs is told as it is.)
-        let wait = match a.mode {
-            DelayMode::Auto | DelayMode::Lowest => inner.settings.net_wait,
-            DelayMode::Set(_) => NetWait::Auto,
+        let (wait, safety) = match a.mode {
+            DelayMode::Auto | DelayMode::Lowest => (inner.settings.net_wait, inner.settings.safety),
+            DelayMode::Set(_) => (NetWait::Auto, inner.settings.safety.alone()),
         };
         net.set_wait(wait, now);
         net.follow_trip(a.trip, now);
         net.arrived(a.account, a.channels, now, clock);
-        let needs = net.needs(now).with(Part::Safety, inner.settings.safety_ns);
+        let needs = safety.on(net.needs(now), wait);
         (source.net_ns).store(needs.part(Part::Network), Ordering::Relaxed);
         (source.net_learned_ns).store(net.own_need(now), Ordering::Relaxed);
         source.dead.tell(net.dead_moments());

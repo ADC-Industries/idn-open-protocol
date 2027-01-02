@@ -1,6 +1,7 @@
 //! A file's sound: packets decoded and sent.
 
 use super::*;
+use crate::places::RATE;
 
 impl Play {
     pub(super) fn on_audio_packet(&mut self, p: &ReadPacket) {
@@ -52,10 +53,13 @@ impl Play {
                 if t >= e {
                     continue;
                 }
-                let keep = ((e - t) * 48_000 / 1_000_000) as usize;
+                let keep = ((e - t) * i64::from(RATE) / 1_000_000) as usize;
                 whole &= keep >= l.len();
                 l.truncate(keep);
                 r.truncate(keep);
+                if l.is_empty() {
+                    continue;
+                }
             }
             // Its AAC frame (same time); older ones never got their sound.
             // Passed on as AAC only when it is the frame's whole sound: a receiver decodes
@@ -70,7 +74,7 @@ impl Play {
             self.due.put(
                 (t, 1),
                 Item::Audio(
-                    AudioBlock::new(48_000, if mono { vec![l] } else { vec![l, r] }),
+                    AudioBlock::new(RATE, if mono { vec![l] } else { vec![l, r] }),
                     coded,
                 ),
             );

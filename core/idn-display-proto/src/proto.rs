@@ -218,6 +218,77 @@ pub struct Settings {
     /// `2160p30` or `1080p60`; empty: the app's own choice. Desktop displays ignore it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub decode_limit: String,
+    /// Its refreshes in step with the site clock ([`Genlock`]).
+    #[serde(default)]
+    pub genlock: Genlock,
+}
+
+/// Whether a screen's refreshes are put in step with the site clock.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum GenlockMode {
+    /// Where the screen can and there is a site clock.
+    #[default]
+    Auto,
+    Off,
+}
+
+/// A screen's refreshes in step with the site clock, so that all such screens of a site
+/// refresh at the same moments (a wall without a line between two screens). Only a screen
+/// driven directly (Linux with no desktop) that has variable refresh; the state's
+/// `stats.genlock` says whether it is, or why not. Android displays ignore it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Genlock {
+    #[serde(default)]
+    pub lock: GenlockMode,
+    /// This screen refreshes so much later than the site's moments, in ms (−50 to 50; less
+    /// than 0: sooner, for one that takes longer than its neighbours to show a picture).
+    #[serde(default)]
+    pub offset_ms: f64,
+    /// The most a refresh period may differ from the site's on the way there, in parts per
+    /// million (100 to 5000).
+    #[serde(default = "two_thousand")]
+    pub most_ppm: u32,
+    /// The slowest the screen can refresh, in Hz (24 to 240): the lower end of its variable
+    /// refresh range.
+    #[serde(default = "forty_eight")]
+    pub min_hz: f64,
+}
+
+fn two_thousand() -> u32 {
+    2000
+}
+
+fn forty_eight() -> f64 {
+    48.0
+}
+
+impl Default for Genlock {
+    fn default() -> Self {
+        Genlock {
+            lock: GenlockMode::Auto,
+            offset_ms: 0.0,
+            most_ppm: two_thousand(),
+            min_hz: forty_eight(),
+        }
+    }
+}
+
+impl Genlock {
+    pub fn check(&self) -> Result<(), String> {
+        if !(-50.0..=50.0).contains(&self.offset_ms) {
+            return Err("genlock: offset_ms −50 to 50".into());
+        }
+        if !(100..=5000).contains(&self.most_ppm) {
+            return Err("genlock: most_ppm 100 to 5000".into());
+        }
+        if !(24.0..=240.0).contains(&self.min_hz) {
+            return Err("genlock: min_hz 24 to 240".into());
+        }
+        Ok(())
+    }
 }
 
 /// What a screen with no feed shows.
@@ -245,6 +316,7 @@ impl Settings {
     pub fn check(&self) -> Result<(), String> {
         crate::view::check(&self.view)?;
         self.audio.check()?;
+        self.genlock.check()?;
         if let Some(m) = &self.mode
             && (!(64..=16384).contains(&m.width)
                 || !(64..=16384).contains(&m.height)
@@ -447,6 +519,11 @@ pub struct Stats {
     /// The session is encrypted (and by site trust).
     pub encrypted: bool,
     pub site_trust: bool,
+    /// Where the feed's name was found: `site` (the Discovery Server's list) or
+    /// `local_network` (mDNS; in a site, as the list doesn't have it: it gets none of the
+    /// site's encryption). Left out until it was found and for a feed given by address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found_by: Option<String>,
     /// Times the feed was reached again after being lost.
     pub reconnects: u64,
     /// Pictures that failed to decode, since the feed was set.
@@ -467,6 +544,9 @@ pub struct Stats {
     /// How long pictures wait for their moment, off a wall.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waits: Option<WaitStats>,
+    /// How old the pictures are as they are shown, while any are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age: Option<AgeStats>,
     /// Which clock picture and sound go by now: `site`, `held` (the site's as last heard,
     /// while the machine's IDN Node looks for it or is gone), `own` (this machine's, as its
     /// Node gives it) or `none` (no clock from a Node: this machine's steady one).
@@ -478,6 +558,53 @@ pub struct Stats {
     /// The limit an Android display's decoder is asked to take now, where it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decode_limit: Option<DecodeLimitStats>,
+    /// The screen's refreshes against the site clock; left out by Android displays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genlock: Option<GenlockStats>,
+}
+
+/// How far a screen's refreshes are in step with the site clock ([`Genlock`]).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum GenlockState {
+    /// Switched off.
+    #[default]
+    Off,
+    /// Not possible on this screen, or for this feed at this mode.
+    Unable,
+    /// For a feed, or a site clock.
+    Waiting,
+    /// Steered, and on its way.
+    Pulling,
+    /// Its refreshes are at the site's moments.
+    Locked,
+    /// Steered, with the site clock gone or just stepped: run on at the last rate.
+    Holding,
+}
+
+/// A screen's refreshes against the site clock.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GenlockStats {
+    pub state: GenlockState,
+    /// `state` is `locked`.
+    pub locked: bool,
+    /// Why it isn't locked.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    /// The rate it is held at, or (not steered) its mode's, which the two figures after it
+    /// are measured against, in Hz (0: not known).
+    pub hz: f64,
+    /// How much faster than that by the site clock it refreshes, in parts per million, and how
+    /// long after the site's moments, in ms (less than 0: before them). Left out until
+    /// measured, which is while a feed is shown by time and there is a site clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_ppm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_ms: Option<f64>,
+    /// For how long it has been locked, or not, in seconds.
+    pub for_s: f64,
 }
 
 /// The limit a display's decoder is asked to take, and why (an Android display's
@@ -501,14 +628,19 @@ pub struct PictureStats {
     pub by_time: bool,
     /// The screen's refresh period as measured from its refreshes, ms (0 until measured).
     pub refresh_ms: f64,
-    /// Pictures whose refresh came more than half a refresh before their moment, within
-    /// half a refresh of it, and more than half a refresh after it.
+    /// Pictures whose refresh came more than about half a refresh (9/16) before their moment,
+    /// within that of it, and more than that after it.
     pub early: u64,
     pub on_time: u64,
     pub late: u64,
     /// Pictures never shown: a newer one was due by the same refresh, or three more
     /// were waiting.
     pub skipped: u64,
+    /// Refreshes that showed the picture before again: a source of a lower rate than the
+    /// screen's (59.94 on 60: one every 16.7 s; 30 on 60: every second one), or one that came
+    /// late.
+    #[serde(default)]
+    pub repeated: u64,
     /// The mean and the worst distance from a picture's moment to its refresh, ms
     /// (negative: before it).
     pub mean_ms: f64,
@@ -531,6 +663,22 @@ pub struct WaitStats {
     pub dead_moments: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub longest_dead_ms: Option<f64>,
+}
+
+/// How old a feed's pictures are as they are shown, over the last second: up to the refresh
+/// they are drawn for where the screen's refreshes are read, else up to their being drawn
+/// (the screen itself shows them at the refresh after).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgeStats {
+    /// Since the source stamped them, the mean and the oldest, ms: the whole way. Only from a
+    /// source stamping by the clock this machine goes by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_worst_ms: Option<f64>,
+    /// Since they came to this machine: decoding, and the wait for their moment.
+    pub here_ms: f64,
+    pub here_worst_ms: f64,
 }
 
 /// The sound card a screen plays its feed's sound on (§D.8.7).
@@ -815,6 +963,20 @@ mod tests {
         for c in ["", "off", "/dev/cec0", "/dev/cec12"] {
             assert!(!bad(serde_json::json!({ "cec": c })), "{c}");
         }
+        // The lock to the site clock: on where it can be, within its limits.
+        assert_eq!(s.genlock, Genlock::default());
+        assert_eq!(s.genlock.lock, GenlockMode::Auto);
+        for g in [
+            serde_json::json!({"lock": "on"}),
+            serde_json::json!({"offset_ms": 51}),
+            serde_json::json!({"most_ppm": 99}),
+            serde_json::json!({"min_hz": 10}),
+        ] {
+            assert!(bad(serde_json::json!({ "genlock": g })), "{g}");
+        }
+        assert!(!bad(
+            serde_json::json!({"genlock": {"lock": "off", "offset_ms": -1.5}})
+        ));
         // An Android display's decode limit: empty, auto, none, or a limit.
         for d in ["4k", "2160", "p30", "2160p", "2160p0", "100p30", "2160p30x"] {
             assert!(bad(serde_json::json!({ "decode_limit": d })), "{d}");
@@ -892,6 +1054,8 @@ mod tests {
         assert!(quiet.get("clock_in_use").is_none() && quiet.get("clock_held_s").is_none());
         // Nor a wall's pictures off a wall.
         assert!(quiet.get("pictures").is_none());
+        // Nor refreshes nobody measures.
+        assert!(quiet.get("genlock").is_none());
         let playing = Stats {
             sound: Some(SoundStats::of(
                 120_000_000,

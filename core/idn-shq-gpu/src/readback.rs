@@ -5,7 +5,8 @@
 
 use crate::idct::{Precision, Recon, Upload, most_bytes};
 use idn_common::sync::LockOk as _;
-use idn_open_protocol::gpu::{Buffers, GpuHandIn, GpuPicture, map_read, slot_layout};
+use idn_open_protocol::gpu::{Buffers, GpuHandIn, GpuPicture, GpuWork, map_read, slot_layout};
+use idn_open_protocol::picture::{Depth, PictureDesc};
 use idn_open_protocol::shq::{CoefPicture, Format, Picture, Plane};
 use std::io;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -103,6 +104,13 @@ impl Gpu {
         self
     }
 
+    /// What tells this GPU and its driver apart from others, short (where the system says:
+    /// else `gpu`).
+    pub(crate) fn id(&self) -> String {
+        idn_open_protocol::gpu::device_id(&self.device)
+            .map_or_else(|| "gpu".to_owned(), |id| id.chars().take(16).collect())
+    }
+
     /// The device and its queue, as the library's GPU work takes them.
     fn hand(&self) -> GpuHandIn {
         GpuHandIn {
@@ -126,6 +134,8 @@ impl Gpu {
 pub struct Reconstructor {
     gpu: Arc<Gpu>,
     recon: Recon,
+    /// The same for 16-bit samples, from the first picture asked for so.
+    recon16: Option<Recon>,
     /// The picture's coefficients on their way up, and the buffer they go to.
     up: Upload,
     /// The samples and their mappable copy.
@@ -136,6 +146,17 @@ pub struct Reconstructor {
     /// Pictures kept on the GPU ([`Reconstructor::reconstruct_gpu`]), taken back once
     /// nothing holds them.
     kept: Buffers,
+    /// The last of those, as the GPU's work.
+    last: Option<GpuWork>,
+}
+
+/// The buffers of pictures kept on the GPU.
+fn kept() -> Buffers {
+    Buffers::new(
+        "reconstructed (kept)",
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+        4,
+    )
 }
 
 impl Reconstructor {
@@ -155,23 +176,42 @@ impl Reconstructor {
         Reconstructor {
             gpu,
             recon,
+            recon16: None,
             up: Upload::default(),
             buffers: None,
             spare: Vec::new(),
-            kept: Buffers::new(
-                "reconstructed (kept)",
-                wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
-                4,
-            ),
+            kept: kept(),
+            last: None,
         }
+    }
+
+    /// Its buffers let go, the pipelines kept: after a failure, which one of them may be
+    /// part of, for the next try to begin with new ones.
+    pub(crate) fn let_go(&mut self) {
+        self.up = Upload::default();
+        self.buffers = None;
+        self.spare = Vec::new();
+        self.kept = kept();
+        self.last = None;
+    }
+
+    /// Whether the GPU was done with the last picture left there
+    /// ([`reconstruct_gpu`](Self::reconstruct_gpu)), looked at without waiting: asked when
+    /// the next one comes, a GPU that keeps up is. `None`: there was none.
+    pub(crate) fn last_done(&self) -> Option<bool> {
+        self.last.as_ref().map(|w| w.done())
     }
 
     /// The picture's samples made and left on the GPU, laid out as a `gpu/1` slot is
     /// (rows on 256 bytes; 4:2:0 chroma as it is), for a receiver that draws there (the
     /// monitor, §E.27): nothing comes back to memory. The work is submitted, not waited
     /// for. An error means the GPU can't be relied on (reconstruct on the CPU).
+    ///
+    /// Asked for in 16 bits ([`CoefPicture::depth`]) the samples have them, with 3 fraction
+    /// bits: those of [`Picture::precise`] (bit for bit in f64; in f32 one of those steps,
+    /// an eighth of an 8-bit one, off now and then). The picture's `desc` says so, and how
+    /// many bits the source meant. Its colours are the frame's: give them with
+    /// [`GpuPicture::with_color`].
     pub fn reconstruct_gpu(&mut self, c: &Arc<CoefPicture>) -> io::Result<GpuPicture> {
         self.gpu.check()?;
         let sizes: Vec<(u32, u32)> = c
@@ -183,7 +223,7 @@ impl Reconstructor {
         if sizes.is_empty() {
             return Err(io::Error::other("an empty picture"));
         }
-        let (planes, bytes) = slot_layout(&sizes);
+        let (planes, bytes) = slot_layout(&sizes, c.depth);
         room(&self.gpu.device, bytes)?;
         let mut dst = [0u32; 4];
         for (d, p) in dst.iter_mut().zip(&planes) {
@@ -196,19 +236,32 @@ impl Reconstructor {
             j.stride = p.row_bytes;
         }
         let device = &self.gpu.device;
+        let precision = self.recon.precision;
+        let recon = match c.depth {
+            Depth::Eight => &self.recon,
+            Depth::Sixteen => &*self
+                .recon16
+                .get_or_insert_with(|| Recon::with_depth(device, precision, Depth::Sixteen)),
+        };
         let out = self.kept.get(device, bytes);
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("reconstruct (kept)"),
         });
-        // Samples are ORed in, four to a word: from zero.
+        // Samples are ORed in, several to a word: from zero.
         enc.clear_buffer(&out, 0, None);
-        self.recon.record(device, &mut enc, words, &out, &jobs);
-        self.gpu.queue.submit([enc.finish()]);
+        recon.record(device, &mut enc, words, &out, &jobs);
+        let sub = self.gpu.queue.submit([enc.finish()]);
+        self.last = Some(GpuWork::new(&self.gpu.device, sub));
         // (The picture isn't held until the next one: its owner may use its memory again.)
         self.up.clear();
-        Ok(GpuPicture {
-            buffer: out,
-            planes,
+        // (Its colours are the frame's, which whoever has the frame knows.)
+        Ok(match c.depth {
+            Depth::Eight => GpuPicture::eight(out, planes),
+            Depth::Sixteen => {
+                let (w, h) = (c.width as u32, c.height as u32);
+                let desc = PictureDesc::sixteen(c.fourcc, w, h, c.bits);
+                GpuPicture::new(out, planes, desc)
+            }
         })
     }
 
@@ -227,8 +280,11 @@ impl Reconstructor {
         self.recon.precision
     }
 
-    /// The picture's samples, as `shq::reconstruct` gives them. An error means the GPU
-    /// can't be relied on: the caller reconstructs on the CPU from then on.
+    /// The picture's samples, as `shq::reconstruct` gives them, in 8 bits: `precise` stays
+    /// `None` whatever [`CoefPicture::depth`] asks (`shq::reconstruct` makes those too, and
+    /// [`reconstruct_gpu`](Self::reconstruct_gpu) a picture to read back in 16 bits). An
+    /// error means the GPU can't be relied on: the caller reconstructs on the CPU from then
+    /// on.
     pub fn reconstruct(&mut self, c: &Arc<CoefPicture>) -> io::Result<Picture> {
         // Planes one after another in the sample buffer, each from a 4-byte boundary (the
         // shader writes four samples a word).
@@ -317,7 +373,7 @@ impl Reconstructor {
             format: Format::New,
             quality: 0,
             short_dc: false,
-            high_precision: false,
+            high_precision: c.bits > 8,
             planes,
             precise: None,
             coefficients: None,
@@ -450,6 +506,61 @@ mod tests {
             assert_eq!(got.len(), want.planes.len());
             for (k, (g, p)) in got.iter().zip(&want.planes).enumerate() {
                 assert_eq!(g, &p.data, "{w}x{h} {fourcc:?} plane {k}");
+            }
+        }
+    }
+
+    /// Asked for in 16 bits and kept on the GPU: the samples the CPU makes from the same
+    /// coefficients (in f32 at most one of their steps off), the description saying what they
+    /// are. An 8-bit picture between them is as ever.
+    #[test]
+    fn kept_on_the_gpu_in_16_bits() {
+        let Some(gpu) = Gpu::shared() else {
+            idn_common::testing::skip("gpu", "no GPU here");
+            return;
+        };
+        let hand = gpu.hand();
+        let read = idn_open_protocol::gpu::ReadBuffers::default();
+        let mut r = Reconstructor::new(gpu.clone());
+        for (w, h, fourcc) in [
+            (1920, 1080, Fourcc::Shq2),
+            (723, 301, Fourcc::Shq7),
+            (722, 302, Fourcc::Shq0),
+        ] {
+            let c = coefficients(w, h, fourcc);
+            let eight = Arc::new(c.clone());
+            let deep = Arc::new(CoefPicture {
+                depth: Depth::Sixteen,
+                bits: 10,
+                ..c
+            });
+            let kept = r.reconstruct_gpu(&deep).unwrap();
+            let desc = PictureDesc::sixteen(fourcc, w as u32, h as u32, 10);
+            assert_eq!(kept.desc, desc);
+            assert!(kept.planes[0].row_bytes.is_multiple_of(256));
+            let got = kept.read_planes16_kept(&hand, &read).unwrap();
+            let want = reconstruct(&deep).precise.expect("asked for");
+            assert_eq!(got.len(), want.len());
+            let most = match gpu.precision {
+                Precision::F64 => 0,
+                Precision::F32 => 32,
+            };
+            for (k, (g, p)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(g.len(), p.data.len());
+                let worst = g.iter().zip(&p.data).map(|(a, b)| a.abs_diff(*b)).max();
+                assert!(
+                    worst.unwrap() <= most,
+                    "{w}x{h} {fourcc:?} plane {k}: {worst:?} off"
+                );
+            }
+            // The same coefficients in 8 bits, after it: the same as read back.
+            let kept = r.reconstruct_gpu(&eight).unwrap();
+            assert_eq!(kept.desc, PictureDesc::eight(fourcc, w as u32, h as u32));
+            let got = kept.read_planes(&hand).unwrap();
+            let want = r.reconstruct(&deep).unwrap();
+            assert!(want.precise.is_none(), "read back in 8 bits");
+            for (g, p) in got.iter().zip(&want.planes) {
+                assert!(g == &p.data, "{w}x{h} {fourcc:?} in 8 bits");
             }
         }
     }

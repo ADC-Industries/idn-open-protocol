@@ -16,6 +16,9 @@ pub mod keys {
     pub const LOW_BANDWIDTH: &CStr = c"low_bandwidth";
     /// A source's, or a routed receiver's, receiver name.
     pub const RECEIVER: &CStr = c"receiver_name";
+    /// A source: a name the Discovery Server doesn't have looked for on the local network
+    /// (mDNS) too.
+    pub const MDNS_FALLBACK: &CStr = c"mdns_fallback";
     /// `auto`, `buffered` or `unbuffered` ([`super::Timing`]).
     pub const TIMING: &CStr = c"timing";
     /// `never`, `allow` or `prefer`.
@@ -141,6 +144,9 @@ pub struct SourceSettings {
     pub source: String,
     /// Encryption, identity and the Discovery Server.
     pub net: NetSettings,
+    /// Whether a name the Discovery Server doesn't have is looked for on the local network
+    /// too ([`idn_open_protocol::input::InputConfig::mdns_fallback`]).
+    pub mdns_fallback: bool,
     pub low: bool,
     pub receiver_name: String,
     pub timing: Timing,
@@ -176,6 +182,8 @@ impl SourceSettings {
             (keys::THREADS, Value::Int(0)),
         ];
         v.extend(NetSettings::defaults());
+        let usual = idn_open_protocol::input::MdnsFallback::usual();
+        v.push((keys::MDNS_FALLBACK, Value::Bool(usual)));
         v.push((keys::HDR, s("plugin")));
         // A Windows desktop in HDR mode shows SDR content at its "SDR content brightness",
         // 80 nits on the laptops seen so far; a screen capture of it is PQ-coded at that.
@@ -205,6 +213,7 @@ impl SourceSettings {
         SourceSettings {
             source: picked,
             net: NetSettings::read(r),
+            mdns_fallback: r.bool(keys::MDNS_FALLBACK),
             low: r.bool(keys::LOW_BANDWIDTH),
             receiver_name,
             timing: match r.opt(keys::TIMING).as_deref() {
@@ -349,8 +358,14 @@ mod tests {
             ("sdr_white", "0"),
             ("video_threads", "99"),
             ("use_node", "true"),
+            ("mdns_fallback", "true"),
         ]));
         let s = SourceSettings::read(&m, "Camera 1");
+        assert!(s.mdns_fallback);
+        assert!(SourceSettings::defaults().iter().any(|(k, v)| {
+            let usual = idn_open_protocol::input::MdnsFallback::usual();
+            *k == keys::MDNS_FALLBACK && *v == Value::Bool(usual)
+        }));
         assert_eq!(s.source, "10.0.0.2:5960");
         assert_eq!(s.receiver_name, format!("{} Camera 1", crate::host().name));
         assert_eq!(s.timing, Timing::Unbuffered);

@@ -1031,3 +1031,17 @@ fn a_folder_too_big_for_the_trash_is_refused() {
     let e = room_in_trash(&from, &base.join("trash")).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::StorageFull, "{e}");
 }
+
+/// Only a place where nothing is counts as free: one that can't be looked at doesn't.
+/// (On Unix: Windows says "not found" for a path under a file.)
+#[cfg(unix)]
+#[test]
+fn a_place_that_cannot_be_looked_at_is_not_free() {
+    let base = idn_common::testing::TempDir::new("lib-free-yet");
+    let file = base.join("a.mp4");
+    std::fs::write(&file, b"a").unwrap();
+    free_yet(&base.join("b.mp4")).unwrap();
+    let kind = |to: &Path| free_yet(to).unwrap_err().kind();
+    assert_eq!(kind(&file), io::ErrorKind::AlreadyExists);
+    assert_eq!(kind(&file.join("b.mp4")), io::ErrorKind::NotADirectory);
+}

@@ -2,14 +2,14 @@
 
 use super::*;
 use idn_sound::delay::NetWait;
+use idn_sound::safety::Safety;
 
 impl Console {
     /// Desk-wide settings: `solo_afl`, `auto_park`, `automix`, `duckers`, `afv`, `block`,
     /// `rate`, `output_delay`, `x32`, `iem_control`, `iem_meter_hz`, `iem_frame_ms`,
     /// `feedback`, `record_format`, `recordings_place`, `edit_history_max`,
     /// `edit_cut_fade_ms`, `osc_client_keep_s`, `behind_ms`, `level_ramp_ms`, `last_stage`, `net_wait`,
-    /// `net_wait_ms`,
-    /// `net_kept_days`,
+    /// `net_wait_ms`, `net_safety_pct`, `mdns_fallback`, `net_kept_days`,
     /// `clock_held_max`, `clock_restarted_keep_s`, `sound_missing_clear_s`,
     /// `record_gap_max_s`, `record_buffer_s`, `record_buffer_mb`, `record_late_s`, `record_late_clear_s`,
     /// `plugins_run_without_failed`, `plugins_sleep`, `plugins_sleep_after_s`,
@@ -186,6 +186,22 @@ impl Console {
                 let mode = NetWait::of(mode, ms)?.name();
                 (s.net_wait, s.net_wait_ms) = (mode.to_owned(), ms);
             }
+            // How much of its own way's delay a network source is given on top.
+            if let Some(v) = patch.get("net_safety_pct") {
+                s.net_safety_pct = v
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|n| *n <= Safety::MOST_PCT)
+                    .ok_or_else(|| format!("net_safety_pct: 0 to {} percent", Safety::MOST_PCT))?;
+            }
+            // Whether a source the site's list doesn't have is looked for on the local
+            // network (null: as the desk was started).
+            if let Some(v) = patch.get("mdns_fallback") {
+                s.mdns_fallback = match v {
+                    Value::Null => None,
+                    v => Some(v.as_bool().ok_or("mdns_fallback: true, false or null")?),
+                };
+            }
             // For how many days a network source's delay is remembered (0: not at all).
             if let Some(v) = patch.get("net_kept_days") {
                 use crate::desk::NET_KEPT_DAYS_MAX;
@@ -340,6 +356,7 @@ const DESK_NULL_UNCHANGED: &[&str] = &[
     "level_ramp_ms",
     "net_wait",
     "net_wait_ms",
+    "net_safety_pct",
     "net_kept_days",
     "clock_held_max",
     "clock_restarted_keep_s",

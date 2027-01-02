@@ -5,7 +5,8 @@
 //! ([`PictureAsk`]), which is held open until it is done: closed, it ends. On its standard
 //! output it says that it runs, before it looks at the file; that a file of this machine is
 //! read, before it decodes it (a disk or a share that is slow is told from a file that is
-//! never done); then why it can't read it, or its size and the picture itself, uncompressed.
+//! never done), and so when it decodes for long whatever it was read from; then why it can't
+//! read it, or its size and the picture itself, uncompressed.
 //! Each of its lines is JSON after a mark.
 //!
 //! The path goes only to the program, never on its command line nor back: an address can
@@ -17,6 +18,7 @@ use super::*;
 use serde_json::{Value, json};
 use std::io::{BufRead, Read, Write};
 use std::process::ExitCode;
+use std::sync::atomic::AtomicU32;
 
 /// What makes `idn-codec` read one picture: its first argument.
 pub const PICTURE: &str = "picture";
@@ -29,6 +31,12 @@ const LINE_MOST: u64 = 16 << 10;
 const SIDE_MOST: usize = 65_535;
 /// The least FFmpeg may take in one block of memory, in bytes.
 const BLOCK_LEAST: u64 = 512 << 20;
+/// How often it may say that it reads or decodes now.
+const STAGES_MOST: usize = 1 << 10;
+/// How often it is looked whether it reads or decodes, and how many times one after the
+/// other it must have been found doing so to be said.
+const LOOK_EVERY: Duration = Duration::from_millis(500);
+const LOOKS: u32 = 2;
 /// Its exit status when it wasn't told what to read, and when its input closed.
 const NOT_ASKED: u8 = 2;
 const INPUT_CLOSED: i32 = 4;
@@ -71,6 +79,11 @@ impl PictureLimits {
     pub(super) fn file(&self, path: &str) -> io::Result<()> {
         let about = std::fs::metadata(path)
             .map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))?;
+        self.about(path, &about)
+    }
+
+    /// As [`file`](Self::file), of what is known of it already.
+    fn about(&self, path: &str, about: &std::fs::Metadata) -> io::Result<()> {
         if !about.is_file() {
             return Err(io::Error::other(format!("{path}: not a file")));
         }
@@ -217,12 +230,20 @@ pub enum PictureAnswer {
 pub struct PictureStage {
     /// It runs.
     pub here: AtomicBool,
-    /// All of the file was read once: what takes long from here on is decoding it. (Never of
-    /// an address.)
-    pub read: AtomicBool,
-    /// What was read couldn't be decoded, and the file itself is read once more: what takes
-    /// long from here on may be its disk or share again.
-    pub again: AtomicBool,
+    /// What is needed of the file was read: what takes long now is decoding it. (Not while it
+    /// is read again, from its disk, share or server.)
+    pub decodes: AtomicBool,
+    /// How often that began.
+    pub begun: AtomicU32,
+}
+
+impl PictureStage {
+    /// It decodes from here on, or (`false`) it reads again.
+    fn set(&self, decodes: bool) {
+        if self.decodes.swap(decodes, Ordering::AcqRel) != decodes && decodes {
+            self.begun.fetch_add(1, Ordering::Release);
+        }
+    }
 }
 
 /// Takes the program's answer to `ask` from its standard output; `stage` follows what it says
@@ -245,12 +266,12 @@ fn take_answer(
     }
     stage.here.store(true, Ordering::Release);
     let mut v = said(from)?;
-    if v["is"] == "read" {
-        stage.read.store(true, Ordering::Release);
-        v = said(from)?;
-    }
-    if v["is"] == "again" {
-        stage.again.store(true, Ordering::Release);
+    for _ in 0..STAGES_MOST {
+        match v["is"].as_str() {
+            Some("read") => stage.set(true),
+            Some("again") => stage.set(false),
+            _ => break,
+        }
         v = said(from)?;
     }
     if v["is"] == "refused" {
@@ -331,6 +352,87 @@ fn answer(out: &mut impl Write, ask: &PictureAsk, read: io::Result<ReadPicture>)
     out.flush()
 }
 
+/// What the program says of itself, before its answer: each stage once as it begins.
+struct Says<W> {
+    out: W,
+    decodes: bool,
+    /// The answer has begun: nothing may come between.
+    answers: bool,
+}
+
+impl<W: Write> Says<W> {
+    fn new(out: W) -> Self {
+        Says {
+            out,
+            decodes: false,
+            answers: false,
+        }
+    }
+
+    /// It decodes from here on, or (`false`) it reads again.
+    fn stage(&mut self, decodes: bool) -> io::Result<()> {
+        if self.answers || self.decodes == decodes {
+            return Ok(());
+        }
+        self.decodes = decodes;
+        let is = if decodes { "read" } else { "again" };
+        say(&mut self.out, json!({"is": is}))
+    }
+
+    /// Where the answer goes: no stage is said from here on.
+    fn answers(&mut self) -> &mut W {
+        self.answers = true;
+        &mut self.out
+    }
+}
+
+/// Tells from looks at the thread that reads and decodes ([`Watch`]) which of the two it does.
+/// One that computes all the time, or reads nothing and gets no further, decodes: opening an
+/// address decodes its picture too, and a server that is slow leaves nothing to compute.
+#[derive(Default)]
+struct Does {
+    was: Option<bool>,
+    looks: u32,
+}
+
+impl Does {
+    /// One look more: whether it decodes, once it was found so (or reading) [`LOOKS`] times
+    /// one after the other. `None`: not known.
+    fn look(&mut self, look: Look) -> Option<bool> {
+        let now = match look {
+            Look::Stands => Some(true),
+            Look::Reads => Some(false),
+            Look::Moves | Look::Died => None,
+        };
+        self.looks = if now == self.was { self.looks + 1 } else { 1 };
+        self.was = now;
+        now.filter(|_| self.looks >= LOOKS)
+    }
+}
+
+/// Says by itself, on a thread of its own, when the picture is decoded for long, which doesn't
+/// show from outside; of one at an address (`far`) also when more of it is read after all.
+fn tells_stages<W: Write + Send + 'static>(says: Arc<Mutex<Says<W>>>, far: bool) -> io::Result<()> {
+    let looks = move || {
+        let (mut watch, mut does, mut last) = (Watch::default(), Does::default(), Instant::now());
+        loop {
+            std::thread::sleep(LOOK_EVERY);
+            let look = watch.look(last.elapsed());
+            last = Instant::now();
+            let decodes = does.look(look);
+            let mut says = says.lock_ok();
+            if says.answers {
+                return;
+            }
+            // (Where nobody hears it, the answer isn't heard either.)
+            if let Some(decodes) = decodes.filter(|d| *d || far) {
+                let _ = says.stage(decodes);
+            }
+        }
+    };
+    std::thread::Builder::new().spawn(looks).map(|_| ())
+}
+
 /// A file read through.
 enum Held {
     /// In memory of this process, where the system has files there.
@@ -396,12 +498,24 @@ impl Drop for Copied {
 
 /// Reads the file of `ask` through once, if it is one of this machine and within the limits:
 /// decoding it then waits for no disk or share, and a share gives it once. `None`: it
-/// wasn't; why not is found as the picture is read.
+/// wasn't; why not is found as the picture is read. It is opened once: what it is and how
+/// large is asked of the open file, not of its name before.
 fn read_through(ask: &PictureAsk) -> Option<Held> {
-    if ask.path.contains("://") || ask.limits.file(&ask.path).is_err() {
+    if ask.path.contains("://") {
         return None;
     }
-    let mut from = std::fs::File::open(&ask.path).ok()?.take(ask.limits.bytes);
+    let _reads = steps::reads();
+    let mut open = std::fs::File::options();
+    open.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // (A pipe of that name isn't waited for: it is no file.)
+        open.custom_flags(libc::O_NONBLOCK);
+    }
+    let from = open.open(&ask.path).ok()?;
+    ask.limits.about(&ask.path, &from.metadata().ok()?).ok()?;
+    let mut from = from.take(ask.limits.bytes);
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::FromRawFd as _;
@@ -439,10 +553,11 @@ pub fn picture_main() -> ExitCode {
     #[cfg(target_os = "linux")]
     let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
     // (Not line by line, as the standard output is: a picture has no lines.)
-    let mut out = io::BufWriter::new(io::stdout());
-    if say(&mut out, json!({"is": "here"})).is_err() {
+    let mut says = Says::new(io::BufWriter::new(io::stdout()));
+    if say(&mut says.out, json!({"is": "here"})).is_err() {
         return ExitCode::FAILURE;
     }
+    let says = Arc::new(Mutex::new(says));
     let mut input = io::BufReader::new(io::stdin());
     let mut line = String::new();
     let got = input.by_ref().take(LINE_MOST).read_line(&mut line);
@@ -460,16 +575,19 @@ pub fn picture_main() -> ExitCode {
     if closed.is_err() {
         return ExitCode::FAILURE;
     }
+    let _on = Playing::begins();
+    if tells_stages(says.clone(), ask.path.contains("://")).is_err() {
+        return ExitCode::FAILURE;
+    }
     let held = read_through(&ask);
-    if held.is_some() && say(&mut out, json!({"is": "read"})).is_err() {
+    if held.is_some() && says.lock_ok().stage(true).is_err() {
         return ExitCode::FAILURE;
     }
     let from = held.as_ref().and_then(Held::path);
     let read = read_held_or_file(&ask, from.as_deref(), || {
-        // (Where nobody hears it, the answer isn't heard either.)
-        let _ = say(&mut out, json!({"is": "again"}));
+        let _ = says.lock_ok().stage(false);
     });
-    match answer(&mut out, &ask, read) {
+    match answer(says.lock_ok().answers(), &ask, read) {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }
@@ -553,29 +671,78 @@ mod tests {
     /// That the file is read is told from the answer after it.
     #[test]
     fn the_file_read_is_a_stage() {
-        for (said, read, again) in [
-            ("picture {\"is\":\"here\"}\n", false, false),
+        for (said, decoded, decodes) in [
+            ("picture {\"is\":\"here\"}\n", 0, false),
             (
                 "picture {\"is\":\"here\"}\npicture {\"is\":\"read\"}\n\
                  picture {\"is\":\"refused\",\"error\":\"no\"}\n",
+                1,
                 true,
-                false,
             ),
             (
                 "picture {\"is\":\"here\"}\npicture {\"is\":\"read\"}\n\
                  picture {\"is\":\"again\"}\n\
                  picture {\"is\":\"refused\",\"error\":\"no\"}\n",
-                true,
-                true,
+                1,
+                false,
             ),
         ] {
             let stage = PictureStage::default();
             let a = picture_answer(&mut said.as_bytes(), &ask(PictureForm::Rgba), &stage);
             assert!(stage.here.load(Ordering::Acquire));
-            assert_eq!(stage.read.load(Ordering::Acquire), read);
-            assert_eq!(stage.again.load(Ordering::Acquire), again);
-            assert_eq!(matches!(a, PictureAnswer::Refused(_)), read);
+            assert_eq!(stage.begun.load(Ordering::Acquire), decoded);
+            assert_eq!(stage.decodes.load(Ordering::Acquire), decodes);
+            assert_eq!(matches!(a, PictureAnswer::Refused(_)), decoded > 0);
         }
+        // One that says nothing else is none.
+        let mut endless = said_here();
+        for i in 0..2 * STAGES_MOST {
+            let is = if i % 2 == 0 { "read" } else { "again" };
+            say(&mut endless, json!({"is": is})).unwrap();
+        }
+        let (r, _) = heard(&endless, PictureForm::Rgba);
+        assert_eq!(r.err().as_deref(), Some("broken: it answers nonsense"));
+    }
+
+    fn said_here() -> Vec<u8> {
+        let mut said = Vec::new();
+        say(&mut said, json!({"is": "here"})).unwrap();
+        said
+    }
+
+    /// Each stage is said once as it begins, and none once the answer has begun; read back, a
+    /// second decoding is one too.
+    #[test]
+    fn each_stage_is_said_once() {
+        let mut says = Says::new(said_here());
+        for decodes in [false, true, true, false, false, true] {
+            says.stage(decodes).unwrap();
+        }
+        let a = ask(PictureForm::Rgba);
+        answer(says.answers(), &a, Err(io::Error::other("no"))).unwrap();
+        let len = says.out.len();
+        says.stage(false).unwrap();
+        assert_eq!(says.out.len(), len, "not after the answer");
+        let stage = PictureStage::default();
+        let heard = picture_answer(&mut says.out.as_slice(), &a, &stage);
+        assert!(matches!(heard, PictureAnswer::Refused(_)));
+        assert_eq!(stage.begun.load(Ordering::Acquire), 2);
+        assert!(stage.decodes.load(Ordering::Acquire));
+    }
+
+    /// A slow server, with nothing to compute, is told from a decoding that never ends; one
+    /// look alone tells nothing.
+    #[test]
+    fn decoding_is_told_from_reading() {
+        let mut does = Does::default();
+        assert_eq!(does.look(Look::Reads), None);
+        assert_eq!(does.look(Look::Stands), None);
+        assert_eq!(does.look(Look::Stands), Some(true));
+        assert_eq!(does.look(Look::Stands), Some(true));
+        assert_eq!(does.look(Look::Reads), None, "for a moment");
+        assert_eq!(does.look(Look::Reads), Some(false));
+        assert_eq!(does.look(Look::Moves), None);
+        assert_eq!(does.look(Look::Moves), None, "it gets on");
     }
 
     /// Only a file here within the limits is read through first.
@@ -594,6 +761,7 @@ mod tests {
         assert!(read_through(&of(path("large"))).is_none());
         assert!(read_through(&of(path("not-there"))).is_none());
         assert!(read_through(&of("http://host/a.png".into())).is_none());
+        assert!(read_through(&of(path(""))).is_none(), "a folder");
     }
 
     /// Once read, the picture is decoded from what was read, in memory or a copy (a file on

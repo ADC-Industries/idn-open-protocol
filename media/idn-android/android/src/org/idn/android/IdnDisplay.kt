@@ -64,6 +64,11 @@ data class IdnConfig(
      *  500); null: 0. Android can't tell: raise it when the sound comes before the
      *  picture. */
     val screenMs: Double? = null,
+    /** Whether a source whose name the site's Discovery Server doesn't have (a camera that
+     *  announces itself by mDNS only) is looked for on the local network as well, and then
+     *  shown without the site's encryption; null: on. `false`: only what the site's list
+     *  has. A name the site has is never taken from the local network. */
+    val mdnsFallback: Boolean? = null,
 ) {
     // (The keys are the native library's `Config` fields: a Rust test reads them here.)
     internal fun toJson(): String {
@@ -81,6 +86,7 @@ data class IdnConfig(
         j.put("decode_limit", decodeLimit)
         outboxMaxMb?.let { j.put("outbox_max_mb", it) }
         screenMs?.let { j.put("screen_ms", it) }
+        mdnsFallback?.let { j.put("mdns_fallback", it) }
         // The system build: an update forgets the steps the decoders took.
         j.put("fingerprint", Build.FINGERPRINT ?: "")
         return j.toString()

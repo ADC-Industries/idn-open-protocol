@@ -15,8 +15,10 @@
 //!   voice, and the two crossfade.
 //! - The **wait**: how long after its place a block is made. It is what the sources' paths
 //!   need beyond their delays, in one [`Delay`], and at least what the pictures' say takes
-//!   to come. A longer wait only makes the next block later: no sample is stretched, left
-//!   out or given twice for it.
+//!   to come. Where the pictures leave late, it is so long that the sound is handed on with
+//!   them, and no longer: what the sound waits after it (for a stretch to be full, in the
+//!   last stage) is taken off. A longer wait only makes the next block later: no sample is
+//!   stretched, left out or given twice for it.
 //!
 //! Both count on the mixes' own timeline, which a change of the machine's clock does not
 //! touch ([`super::timed_clock`]).
@@ -41,6 +43,7 @@ use idn_sound::last::{Last, LastStats};
 use idn_sound::needs::Needs;
 use idn_sound::pause::{PAUSE_NS, Pause};
 use idn_sound::ring::{Reader, Writer, ring};
+use idn_sound::safety::Safety;
 use idn_sound::still::Still;
 use idn_sound::take::TakeSettings;
 use idn_sound::time::{
@@ -49,7 +52,7 @@ use idn_sound::time::{
 use idn_sound::unheard::Unheard;
 use std::collections::VecDeque;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The most voices one plan names.
@@ -68,16 +71,24 @@ const WARM_NS: i64 = 10_000_000;
 pub(super) struct TimedSettings {
     /// Samples made at a time.
     pub(super) block: usize,
-    /// How much sound is handed on to the outputs at a time, in nanoseconds.
+    /// How much sound is handed on to the outputs at a time, in nanoseconds: its first
+    /// sample waits that long for the last. A wait for the pictures is shorter by it.
     pub(super) hand_on_ns: i64,
+    /// How much of such a stretch is taken off a wait for the pictures, in hundredths:
+    /// with all of it the stretch's first sample leaves with its picture and its last a
+    /// stretch ahead of its own, with none the last leaves with its picture and the first a
+    /// stretch behind. Half: the middle leaves with its picture.
+    pub(super) ahead_pct: u32,
     /// How much sound the rings keep, in nanoseconds: the longest delay that can be asked
     /// for, a picture's age, and how far behind the sound may be made.
     pub(super) kept_ns: i64,
     /// How much of what a mix beside the program made is kept for whoever hands it on, in
     /// nanoseconds.
     pub(super) side_kept_ns: i64,
-    /// What is allowed on top of what a source's path is known and found to need.
-    pub(super) safety_ns: i64,
+    /// What is allowed on top of what a source's path is known and found to need: a share of
+    /// that ([`SourceIn::sharing`]), and at least a fixed room. A mix that hears another
+    /// has that least alone on top of the other's: the share is in the other's wait.
+    pub(super) safety: Safety,
     /// How long after its place a block is made at least: what a picture's plan takes to
     /// come once the picture is due.
     pub(super) decide_ns: i64,
@@ -107,9 +118,10 @@ impl Default for TimedSettings {
         Self {
             block: 64,
             hand_on_ns: 10_000_000,
+            ahead_pct: 50,
             kept_ns: 4_000_000_000,
             side_kept_ns: 1_000_000_000,
-            safety_ns: 300_000,
+            safety: Safety::default(),
             decide_ns: 5_000_000,
             near_ns: 5_000_000,
             behind_ns: 1_000_000_000,
@@ -165,12 +177,16 @@ pub(super) struct Trusted {
     /// While it is not believed: its clock looks right again, and is watched
     /// ([`NetIn::clock_looks_right`]).
     pub(super) looks_right: bool,
-    /// Blocks left out because their numbers were far from right.
+    /// Blocks whose sound was left out, as their numbers were far from right
+    /// ([`NetIn::dropped`]), and those whose sound was played beside their numbers.
     pub(super) left_out: u64,
+    pub(super) beside: u64,
     /// What is waited for its network, and what would be if nothing were set
     /// ([`SourceIn::waiting`]), in nanoseconds.
     pub(super) net_ns: i64,
     pub(super) net_learned_ns: i64,
+    /// What is waited on top of what its path needs ([`Safety`]), in nanoseconds.
+    pub(super) safety_ns: i64,
     /// Its network's dead moments ([`NetIn::dead_moments`]).
     pub(super) dead: DeadMoments,
     /// Its sound arrives, and nothing of it is heard ([`Unheard`]).
@@ -202,6 +218,25 @@ impl Tap {
     /// (another mix). Not for the sound thread.
     pub(super) fn trusted(&self) -> Option<Trusted> {
         *self.trusted.lock_ok()
+    }
+
+    /// Whether its sound is placed by when it arrives, its numbers being of another clock or
+    /// rate, not believed, or none. What a source took off its numbers is not taken off its
+    /// place then. False before anything arrived. Not for the sound thread.
+    ///
+    /// One case is told wrongly: a source that stops being believed after a jump of its
+    /// clock, and whose way is known, goes on by count at its numbers' place, which has
+    /// what it took off. It is not measured any more, so that is taken off once more (a
+    /// desk's last stage: 1 ms early) for as long as it stays so.
+    pub(super) fn by_arrival(&self) -> bool {
+        self.trusted().is_some_and(|t| t.grade != Grade::Measured)
+    }
+
+    /// For a test: its left side from number `first` on, if all of it is there.
+    #[cfg(test)]
+    pub(super) fn left(&self, first: SampleNo, len: usize) -> Option<Vec<f32>> {
+        let mut x = vec![0.0; len];
+        self.readers[0].read(first, &mut x).whole().then_some(x)
     }
 
     /// Where a moment the source stamped `stamp` (100 ns) lies on the timeline, 100 ns.
@@ -245,6 +280,8 @@ pub(super) struct SourceIn {
     counted: Counted,
     /// How long a source's network is waited for, as it is set now.
     wait: Arc<Mutex<NetWait>>,
+    /// The share of its own way's delay that is waited on top, in hundredths, as it is set now.
+    share: Arc<AtomicU32>,
     /// The round trip of the connection its blocks come over.
     trip: Option<Trip>,
     /// When the thread that makes the sound stood still: what came meanwhile was not late on
@@ -267,6 +304,9 @@ struct Way {
     /// were set, in nanoseconds.
     net_ns: i64,
     net_learned_ns: i64,
+    /// What was allowed on top as of the last block, as it is set and in nanoseconds.
+    safety: Option<Safety>,
+    safety_ns: i64,
     /// Whether its sound arrives and all of it is missing in the mixes that have it heard.
     unheard: Unheard,
     tap: Arc<Tap>,
@@ -429,6 +469,8 @@ impl Way {
             held_anew: 0,
             net_ns: 0,
             net_learned_ns: 0,
+            safety: None,
+            safety_ns: 0,
             unheard: Unheard::default(),
             tap: Arc::new(Tap::new([l, r])),
         }
@@ -442,7 +484,7 @@ impl Way {
         stamp: Option<i64>,
         sides: [&[f32]; 2],
         at: &Moment,
-        (rate, safety_ns): (u32, i64),
+        (rate, safety): (u32, Safety),
     ) {
         let (now, len) = (at.now, sides[0].len().min(sides[1].len()));
         let left_out = self.net.left_out();
@@ -453,7 +495,7 @@ impl Way {
         self.held_anew += u64::from(self.held.start_over());
         let missing = self.tap.faults.missing.load(Ordering::Relaxed);
         self.unheard.note(missing, rate, now);
-        // (A block that was left out tells nothing of the time.)
+        // (A block whose numbers were left out tells nothing of the time.)
         if let Some(stamp) = stamp
             && self.net.left_out() == left_out
         {
@@ -474,8 +516,12 @@ impl Way {
         let needs = self
             .net
             .needs(now)
-            .with(Adds::Processing, self.held.need(now))
-            .with(Adds::Safety, safety_ns);
+            .with(Adds::Processing, self.held.need(now));
+        let needs = safety.on(needs, self.net.wait());
+        // (Set to another share: the mixes go to the new wait at once, as for the network's.)
+        let before = self.safety.replace(safety);
+        self.held_anew += u64::from(before.is_some_and(|before| before != safety));
+        self.safety_ns = needs.part(Adds::Safety);
         self.net_ns = needs.part(Adds::Network);
         self.net_learned_ns = self.net.own_need(now);
         // (Another wait for the network, and one that turned out not to be needed, is as good
@@ -495,9 +541,11 @@ impl Way {
                 late_least_ns: self.net.late_least_ns(),
                 way_or_clock_ns: self.net.way_or_clock_ns(),
                 looks_right: self.net.clock_looks_right(),
-                left_out: self.net.left_out(),
+                left_out: self.net.dropped(),
+                beside: self.net.left_out().saturating_sub(self.net.dropped()),
                 net_ns: self.net_ns,
                 net_learned_ns: self.net_learned_ns,
+                safety_ns: self.safety_ns,
                 dead: self.net.dead_moments(),
                 not_heard: self.unheard.told(),
                 carried,
@@ -524,6 +572,7 @@ impl SourceIn {
                 ..CountSettings::default()
             }),
             wait: Arc::default(),
+            share: Arc::new(AtomicU32::new(settings.safety.share_pct)),
             trip: None,
         }
     }
@@ -532,6 +581,13 @@ impl SourceIn {
     /// for as long as was learned.)
     pub(super) fn waiting(mut self, wait: Arc<Mutex<NetWait>>) -> Self {
         self.wait = wait;
+        self
+    }
+
+    /// The same, `share` hundredths of its own way's delay being waited on top at each block
+    /// ([`Safety`]; until this is said, as the settings have it).
+    pub(super) fn sharing(mut self, share: Arc<AtomicU32>) -> Self {
+        self.share = share;
         self
     }
 
@@ -590,7 +646,11 @@ impl SourceIn {
             None => Takes::anew(account.clock, rate, at),
         };
         self.look_beside(&takes, at);
-        let how = (self.rate, self.settings.safety_ns);
+        let safety = Safety {
+            share_pct: self.share.load(Ordering::Relaxed),
+            ..self.settings.safety
+        };
+        let how = (self.rate, safety);
         let wait = *self.wait.lock_ok();
         let taken = takes.of(&account);
         self.way.net.set_wait(wait, at.now);
@@ -779,8 +839,8 @@ pub(super) struct Plan {
     pub(super) gain_over: u32,
     /// Noise suppression on.
     pub(super) clean: bool,
-    /// How long after they are due the pictures leave: the sound waits as long, so that it
-    /// leaves with them.
+    /// How long after they are due the pictures leave. The sound waits so long that each
+    /// stretch of it is handed on with the picture of its first sample.
     pub(super) pictures_ns: i64,
 }
 
@@ -885,7 +945,8 @@ pub(super) struct Figures {
     pub(super) wanted: Delay,
     /// How often the wait had to rise.
     pub(super) rises: u64,
-    /// Samples of the voices heard that were not there when their time came.
+    /// Samples of the voices heard that were not there when their time came. Not what lies
+    /// before a source's first sound: that was never sent.
     pub(super) missing: u64,
     /// How often the numbering began.
     pub(super) starts: u64,
@@ -1110,7 +1171,7 @@ impl TimedMix {
         let before = self.held.ns();
         let back = self.source_taken_anew();
         self.figures.wanted = self.wanted();
-        let floor = self.settings.decide_ns.max(self.pictures_ns);
+        let floor = self.floor();
         let over = self.over().map(|(v, ns)| (address(&v.tap), ns));
         let wanted = over.map_or(floor, |o| o.1.max(floor));
         let wait = self.held.follow(wanted, now);
@@ -1139,6 +1200,24 @@ impl TimedMix {
         self.mix(first);
         self.next = first + k;
         self.give(first, ready, clock)
+    }
+
+    /// The shortest wait, whatever the sources need: what the pictures' say takes to come,
+    /// and so long that the sound leaves with its picture. Sound is handed on in stretches,
+    /// each once its last sample is through the suppression and the last stage: that much
+    /// after the wait its first sample leaves, and each later one as much less as it is
+    /// later. So the suppression and the last stage come off the pictures' wait, and of the
+    /// stretch the share [`TimedSettings::ahead_pct`] says.
+    fn floor(&self) -> i64 {
+        let s = &self.settings;
+        let k = s.block as i64;
+        let stretch = samples_up(s.hand_on_ns, self.rate).max(1);
+        // (Whole blocks are joined.)
+        let stretch = (stretch + k - 1) / k * k;
+        let off = stretch * i64::from(s.ahead_pct.min(100)) / 100;
+        let late = (self.cleaning.late + self.last_late()) as i64;
+        let after = length_ns(off + late, self.rate);
+        s.decide_ns.max(self.pictures_ns.saturating_sub(after))
     }
 
     /// Whether the source the wait in force is for is taken anew: another way, or its
@@ -1189,7 +1268,7 @@ impl TimedMix {
                 Adds::Processing,
                 samples(self.cleaning.late + self.last_late()),
             )
-            .with(Adds::Safety, self.settings.safety_ns);
+            .with(Adds::Safety, self.settings.safety.least_ns);
         self.tap.needs.tell(&needs, self.anew);
     }
 
@@ -1296,8 +1375,10 @@ impl TimedMix {
             for ((reader, conceal), mix) in sides.zip(&mut self.block) {
                 let sound = &mut self.scratch[at.clone()];
                 let found = reader.read_gaps(place - v.delay, sound, &mut self.gaps);
-                missing = missing.max(found.missing);
-                conceal.process(sound, &self.gaps);
+                // (What lies before the source's first sound is not missing.)
+                let due = conceal.never_due(reader, place - v.delay, sound.len());
+                missing = missing.max(found.missing.saturating_sub(due));
+                conceal.process_due(sound, &self.gaps, due);
                 level = v.level;
                 for (m, x) in mix[at.clone()].iter_mut().zip(sound.iter()) {
                     *m += *x * level.next();
@@ -1427,6 +1508,7 @@ impl TimedMix {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use super::super::last_stage::LastStage;
     use super::super::timed_clock::Follow;
     use super::*;
 
@@ -1627,11 +1709,11 @@ pub(super) mod tests {
         let end = b.end();
         assert!(end > N0 + 44_000);
         assert!((at..end).all(|p| b.at(p) == 0.0));
-        // The wait is the slower one's: its block, its way here, and the safety.
+        // The wait is the slower one's: its block, its way here, and a twentieth of that.
         let f = b.mix.figures();
         assert_eq!(f.missing, 0);
         assert!(
-            (22_300_000..22_400_000).contains(&f.wait_ns),
+            (22_600_000..22_700_000).contains(&f.wait_ns),
             "{}",
             f.wait_ns
         );
@@ -1660,6 +1742,97 @@ pub(super) mod tests {
             assert_eq!(b.mix.figures().missing, gone, "{rest_ms} ms");
             let last = b.end() - 1;
             assert_eq!(b.at(last), saw(last), "{rest_ms} ms");
+        }
+    }
+
+    /// A source is heard at a delay from the program's first block on: what lies before its
+    /// first sound is silence and not missing, and nothing was covered or faded out for it.
+    /// What comes too late after that is missing.
+    #[test]
+    fn what_lies_before_a_sources_first_sound_is_not_missing() {
+        let mut a = Source::new(256, 1_000_000, saw);
+        let mut b = Bench::new();
+        a.until(T0 + 20_000_000);
+        b.voice(1, &a, 1_600);
+        b.mix.order(plan(N0, 480, &[(1, 1.0)]));
+        b.run(500, &mut [&mut a]);
+        let begun = b.given[0].1.account.first;
+        assert!(
+            begun + 1_000 < N0 + 1_600,
+            "played from before its first sound"
+        );
+        assert!((begun..N0 + 1_600).all(|p| b.at(p) == 0.0));
+        let end = b.end();
+        assert!((N0 + 1_600 + 480..end).all(|p| b.at(p) == saw(p - 1_600)));
+        let tap = a.rx.tap();
+        let counts = || {
+            let f = &tap.faults;
+            [&f.missing, &f.concealed, &f.faded_out].map(|n| n.load(Ordering::Relaxed))
+        };
+        assert_eq!((b.mix.figures().missing, counts()), (0, [0; 3]));
+        // Its way here takes longer at once, by more than was waited.
+        a.late = 45_000_000;
+        b.run(1_000, &mut [&mut a]);
+        assert!(b.mix.figures().missing > 0);
+        assert_eq!(b.mix.figures().missing, counts()[0]);
+    }
+
+    /// The pictures leave some time after they are due: the sound is handed on, in the
+    /// stretches the outputs get it in, when the picture of its middle sample leaves (of
+    /// its first or its last where that is asked for), and no later than the plans and the
+    /// stretch itself need.
+    #[test]
+    fn sound_is_handed_on_with_its_picture() {
+        let usual = TimedSettings::default();
+        assert_eq!(usual.ahead_pct, 50);
+        let at_once = samples_up(usual.hand_on_ns, RATE) as usize;
+        let waits = [0, 16_666_667, 33_333_333, 40_000_000];
+        for (pictures_ns, ahead_pct) in waits.into_iter().flat_map(|w| [(w, 100), (w, 50), (w, 0)])
+        {
+            let mut a = Source::new(256, 1_000_000, saw);
+            let mut b = Bench::new();
+            b.mix.settings.ahead_pct = ahead_pct;
+            let settings = b.mix.settings;
+            a.until(T0 + 20_000_000);
+            b.voice(1, &a, 1_600);
+            let last = Last::new(RATE, 2, LastStage::default().settings());
+            b.mix.order(Order::Last(Some(Box::new(last))));
+            let Order::Plan(mut p) = plan(N0, 480, &[(1, 1.0)]) else {
+                unreachable!()
+            };
+            p.pictures_ns = pictures_ns;
+            b.mix.order(Order::Plan(p));
+            b.run(1_000, &mut [&mut a]);
+            b.end();
+            // (Joined as they are for the outputs: when each was handed on, and from where.)
+            let (mut have, mut handed) = (None::<Given>, Vec::new());
+            for (now, g) in &b.given {
+                match &mut have {
+                    Some(h) => assert!(h.join(g)),
+                    None => have = Some(*g),
+                }
+                if let Some(ready) = have.take_if(|h| h.len >= at_once) {
+                    handed.push((*now, ready));
+                }
+            }
+            // (Once the wait is the one the plan asks for.)
+            let handed = &handed[10..];
+            assert!(handed.len() > 50);
+            for (now, g) in handed {
+                let after = (now - start_of(g.account.first, RATE)) as i64;
+                let late = b.mix.last_late() as i64;
+                let own = length_ns(g.len as i64 + late, RATE);
+                let off = length_ns(g.len as i64 * i64::from(ahead_pct) / 100 + late, RATE);
+                // (With all of it: as its first sample's picture leaves. With half: 5.3 ms
+                // after, so that its middle leaves with its own.)
+                let due = (pictures_ns - off).max(settings.decide_ns) + own;
+                // (Looked at each half millisecond.)
+                let may = due - 10..=due + 500_010;
+                assert!(
+                    may.contains(&after),
+                    "{pictures_ns}, {ahead_pct}: {after}, not {due}"
+                );
+            }
         }
     }
 
@@ -1859,7 +2032,8 @@ pub(super) mod tests {
         let now = T0 + SECOND + 6_000_000;
         let at = Moment::plain(now, HERE);
         rx.arrived(Some(&account), RATE, stamp, [&x, &x], &at);
-        assert_eq!(rx.tap().trusted().expect("told").left_out, 1);
+        let told = rx.tap().trusted().expect("told");
+        assert_eq!(told.left_out + told.beside, 1);
         assert_eq!(rx.tap().stamp.load(Ordering::Relaxed), before);
     }
 
@@ -1951,6 +2125,79 @@ pub(super) mod tests {
         let told = rx.tap().trusted().expect("told");
         assert_eq!(told.net_ns, 5_000_000);
         assert!(told.net_learned_ns >= 39_000_000, "{told:?}");
+    }
+
+    /// A source on a long way whose blocks come evenly, but for one that is 1.5 ms later than
+    /// the rest: with a share of the delay on top it is heard whole, and the wait never moved
+    /// for it. With the fixed least alone it came too late.
+    #[test]
+    fn a_single_block_later_than_the_rest_is_heard_on_a_long_way() {
+        let run = |share: u32| {
+            let mut a = Source::new(256, 34_000_000, saw);
+            a.rx = SourceIn::new(RATE, TimedSettings::default())
+                .sharing(Arc::new(AtomicU32::new(share)));
+            let mut b = Bench::new();
+            b.run(100, &mut [&mut a]);
+            b.voice(1, &a, 0);
+            b.mix.order(plan(N0 + 9_600, 480, &[(1, 1.0)]));
+            b.run(10_000, &mut [&mut a]);
+            let before = b.mix.figures();
+            assert_eq!(before.missing, 0);
+            // (One block comes in 5.3 ms.)
+            a.late += 1_500_000;
+            b.run(10_005, &mut [&mut a]);
+            a.late -= 1_500_000;
+            b.run(11_000, &mut [&mut a]);
+            let after = b.mix.figures();
+            assert_eq!(after.rises, before.rises, "one alone is not learned");
+            let safety_ns = a.rx.tap().trusted().expect("told").safety_ns;
+            (after.missing, after.wait_ns, safety_ns)
+        };
+        let (missing, wait, safety) = run(0);
+        assert!(missing > 0);
+        assert_eq!(safety, 300_000);
+        let (whole, longer, share) = run(5);
+        assert_eq!(whole, 0);
+        // (A twentieth of 34 ms, and the wait is longer by no more than that.)
+        assert!((1_690_000..1_710_000).contains(&share), "{share} ns");
+        assert_eq!(longer - wait, share - safety);
+    }
+
+    /// Another share set while the programme plays is waited from the next block on, longer
+    /// or shorter, without a hole. A fixed wait has none of it.
+    #[test]
+    fn a_share_set_while_it_plays_counts_at_once() {
+        let share = Arc::new(AtomicU32::new(0));
+        let wait: Arc<Mutex<NetWait>> = Arc::default();
+        let mut a = Source::new(256, 34_000_000, saw);
+        a.rx = SourceIn::new(RATE, TimedSettings::default())
+            .waiting(wait.clone())
+            .sharing(share.clone());
+        let mut b = Bench::new();
+        b.run(100, &mut [&mut a]);
+        b.voice(1, &a, 0);
+        b.mix.order(plan(N0 + 9_600, 480, &[(1, 1.0)]));
+        b.run(4_000, &mut [&mut a]);
+        let usual = b.mix.figures().wait_ns;
+        for (pct, ms) in [(10, 4_200), (0, 4_400)] {
+            share.store(pct, Ordering::Relaxed);
+            b.run(ms, &mut [&mut a]);
+            // (A tenth of 34 ms, less the least.)
+            let more = b.mix.figures().wait_ns - usual;
+            let want = if pct == 0 { 0 } else { 3_100_000 };
+            assert!((more - want).abs() < 10_000, "{pct}: {more} ns longer");
+        }
+        share.store(10, Ordering::Relaxed);
+        *wait.lock_ok() = NetWait::Fixed(34_000_000);
+        b.run(4_600, &mut [&mut a]);
+        assert!((b.mix.figures().wait_ns - usual).abs() < 10_000);
+        let f = b.mix.figures();
+        assert_eq!((f.missing, f.skipped), (0, 0));
+        let end = b.end();
+        assert!(end > N0 + 4_500 * 48, "up to now");
+        for place in N0 + 9_600 + 480..end {
+            assert_eq!(b.at(place), saw(place), "{}", place - N0);
+        }
     }
 
     /// Set lower while the programme plays, the wait goes there at once: no sample is left
@@ -2050,18 +2297,23 @@ pub(super) mod tests {
     }
 
     /// The clock a machine is on: [`HERE`] until `at` ms after the start, then `two`, whose
-    /// time is `ahead` ms more.
+    /// time is `ahead` ms more, and from `back` ms after the start [`HERE`] as before.
     #[derive(Clone, Copy)]
     struct Changes {
         two: Clock,
         at: i64,
         ahead: i64,
+        back: i64,
     }
+
+    /// At no time in ms that a test comes to.
+    const NEVER: i64 = i64::MAX / 1_000_000;
 
     impl Changes {
         /// Which clock it is `ns` after the start, and how much more its time is, in ms.
         fn by(&self, ns: Ns) -> (Clock, i64) {
-            if ns < Ns::from(self.at) * 1_000_000 {
+            let from = |ms: i64| ns >= Ns::from(ms) * 1_000_000;
+            if !from(self.at) || from(self.back) {
                 (HERE, 0)
             } else {
                 (self.two, self.ahead)
@@ -2138,20 +2390,27 @@ pub(super) mod tests {
     /// A program of two sources, and this machine's clock becomes another whose time is the
     /// same, 3 ms or 2 s more, or it is set by that. One source is on the new time before this
     /// machine or soon after it, the other half a second later. Every sample of both is heard
-    /// at its place, as if nothing had been, and what leaves has one step in its numbers.
+    /// at its place, as if nothing had been, and what leaves has one step in its numbers; none
+    /// where this machine's clock was off by a little and came back, the sources after it.
     #[test]
     fn a_change_of_the_clock_is_not_heard() {
         let other = Clock::Site(8);
-        for (two, ahead, first) in [
-            (other, 0, 900),
-            (other, 3, 900),
-            (other, 2_000, 900),
-            (other, -2_000, 1_100),
-            (HERE, 3, 1_100),
-            (HERE, 2_000, 1_100),
+        for (two, ahead, first, lasts) in [
+            (other, 0, 900, NEVER),
+            (other, 3, 900, NEVER),
+            (other, 2_000, 900, NEVER),
+            (other, -2_000, 1_100, NEVER),
+            (HERE, 3, 1_100, NEVER),
+            (HERE, 2_000, 1_100, NEVER),
+            (HERE, 3, 1_100, 1_000),
         ] {
-            let case = format!("{two:?}, {ahead} ms");
-            let at = |at| Changes { two, at, ahead };
+            let case = format!("{two:?}, {ahead} ms, for {lasts} ms");
+            let at = |at: i64| Changes {
+                two,
+                at,
+                ahead,
+                back: at.saturating_add(lasts),
+            };
             let mut f = Follow::new(RATE, &TimedSettings::default(), (0, T0, HERE));
             let mut b = Bench::new();
             let mut sources = [
@@ -2172,12 +2431,12 @@ pub(super) mod tests {
             run_on(
                 &mut b,
                 &mut f,
-                (100, 3_000, at(1_000)),
+                (100, 5_000, at(1_000)),
                 &mut sources,
                 |_, _, _| {},
             );
             let end = b.end();
-            assert!(end > N0 + 2_900 * 48, "{case}: up to now");
+            assert!(end > N0 + 4_900 * 48, "{case}: up to now");
             for place in N0 + 4_800 + 480..end {
                 let want = saw(place - 960) + saw(place - 1_920) * 0.25;
                 assert_eq!(b.at(place), want, "{case}: {} samples in", place - N0);
@@ -2189,7 +2448,7 @@ pub(super) mod tests {
                 "{case}: no source anew"
             );
             // The numbers outside: all of one clock, then all of the other.
-            let m = f.shown().at(3_000_000_000);
+            let m = f.shown().at(5_000_000_000);
             let mut steps = 0;
             let mut last = (HERE, 0);
             for (_, g) in &b.given {
@@ -2198,8 +2457,12 @@ pub(super) mod tests {
                 steps += usize::from(now != last);
                 last = now;
             }
-            let changed = usize::from(two != HERE || ahead != 0);
-            assert_eq!((steps, last), (changed, (two, ahead * 48)), "{case}");
+            let then = if lasts == NEVER {
+                (1, (two, ahead * 48))
+            } else {
+                (0, (HERE, 0))
+            };
+            assert_eq!((steps, last), then, "{case}");
         }
     }
 
@@ -2211,16 +2474,21 @@ pub(super) mod tests {
         let mut settings = TimedSettings::default();
         settings.follow.carry_ns = 1_000_000_000;
         settings.follow.beside_ns = 500_000_000;
-        let never = i64::MAX / 1_000_000;
-        let change = |two, at| Changes { two, at, ahead: 0 };
+        let change = |two, at| Changes {
+            two,
+            at,
+            ahead: 0,
+            back: NEVER,
+        };
         let far = Changes {
             two: Clock::Site(9),
             at: 1_000,
             ahead: 700,
+            back: NEVER,
         };
         for (theirs, here) in [
-            (far, change(HERE, never)),
-            (change(HERE, never), change(Clock::Site(8), 1_000)),
+            (far, change(HERE, NEVER)),
+            (change(HERE, NEVER), change(Clock::Site(8), 1_000)),
         ] {
             let mut f = Follow::new(RATE, &settings, (0, T0, HERE));
             let mut b = Bench::new();

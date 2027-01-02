@@ -142,6 +142,7 @@ impl Hub {
         }
         if !st.settings.data_on {
             st.sessions.values().for_each(|s| s.data.clear());
+            st.pushes.drop_all();
         }
         if switched {
             self.switches_follow(&mut st);
@@ -402,11 +403,11 @@ impl Hub {
                     continue;
                 }
                 let why = match t {
-                    _ if !vouches && u.is_none() => SITE_AWAY,
                     Held::Token(_) => "your sign-in token expired or was withdrawn",
                     Held::Program(_) => "the site's key for programs changed or was withdrawn",
                 };
                 match u {
+                    None if !vouches => self.end_expected_back_locked(&mut st, id, SITE_AWAY),
                     None => self.end_session_locked(&mut st, id, why),
                     Some(u) => self.user_now_locked(&mut st, id, &u),
                 }
@@ -424,7 +425,7 @@ impl Hub {
                 .map(|(id, _)| *id)
                 .collect();
             for id in ids {
-                self.end_session_locked(&mut st, id, SITE_AWAY);
+                self.end_expected_back_locked(&mut st, id, SITE_AWAY);
             }
             return;
         }
@@ -871,7 +872,12 @@ mod tests {
         }
         fn audit(&self, _: &str, _: &str, _: serde_json::Value) {}
         fn site_token(&self, token: &str) -> Option<User> {
-            (token == "a phone's").then(|| User::with_role("phone:7", "operator", false))
+            match token {
+                "a phone's" => Some(User::with_role("phone:7", "operator", false)),
+                // (A site user's: known while the site is, and the user there.)
+                "bob's" if self.vouches() => self.users().into_iter().find(|u| u.name == "bob"),
+                _ => None,
+            }
         }
         fn vouches(&self) -> bool {
             !self.silent.load(std::sync::atomic::Ordering::Relaxed)
@@ -920,6 +926,105 @@ mod tests {
         assert_eq!(told(&mut rx).1.as_deref(), Some(super::SITE_AWAY));
         assert!(hub.who(user).is_none());
         assert!(hub.who(phone).is_some() && hub.who(handset).is_some());
+    }
+
+    /// A program that notes what became of its pushes.
+    #[derive(Default)]
+    struct Heard(std::sync::Mutex<Vec<crate::DataDelivery>>);
+
+    impl crate::DataHost for Heard {
+        fn request(&self, _: crate::DataRequest, _: crate::DataReply) {}
+        fn session(&self, _: crate::SessionEvent, _: crate::DataFrom) {}
+        fn delivered(&self, d: crate::DataDelivery) {
+            self.0.lock_ok().push(d);
+        }
+    }
+
+    /// Sessions ended because the site wasn't heard of for too long leave the pushes kept
+    /// for their user's app, which has them once it is back, and the program isn't told
+    /// they were lost; ended as the account was removed, they are lost at once. The same
+    /// for a user signed in by name and with a site token.
+    #[test]
+    fn pushes_wait_for_a_user_whose_session_ended_with_the_site_away() {
+        use crate::PushState;
+        use crate::hub::{SiteToken, out::OutTx};
+        use crate::pushes::DataAcks;
+        use std::sync::atomic::Ordering;
+
+        let bob = User::with_role("bob", "operator", false);
+        let by_name = crate::http::who_of(&bob);
+        let by_token = Who {
+            site_token: Some(SiteToken("bob's".into())),
+            ..by_name.clone()
+        };
+        for who in [by_name, by_token] {
+            let d = idn_common::testing::TempDir::new("voice-away-pushes");
+            let site = Arc::new(Site::default());
+            *site.users.lock_ok() = vec![bob.clone()];
+            let cfg = crate::VoiceConfig::new(d.path().to_path_buf());
+            let v = crate::Voice::start(cfg, site.clone()).unwrap();
+            let heard = Arc::new(Heard::default());
+            v.set_data_host(Some(heard.clone()));
+            // Its number, what it is told, and the stream its `hello` names.
+            let connect = |from: Option<String>| {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let acks = DataAcks::of(Some(1), from);
+                let made = v.hub.begin(who.clone(), OutTx::plain(tx), &acks);
+                let (said, _) = told(&mut rx);
+                let hello = said.iter().find(|m| m["t"] == "hello").unwrap();
+                let from = hello["data_from"].as_str().unwrap().to_owned();
+                (made.unwrap().0, rx, from)
+            };
+            // The topics that wait for a new session.
+            let waiting = |sid| {
+                let q = v.hub.data_queue(sid, 0).unwrap();
+                let all = std::iter::from_fn(|| q.take(false));
+                all.map(|i| serde_json::from_str::<serde_json::Value>(&i.text).unwrap())
+                    .map(|m| m["topic"].as_str().unwrap().to_owned())
+                    .collect::<Vec<_>>()
+            };
+            // (Voice's own tick may be the one that checks.)
+            let ended = |sid| {
+                follow_now(&v.hub);
+                idn_common::testing::wait_for("the end", Duration::from_secs(5), || {
+                    v.hub.who(sid).is_none()
+                });
+            };
+            let push = |topic: &str| v.send_data(&["bob".to_owned()], topic, "{}").unwrap();
+            let state = |push| v.data_state(push).unwrap()[0].state;
+
+            let (sid, mut rx, stream) = connect(None);
+            let before = push("before");
+            assert_eq!((before.sessions, before.kept), (1, 0));
+            site.silent.store(true, Ordering::Relaxed);
+            ended(sid);
+            assert_eq!(told(&mut rx).1.as_deref(), Some(super::SITE_AWAY));
+            assert_eq!(state(before.push), PushState::Waiting);
+            let meanwhile = push("meanwhile");
+            assert_eq!((meanwhile.sessions, meanwhile.kept), (0, 1));
+
+            site.silent.store(false, Ordering::Relaxed);
+            let (sid, mut rx, again) = connect(Some(stream.clone()));
+            assert_eq!(again, stream);
+            assert_eq!(waiting(sid), ["before", "meanwhile"]);
+            v.hub.data_acked(sid, &serde_json::json!({"seq": [1, 2]}));
+            let became = |heard: &Heard| -> Vec<(u64, PushState)> {
+                let all = heard.0.lock_ok();
+                all.iter().map(|d| (d.push, d.state)).collect()
+            };
+            let both = [before.push, meanwhile.push].map(|p| (p, PushState::Delivered));
+            assert_eq!(became(&heard), both, "and none told as lost");
+
+            let lost = push("lost");
+            site.users.lock_ok().clear();
+            ended(sid);
+            assert_ne!(told(&mut rx).1.as_deref(), Some(super::SITE_AWAY));
+            assert_eq!(state(lost.push), PushState::NotInTime);
+            *site.users.lock_ok() = vec![bob.clone()];
+            let (sid, _rx, other) = connect(Some(stream.clone()));
+            assert_ne!(other, stream);
+            assert!(waiting(sid).is_empty());
+        }
     }
 
     /// The signed-in sessions checked against the site now, not in a few seconds.

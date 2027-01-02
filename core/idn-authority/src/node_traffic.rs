@@ -270,7 +270,7 @@ impl Authority {
     ) -> io::Result<()> {
         proto::send(&mut s, "<idn_starttls_ok/>")?;
         let _ = s.set_read_timeout(None);
-        idn_open_protocol::transport::keepalive(&s, Duration::from_secs(10));
+        super::session::notice_gone(&s);
         let raw = s.try_clone()?;
         let conn = rustls::ServerConnection::new(Arc::new(
             self.0.server.server_config_with(proto::TRUST_ALPN, false)?,

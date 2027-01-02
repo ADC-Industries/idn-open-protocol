@@ -775,7 +775,7 @@ impl NativeEndpoint {
     }
 
     /// The answer to a session's request (a `voice.data` notice's number): refused
-    /// `not_found` when it isn't waiting any more. (Not async, like the two below: calls
+    /// `not_found` when it isn't waiting any more. (Not async, like the three below: calls
     /// count in the order they are made. None waits for the store.)
     #[napi]
     pub fn answer_data(
@@ -789,8 +789,8 @@ impl NativeEndpoint {
         self.on_engine(|sm| sm.answer_data(request, &status, payload))
     }
 
-    /// `payload` pushed to every connected session of the people `keys`: `{sessions}`, how
-    /// many it was handed to.
+    /// `payload` pushed to every connected session of the people `keys`: `{sessions, push,
+    /// kept}`, how many it was handed to, its id, and how many apps away it is kept for.
     #[napi]
     pub fn send_data(
         &self,
@@ -798,8 +798,18 @@ impl NativeEndpoint {
         topic: String,
         payload: String,
     ) -> napi::Result<serde_json::Value> {
-        let sessions = self.on_engine(|sm| sm.send_data(&keys, &topic, &payload))?;
-        Ok(serde_json::json!({ "sessions": sessions }))
+        let pushed = self.on_engine(|sm| sm.send_data(&keys, &topic, &payload))?;
+        serde_json::to_value(pushed).map_err(js_fault)
+    }
+
+    /// What became of push `push`: `[{push, key, session, state}]`; refused `not_found` when
+    /// it isn't known any more.
+    #[napi]
+    pub fn data_state(&self, push: i64) -> napi::Result<serde_json::Value> {
+        let push =
+            u64::try_from(push).map_err(|_| js_err(format!("{push}: not a push's number")))?;
+        let all = self.on_engine(|sm| sm.data_state(push))?;
+        serde_json::to_value(all).map_err(js_fault)
     }
 
     /// Voice's sessions now: `[{key, session, name, connected}]`.

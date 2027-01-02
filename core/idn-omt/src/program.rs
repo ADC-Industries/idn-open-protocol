@@ -247,8 +247,10 @@ fn recv(src: &str, name: &str, node: Option<&idn_open_protocol::node::Node>, unt
                     planes,
                     timestamp: Some(stamp),
                     timecode: None,
+                    own_clock: false,
                     audio: None,
                     coded: None,
+                    color: None,
                 });
                 if let Err(e) = r {
                     failed.log(&format!("idn-omt: {e}"), "pictures not sent");

@@ -34,7 +34,1041 @@ people who integrate against the crate. Newest first.
   out.frame_rate = (30000, 1001);
   ```
 
-## [Unreleased]
+## [v0.4.60-Beta95] — 2027-01-02 (pre-release)
+
+### Changed — breaking for hosts and integrators
+
+Everything here needs a change in a host or a program built on the crates, or changes what it gets.
+
+#### New fields in structs and variants you may write out in full
+
+- **Breaking:** Pictures: `GpuPicture::desc` (make one with `GpuPicture::eight(buffer, planes)`, or
+  `new` with a description); `PlanarFrame::{color, own_clock}`, `VideoFrame::own_clock`,
+  `MediaFrame::{color, handed}`; `codec::EncoderConfig::{color, depth}`,
+  `codec::Decoded::{transfer, primaries, precise}`. End a literal with `..Default::default()`.
+- **Breaking:** Inputs and outputs:
+  `InputConfig::{precise_only, precise_coefficients, queue_wait, two_networks}` (or
+  `..InputConfig::new(source)`), `OutputConfig::networks`, `sender::SenderConfig::networks`,
+  `InputConfig::mdns_fallback`, `node::routing::RouterConfig::mdns_fallback`, `InputStats::found_by`,
+  `VideoIn::ready` (a `VideoIn` made by hand takes `ready: Instant::now()`),
+  `InputStats::{pictures, ring, roads}`,
+  `SenderStatus::{waited, skipped_by, sound_dropped, sound_threads, sound_late_turns, sound_worst_turn}`,
+  `ext::SenderReport::group_a_tx`.
+- **Breaking:** Network: `discovery::browser::BrowserConfig::mdns_fallback` and
+  `mcast::McConfig::interface` (`None`, or `..Default::default()`),
+  `idn_site_manager::updates::UpdateFacts::{error, heard_ms}` (the same),
+  `discovery::ifaces::Interface::index` (0: not known), the desk's `NetworkSource::found_by`.
+- **Breaking:** SpeedHQ: `CoefPicture::{depth, bits}`, `idn_shq_gpu::Came::depth`,
+  `gpu_idct::Recon::depth`.
+- **Breaking:** Media: `IngestConfig::ten_bit`, `CaptureConfig::ten_bit`,
+  `StreamSettings::{bits, own_recording, recording_keyframe}`,
+  `DestinationStatus::encode`, `player::Skipped::number`, the clip player's `ListReport::skips`.
+- **Breaking:** Site link: `sitelink::LinkSettings::times` (and `bits`),
+  `link::site_media::Control::Hello::times` and `Control::Want::{bits, codecs}`, in patterns too.
+- **Breaking:** Switcher:
+  `SwitcherConfig::{mixing, gpu_wait, picture_priority, same_frame, same_frame_after, same_frame_after_most, frame_sync_back, scenes_on_clock, scene_wait, delay_mb, delays_whole, kept_gpu_mb, kept_gpu_total_mb, kept_gpu_read, kept_gpu_back}`,
+  `SwitcherConfig::mdns_fallback`, `ServiceConfig::{mixing, clip_node_away}`; `GpuStep::shift`.
+- **Breaking:** Display: `idn_display_proto::proto::Stats::{age, found_by}`.
+- **Breaking:** Desk: `ConsoleConfig::mdns_fallback`. Plugin kit: `SourceSettings::mdns_fallback`
+  (a host's settings need the key `mdns_fallback`, from `SourceSettings::defaults()`; without it
+  the setting reads as off).
+- **Breaking:** Desk sound: `idn_audio::timed_desk::Unnumbered::room` (`FeedRoom::Desk` is as before)
+  and `NetState::{room, clock_beside, safety_ms}`.
+- **Breaking:** In-ears: `idn_iem::Config::net_safety_pct` (or `..Config::default()`).
+- **Breaking:** Site clock: `ptp::ClockConfig::step_ns` (or `..ClockConfig::standard(identity, priority1)`).
+
+#### Changed signatures and types
+
+- **Breaking:** A `match` without `_` needs the new variants: `InputEvent::Networks`;
+  `gpu::Bind::{Store, TexelsUint}`; the clip player's `Report::{Unencrypted, Encrypted}`;
+  `idn_shq_gpu::Note::Back`, and `Note::Failed` has the wait as a second field (call
+  `OrCpu::try_again` at each picture, and ask for coefficients again when it says so).
+- **Breaking:** `TappedFrame::planes` and `sender::MediaFrame::planes` are a `picture::Planes8`, no
+  longer an `Arc<Vec<Plane>>`. Reading them is as before; for the `Arc` itself take
+  `planes.made().clone()`, and to set them `planes.into()`.
+- **Breaking:** `codec::EncoderConfig` is no longer `Eq` (still `PartialEq`).
+- **Breaking:** `idn_audio::timed_recv::ReceiveSettings::safety` (`idn_sound::safety::Safety`) is in
+  place of `safety_ns`: `Safety { least_ns, share_pct: 0 }` is as before.
+- **Breaking:** `gpu::slot_layout` takes the `Depth` as well; so do `gpu::GpuRing::create` and
+  `write`, `gpu::GpuSlots::copy_out` and `sender::Sender::send_gpu` (for programs that use the rings
+  themselves).
+- **Breaking:** `gpu::exportable_buffer` gives an `ExportedBuffer` (the wgpu buffer is its `buffer`)
+  and an `ExportedMemory` (`fd`, `size`, `memory_type`) in place of three values. Another Vulkan
+  device must import the memory as that `memory_type`, and take the buffer over after
+  `ExportedBuffer::hand_over`.
+- **Breaking:** `GpuRing::write` no longer waits for the GPU: it returns a `GpuWork`, which says
+  when the copy is done. Stamp the slot only then.
+- **Breaking:** `sitelink::LinkSettings::codec` is an `Option<Codec>` (`None`: the best), with
+  `bits` beside it.
+- **Breaking:** idn-switcher: `filter::Chain::gpu_steps` takes the picture's size and the time and
+  always gives the steps (`Vec<GpuStep>`); `Chain::gpu_steps16` gives those for 16-bit samples.
+  `GpuStep` has two more operations, 6 (a mask) and 7 (a scroll). `Frame::hdr16` and `Hdr16` are
+  gone: `Frame::color` says the colours of a picture's samples, and `Frame::original` (`Original`,
+  `Samples`) has the picture as it came, here or on the GPU.
+
+- **Breaking:** Voice's app data: `Voice::send_data`, the Site Manager's `Handle::send_data` and
+  `SiteManager::send_data`, and `idn_voice_server::asks::Server::push` give a `DataPushed`
+  (`sessions`, `push`, `kept`) in place of the number of sessions: take `.sessions`. In
+  `idn_voice_server::wire`, `Pushed` is gone (the answer is that `DataPushed`) and `SaidOne` has
+  `Delivery`: update a Voice server and its Site Manager together.
+
+- **Breaking:** The switcher's source list says where each source was found: state
+  `network_sources[]` are objects (`{"name", "found_by"}`), no longer names, and
+  `Switcher::network_sources` gives `(String, FoundBy)`.
+
+#### Changed behaviour
+
+- An enrolled device asks over its trust connection whether its Site Manager is there (`idn_ping`,
+  answered with `idn_ping_result`), as it connects and when it has heard nothing for 5 s. Machines and
+  Site Manager can be updated in any order: one that never answers isn't asked again on that
+  connection, and is noticed as gone by TCP alone, as before.
+- **Breaking:** An input with a Discovery Server looks for a name that server doesn't have on the
+  local network (mDNS) as well, on by default (see "Added"). For a site that takes only what its
+  list has: `IDN_MDNS_FALLBACK=off`, or the setting of each program.
+- **Breaking:** A tap or input on the GPU that asked for more than 8 bits (`InputConfig::precise`,
+  or `precise_hdr`) can now get 16-bit `GpuPicture`s, from a player and from 10-bit HEVC or AV1 too:
+  look at `desc.depth` before you read a buffer or call `copy_plane`, which leaves an `R8` texture
+  as it was for 16-bit samples.
+- **Breaking:** A flat block of a `shq::CoefPlane` has its value in 16 bits (`start >> 8` is the
+  8-bit one), for a program with a reconstruction of its own.
+- **Breaking:** An SDR program above 8 bits set to H.264 is now recorded, and streamed over SRT, in
+  10-bit HEVC: set `gateway.bits` to `8` where the other end plays H.264 only.
+- **Breaking:** The switcher's transitions look different by default on a GPU that keeps up (linear
+  light), and its start takes longer by the trial that decides it.
+- **Breaking:** Sound whose connection itself needs more than 6 ms plays a little later: 5 % of that
+  is waited on top, not 0.3 ms (below, "A single late block on a long way is heard"). Set
+  `net_safety_pct`, or `IDN_SOUND_SAFETY_PCT`, to 0 for the delay it had.
+- **Breaking:** A tap (`Output::tap`) gets a picture and the sound handed over with it as two
+  `TappedFrame`s, the sound first, both with the picture's timecode; one that expects both in a
+  frame must take them apart.
+- **Breaking:** `clock_left_out` of a source of sound (the switcher's `audio.lane.sources`, the desk's
+  state, `NetState`) counts only blocks whose sound was left out. Those that were played beside their
+  numbers, which it counted too, are in `clock_beside`.
+- **Breaking, on the wire:** UDP between two IDN ends, and encrypted multicast, have other packets
+  than before: a message goes out in as many data packets as it needs, and a parity packet for every
+  15 of them or fewer. Every message was cut into 15 pieces and a parity packet, or a multiple of
+  that: a small block of sound is now 2 datagrams, not 16. One lost packet in each group is still
+  repaired. Through a tunnel a data packet is at most 1200 bytes, so that none is split on the way. The form is `udp-short/1` in `x_idn_ext`; what reads IDN's UDP packets itself must know
+  it, or not list it. Update both ends: unicast to or from an end without it stays in the old form,
+  but an input without it no longer gets an output's encrypted multicast (it gets its own streams
+  over the link). NDI receivers and plain multicast have the packets they had. In Rust,
+  `transport::udp::packetize_short` takes the place of `packetize_sized`.
+
+### Added
+
+- **A source the site doesn't know is found on the local network.** In a site, or with a Discovery
+  Server set, a camera that only announces itself by mDNS was "no source named … on discovery
+  server". Its name is now looked for by mDNS once the server has answered that it doesn't have it.
+  A name the server has, or had since the program started, is never taken from the network, and
+  nothing is while the server doesn't answer. Such a source gets no certificate, passphrase or key
+  of the site's and comes unencrypted; what "require encryption" and a machine in a site refuse,
+  they still refuse. On by default, in `InputConfig`, `SwitcherConfig`, `ConsoleConfig`,
+  `RouterConfig`, the display, `IdnConfig.mdnsFallback` (Android) and the plugin kit's sources. Off with
+  `mdns_fallback` in each, `IDN_MDNS_FALLBACK=off` for all, and while they run with the switcher's
+  command `mdns_fallback {"on": false}` and the desk's `desk {"mdns_fallback": false}`, both kept
+  over a restart. Where a source was found (`site` or `local_network`) is `found_by`: in
+  `InputStats` and `Input::found_by`, the switcher's `inputs[]`, the desk's `lanes`, `input_sources`
+  and `afv`, and a screen's `stats`.
+- **Outputs: pictures read from the GPU by the threads that send them.**
+  `Output::send_planes_later` and `send_planes_gpu_later` take a `picture::SamplesLater` in place of
+  samples; `Output::taps_want_samples` says when a tap needs them. Skipped pictures are counted by
+  kind of receiver: `OutputStats::skipped_by`, `SenderStatus::skipped_by`, and the monitoring
+  properties `x-idn-frames-skipped-memory` and `x-idn-frames-skipped-gpu`.
+- **A program that feeds the desk says how much room its blocks need.** `Console::feed_room(name,
+  room)`, for one feed (`Console::feed`): `FeedRoom::AtLeast(ms)` never leaves it less than that for
+  late blocks, `FeedRoom::Fixed(ms)` exactly that with nothing learned, `FeedRoom::Desk` (the default)
+  waits as the desk's `net_wait` says, as before. 0 to 1000 ms. What is learned falls again while
+  blocks come evenly, so a late one after a quiet hour lost sound, and the only way out was `net_wait`
+  for the whole desk. It can be changed while the feed plays. The state's `lanes` say it (`room`), and
+  the problem `sound_missing` names it where it is fixed too short.
+- **Voice: the site's program learns whether a push arrived, and a phone that slept gets what it
+  missed.** IDN's client libraries (Rust, browser) acknowledge each push of app data by
+  themselves, with no change in the app. Until then Voice keeps it, for 60 s (`data_keep_s`; 0: as
+  before, nothing kept), at most 32 and 512 KiB for one app (`data_keep_count`,
+  `data_keep_bytes`), and sends it again once the app is back after a lost link, in order, never
+  twice to the app. A push is answered with its id (`push`) and how many apps away it is kept for
+  (`kept`) beside `sessions`. What became of it, `delivered`, `not_in_time` or `no_ack` (a client
+  that doesn't acknowledge), comes as a `voice.data_delivered` notice (`DataHost::delivered` in
+  Rust) and can be asked for, for 300 s (`data_state_s`): `GET /api/voice/push/{push}`,
+  `data_state`, `dataState()`. For a client of your own: `data_ack=1` at the connection, then `seq`
+  and `data_ack` (VOICE-CLIENT.md §4.5); one that doesn't say so gets what it got before. The
+  same with Voice in a program of its own; a session it ends because the Site Manager hasn't
+  answered for too long leaves its pushes kept, as a lost link does.
+- **Sound and pictures of an input on threads of their own.** `Input::recv_sound` gives the next
+  block of sound whatever came before it, `Input::recv_but_sound` all the rest: a program that works
+  long on a picture no longer holds its sound up. `recv` gives everything, as before.
+- **A site link carries the source's own times** (see "Fixed"). `LinkSettings::times`
+  (`idn_ffmpeg::sitelink::TimeSettings`: `settle` 1 s, `window` 10 s, `slack` 5 ms, `slew_ppm` 500,
+  `jump` 1 s) says how the far end places them on its own clock; for `idn link`,
+  `IDN_SITE_LINK_SLEW_PPM` (default 500, 10 to 10000). In `link::site_media`: `SourceTime`,
+  `timed_message`, `parse_timed`, `MSG_TIMED`, and `times` in the `hello`, which a side says that
+  takes them. `node::clock::clock_number` and `is_our_clock` hand a stamp's clock on to another
+  machine.
+- **Files in 10 bits stay on the GPU, and streams and cameras come in 10 bits.** With
+  `FilePlayer::use_gpu` (Linux) a 10-bit file's pictures stay on the application's GPU in 16 bits a
+  sample while only this process's inputs and taps there take them; they were downloaded. The player
+  gives its output that GPU too, to round them there for inputs that take 8 bits. A stream taken in
+  and a camera or capture card of 10 bits or more go out in 10 bits; they went out in 8.
+  `IngestConfig::ten_bit` and `CaptureConfig::ten_bit` (on by default), `--8-bit` for
+  `idn-codec ingest` and `capture`, and `IDN_PLAYER_10BIT=0` keep 8 bits. Fixed with it: a turned or
+  full-range file kept on the GPU was shown on its side or with its whites and blacks clipped (it
+  now goes through memory), and a picture the output refuses is counted in
+  `PlayerStatus::video_errors` and said once in the log.
+- **The switcher mixes in linear light where the GPU keeps up.** Dissolves, wipes' soft edges,
+  fades, keyed clips and scaling are then worked out on light, with no dark fringe at transparent
+  and scaled edges: half of a dissolve from black to white is half the light (Y 180, not 126). One
+  mix makes every picture that goes out: the 8-bit program, dithered, and an HDR program's 16-bit
+  picture with its SDR copy, tone-mapped. What is shown at its own size with nothing over it is
+  unchanged. Sources above 8 bits or in HDR go into the program with all their bits: the inputs ask
+  for them. The switcher tries it before its first frame and chooses; the setting is `auto` (the
+  default), `linear` or `coded`, by the command `compositor_mixing` (`setting`, `knee`,
+  `peak_nits`), `--mixing`, `SwitcherConfig::mixing` or `ServiceConfig::mixing` (in Rust also
+  `idn_switcher::gpu::{Mixing, Gpu::mixing}`: a `Gpu` of your own starts with `Mixing::Coded`, which
+  is as before, to the bit). The look never changes on air: a change waits until nothing is on the
+  program, but for a GPU that fails (the CPU mixes coded samples only), which the new event
+  `mixing_changed` says. New in the state: `mixing`. An HDR program mixed so stays on the GPU at 16
+  bits, and is read back only while something takes its samples in memory. The mixes, the scenes and
+  the preview are mixed as before. `Gpu::{take_hdr_program, hdr_gpu_only, shoulder, read_backs}` are
+  new. See media/idn-switcher/README.md, "Performance".
+- **An input gives 10-bit HEVC and AV1 with their depth.** With `InputConfig::precise`, or
+  `precise_hdr` for a source in that transfer, compressed video above 8 bits comes in
+  `Picture::precise`, or on the application's GPU in 16 bits a sample; `VideoIn::color` then says 10
+  bits at least. The 8-bit planes are beside it as for SpeedHQ, unless the new
+  `InputConfig::precise_only` says that nobody reads them. Not asked, an input's planes are the same
+  as before. Underneath, `codec::VideoDecoder::keep_depth(true)`: `idn-ffmpeg`'s decoders then hand
+  pictures above 8 bits over in 16 bits a sample, on the application's GPU (VA-API's P010 surfaces,
+  never through memory) or in memory as `Decoded::precise`, from software too. Not asked, they are
+  rounded to 8 bits as before, on the GPU now where they were downloaded for it. Where the driver
+  doesn't take 16-bit planes in a surface's layout, and on Windows, they go through memory.
+  `Decoded::{transfer, primaries}` say what the stream declares. `idn-ffmpeg` answers
+  `decodes_ten_bits`, so its inputs tell IDN sources that they decode 10 bits. `gpu::Bind` has
+  `TexelsUint`.
+- **A source that says nothing of colour is HDR when its compressed video says so.** Transfer and
+  primaries are then taken from the video (PQ, HLG, BT.2020), as range and matrix already were: an
+  NDI|HX camera in HDR is described so in `VideoIn::color`, its RGBA is toned down for SDR, and
+  `precise_hdr` knows it. It was taken for SDR.
+- **The display shows sources above 8 bits from all their bits.** With a real GPU, idn-display asks
+  for 16 bits a sample. HDR (PQ, HLG) is tone-mapped from them and SDR of 10 bits or more is
+  converted from them, both on the GPU to 10-bit RGB, and that is dithered to the screen's 8 bits as
+  it is drawn, so slow gradients no longer show steps. 8-bit SDR sources are shown exactly as
+  before. `IDN_DISPLAY_DEEP=0` turns it off. `IDN_DISPLAY_TONE_KNEE` (0 to 1, default 1) and
+  `IDN_DISPLAY_TONE_PEAK` (nits, default 1000) bend light above the SDR white under it instead of
+  cutting it off. In Rust: `gpu::GpuToneMap::{rgb10, rgb10_planes, set_shoulder}`, and `tone_map`
+  and `gpu::GpuRecolor::to_bt709` take pictures of 16 bits a sample, which they refused (their
+  result has 8). See docs/INTEGRATION.md, "What a picture is".
+- **More than 8 bits, and HDR, in streams, recordings, the site link and compressed video to
+  receivers.** Pictures above 8 bits go out as 10-bit HEVC or AV1 in their own colours: SDR ones
+  stay SDR. A codec without a 10-bit encoder gives way to 10-bit HEVC; without that too they go out
+  in 8 bits as before, said once in the log. An encoder is opened again when the pictures' colours
+  or depth change, also mid-stream; an 8-bit picture is encoded as it was. `StreamSettings::bits`
+  (`Bits::{Auto, Eight, Ten}`), site option `gateway.bits`; `gateway.codec` takes `auto` and `av1`
+  too. A stream over RTMP in H.264 stays at 8 bits. **The site link's video is in the best codec
+  both ends can do** (AV1, else HEVC, else H.264) instead of H.264: each end says in `want` which it
+  decodes (`codecs`) and whether in 10 bits (`bits`); an end that doesn't say gets H.264 in 8 bits.
+  `idn link --codec auto|h264|hevc|av1`, `--bits auto|8|10`. An output's shared encoders make 10-bit
+  video for receivers that decode it (`EncoderFactory::cpu_encodes_ten_bits` new). `idn-ffmpeg`
+  tries at the start which encoders take 10 bits (HEVC and AV1, on the CPU SVT-AV1) and opens them
+  for `EncoderConfig::depth = Depth::Sixteen`; `EncoderConfig::color` is written into the video as
+  you say it, apart from the depth, so 10 bits may be BT.709, PQ or HLG. New:
+  `Ffmpeg::{ten_bit_encoders, best_codec}` and `Codec::BEST_FIRST`. See docs/INTEGRATION.md.
+  A known limit: 10-bit AV1 was slow in our tests (12 to 21 pictures a second on one machine where
+  10-bit HEVC kept 30), and its pictures are not checked as closely as HEVC's yet. Choose HEVC for
+  10 bits where the speed matters.
+- **SpeedHQ above 8 bits made on the GPU, in 16 bits a sample.** `InputConfig::precise_coefficients`
+  (off by default), beside `coefficients` and `precise` or `precise_hdr`: a source above 8 bits or
+  in HDR then comes as coefficients too, its `CoefPicture::depth` 16 bits, and `idn_shq_gpu` makes a
+  `GpuPicture` of 16-bit samples from them, those `Picture::precise` has. Until now such a source
+  was always decoded on the CPU. The display asks for it, and the switcher while it mixes in linear
+  light. Also `shq::gpu_idct::Recon::with_depth`, and `shq::reconstruct` gives `Picture::precise`
+  for coefficients that ask for 16 bits. See docs/INTEGRATION.md, "What a picture is".
+- **Several GPU encoders for a codec: the next is used when the first doesn't open, and the first
+  that keeps up is found by measuring**, once for a machine, its driver and a size, in the
+  background (`gpu-encoders.txt` in the state folder). `Ffmpeg::set_encoder_trial`, `EncoderTrial`;
+  `IDN_ENCODER_TRIAL=0` turns it off. See docs/INTEGRATION.md, section 3a.
+- **SpeedHQ above 8 bits encoded on the GPU.** `shq::gpu_encode::GpuShqEncoder` takes a `GpuPicture`
+  of 16-bit samples (4:2:2 and 4:2:0) and codes it at high precision, as the CPU does from 16-bit
+  planes: coefficients from the full samples, flat areas in eighths of a step, never short DC, the
+  high-precision bit set. An output encodes its network receivers' SpeedHQ so for a picture that is
+  on the GPU in 16 bits (`Output::send_planes_gpu_precise`), the proxy and smaller sizes too, shrunk
+  there in 16 bits; nothing is rounded or read back on the way, and receivers that take changed
+  regions get such pictures whole. 8-bit pictures are coded as before.
+  `EncodeOptions::high_precision` is taken for 8-bit pictures too, where it was refused.
+- **SpeedHQ in the switcher and the display is decoded by the way that is better on the machine.**
+  The first time a size and rate comes, the GPU and the CPU's decoder each make the stream's own
+  pictures for a moment; the better one is kept in `shq-decode.txt` in the state folder and used at
+  once from then on. Measured again only when the GPU falls behind. `IDN_SHQ_DECODE=gpu` or `cpu`
+  fixes it. In Rust: `idn_shq_gpu::{Decode, Came, Told}`, and `Mode`, `Prefer` and `candidates`,
+  which were the OBS plugin's.
+- **Switcher: `gpu_late_frames` and `picture_priority` in the state**, and
+  `SwitcherConfig::{gpu_wait, picture_priority}`: how long the GPU is looked for when a frame is due
+  (`None`: half a frame), and whether the frame clock runs ahead of the machine's ordinary work,
+  behind its sound (on, where the system allows it; `IDN_SWITCHER_PICTURE_PRIORITY=0`: off). See
+  media/idn-switcher/README.md.
+- **One description for every picture: `idn_open_protocol::picture::PictureDesc`**
+  `{layout, width, height, depth, bits, color}`, with `Depth` (8 or 16 bits a sample). Each
+  `GpuPicture` carries one (`desc`); `VideoIn::desc()` and `TappedFrame::desc()` give it for
+  pictures in memory. `PlanarFrame::color` gives a picture colours of its own, told to receivers
+  with it, and `TappedFrame::color` says a tapped one's. Also `ColorInfo::to_config`,
+  `picture::{Planes8, sizes_only}`,
+  `gpu::GpuPicture::{new, eight, with_color, needs_eight, read_planes16_kept}`, and `Default` for
+  `PlanarFrame`, `EncoderConfig` and `Decoded`. See docs/INTEGRATION.md, "What a picture is".
+- **Pictures above 8 bits go from GPU to GPU between programs on one machine**, 16 bits a sample.
+  `Output::send_planes_gpu_precise` sends one, `send_planes_gpu_only` takes one (with
+  `Output::use_gpu`), and `Output::tap_gpu_precise_while` taps them as they are. An input with a GPU
+  that asks for more than 8 bits (`InputConfig::precise`, or `precise_hdr` for a source in that
+  transfer) gets `VideoIn::gpu` with `desc.depth` 16; every other input and tap and the encoders of
+  8-bit compressed video get the picture rounded to 8 on the GPU (SpeedHQ is encoded from the 16).
+  While one that takes 8 reads there beside it, the first gets 8 too, or its 16 from shared memory
+  where the samples are there. 8-bit pictures go as before. New: `gpu::PlaneNarrow` (16 bits to 8,
+  as `Plane16::to_8bit`), `gpu::PlaneCopy::encode_as`, `gpu::GpuRing::depth`; `gpu::PlaneShrink`
+  shrinks 16-bit pictures in 16 bits. An input of this process without a GPU now gets a picture's
+  samples when it is on the GPU too (it got none).
+- **Both ends can say that they take more than 8 bits**. `codec::DecoderFactory::decodes_ten_bits`
+  and `codec::EncoderFactory::encodes_ten_bits` (`false` by default) say it of your decoder and
+  encoder; an input whose decoder does tells IDN sources (`x_idn_codec_bits="10"`). Between programs
+  on one machine, `gpu_bits="16"` in the rings' offer and its answer, and a flag on each picture,
+  tell of 16-bit pictures in GPU memory. A peer that doesn't know these words ignores them and gets
+  8 bits.
+- **An encoder of 10 bits takes its pictures from the GPU (Linux).** They are drawn into the P010
+  input surfaces of VA-API, Vulkan Video and NVENC (CUDA), scaled on the way, as 8-bit ones are into
+  NV12: pictures of 16 bits a sample, and of 8. Unscaled they are the same samples as through
+  memory. Where the driver doesn't take 16-bit planes in a surface's layout the pictures go through
+  memory, as before, and the log says so once. On Windows 10-bit pictures go through memory.
+- **Recordings and streams take pictures of 16 bits on the GPU, an HDR program's too.** The gateway
+  asked its output for 8 bits there, and the switcher read an HDR program back for every recording
+  and stream, on the frame clock. It now stays on the GPU, for a 10-bit encoder to take there; an
+  encoder that can't has it read back on its own thread. Mixed on its coded samples too: it is made
+  a picture of its own there, in one pass more, while something takes it there
+  (`Gpu::hdr_on_gpu`), and its receivers on this machine and over the network get it from the GPU as
+  well. Only a program that the CPU makes HDR goes out from memory, which the log says. An encoder
+  of 8 bits gets SDR pictures of 16 rounded on the GPU. A file's 10-bit pictures kept on the GPU are now
+  recorded and streamed in 10 bits with `Bits::Auto`, as those in memory were.
+- **The log says why an encoder's pictures come through memory**, once for each encoder and reason:
+  "pictures taken from memory, not drawn into it on the GPU: …". Its line of every 10 s says how
+  much of the converting was getting a frame to write.
+- **The sums for mixing pictures in linear light: `idn_open_protocol::color::linear`.** Any
+  picture's samples to light and back (SDR, PQ, HLG; BT.709 and BT.2020; 8 and 16 bits; alpha), HDR
+  toned down for SDR, and 8 bits dithered: exact ones, and the same as shader text
+  (`linear::wgsl()`). Half of white and black is then half the light (180 of 255 in SDR, not 126).
+  `gpu::Bind::Store` is a texture a shader writes. The display tone-maps by them, and the switcher
+  mixes by them.
+- `idn_common::backoff::Retry`, `idn_common::rt::picture_thread`,
+  `idn_open_protocol::gpu::{GpuWork, look_until, submission_done, LOOK_EVERY}`,
+  `idn_open_protocol::choose::Choice::{known, gpu_back, first_on_gpu, again}`.
+- **A recording may have an encoder of its own, with settings made for a file.**
+  `StreamSettings::own_recording` (site option `gateway.recording_own_encoder`; the switcher's
+  `recordings {"own_encoder": true}`), off by default: recordings go on sharing the streams' encode
+  where the settings match. On, a recording's rate follows the picture, up to twice `video_mbps`,
+  with better modes, a look 20 pictures ahead on NVENC and x264, and key frames
+  `StreamSettings::recording_keyframe` apart (4 s; `gateway.recording_keyframe_s`). An encoder that
+  doesn't take those settings opens with the live ones. New: `codec::VideoEncoder::finish`, the
+  pictures an encoder still holds (none by default).
+- **The switcher keeps its inputs' colours right.** Each input's own colour description (matrix,
+  range, transfer) is taken from its source, files, network streams and cameras included, and its
+  pictures are brought to the program's (BT.709, limited range) before mixing, on the GPU where they
+  are there. State: `inputs[].colours {matrix, range, primaries, transfer, converted}`.
+- **Interlaced inputs are deinterlaced** before mixing, off the picture thread:
+  `input_fields {"id", "deinterlace": "auto" | "off" | "on", "order": "auto" | "top" | "bottom"}`,
+  kept with the inputs; `auto` goes by what the source says of its pictures. State:
+  `inputs[].fields`.
+- **One rule for sources of another rate** (59.94 in 60, 24 in 60, 60 in 50): pictures are repeated
+  or passed over evenly, by their time stamps and never several at a time, in the switcher and on a
+  display that shows pictures by time. Counts: `inputs[].rate {placed, repeated, dropped}`, and
+  `repeated` beside `skipped` in a display's `pictures`. In the switcher such an input is shown one
+  to two frames later than before; `frame_sync` off turns the rule off.
+- **Screens in step with the site clock** (the display service's setting
+  `genlock {lock, offset_ms, most_ppm, min_hz}`, `auto` by default): a screen driven directly (Linux
+  with no desktop) that has variable refresh refreshes at the site's moments, the same on every such
+  screen, so that a wall has no line between two screens. The refresh rate is a multiple of the
+  feed's a little under the mode's: 59.94 on 60 Hz, 50 on 60 Hz, 60 on 120 Hz; 60 on a 60.00 Hz mode
+  can't be held and says so. It gets there within about 8 s, no period changed by more than 0.2 %; a
+  site clock that steps isn't chased, and without one the screen runs on at its last rate. The
+  state's `stats.genlock` says whether it is locked, why not, and how the screen runs against the
+  site clock (also where it can't be steered); new events `refresh_locked` and `refresh_unlocked`.
+  Desktop windows and screens without variable refresh show pictures as before.
+- **Source lists show the local network's sources too** while they may be taken (`mdns_fallback`):
+  the switcher's `network_sources[]`, the desk's `network[]` and the Node panel's sources have
+  `found_by` (`site` or `local_network`). A name the site has is listed once, as the site's. In the
+  library: `BrowserConfig::mdns_fallback` and `Browser::sources_found`. A known limit: the lists of
+  a machine in a site also show the local network's IDN sources that are in no site, which that
+  machine then refuses; sources of the NDI kind found there play,
+  unless encryption is required.
+- **The network multicast goes out on can be chosen**: `McConfig::interface`, `idn send
+  --mc-interface`, or `IDN_MULTICAST_INTERFACE` for a machine. Without it, it is now the interface
+  the publisher was given, if it was given one; it was always the system's choice.
+- **Two networks at once** (`roads/1`): an output with `OutputConfig::networks` set to `both`
+  (`roads::Networks`; `IDN_NETWORKS` for a machine, the site option `networks.mode`,
+  `idn send --networks`) sends its pictures and sound to an IDN input over two networks at the same
+  time, and the input uses whichever copy is there first: when a cable is pulled or a switch dies,
+  nothing is heard or seen of it, and there is no reconnect. Off by default; it costs twice the
+  bytes. Inputs take part by themselves (`InputConfig::two_networks`, on), say on how many networks
+  they run (`InputEvent::Networks`) and have each one's figures in `InputStats::roads`. See
+  docs/INTEGRATION.md, "Two networks at once".
+- **How old pictures are, stage by stage.** `VideoIn::age()`: since the source stamped it, every
+  delay on the way included (known while both go by one site clock). `InputStats::pictures`
+  (`PictureFigures`): the mean and the worst age as pictures arrived, were handed over and were
+  taken, how many wait and for how long. `OutputStats::waited` and `SenderStatus::waited`: the
+  pictures waiting for receivers, the oldest's age, how many were skipped. `VideoIn::ready`,
+  `node::clock::stamped_ago`.
+- **Display: how old the pictures are as they are shown** is in `stats.age`:
+  `{total_ms?, total_worst_ms?, here_ms, here_worst_ms}`, from the source's stamp and from their
+  coming to the machine (`idn_display_proto::proto::AgeStats`).
+- **`InputConfig::queue_wait`** (250 ms by default; zero: no limit): how long a decoded picture may
+  wait unread before it goes for a newer one.
+- **`IDN_PICTURE_WAIT_MS`** (every program; 100 by default, 20 to 5000, 0 for no limit by time): how
+  long an uncompressed picture may wait in one queue on its way (see "Changed"). In Rust:
+  `idn_common::waiting`.
+- **`VideoDecoder::wake_by`**, for a decoder of your own: say when a picture is ready, and it is
+  taken at once. Without it the input looks every 5 ms, as before.
+- `idn_omt::receiver::Receiver::waited` and `idn_omt::sender::Sender::waited`.
+- **Which encodes run, and who shares them.** `Gateway::encoders()` gives an
+  `idn_ffmpeg::gateway::EncodeStatus` `{id, codec, size, video_kbps, own, destinations}` for each
+  encode of the streams and recordings; the switcher's state has the same as `encoders`, and
+  `streams[].encode` names the one a stream or recording is fed from.
+- `OutputStats::small_readers` (`x-idn-small-receivers` in the monitoring): receivers on this
+  machine that take a smaller picture through shared memory.
+- `IDN_QUALITY_STEP` (default 4, 1 to 20): how far apart the qualities of an output with adaptive
+  quality lie. 1 gives each receiver its own, as before.
+- **`VideoFrame::own_clock` and `PlanarFrame::own_clock`**: the picture's timestamp runs on a clock
+  of the source's own, not on site time, so it goes out without the site clock's mark, on every way
+  to send a picture (the GPU ones too). As `AudioOptions::own_clock` does for sound; the sound
+  attached to such a picture follows it.
+- **`IDN_SOUND_WAIT_MS`** (every program that sends; 500 by default, 50 to 5000): how long an
+  output's sound may wait for a receiver that is slow to take it before the oldest is left out. It
+  was 500 ms, fixed.
+- **How much is waited on top of a sound's delay** is a setting, in percent of what the
+  connection itself needs (0 to 50, 5 by default; 0: 0.3 ms, as it was):
+  `desk {"net_safety_pct": N}`, `audio {"net_safety_pct": N}` on a switcher, `net_safety_pct` in an in-ear receiver's configuration (`netSafetyPct` on Android), and
+  `IDN_SOUND_SAFETY_PCT` for displays, plug-ins, `idn audio recv` and your own cards
+  (`timed::TimedIn::set_safety`). `safety_ms` in the desk's `lanes` and the switcher's
+  `audio.lane.sources` says what each source has. Rust: `idn_sound::safety::Safety`,
+  `DeskCards::set_safety_pct`, `Switcher::{audio_net_safety, net_safety}`.
+- **Whether an output's sound keeps up**: `OutputStats::{sound_late_turns, sound_worst_turn}` (and
+  the same in `SenderStatus`): how often handing one block to all receivers took longer than the
+  block plays, and the longest it took. `sound_dropped`: the blocks that receivers didn't get, counted
+  for each receiver; `sound_threads`: how many threads send the sound now. `idn send` prints the
+  threads, the late turns and the longest every 5 s with its receivers. The desk's and the switcher's
+  state have `receivers_sound_lost` and `sound_threads`, and the log says when blocks begin to be left out because the
+  machine can't send them in time, and when that is over.
+- **`IDN_SOUND_THREADS`** (every program that sends; 1 to 32): the most threads one output's sound is
+  sent by. Half the machine's cores by default, and no more than 8.
+- The `avsync` example takes `--transport`, with the names of `idn recv --transport`, and says how
+  the media came.
+
+### Changed
+
+- **Sound joined for a receiver over Wi-Fi or a tunnel costs fewer allocations.** Its blocks are put
+  together in buffers that have room for the whole packet from the start and are used again. Each
+  channel's buffer was taken apart, grown and wrapped again at every block. What is sent is the same.
+- **An encoder fed from memory no longer copies the last picture to write the next one.** While the
+  encoder or an upload still held the last frame, a copy of it was made only to be overwritten. Up
+  to four more frames are kept and used in turn instead.
+- **A single late block on a long way is heard.** On top of what a source's path is known and found to
+  need, every receiver of sound waited a fixed 0.3 ms. On a way that is long or uneven a block now and
+  then comes later than all before it by more than that, and was heard as missing samples. Now 5 % of
+  the delay this connection itself needs is waited on top, and never less than the 0.3 ms: 2 ms where
+  the way takes 40 ms, 0.3 ms up to 6 ms as before. What the source added before is not counted, so no
+  margins add up along a chain of programs. It changes only when what the path needs changes, so the
+  sound is moved no more often than it was. What is set by hand is kept exactly: with a fixed wait, a feed's fixed room, a
+  latency of the site's or `--latency` it is 0.3 ms, and a ceiling holds for both together. Sound a
+  program hands to its own card, talk, and what is sent as AES67 stay at 0.3 ms.
+- **A desk's sound plays sooner on other desks and in switchers.** What a desk sends (its output, its
+  endpoints, the IEM flow's output for wired listeners) now has its sample numbers
+  (`AudioOptions::account`), also over the silence during an export. A receiver on the same clock plays
+  it by them: `measured` in its `lanes`, not `estimated`, without the 10 ms of room at the start and
+  without a converter, which takes about 5 to 9 ms off each such route and the converter's load off the
+  receiver. On another clock, and for receivers that take no numbers, it plays as before. The last
+  stage's look-ahead is in the numbers, so `<idn_late>` no longer counts it in `ms` and has it by
+  itself: `<idn_late ms="0,20" last="1"/>`. A switcher takes `last` off too where it places the desk's
+  sound by when it arrives (another clock or rate, no numbers), so that sound stays with the picture
+  there as well; a program of your own that lines a desk's sound up by this message does the same. The
+  state's `latency.outputs_late_ms` is as it was. Rust: `timed_desk::Due::account`,
+  `desk::Seen::last_delay`; **Breaking:** `switchers::late_xml` takes the last stage's ms as well.
+- **A clip's sound plays sooner on desks and in switchers.** What the clip player sends (a switcher's
+  `file` and `list` inputs, `idn-codec play`, `FilePlayer`, `ListPlayer`) now has its sample numbers
+  (`AudioOptions::account`), where the machine hears a named clock. A receiver on the same clock plays it
+  by them: `measured`, without the 10 ms of room at the start and without a converter. The numbers go on
+  from block to block, over a loop, and from one item of a list to the next. Where new sound would begin
+  while the last block before still plays (a quick seek, a list's next item) that block is heard to its
+  end and as much of the new sound is left out, a block at the most; the two used to be sent on top of
+  each other. On another clock, or for receivers that take no numbers, it plays as before.
+- **A file's own AAC has its block's sample numbers** for receivers that take both (`audio-account/1`),
+  while the file's sound is at 48 kHz, as the blocks of the same file that go as samples have. A receiver
+  that reads accounts already takes them there.
+- **An input takes sound before pictures.** A block of sound that has come waits for the one picture
+  being decoded at most, not for all that came before it. The order among the blocks of sound is
+  kept, and sound still waits behind what it depends on: a new session, a switched route, the
+  hand-over to shared memory. A program can so get a block of sound before a picture that arrived
+  earlier: go by their timestamps, not by the order they come in.
+- **An output sends its sound apart from its pictures**, on a thread of its own at sound priority,
+  for all its receivers and on every transport. A block leaves as it is handed over: it no longer
+  waits for the picture sent with it to be converted, encoded or written, nor for a receiver that is
+  slow to take its pictures. Such a receiver loses pictures first, and sound only past
+  `IDN_SOUND_WAIT_MS`; the others notice nothing. As a receiver's path changes, the sound goes on
+  over the old one until the new one is open (a handshake nobody answers took up to 5 s), and each
+  block is sent once, on one of them or through shared memory on the same machine; what is lost then
+  all the same counts as dropped.
+- **An input without a codec preference asks for the best codec both ends can do**: AV1, then HEVC,
+  then H.264; it was H.264 first. It asks in its decoder's order: with a `DecoderFactory` of your
+  own, put in front in `codecs` what is to be sent, or set `CodecInput::prefer`. `idn-ffmpeg` puts
+  AV1 last where only a GPU could decode it, and leaves it out without such a GPU.
+- **An encoder's video says the colours it was given.** `idn-ffmpeg` wrote BT.709 whatever
+  `EncoderConfig::color` said; pictures aren't converted, so say what they are. An encoder refuses
+  pictures of another depth than it was opened for (`encode` on a 10-bit one is an error).
+- **`Ffmpeg::with_encoder` leaves no other GPU encoder for that codec**, as the encoder named is the
+  one meant.
+- **A step on the GPU that failed is tried again.** SpeedHQ made into pictures (switcher, display,
+  OBS plugin) or encoded there, HDR tone-mapped by the display and the switcher's filters went to
+  the CPU until the program was started again. Now each is tried again after 10 s, then twice as
+  long after each failure up to 10 minutes (`IDN_GPU_RETRY_S=10,600`; `0`: not until a restart), and
+  the log says when and that it is back.
+- **Switcher: once the compositor's GPU is back after a failure, the inputs' SpeedHQ is made there
+  again**, and an input that connects from then on keeps its pictures there; both stayed on the CPU
+  until the switcher started again.
+- **A picture above 8 bits is no longer made in 8 bits as well unless somebody takes 8 bits.** An
+  output's 16-bit pictures (`Pixels::P216` and `P016`) and the file player's 10-bit ones had both
+  made for every picture. `Output::send_planes_precise` takes 8-bit planes with their sizes and no
+  samples (`picture::sizes_only`) and makes the rounding when it is asked for. A 10-bit picture read
+  ahead takes a third less memory, so more of them fit `PlayerConfig::read_ahead_mb`.
+- **Queues of pictures are limited by time, not only by number**: an output's to each receiver, an
+  output's to an input of the same process, an input's to its program, a plug-in's to its host, and
+  OMT's both ways. When a picture comes, those that have waited too long go, oldest first, and are
+  counted; the newest always stays. A queue limited by number held twice the delay at 30 pictures a
+  second as at 60. Compressed video keeps its own rules.
+- **`VideoIn::received` is when the picture arrived**, not when the input's thread got to it.
+- **Pictures an input of the same process was too late for** are counted in `InputStats::late`.
+- **Switcher: `title` and `list_items` may answer `{"waiting": why}`**, and `add_input` with a title
+  `{"id", "waiting"}`: its pictures or files weren't read within `open_wait`
+  (`ServiceConfig::open_wait`, `--open-wait S`, 5 s by default). The change is made by itself once
+  they are.
+- **`Output::take_site` also gives an encryption to an output that sends unencrypted on this machine
+  only** (`PublisherConfig::local_only`): who is connected goes on, who connects later is encrypted.
+- **Small pictures between programs on one machine skip the codec.** A receiver that asks for a
+  smaller size (a multiview's tile, a switcher's preview) gets the pictures as samples through
+  shared memory, or on the GPU, as full-size ones: shrunk once for all that ask for the size, no
+  encode and no decode. One picture in N where the receivers of a size want no more. As before over
+  the connection: a receiver under another account that is not in the `idn` group, interlaced
+  pictures, and small pictures above 8 bits.
+- **Receivers in trouble share encodes.** Adaptive quality gave nearly every receiver a quality, and
+  so an encode, of its own; now the qualities are a few in common (`IDN_QUALITY_STEP`), each
+  receiver at the next one below what it may have.
+- **Streams and recordings with the same picture and settings share one encode in more cases:** an
+  RTMP stream and a recording of an SDR output, a recording at 48 kHz with a stream, and settings
+  that differ only in what the encoder doesn't see (the file's buffer and finishing time, a stream's
+  extra tracks). An adaptive stream and one with an encoder of its own stay apart.
+- With several encodes, a picture is read back from the GPU, tone-mapped to SDR and scaled to a size
+  once for all of them, not once for each.
+- **Switcher: filters on a GPU input stay on the GPU.** Its pictures were read back and filtered on
+  the processor. Every filter runs there, a mask and a scroll too, and a SpeedHQ input's filtered
+  picture stays there as well, with the alpha a filter gives it (a key, a mask): the compositor and
+  the scenes take a picture's alpha there too, and one of 16 bits a sample without reading it back.
+- **Switcher: a 16-bit picture on the GPU goes through its input's filters in 16 bits**, and stays
+  on the GPU, a key's alpha with it. The filters work on the same code values as before and their
+  settings mean the same; a sample between two 8-bit levels gets what lies between their two
+  results, so a correction or a LUT makes no bands. Such a picture was read back and filtered in 8
+  bits. (A source in other colours than the program's is filtered in 8 bits, made the program's, as
+  before: the settings are in the program's colours.)
+- **Switcher: the program without the extra frame composing on the GPU adds**, as a setting for the
+  whole run: `SwitcherConfig::same_frame` or `IDN_SWITCHER_SAME_FRAME=1`, off by default. Each frame
+  then goes out in the turn it was composed in, for a GPU that is done well inside a frame. One that
+  isn't done within `gpu_wait` goes out a frame late and counts in `gpu_late_frames`; the sound
+  stays where it is. The frames after it go out a frame late too until the GPU has been done in time
+  for 60 turns in a row (`SwitcherConfig::same_frame_after`): each change costs a picture, and a GPU
+  at its limit would change all the time. Where it is late again soon after coming back, the turns
+  asked for double, up to 3 minutes' worth (`same_frame_after_most`). The state's `same_frame` says
+  whether it is on, `same_frame_late` whether they go out late for now, and
+  `program_delay.planned_ms` is 0 with it.
+
+### Fixed
+
+- **An Android display finds its site again after the app starts again.** A site held was looked
+  for among those announced on the network by its CA's id (16 digits) compared as equal with the
+  fingerprint announced whole, so it was never found: the display came up without its site
+  (`trust: none`) though its certificates were all there, and `askToJoin()` and `joinWithCode()` ended with "no IDN site found on this network" until the app's data was
+  cleared. The same kept a display from following its Site Manager to a new address. `idn-android`
+  only; a display given the site's address by its app (`discoveryServer`) was not affected. On a
+  display that holds a site, `askToJoin()` takes that site up again and `joinWithCode()` answers
+  "already in the site"; it still has to leave the site before it joins another. Checked on a real
+  device: an app with this library installed over one joined with the version before had its site
+  back at each start without joining.
+- **An Android display started again finds its site without multicast.** It only looked for the site's
+  announcement, so on a Wi-Fi that drops multicast it stayed without its site though the Site Manager
+  was where it had been. It keeps the address it was last connected at and asks there first, and the
+  site has to show its certificate before it is used; then it looks on the network as before. Why a
+  site isn't found is in the log now, once for each reason. A display joined with an older version
+  keeps the address from its next connection on.
+- **A search for sites and services on the network asks three times.** It sent its question once, and
+  one lost multicast packet, common on Wi-Fi, meant that nothing was found. It asks at once, after
+  250 ms and after 1 s; how long it listens is as before.
+- **`idn trusted-devices forget NAME --dir STATE`, run as root, leaves the file to its account.** The
+  file with the devices that stay became root's: the account's programs couldn't read it, went on
+  refusing the device forgotten, and after a restart took every device in plain text until it was seen
+  encrypted again. It keeps its owner and group now; where they can't be set, the command says so and
+  leaves the file as it was. A file this left as root's is not put right: give it back with `chown`.
+- **A clock that starts far from its leader's time is no longer set twice.** A follower's first
+  measurement sets its site time to the leader's. A clock message that had arrived before that and
+  was handled after it carried a time from before, and the clock was set by the whole difference
+  once more: it was then off by as much as it had started, took no measurement after that for as
+  long as it was watched (15 s), and said that it was locked. Seen in about one start in twenty on a
+  machine under full load, following a leader whose time was three years from its own. When a message
+  arrived or was sent is now turned into site time where the message is handled. The same happened,
+  without any load, where the first setting fell into the middle of an exchange (between a Sync and
+  its Follow_Up, or a delay request and its answer) of a follower that started ahead of its leader:
+  the half from before was measured against the clock as set. Both halves are now given up when
+  the clock is set. Followers that start within half a second of their leader were right again
+  within a second or two.
+- **A sound card lost again soon after it came back is opened after 3 s.** The wait left by the try
+  that worked (up to 60 s after a long time away) still counted, so a card with a loose plug stayed
+  silent for up to a minute the second time. The desk, the switcher, the displays, `idn send` and
+  `idn recv`.
+- **`media::VideoReader` shows a file's first picture from the file's start.** In a file whose pictures
+  start after its sound (usual in MKV and TS), `frame_at_wait(0, …)` waited out its limit and gave
+  nothing, and `frame_at` gave nothing and sought again at every call until the first picture's time.
+  Both now give the first picture for the times before it, at the start of each play too (there the
+  last picture of the play before stayed until then).
+- **A typed join code is never given up for an approval.** Where the site said that it takes no codes,
+  the machine (or Android display) asked it for approval instead, so a false site on the network could
+  let it in by itself. The join now ends with an error that says so, and the site is asked for approval
+  only when the person asks again without a code ("Try again", `askToJoin()`). An Android display whose
+  join begins with a code no longer asks for approval first, nor by itself after any other answer to
+  the code (that the site lets no device in now, say). New: `Enrollment::start_with_code`, `trust::CODE_NOT_TAKEN`.
+- **Switcher: a cue made ready after a follow time has passed doesn't fire by itself.** With the show
+  at its end and the last cue's `follow` past, a cue stood by on, or added after it, went out within
+  0.1 s with nobody pressing Go; so did the next cue when the current one, fired long ago, was given a
+  shorter `follow`. A `follow` now counts at the moment it passes only. What is stood by on or edited
+  before that moment works as before.
+- **Site Manager: settings a machine on the LAN couldn't take yet are sent again.** A machine whose
+  modules hadn't started answered that it couldn't take its module files and unattended support, and
+  the Site Manager counted them as taken: they weren't sent again until the next change. They now stay
+  owed until the machine takes them. A machine that refuses them for another reason is logged as
+  refused, with its reason, and the audit's `via` says `refused` and no longer `lan`.
+- **Site Manager: an update sent again reaches the machines still without it.** Sent one machine first,
+  it stopped at a first machine that had the version already, and no other got it. A machine that
+  reports it installed is left out now, with that reason in the job's `sent`, and is never the first;
+  one named alone is still asked. When all that could take it have it, the job ends as `nothing to do:
+  the machines it is for have it already`.
+- **Site Manager: an update tried again isn't stopped by the last try's failure.** The first machine's
+  old report (`failed`, the same version) counted for the new try, and stopped it at once. Only what
+  the machine reports after the offer counts now, also for a machine that didn't answer its offer.
+- **Desk: a long multitrack recording stays marked as being recorded.** The mark in its folder was
+  written once, at the start. After the clock was set forward by more than a minute, or its disk stood
+  still for that long, the library took the recording for one left behind and removed the mark: for the
+  rest of it, it could be deleted, moved, archived or backed up half. The desk now renews the mark every
+  15 s, and puts it back when it is gone.
+- **Library: a file moved or copied never replaces one that couldn't be looked at.** When the library
+  couldn't tell whether something was at the new place (no access, a disk error), it took the place for
+  free. That is an error now, and nothing is moved.
+- **Sound to many receivers**: one thread sent an output's sound to all of them, and with 16 receivers
+  of 64 channels in small blocks each got about half of it. Further threads now take some of the
+  receivers once one is busy for more than half the time its blocks play, and give them back when
+  there is time enough again. No receiver misses a block or gets one twice by that.
+- **Sound that can't be sent in time doesn't stay late.** With too much to do, a sending thread ran up
+  to 500 ms behind and stayed there, for every receiver. Once its blocks have waited for a second
+  without ever being nearly gone, it goes on with the newest.
+- **A receiver whose path has just opened no longer holds up the others' sound.** What was kept for it
+  goes out after the others have their new block.
+- **A block of sound that couldn't be sent on the multicast stream counts** as one that its receivers
+  didn't get.
+- **A source list no longer goes empty when the Discovery Server starts again** at the same address:
+  it stays as it was until the server's list is complete again.
+- **An input whose multicast groups carry nothing** (the stream goes out on a network it isn't on, a
+  switch holds it back) no longer stays connected without pictures: after 5 s it reconnects and asks
+  for unicast. So it does where an IDN source sends sound alone: its report to an input on multicast
+  counts the sound too (`group_a_tx` in `x_idn_sender_stats`, `SenderReport::group_a_tx`). When nothing
+  comes by unicast either from an IDN source, which says what it sends, it is the source that sends
+  nothing, and the input goes back to multicast. With any other source (NDI's say nothing of it) it
+  stays with unicast.
+- **An input whose source doesn't set its time stamps**, or sends the same one all the time, lost every
+  picture once they came another way (over the connection, then through shared memory) until it
+  reconnected. Unset stamps (0, or the highest value) are no longer compared, and any source's pictures
+  are taken again after 2 s. Stamps very far apart no longer overflow.
+- **Pictures and sound held for a group's delay go out at their moments while the input reconnects.**
+  The thread that hands them over also waited for the connection, up to several seconds.
+- **A network card that goes away and comes back with its address within seconds** is joined to the
+  multicast groups again, for mDNS, multicast inputs and AES67; it stayed out of them until the
+  program was started again. An in-ear receiver set to multicast joins a silent group again after 5 s.
+  The site clock and the list of network audio devices do so too. On Windows, where interfaces have no
+  numbers here, a card that is back within 5 s may not be noticed.
+- **Node and Android display: a Site Manager that moves to another address is followed again**, also
+  when it and the machine move to another network with another subnet, whichever is there first. The
+  connection to the old address counted as up for about a quarter of an hour, since a report was
+  always on its way; only then was the site looked for. Now a machine asks its Site Manager whether it
+  is there once it has heard nothing for 5 s, and with no answer within 10 s the connection is given
+  up, on every system, if that Site Manager answers such questions at all (on Linux and Android also by
+  a time limit of TCP's, for what was sent). The link is now tried at the new address too, on its own
+  port and checked against the site's certificate as ever; it kept to the addresses it had. The Android
+  display looks for its site with the link down as well, every 30 s from a minute on, and goes only
+  where the site shows its certificate.
+- **A Discovery Server or a machine that vanishes without closing is noticed within seconds also when
+  something was on its way to it** (Linux, Android): sources are registered again after about 10 s, and
+  the Site Manager shows the machine offline after about 13 s. Both could take a quarter of an hour.
+  On Windows and macOS these two still take as long as the system goes on sending.
+- **Switcher: an input whose name the site never had** is said to be just that, and that it is looked
+  for on the local network where it is; not "isn't on the network any more".
+- **A receiver that reads the switcher's program in memory no longer slows the program.** The frame
+  clock read each frame out of the GPU's memory for it before it went on: at 2160p that took longer
+  than a frame, and one such receiver on the same machine brought a 60 Hz program down to 36. Now the
+  receivers' own threads read it, straight into shared memory where only that wants it, and a receiver
+  that is behind passes pictures over and goes on with the newest. The same holds for receivers over a
+  connection, and for an input of the same process that takes the program and has no GPU
+  (`InputConfig::local`), which had each picture read on the frame clock, for every receiver beside
+  it too. Recordings and streams that take samples, and an HDR program whose samples something
+  takes in memory, are read on the frame clock as before. In the state:
+  `receivers_passed_over` (by kind of receiver) and `gpu_ms.read_apart`. `IDN_SWITCHER_READ_KEPT`: how
+  many frames may wait to be read (4). In the library, `Output::send_planes_later` reaches inputs of
+  this process too, and `Output::taps_want_samples` no longer counts them (`samples_wanted` does).
+- **Switcher: recording the program with extra sound tracks no longer reads each picture back on the
+  frame clock.** Such a recording takes its pictures from the GPU, as the program's other recordings
+  do, and now knows that the program is HDR. In the library: `Gateway::attach_pictures`, an
+  output's pictures without its sound.
+- **An HDR program's recordings no longer lose pictures without a word.** A picture that came while
+  the one before was still being made HDR took the place of the one waiting, which was then missing
+  from the file too. While the program is recorded or streamed up to four now wait
+  (`IDN_SWITCHER_HDR_WAITING`), and any still left out are counted: the state's `hdr_left_out`, and a
+  problem, `hdr_pictures_missing`.
+- **An HDR program is read back from the GPU only as far as something takes it.** One mixed on its
+  coded samples was read back in 16 bits with nothing taking it, and in 8 bits as well while the
+  multiview was open, which has its tile from the GPU.
+- **A receiver on the same machine that goes away can no longer end the program that shares memory
+  with it.** The answer to a receiver asking for a shared region was sent in a way that raises
+  SIGPIPE when the asker has gone meanwhile; a host program that doesn't ignore that signal (a
+  plug-in's host) was ended by it. Both sides now send without the signal, and a signal arriving
+  while a region is opened no longer makes the opening fail.
+- **A synced input that plays small blocks of sound costs its thread less.** What a display needs of
+  its group's delay, and its sync figures, were worked out anew at every block, from everything of the
+  last 10 s: about 15000 blocks of 32 samples. Now that is done four times a second at most, and the
+  figures (`InputStats::sync`) are also told at once when the source's clock, the group's delay or how
+  the sound is played changes. A need taken back is still said at once.
+- **A receiver of compressed video that has just joined gets its keyframe though the picture meant
+  for it was lost.** Where that picture, left on the GPU, was taken back before the encoder got it, the
+  request for a keyframe was forgotten, and the receiver showed nothing until the next regular one.
+- **A source's shared memory is refused where no thread can be started to watch it.** It was taken
+  all the same: pictures and sound left the connection, and nobody read them.
+- **Sound lost on the source's own machine is counted**: blocks an input missed in the source's shared
+  memory because it was held up, and those it missed from an output of its own program, are in
+  `InputStats::dropped` (less `video_dropped`).
+- **Sound in short blocks isn't lost where a receiver on the same machine is held up for a moment.**
+  The shared memory it is read from had 64 blocks whatever their length: 43 ms of 32-sample ones at
+  48 kHz, less than a picture's copy may take. It now holds 500 ms, as sound over the network may wait
+  (with 32 samples at 96 kHz 341 ms, the most blocks it has), and the offer says how many blocks that
+  is (`audio_slots`). Its size follows the blocks: 4 MiB for 32-sample blocks of up to 27 channels (it
+  was 4.75 MiB at least), 16 MiB at most, all of which Windows counts as used. Only where 500 ms take
+  more does it hold less: 273 ms of 256 channels in 32-sample blocks at 48 kHz. The extension is
+  `machine/2` now: a program of this release and one of an earlier release on the same machine send
+  each other pictures and sound over the connection, as between two machines, until both are updated.
+- **An input that takes an output of its own program keeps as much sound waiting as one over the
+  network**: `InputConfig::sound_queue` (500 ms), and all of it with `keep_media`. More than 64 frames
+  waiting, 43 ms of 32-sample blocks, lost the oldest ones.
+- **Switcher: delayed pictures that are all kept (`delay_memory {whole}`) stay within the GPU's limit
+  also where they can't be read from there.** Each input then kept every picture on the GPU until its
+  delay was full, whatever `gpu_mb` said. Now such an input shows fewer of them until they can be read
+  again, and the problem `delay_thinned` says why (`gpu_stuck`).
+- **A source the site's list doesn't have is not taken for the site's when it comes back.** One heard
+  by mDNS shortly before the list was there, then lost and announced again, was connected to as the
+  site's: offered the site's encryption, and shown as found by `site`. With a list only what the list
+  announces is followed at once; anything else is looked up as usual, the list first.
+- **On a link too slow for the pictures the delay no longer climbs in steps.** Skipping pictures
+  settles at a standing delay, and after 10 to 20 s that was taken for the path's own: the skipping
+  stopped until the delay had grown by as much again, for the sound too. Before the path's delay is
+  taken to have risen, the pictures are now held back for a moment (up to 5 s where the sound keeps
+  the link busy): if the round trip comes down, it was waiting, and the skipping goes on as before. A
+  path that really became slower still gets all its pictures again. They are held back only where at
+  least a tenth of them was being skipped, and where all were, at once: a path that became more than
+  300 ms slower showed nothing for 10 to 20 s, and now for about 2 s.
+- **A late read of a clock packet no longer moves the site clock.** One read more than 100 ms after it
+  arrived was taken to have come 100 ms ago, and one stamped before the system's time was set to have
+  come just then. Such a packet is now left out, like one lost on the way.
+- **Large pictures are no longer skipped for the length of the path** where each goes on a stream of its
+  own. Over 256 kB only two could be on their way until the receiver had acknowledged them, so a long
+  path with room to spare lost every third. Now only what the connection can't send yet counts.
+- **A link too slow for the pictures, each on a stream of its own, always shows some.** Where the
+  network drops what is too much instead of letting it wait, each new picture could cut off the one
+  before it until none arrived. A new one is now taken only while less than half a picture waits, and
+  for a second after one came too late only once none waits; pictures get four times as long meanwhile,
+  and twice that again (up to 2 s) with each that comes too late even so, until one has arrived.
+- **Compressed pictures passed on as they came stop at a missing one.** Where the computer was held up
+  for a few pictures, one was left out and the next ones passed on all the same: receivers showed a
+  broken picture until the source's next keyframe. Now they are encoded until then, and the log says so.
+- **An input's picture is never shown with the GPU's copy of an older one.** One that came too late as
+  the source changed its way left its copy on the GPU to the next picture, if that had none itself.
+- **A file transfer gets its speed back after the path became longer.** Its round trip was compared
+  with the lowest of the whole connection, so a delay that rose for good left it two packets a round
+  trip. Now the lowest of the last few minutes counts; a long transfer all but pauses for a moment
+  every few minutes to measure it, so that its own queue isn't taken for the path's delay.
+- **The picture no longer jumps back and forth when a sync group's delay falls.** What a display held
+  kept its moment by the longer delay, so the next pictures were shown in between (from 2 s to 60 ms:
+  29 pictures after a newer one), and sound blocks came out of order. What is held now moves with the
+  delay: of the pictures that are late then only the newest is shown, and the sound stays in order. A
+  hardware decoder's pictures wait no longer for their old moments either, which made those after
+  them late.
+- **A UDP receiver's closing line counts every session.** The line a receiver logs for each UDP
+  stream as it stops (packets, repaired, lost, messages, dropped) began anew with each session, so
+  one datagram after a session's end left it at 0 of everything.
+- **An input's pictures no longer stay a frame later for good after one disturbance.** The switcher's
+  frame synchroniser moves them a frame back at once when some come late, and moved them forward only
+  where they came at least half a frame early: an input between a quarter and half a frame early kept
+  the extra frame. It now moves forward once every picture has been early enough for 10 s, and waits
+  twice as long each time they are soon late again, 10 minutes at most
+  (`SwitcherConfig::frame_sync_back`). Each change passes one picture over or shows one twice.
+- **A receiver on the source's own machine no longer stops showing pictures when copying one out of
+  shared memory takes longer than the source takes from one to the next** (a 2160p60 program on a
+  busy machine). It took them in order, so once behind it always copied the one just about to be
+  written over, lost each, and showed almost none for as long as that lasted; the source counted them
+  all as sent. Now, once one is lost, it goes on with the newest. An input that skips late pictures
+  (`InputConfig::skip_late`) chooses before the copy and shows every one it has copied; it threw the
+  copy away when a newer one had come meanwhile. The same holds for pictures taken on the GPU.
+  Lost pictures are counted on both sides: `InputStats::ring` (`gone`, `passed`, how long a copy
+  takes; in the summary of `idn recv` too), `ReceiverReport::v_gone`, and in the switcher's state
+  `receivers_late`. They were in `InputStats::video_dropped` but not in `dropped`, and `idn recv`
+  said nothing of them.
+- **Pictures for Vulkan Video encoders are handed from one Vulkan device to the other as Vulkan
+  asks** (Linux, 8 and 10 bits), and their memory is imported as the type it was allocated as.
+  Without that a driver could encode what the buffer held before.
+- **A receiver that closes its old ports as it asks an output for other transports keeps its
+  session.** A picture whose write just then failed on the old multi-TCP or UDP path ended the
+  session, and the receiver had to connect again.
+- **Compressed video goes on from a keyframe after a loss the output knows of, or may have caused**:
+  after every move of a receiver to another path, and after a picture skipped for a receiver that is
+  behind on a link or over secure QUIC (over QUIC it did already). The output asks its encoder for
+  the keyframe at once. Before, the receiver had to find the gap by a later picture, which it then
+  threw away: from a source that sends a picture only now and then, the next change didn't show.
+- **`idn-voice-server --version` says its version number** before the build line, as
+  `idn-node --version` does.
+- **Site sound no longer loses a few milliseconds twice when one clock measurement is off.** One clock
+  message timed a millisecond late could step a machine's site time by that much, and back a second
+  later; the switcher took each for a change of the clock, and what it fed a desk had a short break
+  both times. A clock that follows now steps only for an error of 5 ms or more and turns a smaller one
+  away slowly (`IDN_CLOCK_STEP_MS`, 1 to 1000; `ptp::ClockConfig::step_ns`), and stays locked
+  meanwhile. An arrival is no longer timed early where the thread was put aside as it read the clocks.
+  The switcher goes on by the machine's steady clock while the site's is off by less than 5 ms, and
+  takes the new time up only after 3 s. The price: a leader whose time really steps by less than 5 ms
+  is followed at about 0.2 ms a second and not at once (the clock stays locked, off by what is left),
+  and a clock that starts that little off needs up to 25 s more to lock.
+- **The switcher's sound leaves with its picture.** Where the pictures leave a frame after they are due
+  (mixed on the GPU), the sound waited as long and then up to 11.7 ms more, for a stretch to fill and in
+  the last stage; on one machine it arrived some 12 ms behind its picture. The last stage and half the
+  stretch are now taken off the wait, so that the middle of each stretch leaves with its own picture
+  (`IDN_SWITCHER_SOUND_AHEAD_PCT`, default 50; 100 takes all of it off, 0 none). The same sound reaches
+  a desk 6.3 ms sooner. Its numbers and stamps are as before; a receiver that goes by neither and plays
+  sound as it arrives over a network plays it that much earlier too. Measured on one machine at the
+  default: by their stamps sound and picture were 0.1 ms apart, and on arrival the sound came 8 to
+  11 ms before its picture. Where sound is played as it arrives and that is too early,
+  `IDN_SWITCHER_SOUND_AHEAD_PCT=0` gives the wait as it was.
+- **The switcher's `missing_ms` no longer counts what lies before a source's first sound**, some 40 ms at
+  each start that were never sent.
+- **A clock that was set no longer looks like lost sound in the state.** `clock_left_out` counted every
+  block for the seconds after the step, though its sound was heard; those are in `clock_beside` now.
+- **The site clock's threads ask for the sound threads' priority**, so that where the system gives it
+  a busy machine no longer holds them up as they send and answer clock messages.
+- **A site link keeps sound and pictures in step.** The far end stamped both as they came out there,
+  so the pictures lay behind the sound by all that encoding, sending and decoding them took. Now the
+  source's own stamps cross with both, and the far end adds one offset to both, chosen as the stream
+  starts and moved slowly from then on; a direct feed does the same. Sound whose times aren't the
+  site clock's isn't marked as site time. Both ends need this version: with an older one, and for
+  `site_media::Viewer`, it is as before.
+- **A site link's sound no longer waits for its pictures' encoder**, nor for a picture being sent:
+  it has a thread of its own.
+- A picture that a site link's encoder gives out after later ones went in crosses with its own time,
+  not the newest one's.
+- **Sound keeps the site clock's mark when the picture it came with is dropped** for a receiver that
+  is behind. Without it the receiver couldn't place that sound by its time.
+- **All that the switcher makes for one frame shows the same picture of an input.** The program, the
+  mixes, the preview, the multiview and the inputs' own recordings each took an input's newest
+  picture when they got to it, so one that came while the frame was made was in some of them a frame
+  before the others. Now each input's picture is taken once, as the frame begins, and the sound is
+  placed by that same picture.
+- **A camera in a scene is as late as the same camera on its own.** With a GPU the scenes in use are
+  drawn as part of the frame that shows them, from that frame's pictures; a thread of their own drew
+  them ahead of the frame, their cameras up to two frames later. That thread still draws them
+  without a GPU, those the GPU doesn't take, and all of them with `SwitcherConfig::scenes_on_clock`
+  off or `IDN_SWITCHER_SCENES_ON_CLOCK=0`. New in the state: `scenes_on_clock`, `scenes_left`.
+- **The sound of a scene is placed by the pictures in the scene.** It was placed by the camera's own
+  picture of the frame, also where the scene showed an older one. The same for a virtual shot made
+  ahead of the frame, and for the preview output. How late the program's pictures are by plan, up to
+  the hand-over to its output, can be read: `Switcher::planned_delay` and `program_delay` in the
+  state. While a scene that isn't drawn yet is waited for, the program is heard with the picture it
+  still shows; its sound changed at the cut.
+- **A scene shows wherever a virtual shot of it does.** One shown only through a virtual shot was
+  not drawn; and a shot of a scene that is in use, cut before the scene was drawn, was a frame
+  behind it.
+- **A scene inside another has its own filters**, in a mix, the multiview's tiles and the scene's
+  JPEG too, and on the program and the mixes its own picture delay; it was shown without them.
+- **A filter or a picture delay on a scene no longer changes how a mix frames it.** An independent
+  mix draws its scenes at its own size, but showed one with filters or a picture delay as the
+  program has it, fitted into the mix (small, with black above and below in a vertical one). It is
+  drawn at the mix's size now, with its filters and its delay there, inside another scene too.
+  (Inside another, a scene whose filters the GPU doesn't take is still the program's: without a GPU,
+  or a mix whose width is no multiple of 8.)
+- **Switcher: a filtered HDR picture stays HDR.** In an HDR program, a source in its transfer with a
+  filter on it lost what says so in 8 bits, and was made HDR a second time.
+- **The pictures an input holds keep all their bits when the GPU fails** and can still be read from
+  it; those of more than 8 bits came back in 8.
+- **A scene with a picture delay of its own shows nothing of the last time it was in use.** Its
+  first new picture is shown until the second has waited for the delay.
+- **A delay input of a scene no longer stutters.** On the site's clock it was a frame late, or
+  showed one picture twice and left the next out.
+- **A transition under way to a scene goes on when the scene is no longer drawn** (its GPU failed);
+  it went back to its start.
+- **The mixes, the preview and the multiview keep a virtual shot's full picture in a frame the
+  program is left out of** (the GPU busy). They showed the small one made for a tile.
+- **A picture too large for the GPU keeps its size in a virtual shot**, which is then made of the
+  whole picture on the CPU; it was made of a small one.
+- **The GPU failing puts no black on the program.** It stays at its last frame until what it shows
+  has come again in memory, `SwitcherConfig::scene_wait` at most.
+- **No old picture as a scene is cut to that wasn't in use.** Its picture of the last time was shown
+  for a frame or two. Drawn as part of the frame it is right at once; where the thread draws it, the
+  program goes on with what it showed until the scene is drawn, 500 ms at most
+  (`SwitcherConfig::scene_wait`), and a transition to it begins then.
+- **A virtual shot's own filters are on it with a GPU too.** On the program and in a mix they were
+  left out while the GPU cut the shot out of its camera's picture. A shot in a scene drawn on the
+  GPU is cut there as well.
+- **A virtual shot of a camera that disconnects shows nothing**, as the camera and its preset inputs
+  do; its last picture stayed.
+- **Which picture of an input a frame shows goes by the moment the frame is due**, not by when the
+  switcher got to it, for every picture that waits for its time (a picture delay, the frame
+  synchroniser, an input of another rate).
+- **A delay input and a preset input are in step with their source.** Each looked at its source on a
+  thread of its own and could be a frame off, now and then one more or less. A preset input now
+  shows its camera's picture of the same frame, and a delay input what its source showed that much
+  earlier. Seen too: a preset input whose camera disconnects shows nothing (its last picture
+  stayed), and a delay input shows such a gap that much later. Each of a delay input's pictures goes
+  its delay after it came to its source, at that moment; they were shown up to two frames later than
+  asked.
+- **A delay input's pictures are kept once**, with its source, however many delay inputs it has: as
+  many as the longest delay needs. New: `SwitcherConfig::delay_mb` (`IDN_SWITCHER_DELAY_MB`), the
+  memory they may take for each input, no limit unless set. A delay it cuts short is said:
+  `delay_memory` in the state's `inputs[].delay.cut_short` and in the `delay_short` problem, the
+  limit in `delay_mb_most`.
+- **Delayed pictures no longer fill the GPU's memory.** What an input keeps there beside the picture
+  it shows may take 512 MiB (`SwitcherConfig::kept_gpu_mb`, `IDN_SWITCHER_KEPT_GPU_MB`); the newest
+  past that are read into this machine's memory with all their bits, as far as the program's frames
+  leave time for it (next entry), and no delay is cut for it. New
+  in the state's `inputs[].delay`: `gpu_mb`, `gpu_mb_most`, `brought_down` (how many were read down)
+  and `gpu_stuck` (how many can't be). Also `needs_mb`, the memory the delays as set need, and
+  `needs_short_mb`, what of it this machine hasn't got free, with the new problem
+  `delay_needs_memory`. All inputs together may take a quarter of the GPU's memory
+  (`SwitcherConfig::kept_gpu_total_mb`, `IDN_SWITCHER_KEPT_GPU_TOTAL_MB`; 1024 MiB where its memory
+  isn't known: Direct3D 12, Metal); past that those that keep most keep less. New in the
+  state: `gpu_kept` (`mb`, `mb_most`), `inputs[].delay.gpu_over_s`, and the problem
+  `delay_fills_gpu` for an input that keeps more than it may for 5 s or longer. 512 MiB is about
+  half a second of 4K60. With the limit raised to 1024 MB, a camera delayed by 1 s kept every picture
+  it received, and the program held 60 a second. A known limit: with two delayed cameras and a small
+  limit (64 MB at 1080p60) the second one goes on keeping fewer pictures than it could.
+- **The program's frames come before the delayed pictures.** Reading kept pictures from the GPU
+  takes at most a part of each frame's time (`SwitcherConfig::kept_gpu_read`,
+  `IDN_SWITCHER_KEPT_GPU_READ`, 25 percent; 0: none are read) and a third of what the frame left
+  over, none after a late one, and none for a while once a frame was late for it
+  (`SwitcherConfig::kept_gpu_back`). What was read has to go up again when it is shown: in a frame
+  without the time for that a delay shows the picture before once more. Two long delays on 2160p60
+  cameras past the limit made the program itself late and the cameras come in slower. Where there
+  isn't the time, the delay pays: one in so many of its pictures is shown, evenly, each its full
+  delay after it came. New in the state's `inputs[].delay`: `one_in` (1: all of them), `left_out`
+  (how many weren't kept) and `shown_again` (the frames that showed the picture before once more),
+  and the problem `delay_thinned`. A camera's own short picture delay is left whole while a long
+  delay input of it shows fewer pictures. One thread reads, no longer the one a camera's pictures
+  come on; a picture of 16 bits is read once, not twice. `gpu::ReadBuffers::looking` is for a reader
+  with time: it looks whether the GPU is done instead of waiting in the driver.
+- **The memory for delayed pictures, and who pays where it isn't enough, can be set while the
+  switcher runs.** The new command `delay_memory {whole, held_mb, delay_mb, gpu_mb, gpu_total_mb}`
+  (`Switcher::set_delay_memory`) changes the limits, until now given at the start only, at once: with
+  more room an input that showed fewer pictures keeps all again, with less it reads down what is too
+  much or keeps fewer. Nothing past this machine's memory, or three quarters of the GPU's, can be
+  set. `whole` (off; `SwitcherConfig::delays_whole`, `IDN_SWITCHER_DELAYS_WHOLE`) keeps and shows
+  every delayed picture at the cost of the program's frames instead: the frames that are late for
+  it are counted, and the new problem `delay_costs_program` says so. Kept over restarts
+  (`delay-memory.json`). New in the state: `delay_memory`, and `gpu_kept.mixes`: the scenes with a
+  picture delay that the independent mixes keep pictures of. Those have the problems
+  `delay_fills_gpu` and `delay_thinned` too now, with the mix named. `held_mb` is an input's own
+  picture delay's; it may be more than 65536 now, and no limit is more than the machine has.
+- **A delay input's delay is a whole number of the program's frames**, the nearest, one at least:
+  100 ms at 25 a second is 120. Half a frame over made some pictures show twice and others not at
+  all. The state's `inputs[].delay.reached_ms` says the delay there is, `hold_ms` the one asked for.
+- **Filters changed on an input with delayed pictures run on those pictures in their places.** The
+  picture shown was put behind the waiting ones, came once more later, and a newer one was left out,
+  again with each step of a slider.
+- **One slow filter holds up no other input.** Filters that run ahead of the frames (those of preset
+  and delay inputs, and those that move) ran for all such inputs in one row, and with one too slow
+  for a frame all of them had each second picture only. An input whose filters take too long is run
+  apart from the others, and the state's `inputs[].filters_slow_ms` says so.
+- **A filter that moves (a scroll) on a still picture is drawn for each frame as it is when that
+  frame is due.** It ran on a sleep of its own, so its steps were uneven.
+- A picture held back is placed with its sound by its own wait at the frame synchroniser, not by
+  that of the picture that came last.
+- **The GPU lost while an input's pictures are held back:** all of them are read into memory, not
+  only the one shown; a source that has stopped keeps its last.
+- The multiview holds only the pictures it shows, and each only until it is drawn: with those of
+  every input held, the switcher made new buffers for pictures it could have reused.
+- **SpeedHQ of pictures too large for the GPU's buffers is encoded on the CPU.** 7680×4320 in 4:2:2
+  needs a buffer of 145 MB; on a device opened with wgpu's default limits (128 MiB) that was a
+  validation error, which may end the program. `shq::gpu_encode::GpuShqEncoder::encode` gives `None`
+  for one, and an output asks for such pictures' samples (`Output::samples_wanted`) and says so in
+  the log. The same for layouts the GPU doesn't encode (4:4:4, alpha): an output with one took the
+  GPU's refusal for a passing fault and left a picture out every few seconds.
+- **`Output::samples_wanted` no longer changes with each block of sound.** For a receiver whose
+  pictures the GPU can't encode, it said after a block of sound, until the next picture, that nobody
+  wanted samples: a picture sent on the GPU only then didn't reach that receiver.
+- **An input that takes coefficients is told of a source above 8 bits that says so only in its
+  pictures** (NDI senders of 16-bit formats): `picture.high_precision` and `color.bits` (16) said 8
+  bits, so `precise` never took effect for it.
+- **A busy GPU no longer holds up the switcher's frame clock.** The clock waited for the frame
+  before to be read back, for up to seconds; the mixes, the preview and the state stood still with
+  it. Now that frame is left out and counted. A mix with a wipe or one the CPU draws is made on the
+  mix's thread, no longer on the clock's. A picture put on the GPU for receivers on this machine is
+  no longer waited for by the thread that sends it.
+- **H.264 and HEVC pictures read back from the GPU were shown up to 5 ms late**: the input looked
+  for them every 5 ms. The decoder wakes it now.
+- **OMT: a program or a receiver that was behind got old pictures**: the newest was dropped. The
+  oldest goes now.
+- **Switcher: a clip player that ended comes back while the machine's IDN Node is away.** It waited
+  for the Node for as long as that was gone, and its input stood still. Now it waits 2 s and then
+  sends to its switcher without encryption, on this machine's own address (127.0.0.1) only, until
+  the Node is back; the switcher then connects that input once more, encrypted, while it is off the
+  program. `--clip-node-away wait`
+  (`ServiceConfig::clip_node_away`; `unencrypted` by default) keeps the player waiting for the Node
+  instead, as before. The state's `clip_node_away` says which is in force, and an input's entry in
+  `media` has `unencrypted: true` while its player's pictures come unencrypted.
+- **Switcher: a title's picture or a list's files on a slow disk or share hold up no other
+  command.** They were read before the command answered, for as long as that took. A local picture
+  of a title is opened once, too, and one that several titles show is read once.
+- **Switcher: a picture at an address whose decoding never ends is told from a slow server.** It was
+  always put down to the server and tried for 20 s each time; now it counts against the picture,
+  which is marked bad after three times like one on a disk. One decoded a second time says so.
+- **Switcher: a looped clip's pictures at the seam are counted as late when they are**, also those
+  that stay on the GPU.
+- **Switcher: a long jump in a local playlist (HLS, DASH, concat) isn't taken for a hang.** The
+  reads of the files it names now count as getting on.
+- **A picture at a network address has an end.** It must have come within `IDN_MEDIA_OPEN_WAIT_S`
+  (10 s) after it was opened, also from a server that sends a little at a time, and may have no more
+  bytes than `pictures.bytes` (`--picture-mb`, 512 MB), as a file here; before, only its pixels were
+  looked at. With `clips_in_process` a picture is waited for no longer than `pictures.within`
+  (`--picture-wait`, 20 s) too: one whose decoding never ends held up whoever asked for it for good.
+  Asked for again while it is still being read there, it is waited for as long, not refused at once.
+- **A local HLS playlist that is never finished ends.** One without `#EXT-X-ENDLIST` whose next part
+  doesn't come is looked at 20 times more (`IDN_MEDIA_PLAYLIST_LOOKS`, 2 to 1000), about each half
+  part's length, and has ended then; it was a thousand times. Whoever plays a local HLS, DASH or
+  concat playlist can be stopped while it waits for a part.
+- **Switcher: a list's item skipped twice in a row is noted both times** as one that can't play.
+- A stream or recording that joins a running encode gets a keyframe at once: it waited for the next
+  one, up to the whole keyframe interval.
+- A receiver on the same machine that took only the sound through shared memory made the sender read
+  GPU pictures back for it.
+- A receiver on the same machine that changed from the full size to a smaller one could go on
+  showing full-size pictures from shared memory between the small ones.
+- **Media library: no archived copy is deleted from the bucket while the index can't be written.** A
+  write that failed just as the deletes began, or between two of them, could let one go that the
+  index on the disk still had its item archived under.
+- **An output given another GPU goes on with it** (`Output::use_gpu`: a program that opens its GPU
+  again after the driver was reset). Its shared memory on the GPU, the encoders and the buffers it
+  kept stayed on the first device, and the next picture was an error of the GPU's, which ends the
+  program by default. They are now let go of, and the new GPU is offered though the first couldn't
+  share. A recording or a stream encodes each waiting picture on the GPU that picture is on
+  (`TappedFrame::gpu_hand`).
+- **No old picture is shown as an output's shared memory on the GPU is made anew**, for another size
+  or depth: a receiver that hadn't taken the new one yet could copy an older picture out of the one
+  before.
+- **Screen capture: an error of the GPU no longer ends the program.** The capture gives the GPU up
+  and goes on through memory. On Wayland the desktop is then asked for its pictures in memory; they
+  went on coming on the GPU, were dropped, and counted as sent.
 
 ## [v0.4.59-Beta94] — 2026-12-31 (pre-release)
 

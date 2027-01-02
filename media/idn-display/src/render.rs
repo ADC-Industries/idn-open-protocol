@@ -54,6 +54,18 @@ fn fs_over(i: Out) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// The 10-bit picture on an 8-bit target (after [`SHADER`] and
+/// `idn_open_protocol::color::linear::wgsl`): dithered last, at the target's own pixels, so
+/// that placing and scaling it can't undo that. A colour that is an 8-bit one comes out as it.
+const SHADER_FINE: &str = r#"
+@fragment
+fn fs_fine(i: Out) -> @location(0) vec4<f32> {
+    let c = clamp(textureSample(pic, smp, i.uv).rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let t = threshold(u32(i.pos.x), u32(i.pos.y));
+    return vec4<f32>(floor(c * 255.0 + vec3<f32>(t)) / 255.0, 1.0);
+}
+"#;
+
 const SHADER_YUV: &str = r#"
 struct K { a: vec4<f32>, b: vec4<f32> };
 @group(0) @binding(0) var py: texture_2d<f32>;
@@ -119,6 +131,21 @@ enum Held {
     Yuv([wgpu::Texture; 3], wgpu::Buffer),
 }
 
+impl Held {
+    /// The pipeline that draws it, as [`Renderer::record`] numbers them.
+    fn drawn_by(&self) -> u8 {
+        match self {
+            Held::Yuv(..) => 1,
+            Held::Rgba(t) if t.format() == RGB10 => 3,
+            Held::Rgba(_) => 0,
+        }
+    }
+}
+
+/// An RGB picture's texture, of 8 bits a colour or of 10.
+const RGBA8: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const RGB10: wgpu::TextureFormat = wgpu::TextureFormat::Rgb10a2Unorm;
+
 /// A picture on the GPU: its textures, their bind group (with its view's buffer), its
 /// size and its chroma planes' size.
 struct Shown {
@@ -149,8 +176,10 @@ fn present_mode(game: bool, modes: &[wgpu::PresentMode]) -> wgpu::PresentMode {
         .unwrap_or(wgpu::PresentMode::Fifo)
 }
 
-/// The pipelines for one target format: the RGBA picture, the Y'CbCr one, the overlay.
+/// The pipelines for one target format: the RGBA picture, the one of 10 bits a colour, the
+/// Y'CbCr one, the overlay.
 struct Pipes {
+    fine: wgpu::RenderPipeline,
     rgba: wgpu::RenderPipeline,
     yuv: wgpu::RenderPipeline,
     over: wgpu::RenderPipeline,
@@ -176,7 +205,18 @@ impl Pipes {
             };
             gpu::render_pipeline(device, "display", module, layout, fs, target)
         };
+        // (A target of more than 8 bits takes the picture as it is.)
+        use wgpu::TextureFormat as F;
+        let fine = if matches!(format, F::Rgba8Unorm | F::Bgra8Unorm) {
+            let sums = idn_open_protocol::color::linear::wgsl();
+            let source = format!("{sums}{VIEW}{SHADER}{SHADER_FINE}");
+            let module = gpu::shader(device, "display 10 bits", source);
+            pipe(&module, layout, "fs_fine", None)
+        } else {
+            pipe(&module, layout, "fs", None)
+        };
         Pipes {
+            fine,
             rgba: pipe(&module, layout, "fs", None),
             yuv: pipe(&module_yuv, layout_yuv, "fs", None),
             over: pipe(
@@ -289,6 +329,9 @@ fn write(queue: &wgpu::Queue, tex: &wgpu::Texture, data: &[u8], (w, h): (u32, u3
         },
     )
 }
+
+/// A frame drawn and not handed to the screen yet ([`Renderer::prepare`]).
+pub struct Ready(wgpu::SurfaceTexture);
 
 /// A thumbnail read back: its width, height and pixels.
 pub type ThumbPixels = (u32, u32, Vec<u8>);
@@ -432,16 +475,22 @@ impl Renderer {
         }
     }
 
-    /// An RGBA picture's slot (`slot` kept when it is one of this size), sampled with
-    /// `sampler`.
-    fn rgba_slot(&self, slot: Option<Shown>, size: (u32, u32), nearest: bool) -> Shown {
+    /// An RGB picture's slot (`slot` kept when it is one of this size and format), sampled
+    /// with `sampler`.
+    fn rgba_slot(
+        &self,
+        slot: Option<Shown>,
+        size: (u32, u32),
+        format: wgpu::TextureFormat,
+        nearest: bool,
+    ) -> Shown {
         if let Some(s) = slot
-            && matches!(s.held, Held::Rgba(_))
+            && matches!(&s.held, Held::Rgba(t) if t.format() == format)
             && s.size == size
         {
             return s;
         }
-        let tex = texture(&self.device, size, wgpu::TextureFormat::Rgba8Unorm);
+        let tex = texture(&self.device, size, format);
         let view = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("view"),
             size: 32,
@@ -486,16 +535,18 @@ impl Renderer {
         match &p.kind {
             Kind::Rgba(rgba) => {
                 let old = self.picture.take();
-                let slot = self.rgba_slot(old, size, false);
+                let slot = self.rgba_slot(old, size, RGBA8, false);
                 if let Held::Rgba(tex) = &slot.held {
                     write(&self.queue, tex, rgba, size, 4);
                 }
                 self.picture = Some(slot);
             }
-            // HDR tone-mapped on this GPU: its RGBA copied into the texture there.
-            Kind::GpuRgba(g) => {
+            // HDR tone-mapped on this GPU, or made RGB there from more than 8 bits: copied
+            // into the texture there.
+            Kind::GpuRgba(g) | Kind::GpuRgb10(g) => {
+                let ten = matches!(p.kind, Kind::GpuRgb10(_));
                 let old = self.picture.take();
-                let slot = self.rgba_slot(old, size, false);
+                let slot = self.rgba_slot(old, size, if ten { RGB10 } else { RGBA8 }, false);
                 if let (Held::Rgba(tex), Some(at)) = (&slot.held, g.planes.first())
                     && at.width >= size.0 * 4
                     && at.height >= size.1
@@ -603,7 +654,7 @@ impl Renderer {
                             }
                             self.queue.submit([enc.finish()]);
                         }
-                        Kind::Rgba(_) | Kind::GpuRgba(_) => {}
+                        Kind::Rgba(_) | Kind::GpuRgba(_) | Kind::GpuRgb10(_) => {}
                     }
                     let k = terms(rgb);
                     let bytes: Vec<u8> = k.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -620,9 +671,10 @@ impl Renderer {
                 width,
                 height,
                 kind: Kind::Rgba(rgba),
+                ..
             }) => {
                 let old = self.still.take();
-                let slot = self.rgba_slot(old, (*width, *height), false);
+                let slot = self.rgba_slot(old, (*width, *height), RGBA8, false);
                 if let Held::Rgba(tex) = &slot.held {
                     write(&self.queue, tex, rgba, (*width, *height), 4);
                 }
@@ -637,7 +689,7 @@ impl Renderer {
         match o {
             Some((w, h, rgba)) if w > 0 && h > 0 => {
                 let old = self.overlay.take();
-                let slot = self.rgba_slot(old, (w, h), true);
+                let slot = self.rgba_slot(old, (w, h), RGBA8, true);
                 if let Held::Rgba(tex) = &slot.held {
                     write(&self.queue, tex, rgba, (w, h), 4);
                 }
@@ -684,15 +736,7 @@ impl Renderer {
                 if let Some(s) = &self.picture
                     && let Some(p) = crate::view::place(size, s.size, &self.view)
                 {
-                    out.push((
-                        s,
-                        if matches!(s.held, Held::Yuv(..)) {
-                            1
-                        } else {
-                            0
-                        },
-                        p,
-                    ));
+                    out.push((s, s.held.drawn_by(), p));
                 }
             }
             Mode::Still => {
@@ -766,6 +810,7 @@ impl Renderer {
                 pass.set_pipeline(match kind {
                     0 => &pipes.rgba,
                     1 => &pipes.yuv,
+                    3 => &pipes.fine,
                     _ => &pipes.over,
                 });
                 pass.set_bind_group(0, &s.group, &[]);
@@ -786,6 +831,28 @@ impl Renderer {
     }
 
     fn draw_frame(&mut self) -> Result<(), NotDrawn> {
+        let ready = self.prepare_frame()?;
+        self.show(ready);
+        Ok(())
+    }
+
+    /// As [`draw`](Self::draw), but the frame isn't handed to the screen yet:
+    /// [`show`](Self::show) does that, at the moment it is wanted.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn prepare(&mut self) -> Result<Ready, NotDrawn> {
+        let ready = self.prepare_frame();
+        match self.errors.lock_ok().take() {
+            Some(e) if ready.is_ok() => Err(NotDrawn::failed(format!("the GPU: {e}"))),
+            _ => ready,
+        }
+    }
+
+    /// Hands a frame drawn before to the screen.
+    pub fn show(&self, ready: Ready) {
+        self.queue.present(ready.0);
+    }
+
+    fn prepare_frame(&mut self) -> Result<Ready, NotDrawn> {
         // Outdated or lost: configured again and drawn on that at once, not left undrawn
         // (a still, the logo or the test pattern asks for no other draw,
         // and the screen stayed black).
@@ -816,8 +883,7 @@ impl Renderer {
         let view = frame.texture.create_view(&Default::default());
         let cmd = self.record(&self.pipes, &view, (self.config.width, self.config.height));
         self.queue.submit([cmd]);
-        self.queue.present(frame);
-        Ok(())
+        Ok(Ready(frame))
     }
 
     /// What the screen shows, drawn again `width` pixels wide (the screen's shape kept,
@@ -1162,6 +1228,175 @@ mod tests {
                 assert!((g - w).abs() < 2e-6, "{matrix:?} {limited}: {got:?}");
             }
         }
+    }
+
+    /// A 10-bit picture drawn on an 8-bit target: an 8-bit colour comes out flat and the same,
+    /// one between two of them as some of both, its mean where it should be; on the 8-bit
+    /// pipeline a picture is drawn as it always was.
+    #[test]
+    fn ten_bits_are_dithered_as_they_are_drawn() {
+        use super::{Bind, Pipes, RGB10, RGBA8, texture, write};
+        use idn_open_protocol::gpu::{self, GpuPicture, PlaneAt};
+        use wgpu::ShaderStages as S;
+        let Some(hand) = gpu::open_device("display test", false) else {
+            idn_common::testing::skip("gpu", "no GPU here");
+            return;
+        };
+        let d = &hand.device;
+        let layout = gpu::bind_layout(
+            d,
+            None,
+            &[
+                (Bind::Sampled, S::FRAGMENT),
+                (Bind::Sampler, S::FRAGMENT),
+                (Bind::Uniform, S::VERTEX),
+            ],
+        );
+        let layout_yuv = gpu::bind_layout(
+            d,
+            None,
+            &[
+                (Bind::Sampled, S::FRAGMENT),
+                (Bind::Sampled, S::FRAGMENT),
+                (Bind::Sampled, S::FRAGMENT),
+                (Bind::Sampler, S::FRAGMENT),
+                (Bind::Uniform, S::FRAGMENT),
+                (Bind::Uniform, S::VERTEX),
+            ],
+        );
+        let pipes = Pipes::new(d, RGBA8, &layout, &layout_yuv);
+        let sampler = d.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        // (64 pixels: rows of 256 bytes, as a copy into a buffer wants them.)
+        let size = (64u32, 8u32);
+        let whole = wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        };
+        let view = d.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("view"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let place = crate::view::place(size, size, &Default::default()).expect("it fits");
+        hand.queue
+            .write_buffer(&view, 0, &super::view_bytes(&place));
+        // One flat picture of `word` pixels, drawn at its own size.
+        let drawn = |format: wgpu::TextureFormat, word: u32, pipe: &wgpu::RenderPipeline| {
+            let tex = texture(d, size, format);
+            let data = word.to_le_bytes().repeat((size.0 * size.1) as usize);
+            write(&hand.queue, &tex, &data, size, 4);
+            let group = d.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(
+                            &tex.create_view(&Default::default()),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: view.as_entire_binding(),
+                    },
+                ],
+            });
+            let target = d.create_texture(&wgpu::TextureDescriptor {
+                label: Some("target"),
+                size: whole,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: RGBA8,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let buffer = d.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("target"),
+                size: u64::from(size.0 * size.1 * 4),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let mut enc = d.create_command_encoder(&Default::default());
+            {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: None,
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &target.create_view(&Default::default()),
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, &group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            enc.copy_texture_to_buffer(
+                target.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(size.0 * 4),
+                        rows_per_image: Some(size.1),
+                    },
+                },
+                whole,
+            );
+            hand.queue.submit([enc.finish()]);
+            let rows = PlaneAt {
+                offset: 0,
+                row_bytes: size.0 * 4,
+                width: size.0 * 4,
+                height: size.1,
+            };
+            let made = GpuPicture::eight(std::sync::Arc::new(buffer), vec![rows]);
+            let bytes = made.read_planes(&hand).expect("read back").remove(0);
+            bytes.as_chunks::<4>().0.to_vec()
+        };
+        let grey = |v: u32| v | (v << 10) | (v << 20) | 0xC000_0000;
+        for level in [0u32, 1, 16, 100, 128, 235, 254, 255] {
+            let ten = (f64::from(level) * 1023.0 / 255.0).round() as u32;
+            let got = drawn(RGB10, grey(ten), &pipes.fine);
+            let l = level as u8;
+            assert!(
+                got.iter().all(|p| *p == [l, l, l, 255]),
+                "{level}: {:?}",
+                got[0]
+            );
+            let eight = u32::from_le_bytes([l, l, l, 255]);
+            let got = drawn(RGBA8, eight, &pipes.rgba);
+            assert!(
+                got.iter().all(|p| *p == [l, l, l, 255]),
+                "{level}: {:?}",
+                got[0]
+            );
+        }
+        // Half way between two 8-bit steps (516 of 1023 is 128.62).
+        let got = drawn(RGB10, grey(516), &pipes.fine);
+        assert!(got.iter().all(|p| p[0] == p[1] && p[1] == p[2]), "grey");
+        assert!(got.iter().any(|p| p[0] == 128) && got.iter().any(|p| p[0] == 129));
+        let mean = got.iter().map(|p| f64::from(p[0])).sum::<f64>() / got.len() as f64;
+        assert!((mean - 128.62).abs() < 0.2, "{mean}");
     }
 
     #[test]

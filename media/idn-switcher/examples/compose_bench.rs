@@ -75,16 +75,27 @@ fn main() {
         );
         #[cfg(feature = "gpu")]
         {
-            gpu(w, h, &a, &b, &key, false);
-            // An HDR program (R.24): the second pass and its 16-bit read back too.
-            gpu(w, h, &a, &b, &key, true);
+            use idn_switcher::gpu::Mixing;
+            for mixing in [Mixing::Coded, Mixing::Linear] {
+                gpu(w, h, &a, &b, &key, false, mixing);
+                // An HDR program (R.24): its 16-bit picture made and read back too.
+                gpu(w, h, &a, &b, &key, true, mixing);
+            }
         }
     }
 }
 
 #[cfg(feature = "gpu")]
-fn gpu(w: usize, h: usize, a: &Frame, b: &Frame, key: &Frame, hdr: bool) {
-    use idn_switcher::gpu::{Gpu, Layer, Scene};
+fn gpu(
+    w: usize,
+    h: usize,
+    a: &Frame,
+    b: &Frame,
+    key: &Frame,
+    hdr: bool,
+    mixing: idn_switcher::gpu::Mixing,
+) {
+    use idn_switcher::gpu::{Gpu, Layer, Mixing, Scene};
     use std::sync::Arc;
     let mut g = match Gpu::new(w, h) {
         Ok(g) => g,
@@ -93,7 +104,13 @@ fn gpu(w: usize, h: usize, a: &Frame, b: &Frame, key: &Frame, hdr: bool) {
     if hdr {
         g.set_hdr(idn_open_protocol::color::Transfer::Pq);
     }
-    let label = if hdr { " hdr (PQ)" } else { "" };
+    g.mixing = mixing;
+    let label = match (hdr, mixing) {
+        (false, Mixing::Coded) => "",
+        (true, Mixing::Coded) => " hdr (PQ)",
+        (false, Mixing::Linear) => " linear",
+        (true, Mixing::Linear) => " hdr (PQ) linear",
+    };
     let n = 60;
     let mut out = Frame::black(1, 1);
     let mut total = 0.0;

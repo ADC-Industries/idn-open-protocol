@@ -12,6 +12,8 @@ pub(super) struct Intake {
     pub(super) threads: Vec<JoinHandle<()>>,
     /// Bumped at each new control session: UDP streams start afresh.
     pub(super) udp_session: Option<Arc<std::sync::atomic::AtomicU64>>,
+    /// Whether the session's source listed `udp-short/1` (§E.33): known from its `ndi_version`.
+    pub(super) udp_short: Option<Arc<AtomicBool>>,
     /// The current session's sender: the only host multi-TCP media is taken from.
     pub(super) sender_ip: trx::Allowed,
     /// The session media now belongs to: moved on when a session ends and when one
@@ -37,11 +39,11 @@ impl Intake {
     ) -> io::Result<Self> {
         let media_epoch = Arc::new(std::sync::atomic::AtomicU64::new(1));
         let sink: Sink = {
-            let tx = Mutex::new(tx.clone());
+            let tx = tx.clone();
             let epoch = media_epoch.clone();
             Arc::new(move |k, via, f| {
                 let e = epoch.load(Ordering::Acquire);
-                let _ = tx.lock_ok().send(Incoming::Media(k, via, f, e));
+                let _ = tx.send(Incoming::Media(k, via, f, e));
             })
         };
         let mut intake = Intake {
@@ -49,6 +51,7 @@ impl Intake {
             endpoints: Vec::new(),
             threads: Vec::new(),
             udp_session: None,
+            udp_short: None,
             sender_ip: trx::Allowed::default(),
             media_epoch,
             ports: streams::MediaPorts::default(),
@@ -88,6 +91,7 @@ impl Intake {
         )));
         self.ports.udp = Some((u.video, u.audio));
         self.udp_session = Some(u.generation.clone());
+        self.udp_short = Some(u.short.clone());
         self.stream_ids[0] = Some(u.ids.clone());
         self.endpoints.push(u.endpoint);
         Ok(())
@@ -191,11 +195,21 @@ impl Intake {
                 self.ports.quic = Some((port, v, a));
             }
         }
+        // (What the last source listed says nothing of this one.)
+        self.source_sends_short(false);
         if let Some(g) = &self.udp_session {
-            // Release: the identifiers renewed above are seen with it (the UDP loops).
+            // Release: what was set above is seen with it (the UDP loops).
             g.fetch_add(1, Ordering::Release);
         }
         // Media queued until now was the last session's.
         self.media_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Whether the session's source listed `udp-short/1`: only then are UDP packets read as of
+    /// the short form (§E.33).
+    pub(super) fn source_sends_short(&self, listed: bool) {
+        if let Some(s) = &self.udp_short {
+            s.store(listed, Ordering::Relaxed);
+        }
     }
 }

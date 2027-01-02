@@ -1,8 +1,11 @@
 //! An input's pictures: SpeedHQ decoded (here or ahead on other threads), changed
 //! regions, compressed video, colour, and handing pictures over.
 
+use super::session::DecColor;
 use super::*;
-use crate::codec::Failed;
+use crate::codec::{Decoded, Failed};
+use crate::frame::TIMECODE_SYNTHESIZE;
+use crate::picture::Depth;
 
 impl Worker {
     pub(super) fn on_video(&mut self, f: Frame, via: &'static str, received: Instant) {
@@ -278,7 +281,11 @@ impl Worker {
     /// size, or as it is, the first that applies.
     pub(super) fn shq_mode(&self, vh: &VideoHeader) -> ShqMode {
         if self.as_coefficients(vh) {
-            ShqMode::Coefficients
+            ShqMode::Coefficients(if self.above_8() {
+                Depth::Sixteen
+            } else {
+                Depth::Eight
+            })
         } else if self.precise_now() {
             ShqMode::Precise
         } else if self.half_size(vh) {
@@ -490,7 +497,11 @@ impl Worker {
             factory.open(codec)
         };
         match opened {
-            Ok(d) => {
+            Ok(mut d) => {
+                let inbox = self.tx.clone();
+                self.video.decoder_wakes = d.wake_by(Arc::new(move || {
+                    let _ = inbox.send(Incoming::Decoded);
+                }));
                 self.session.source.decoder = Some((codec, d));
                 true
             }
@@ -521,15 +532,18 @@ impl Worker {
         ));
     }
 
-    /// One access unit through the open decoder (a panic there costs this one only).
+    /// One access unit through the open decoder (a panic there costs this one only), its
+    /// picture asked for above 8 bits where such are wanted. (A decoder that can't gives 8.)
     fn decode_unit(
         &mut self,
         data: &[u8],
         keyframe: bool,
         pts: i64,
     ) -> std::thread::Result<io::Result<Option<crate::codec::Decoded>>> {
+        let deep = self.precise_now();
         let (_, d) = self.session.source.decoder.as_mut().expect("opened before");
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            d.keep_depth(deep);
             d.decode(data, keyframe, pts)
         }));
         // It found the GPU can't and went on in software: the source's next decoder (after a
@@ -604,10 +618,22 @@ impl Worker {
         };
         #[cfg(not(feature = "gpu"))]
         let on_gpu: Option<()> = None;
-        let samples = |n: usize, len: usize| len == n || (on_gpu.is_some() && len == 0);
+        #[cfg(feature = "gpu")]
+        let deep_on_gpu = on_gpu
+            .as_ref()
+            .is_some_and(|g| g.desc.depth == Depth::Sixteen);
+        #[cfg(not(feature = "gpu"))]
+        let deep_on_gpu = false;
+        // In 16 bits a sample: the 8-bit planes may have their sizes alone then too.
+        let sixteen = on_gpu.is_none() && matches!(&r, Ok(Ok(Some(p))) if has_sixteen(p));
+        // (Asked again here: one that was on its way in the decoder since it was wanted so
+        // comes in 8 bits.)
+        let wanted = self.precise_now();
+        let samples =
+            |n: usize, len: usize| len == n || ((on_gpu.is_some() || sixteen) && len == 0);
         let picture = match r {
             Ok(Ok(None)) => return,
-            Ok(Ok(Some(p)))
+            Ok(Ok(Some(mut p)))
                 if p.planes.len() == 3
                     && samples(p.width * p.height, p.planes[0].data.len())
                     && p.planes[1..].iter().all(|c| {
@@ -619,21 +645,43 @@ impl Worker {
                     }) =>
             {
                 self.session.source.decoding.picture_out();
-                let tags = (p.full_range, p.matrix);
+                let tags = DecColor {
+                    full_range: p.full_range,
+                    matrix: p.matrix,
+                    transfer: p.transfer,
+                    primaries: p.primaries,
+                    deep: deep_on_gpu || (sixteen && wanted),
+                };
                 if self.session.source.dec_color_logged != Some(tags) {
+                    let words = tags.words();
+                    let said = |known: bool, word: String| {
+                        if known { word } else { "unspecified".into() }
+                    };
                     self.log(format!(
-                        "<- video: {} decoder reports range {}, matrix {}",
+                        "<- video: {} decoder reports range {}, matrix {}, transfer {}, \
+                         primaries {}; pictures of {} bits a sample",
                         codec.name(),
                         match p.full_range {
                             Some(true) => "full",
                             Some(false) => "limited",
                             None => "unspecified",
                         },
-                        p.matrix.unwrap_or("unspecified")
+                        p.matrix.unwrap_or("unspecified"),
+                        said(tags.transfer.is_some(), words.transfer),
+                        said(tags.primaries.is_some(), words.primaries),
+                        if tags.deep { 16 } else { 8 }
                     ));
                     self.session.source.dec_color_logged = Some(tags);
                 }
                 self.session.source.dec_color = Some(tags);
+                let precise = p.precise.take().filter(|_| sixteen);
+                // Their rounding to 8 bits, for RGBA and for an application that takes it.
+                if let Some(deep) = &precise
+                    && p.planes[0].data.is_empty()
+                    && (!wanted || !self.cfg.precise_only || self.cfg.rgba.is_some())
+                {
+                    p.planes = deep.iter().map(shq::Plane16::to_8bit).collect();
+                }
                 Picture {
                     fourcc: if p.planes[1].height == p.height && p.height > 1 {
                         shq::Fourcc::Shq2
@@ -645,9 +693,9 @@ impl Worker {
                     format: shq::Format::New,
                     quality: 0,
                     short_dc: false,
-                    high_precision: false,
+                    high_precision: tags.deep,
                     planes: p.planes,
-                    precise: None,
+                    precise: precise.filter(|_| wanted),
                     coefficients: None,
                 }
             }
@@ -726,7 +774,7 @@ impl Worker {
         }
         self.session.source.refresh_asked = Some(Instant::now());
         self.stat(|s| s.region_refreshes += 1);
-        self.send_active(kind::CONTROL, crate::regions::REFRESH_REQUEST);
+        self.send_both(kind::CONTROL, crate::regions::REFRESH_REQUEST);
     }
 
     /// A buffer the application gave back ([`Input::recycle_rgba`]), else a new one.
@@ -782,23 +830,32 @@ impl Worker {
         &mut self,
         vh: &VideoHeader,
         height: usize,
-        dec_color: Option<(Option<bool>, Option<&'static str>)>,
+        dec_color: Option<DecColor>,
     ) -> (crate::ext::ColorInfo, ColorConfig) {
         let mut color = self.session.color.clone().unwrap_or_default();
         let mut named_matrix = color.apply_frame_metadata(vh.metadata.as_deref());
         // A compressed stream's own tags (VUI) stand in for x_idn_color when the sender
         // has none (§7.1.2); frame metadata naming a matrix still wins. Untagged: limited
-        // range, BT.709 from 720 lines up and BT.601 below.
+        // range, BT.709 from 720 lines up and BT.601 below. Its transfer and primaries, where
+        // the frame's metadata has no ndi_color_info at all.
         let mut tagged = false;
         if self.session.color.is_none()
-            && let Some((range, matrix)) = dec_color
+            && let Some(said) = dec_color
         {
-            if let Some(full) = range {
+            if !vh
+                .metadata
+                .as_deref()
+                .is_some_and(|m| m.contains("<ndi_color_info"))
+            {
+                let words = said.words();
+                (color.transfer, color.primaries) = (words.transfer, words.primaries);
+            }
+            if let Some(full) = said.full_range {
                 color.range = if full { "full" } else { "limited" }.into();
                 tagged = true;
             }
             if !named_matrix {
-                color.matrix = match matrix {
+                color.matrix = match said.matrix {
                     Some(m) => m,
                     None if height < 720 => "bt_601",
                     None => "bt_709",
@@ -806,6 +863,10 @@ impl Worker {
                 .into();
                 named_matrix = true;
             }
+        }
+        // Video above 8 bits has 10, where the source doesn't say more.
+        if dec_color.is_some_and(|d| d.deep) {
+            color.bits = color.bits.max(10);
         }
         let conv = conversion_config(
             &self.cfg.color,
@@ -821,7 +882,7 @@ impl Worker {
     pub(super) fn deliver(
         &mut self,
         vh: VideoHeader,
-        picture: Picture,
+        mut picture: Picture,
         rgba: Option<Vec<u8>>,
         mut color: crate::ext::ColorInfo,
         rgb: ColorConfig,
@@ -830,10 +891,17 @@ impl Worker {
     ) {
         // (Taken first: a picture not handed over leaves nothing for the next one.)
         let decoder = std::mem::take(&mut self.session.source.next_decoder);
+        // (Its colours are the frame's, as said with it.)
+        #[cfg(feature = "gpu")]
+        let gpu = (self.session.source.next_gpu.take()).map(|g| g.with_color(rgb));
         // Without x_idn_color, the wrapper's high-precision bit is the only hint
-        // (§3.3.1 bit 50): NDI sets it for 16-bit input.
-        if self.session.color.is_none() && picture.high_precision {
+        // (§3.3.1 bit 50): NDI sets it for 16-bit input. (Compressed video's bits are known.)
+        if self.session.color.is_none() && picture.high_precision && color.bits <= 8 {
             color.bits = 16;
+        }
+        // (Coefficients made here a moment ago: nothing else holds them.)
+        if let Some(c) = picture.coefficients.as_mut().and_then(Arc::get_mut) {
+            c.bits = color.bits;
         }
         self.session.source.hdr_seen = color.bits > 8 || color.transfer.starts_with("bt_2100");
         self.session.source.hdr_match = self
@@ -845,16 +913,11 @@ impl Worker {
             (vh.frame_rate_n, vh.frame_rate_d),
             vh.field_id,
         );
-        // Never back in time when the way changes (within 2 s: a sender's clock stepped
-        // back further is the sender's, and its pictures still come).
-        if let Some((last, way)) = self.session.delivered
-            && way != via
-            && ts <= last
-            && last - ts < 20_000_000
-        {
+        if self.was_overtaken(ts, via, received) {
             return;
         }
         self.session.delivered = Some((ts, via));
+        self.session.overtaken = None;
         self.session.media = true;
         let ev = InputEvent::Video(VideoIn {
             color,
@@ -864,10 +927,12 @@ impl Worker {
             rgb,
             via,
             received,
+            // (Set as it is handed over.)
+            ready: received,
             decode_cpu: std::mem::take(&mut self.session.source.decode_cpu),
             decoder,
             #[cfg(feature = "gpu")]
-            gpu: self.session.source.next_gpu.take(),
+            gpu,
             // (Set by sync when it schedules the picture.)
             present_at: None,
             present_site_us: None,
@@ -875,20 +940,46 @@ impl Worker {
         self.present(ev, true, ts, Some(rate), field, received);
     }
 
-    /// Pictures decoded with fraction bits: always when asked, or (`precise_hdr`) for a
-    /// source in that HDR transfer.
+    /// Never back in time when the way changes: whether the picture stamped `ts` that came by
+    /// `via` is older than the last handed over, which came another way ([`OVERTAKEN`]). Not
+    /// told of a source that leaves its stamps unset, each the same.
+    fn was_overtaken(&mut self, ts: i64, via: &'static str, received: Instant) -> bool {
+        let Some((last, way)) = self.session.delivered else {
+            return false;
+        };
+        let unset = ts == last && (ts == 0 || ts == TIMECODE_SYNTHESIZE);
+        let most = (OVERTAKEN.as_nanos() / 100) as i64;
+        if way == via || ts > last || last.saturating_sub(ts) >= most || unset {
+            return false;
+        }
+        let since = *self.session.overtaken.get_or_insert(received);
+        received.saturating_duration_since(since) < OVERTAKEN
+    }
+
+    /// Pictures decoded with fraction bits, compressed video with its own depth: always when
+    /// asked, or (`precise_hdr`) for a source in that HDR transfer. With
+    /// `precise_coefficients` beside `precise`, only once the source is known to have more
+    /// than 8 bits: an 8-bit source's pictures then stay exactly what they were.
     pub(super) fn precise_now(&self) -> bool {
-        self.cfg.precise || self.session.source.hdr_match
+        (self.cfg.precise && (!self.cfg.precise_coefficients || self.session.source.hdr_seen))
+            || self.session.source.hdr_match
+    }
+
+    /// The source's pictures have more than 8 bits, or are HDR, and are wanted so: every one
+    /// of its own with `precise`, those in its transfer with `precise_hdr`. (What the source
+    /// is, is known from its first picture on.)
+    pub(super) fn above_8(&self) -> bool {
+        (self.cfg.precise && self.session.source.hdr_seen) || self.session.source.hdr_match
     }
 
     /// Whether this picture goes as coefficients ([`InputConfig::coefficients`]): a
     /// progressive SpeedHQ 4:2:2 or 4:2:0 frame (NDI's above 1080p) at full size, with
-    /// nothing asked of its samples here (fraction bits for a source above 8 bits, RGBA,
-    /// regions' references).
+    /// nothing asked of its samples here (fraction bits for a source above 8 bits, unless
+    /// the application makes them itself: `precise_coefficients`; RGBA; regions'
+    /// references).
     pub(super) fn as_coefficients(&self, vh: &VideoHeader) -> bool {
         self.cfg.coefficients
-            && !(self.cfg.precise && self.session.source.hdr_seen)
-            && !self.session.source.hdr_match
+            && (self.cfg.precise_coefficients || !self.above_8())
             && self.cfg.rgba.is_none()
             && !(self.cfg.regions && self.session.source.regions_peer)
             && vh.field_id == 0
@@ -899,9 +990,7 @@ impl Worker {
     /// Whether to decode this picture at half size: [`InputConfig::max_size`] is half
     /// its size or less (the source didn't scale it, e.g. an NDI source).
     pub(super) fn half_size(&self, vh: &VideoHeader) -> bool {
-        let Some((mw, mh)) = self.cfg.max_size.filter(|_| {
-            !(self.cfg.precise && self.session.source.hdr_seen) && !self.session.source.hdr_match
-        }) else {
+        let Some((mw, mh)) = self.cfg.max_size.filter(|_| !self.above_8()) else {
             return false;
         };
         // (A field is half its frame's height.)
@@ -965,7 +1054,7 @@ impl Worker {
         let (mode, limits, alpha) = (self.shq_mode(&vh), self.cfg.max_picture, self.cfg.rgba);
         let params = vh.shq_params();
         let mut buf = alpha.map(|_| self.spare_rgba());
-        let (results, wake) = (self.video.ahead.results.0.clone(), self.tx.tx.clone());
+        let (results, wake) = (self.video.ahead.results.0.clone(), self.tx.clone());
         let (bytes, b0) = (f.payload.len(), f.payload.first().copied());
         let payload = f.payload;
         self.video.ahead.run(Box::new(move || {
@@ -994,7 +1083,7 @@ impl Worker {
                     cpu,
                 },
             ));
-            let _ = wake.send((Instant::now(), Incoming::Decoded));
+            let _ = wake.send(Incoming::Decoded);
         }));
         self.video.ahead.in_flight.push_back((
             seq,
@@ -1087,6 +1176,18 @@ impl Worker {
     }
 }
 
+/// Whether a decoder's picture has all its samples in 16 bits, in planes of the sizes its
+/// 8-bit ones say.
+fn has_sixteen(p: &Decoded) -> bool {
+    p.precise.as_ref().is_some_and(|deep| {
+        deep.len() == p.planes.len()
+            && (deep.first()).is_some_and(|y| (y.width, y.height) == (p.width, p.height))
+            && deep.iter().zip(&p.planes).all(|(d, e)| {
+                (d.width, d.height) == (e.width, e.height) && d.data.len() == d.width * d.height
+            })
+    })
+}
+
 /// Whether a second field (`h2`) is of the same frame as the first (`h1`): two fields of
 /// one frame share its timestamp (§2.4); from a sender that stamps each, the second's
 /// timecode is within a frame of the first's.
@@ -1098,8 +1199,8 @@ fn one_frame(h1: &VideoHeader, h2: &VideoHeader) -> bool {
 /// How a SpeedHQ picture is decoded (`Worker::shq_mode`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ShqMode {
-    /// As dequantised coefficients (`InputConfig::coefficients`).
-    Coefficients,
+    /// As dequantised coefficients (`InputConfig::coefficients`), for samples of this depth.
+    Coefficients(Depth),
     /// With fraction bits (§3.9.5).
     Precise,
     /// At half size (`InputConfig::max_size`).
@@ -1108,7 +1209,7 @@ pub(super) enum ShqMode {
 }
 
 /// Decodes one SpeedHQ payload as `mode` says; a legacy payload asked for as
-/// coefficients is decoded as usual.
+/// coefficients is decoded as usual (it has no fraction bits).
 pub(super) fn decode_shq(
     params: &shq::VideoParams,
     payload: &[u8],
@@ -1116,9 +1217,9 @@ pub(super) fn decode_shq(
     mode: ShqMode,
 ) -> Result<Picture, shq::DecodeError> {
     match mode {
-        ShqMode::Coefficients => match shq::decode_coefficients(params, payload, limits) {
+        ShqMode::Coefficients(depth) => match shq::decode_coefficients(params, payload, limits) {
             Err(shq::DecodeError::Unsupported) => shq::decode(params, payload, limits),
-            r => r.map(Picture::from_coefficients),
+            r => r.map(|c| Picture::from_coefficients(shq::CoefPicture { depth, ..c })),
         },
         ShqMode::Precise => shq::decode_precise(params, payload, limits),
         ShqMode::Half => shq::decode_half(params, payload, limits),

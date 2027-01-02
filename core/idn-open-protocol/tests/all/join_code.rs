@@ -5,7 +5,7 @@ use crate::common::{Site, device_config, open_site, site, wait_event, wait_state
 use idn_authority::{Authority, AuthorityConfig, AuthorityEvent};
 use idn_common::testing::{TempDir, wait_for};
 use idn_open_protocol::discovery::DiscoveryServer;
-use idn_open_protocol::trust::{Enrollment, JoinMode, TrustState, proto};
+use idn_open_protocol::trust::{CODE_NOT_TAKEN, Enrollment, JoinMode, TrustState, proto};
 use idn_open_protocol::xml::Element;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -85,6 +85,88 @@ fn code_or_approval_a_good_code_joins_at_once_and_none_waits_for_approval() {
         .unwrap();
     assert_eq!(req.code, code);
     assert!(!req.by_code);
+}
+
+/// A code typed for a site that takes none: said so, with nobody there asked for approval,
+/// then or later by itself. Asked again without the code, it waits for approval.
+#[test]
+fn a_code_for_a_site_that_takes_none_never_becomes_an_approval() {
+    let site = coded_site("jc-none", JoinMode::Approval);
+    let (a, server) = (&site.authority, &site.server);
+    let not_taken = TrustState::Error(CODE_NOT_TAKEN.into());
+    // Typed while it waits for the pairing window.
+    let waits = device(server, &site.dir, "NONE-A (App)");
+    let st = wait_state(&waits, 10, |s| matches!(s, TrustState::WaitingForPairing));
+    assert_eq!(st, TrustState::WaitingForPairing);
+    waits.join_with_code("482913").unwrap();
+    let st = wait_state(&waits, 10, |s| matches!(s, TrustState::Error(_)));
+    assert_eq!(st, not_taken);
+    // Started with the code, the window open.
+    a.open_pairing(Duration::from_secs(60));
+    let cfg = device_config(server, &site.dir.join("NONE-B"), "NONE-B (App)", None);
+    let starts = Enrollment::start_with_code(cfg, "482 913").unwrap();
+    let st = wait_state(&starts, 10, |s| matches!(s, TrustState::Error(_)));
+    assert_eq!(st, not_taken);
+    // (Longer than the wait after any other error.)
+    std::thread::sleep(Duration::from_secs(6));
+    assert!(a.pending().is_empty(), "nobody is asked");
+    assert_eq!(
+        (waits.state(), starts.state()),
+        (not_taken.clone(), not_taken)
+    );
+    // On purpose: without the code.
+    starts.retry_now();
+    let st = wait_state(&starts, 10, |s| matches!(s, TrustState::Pending { .. }));
+    assert!(matches!(st, TrustState::Pending { .. }), "{st:?}");
+    assert!(a.pending().iter().any(|r| r.name == "NONE-B (App)"));
+}
+
+/// A device started without a code asks a site that takes none for approval.
+#[test]
+fn a_join_without_a_code_asks_for_approval() {
+    let site = coded_site("jc-codeless", JoinMode::Approval);
+    site.authority.open_pairing(Duration::from_secs(60));
+    let d = device(&site.server, &site.dir, "PLAIN (App)");
+    let st = wait_state(&d, 10, |s| matches!(s, TrustState::Pending { .. }));
+    assert!(matches!(st, TrustState::Pending { .. }), "{st:?}");
+    assert!(
+        site.authority
+            .pending()
+            .iter()
+            .any(|r| r.name == "PLAIN (App)")
+    );
+}
+
+/// An authority that says it takes codes and then answers a join with one as if it had none
+/// gets no nonce for an approval: the join ends as at a site that takes no codes.
+#[test]
+fn a_join_with_a_code_is_not_turned_into_an_approval() {
+    let dir = TempDir::new("jc-turned");
+    let throwaway = Authority::open(AuthorityConfig {
+        state_dir: dir.join("fake-ca-turned"),
+        passphrase: None,
+    })
+    .unwrap();
+    let ca = proto::b64(&throwaway.ca_der());
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = l.local_addr().unwrap().to_string();
+    let t = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        proto::recv(&mut s).unwrap().expect("the hello");
+        let ok = format!(r#"<idn_trust_ok version="2" ca="{ca}" join="code_or_approval"/>"#);
+        proto::send(&mut s, &ok).unwrap();
+        let join = proto::recv(&mut s).unwrap().expect("the join");
+        assert!(join.attr("pake").is_some(), "with the code");
+        let c = proto::b64(&proto::commit(&[7u8; 32]));
+        proto::send(&mut s, &format!(r#"<idn_commit c="{c}"/>"#)).unwrap();
+        proto::recv(&mut s).ok().flatten().map(|m| m.name)
+    });
+    let cfg = device_config(&server, &dir.join("TURNED"), "TURNED (App)", None);
+    let d = Enrollment::start_with_code(cfg, "482913").unwrap();
+    assert_eq!(t.join().unwrap(), None, "the device closed");
+    let st = wait_state(&d, 10, |s| matches!(s, TrustState::Error(_)));
+    assert_eq!(st, TrustState::Error(CODE_NOT_TAKEN.into()));
 }
 
 #[test]

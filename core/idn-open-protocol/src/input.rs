@@ -49,6 +49,7 @@ use crate::shq;
 use crate::transport::CONTROL_USER_TIMEOUT;
 use crate::transport::receiver::{self as trx, Endpoint, Sink};
 use idn_common::sync::LockOk as _;
+use idn_common::waiting::{Ages, Limit, make_room};
 use idn_sound::time::Trip;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Write};
@@ -90,6 +91,7 @@ mod announced;
 mod connect;
 mod intake;
 mod known;
+mod lanes;
 mod messages;
 mod monitor;
 mod multicast;
@@ -102,17 +104,27 @@ mod video;
 
 mod config;
 mod events;
+mod fallback;
 mod handle;
 mod plumbing;
 mod reopen;
+mod roads;
 pub use config::{InputConfig, Transport};
-pub use events::{AudioIn, CompressedAudio, CompressedVideo, InputEvent, InputStats, VideoIn};
+pub use events::{
+    AudioIn, CompressedAudio, CompressedVideo, InputEvent, InputStats, PictureFigures, RingFigures,
+    VideoIn,
+};
+use fallback::Look;
+pub use fallback::{FoundBy, MdnsFallback};
 pub use handle::weave_fields;
 use intake::Intake;
+use lanes::Lanes;
 pub(crate) use plumbing::conversion_config;
 use plumbing::*;
 pub use plumbing::{resolve, resolve_within};
 pub use reopen::{Reopen, open_kept};
+pub(crate) use roads::RoadTap;
+pub use roads::{RoadCounts, RoadStats};
 use session::Session;
 use state::{Expected, Finding, Linking, Reporting, Router, SoundState, VideoState};
 
@@ -125,6 +137,8 @@ struct Queue {
     ready: Condvar,
     /// Pictures and compressed frames waiting, at most ([`InputConfig::queue`]).
     cap: usize,
+    /// How long a decoded picture may wait ([`InputConfig::queue_wait`]).
+    wait: Duration,
     /// Sound waiting, at most ([`InputConfig::sound_queue`]).
     sound_cap: Duration,
     /// [`InputConfig::keep_media`]: only decoded pictures are dropped, past `cap` of them.
@@ -147,6 +161,9 @@ struct Queue {
     identify: Mutex<IdentifyCell>,
     /// Whether the list the source is looked up in answers ([`Input::list_answers`]).
     list: Mutex<Option<Arc<crate::discovery::Answers>>>,
+    /// The session's two roads, where its source sends over two networks at once
+    /// ([`InputStats::roads`]).
+    roads: Mutex<Option<Arc<roads::Merge>>>,
 }
 
 /// The events of a [`Queue`], with how much sound is among them: kept as they come and go
@@ -155,8 +172,57 @@ struct Queue {
 struct Waiting {
     events: VecDeque<InputEvent>,
     sound: Duration,
-    /// Whoever waits for the next one is to look at something else ([`Input::wake`]).
-    woken: bool,
+    ages: PictureAges,
+    /// Whoever waits for the next one is to look at something else ([`Input::wake`]): for
+    /// each of [`Wanted`] its own, so that one thread doesn't take what is another's too.
+    woken: [bool; 3],
+}
+
+/// Which events a call waits for.
+#[derive(Debug, Clone, Copy)]
+enum Wanted {
+    /// [`Input::recv`].
+    All,
+    /// [`Input::recv_sound`].
+    Sound,
+    /// [`Input::recv_but_sound`].
+    Rest,
+}
+
+impl Wanted {
+    fn has(self, e: &InputEvent) -> bool {
+        match self {
+            Wanted::All => true,
+            Wanted::Sound => e.sound_len().is_some(),
+            Wanted::Rest => e.sound_len().is_none(),
+        }
+    }
+}
+
+/// How old the pictures are at each stage here ([`InputStats::pictures`]).
+#[derive(Default)]
+struct PictureAges {
+    arrived: Ages,
+    ready: Ages,
+    taken: Ages,
+}
+
+impl PictureAges {
+    /// `v` was decoded and handed over at `now`.
+    fn came(&mut self, v: &VideoIn, now: Instant) {
+        let here = now.saturating_duration_since(v.received);
+        self.ready.note(now, here);
+        if let Some(age) = v.age() {
+            self.arrived.note(now, age.saturating_sub(here));
+        }
+    }
+
+    /// The program took `v` at `now`.
+    fn taken(&mut self, v: &VideoIn, now: Instant) {
+        if let Some(age) = v.age() {
+            self.taken.note(now, age);
+        }
+    }
 }
 
 impl Waiting {
@@ -165,8 +231,29 @@ impl Waiting {
         self.events.push_back(e);
     }
 
+    #[cfg(test)]
     fn pop_front(&mut self) -> Option<InputEvent> {
         self.remove(0)
+    }
+
+    /// The oldest event, for the program at `now`.
+    fn take(&mut self, now: Instant) -> Option<InputEvent> {
+        self.take_of(now, Wanted::All)
+    }
+
+    /// The oldest event of those `wanted`, for the program at `now`.
+    fn take_of(&mut self, now: Instant, wanted: Wanted) -> Option<InputEvent> {
+        let i = self.events.iter().position(|e| wanted.has(e))?;
+        let e = self.remove(i)?;
+        if let InputEvent::Video(v) = &e {
+            self.ages.taken(v, now);
+        }
+        Some(e)
+    }
+
+    /// Whether who waits for `wanted` was woken: once for each [`Input::wake`].
+    fn take_woken(&mut self, wanted: Wanted) -> bool {
+        std::mem::take(&mut self.woken[wanted as usize])
     }
 
     fn remove(&mut self, i: usize) -> Option<InputEvent> {
@@ -257,6 +344,20 @@ impl Queue {
         st.via = self.via.named();
         st.mc_rejected = self.mc_rejected.load(Ordering::Relaxed);
         (st.video_lost, st.audio_lost) = self.media_lost.get();
+        let now = Instant::now();
+        let q = self.q.lock_ok();
+        let mut ready = q.iter().filter_map(ready_at);
+        let first = ready.next();
+        st.pictures = PictureFigures {
+            arrived: q.ages.arrived.told(now),
+            ready: q.ages.ready.told(now),
+            taken: q.ages.taken.told(now),
+            waiting: usize::from(first.is_some()) + ready.count(),
+            oldest: first.map_or(Duration::ZERO, |t| now.saturating_duration_since(t)),
+        };
+        drop(q);
+        let roads = self.roads.lock_ok().clone();
+        st.roads = roads.map(|r| r.stats()).unwrap_or_default();
         st
     }
 
@@ -301,6 +402,24 @@ impl Queue {
             {
                 q.remove(i);
                 self.stats.lock_ok().dropped += 1;
+            }
+        }
+        if let InputEvent::Video(v) = &mut e {
+            let now = Instant::now();
+            v.ready = now;
+            q.ages.came(v, now);
+            // Decoded pictures stand alone: those that waited too long go for it.
+            if !self.keep {
+                let limit = Limit {
+                    wait: self.wait,
+                    most: usize::MAX,
+                };
+                let went = make_room(&mut q.events, limit, now, ready_at, |_| None) as usize;
+                if went > 0 {
+                    let mut st = self.stats.lock_ok();
+                    st.dropped += went;
+                    st.video_dropped += went;
+                }
             }
         }
         let counted: fn(&InputEvent) -> bool = if self.keep {
@@ -352,7 +471,16 @@ impl Queue {
             }
         }
         q.push_back(e);
-        self.ready.notify_one();
+        // (All: one thread may wait for sound and another for the rest.)
+        self.ready.notify_all();
+    }
+}
+
+/// When a decoded picture was handed over; `None` for any other event.
+fn ready_at(e: &InputEvent) -> Option<Instant> {
+    match e {
+        InputEvent::Video(v) => Some(v.ready),
+        _ => None,
     }
 }
 
@@ -401,6 +529,9 @@ enum Incoming {
     Media(MediaKind, &'static str, Result<Frame, FrameError>, u64),
     /// A link connected in the background to the sender of a TCP session (§E.11.3).
     Upgrade(SocketAddr, Box<io::Result<crate::link::LinkClient>>),
+    /// A second road to the source, connected in the background, for the session whose
+    /// roads have this number ([`roads::Roads`]).
+    Road(u64, Box<io::Result<roads::NewRoad>>),
     /// Result of a background name resolution, or why the source wasn't found.
     Resolved(Result<Found, String>),
     /// A picture decoded on the side is ready ([`Ahead`]).
@@ -439,6 +570,10 @@ struct MachineIn {
     seen: (u64, u64),
     /// The rings' first sound, held until the connection's last block is in.
     held: Option<HeldSound>,
+    /// A picture was gone from its slot: those that wait are passed over, up to the newest.
+    behind: bool,
+    /// When the copy of the picture being taken began.
+    copying: Option<Instant>,
     stop: Arc<AtomicBool>,
     /// The source's GPU ring, imported (§E.27), with the control page its stamps are in.
     #[cfg(feature = "gpu")]
@@ -458,7 +593,7 @@ struct HeldSound {
 }
 
 /// How long the rings' first sound waits for the connection's last block, at most: well
-/// within what the ring holds (64 blocks, 43 ms of the shortest usual ones).
+/// within what the ring holds (43 ms of the shortest usual blocks, in the smallest one).
 const RING_SOUND_WAIT: Duration = Duration::from_millis(20);
 
 /// How often a routing source that left is looked for again (§1.8).
@@ -506,6 +641,21 @@ const REFUSAL_WINDOW: Duration = Duration::from_secs(3);
 /// sends its media there only), how long the next sessions ask for unicast instead.
 const MULTICAST_FAILED_PAUSE: Duration = Duration::from_secs(60);
 
+/// How long after joining a session's multicast groups something must have come from them: the
+/// source may send them on a network this machine isn't on, or a switch may hold them back.
+/// With nothing until then the join counts as failed.
+const MULTICAST_SILENT: Duration = Duration::from_secs(5);
+
+/// A picture that comes another way than the last is dropped where its time stamp is up to this
+/// much older, or the same: it was overtaken. Further back, the sender's clock was set back.
+/// For this long at most: with nothing newer that way until then, the sender's stamps stand
+/// still or are of no use, and its pictures are taken.
+const OVERTAKEN: Duration = Duration::from_secs(2);
+
+/// How long the worker waits at most, held frames going out meanwhile, before it looks again
+/// whether what it waits for is done ([`Worker::meanwhile`]).
+const MEANWHILE: Duration = Duration::from_secs(1);
+
 /// One way of connecting to a sender, in the race of `connect_control`.
 enum Attempt {
     Link(io::Result<crate::link::LinkClient>),
@@ -513,7 +663,8 @@ enum Attempt {
 }
 
 /// Video messages waiting for the worker, at most: more are dropped on arrival (counted
-/// as [`InputStats::late`]). Only reached when decoding can't keep up and late pictures
+/// as [`InputStats::late`], those of a ring on this machine as [`RingFigures::gone`]). Only
+/// reached when decoding can't keep up and late pictures
 /// aren't skipped ([`InputConfig::skip_late`] off); about 2.5 s at 25 fps.
 const MAX_VIDEO_WAITING: usize = 64;
 /// Sound messages waiting, at most (about 2.7 s of a sender's 32-sample blocks): more are
@@ -525,7 +676,8 @@ const MAX_AUDIO_WAITING: usize = 4096;
 /// busy), so it is skipped. Drop frames, never stall.
 #[derive(Clone)]
 struct Inbox {
-    /// Each with when it was handed in.
+    /// Each with the moment it was handed in: how long it waits here counts to a picture's
+    /// age, and a block of sound says it ([`AudioIn::read`]).
     tx: Sender<(Instant, Incoming)>,
     video_waiting: Arc<AtomicUsize>,
     audio_waiting: Arc<AtomicUsize>,
@@ -591,9 +743,11 @@ struct Worker {
     queue: Arc<Queue>,
     stop: Arc<AtomicBool>,
     tx: Inbox,
-    rx: Receiver<(Instant, Incoming)>,
-    /// When the message being handled was handed in, until it is said of its sound
-    /// ([`AudioIn::read`]).
+    rx: Lanes,
+    /// When the message being handled was handed in ([`Worker::next_message`]), for a
+    /// picture's age.
+    came: Option<Instant>,
+    /// The same, until it is said of its sound ([`AudioIn::read`]).
     read: Option<Instant>,
     /// What belongs to the session, and to its source ([`Worker::replace_session`]).
     session: Session,
@@ -627,6 +781,8 @@ struct Worker {
     /// When joining a session's multicast groups last failed: sessions until
     /// [`MULTICAST_FAILED_PAUSE`] after don't ask for multicast.
     mc_failed: Option<Instant>,
+    /// What is thought of groups nothing came from.
+    mc_doubt: multicast::Doubt,
 }
 
 // Inputs are shared between threads by applications.

@@ -26,6 +26,17 @@ impl Switcher {
         read_title_pictures(&self.shared, title, pictures)
     }
 
+    /// The pictures of `title` that aren't read yet: [`set_title_with`](Self::set_title_with)
+    /// without them reads them itself.
+    pub(crate) fn title_pictures_unread(&self, title: &crate::title::Title) -> Vec<String> {
+        let read = self.shared.titling.title_pictures.lock_ok();
+        let names = title.pictures().into_iter();
+        names
+            .filter(|n| !read.contains_key(*n))
+            .map(str::to_owned)
+            .collect()
+    }
+
     /// Sets a title's layers (§S.16), as a whole, and draws it (at the program's size; on a
     /// mix of another shape it is fitted like any input). The first title loads the fonts,
     /// which can take a moment on a machine with many.

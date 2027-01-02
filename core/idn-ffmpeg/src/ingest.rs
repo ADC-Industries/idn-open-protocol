@@ -28,7 +28,9 @@
 
 use crate::Ffmpeg;
 use crate::ffi::{Demuxer, FileDecoder, Frame, Resampler, Scaler};
-use crate::player::{PassThrough, parse_config, to_annex_b};
+use crate::player::{
+    Make, PassThrough, Said, may_send_ten, parse_config, stream_description, to_annex_b,
+};
 use ffmpeg_sys_next as ff;
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::{
@@ -63,6 +65,12 @@ pub struct IngestConfig {
     /// mixed down). More than 2: the stream's own channels unmixed, the first so many; as
     /// many as it has where that is fewer.
     pub channels: u32,
+    /// Send the pictures of a stream of 10 bits or more in 10 bits (default on; 12-bit ones as
+    /// 10), as [`PlayerConfig::ten_bit`](crate::player::PlayerConfig::ten_bit) does a file's:
+    /// off, or in an output the application described
+    /// ([`OutputConfig::color_info`]) as 8 bits, in 8. `IDN_PLAYER_10BIT=0` turns it off for
+    /// the whole program.
+    pub ten_bit: bool,
 }
 
 impl Default for IngestConfig {
@@ -71,6 +79,7 @@ impl Default for IngestConfig {
             pass_through: true,
             timeout: Duration::from_secs(10),
             channels: 2,
+            ten_bit: true,
         }
     }
 }
@@ -154,6 +163,10 @@ impl EncoderFactory for WithStreamCodecs {
 
     fn open(&self, cfg: &EncoderConfig) -> io::Result<Box<dyn VideoEncoder>> {
         EncoderFactory::open(&*self.0, cfg)
+    }
+
+    fn encodes_ten_bits(&self, codec: Codec) -> bool {
+        EncoderFactory::encodes_ten_bits(&*self.0, codec)
     }
 }
 
@@ -292,7 +305,7 @@ impl Ingest {
         mut out: OutputConfig,
         url: &str,
         ff: Arc<Ffmpeg>,
-        cfg: IngestConfig,
+        mut cfg: IngestConfig,
     ) -> io::Result<Ingest> {
         if let Some(why) = listener_refused(url) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
@@ -303,7 +316,11 @@ impl Ingest {
             policy,
             ..CodecOutput::new(ff)
         });
+        // (Bits the application described its output with stay as it said.)
+        let own_colour = out.color_info.is_none();
         let output = Arc::new(Output::new(publisher, out)?);
+        cfg.ten_bit = may_send_ten(&output, cfg.ten_bit, own_colour);
+        let bits_said = own_colour.then_some(cfg.ten_bit);
         let stop = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(IngestStatus {
             state: "connecting".into(),
@@ -317,6 +334,8 @@ impl Ingest {
                 .spawn(move || {
                     let mut first = true;
                     let mut gate = None;
+                    // (Kept over the stream's returns: what the output was told stays said.)
+                    let mut said = Said::new(bits_said);
                     // (Longer after each try that showed nothing, up to a minute; a stream
                     // that ran starts again at 2 s: a dead address was asked every 2 s for
                     // good.)
@@ -331,10 +350,11 @@ impl Ingest {
                         }
                         first = false;
                         status.lock_ok().state = "connecting".into();
-                        let why = match run(&url, &output, &stop, &status, &cfg, &mut gate) {
-                            Ok(()) => "the stream ended".to_owned(),
-                            Err(e) => shown_in(&e.to_string(), &url),
-                        };
+                        let why =
+                            match run(&url, &output, &stop, &status, &cfg, &mut gate, &mut said) {
+                                Ok(()) => "the stream ended".to_owned(),
+                                Err(e) => shown_in(&e.to_string(), &url),
+                            };
                         status.lock_ok().state = format!("waiting: {why}");
                         if status.lock_ok().pictures > pictures_before {
                             backoff.reset();
@@ -381,6 +401,7 @@ fn run(
     status: &Arc<Mutex<IngestStatus>>,
     cfg: &IngestConfig,
     gate: &mut Option<rtmp::Gate>,
+    said: &mut Said,
 ) -> io::Result<()> {
     let opts = options(url, cfg.timeout);
     let o: Vec<(&str, &str)> = opts.iter().map(|(k, v)| (*k, v.as_str())).collect();
@@ -469,6 +490,12 @@ fn run(
         .map(|s| (s.extradata.clone(), s.channels, s.sample_rate));
     status.lock_ok().state = "receiving".into();
     let (mut scaler, mut scaled): (Option<Scaler>, Option<Frame>) = (None, None);
+    let described = v.map(|v| stream_description(&demux.streams[v]));
+    // (Live: shown as it comes, never turned.)
+    let make = Make {
+        rotation: 0,
+        ten_bit: cfg.ten_bit,
+    };
     let mut resampler: Option<Resampler> = None;
     let mut coded = crate::coded::CodedByPts::<CodedPicture>::new(16);
     let mut coded_audio = crate::coded::CodedByPts::<CodedAudio>::new(32);
@@ -527,13 +554,15 @@ fn run(
                 let as_it_came = ts.and_then(|t| coded.take(t));
                 let stamp = Some(clock.stamp(ts, vtb));
                 let (width, height) = frame.size();
+                if let Some(d) = &described {
+                    said.say(out, &frame, d);
+                }
                 // Nothing takes it: not converted (decoded always, so the next one is
                 // whole). Its compressed picture goes on, as a file's does.
                 if !out.picture_rests(width, height) {
-                    let mut planar =
-                        crate::player::to_planar(frame, &mut scaler, &mut scaled, None)?;
-                    (planar.coded, planar.timestamp) = (as_it_came, stamp);
-                    let _ = out.send_planes(planar);
+                    let mut made = make.sent(frame, &mut scaler, &mut scaled, as_it_came, false)?;
+                    made.frame.timestamp = stamp;
+                    let _ = made.go(out);
                 } else if as_it_came.is_some() {
                     let _ = out.send_planes(PlanarFrame {
                         layout: Fourcc::Shq2,
@@ -542,8 +571,10 @@ fn run(
                         planes: Arc::default(),
                         timestamp: stamp,
                         timecode: None,
+                        own_clock: false,
                         audio: None,
                         coded: as_it_came,
+                        color: None,
                     });
                 }
                 status.lock_ok().pictures += 1;

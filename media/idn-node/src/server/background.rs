@@ -131,6 +131,7 @@ pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
                 core.follow_turn(&mut next_follow_look, unreachable);
                 core.release_turn(&mut found_lost, &mut next_adopt_look);
                 core.adopt_turn(&mut next_adopt_look);
+                core.link_turn();
             }
         }
         // A site found on the network and asked: kept once it approves, else forgotten.

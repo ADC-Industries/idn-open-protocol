@@ -4,7 +4,7 @@
 use super::*;
 
 /// What [`Worker::next_message`] leaves the loop to do.
-enum Next {
+pub(super) enum Next {
     /// A message to handle.
     Message(Incoming),
     /// Nothing: dealt with, or nothing came in time.
@@ -29,7 +29,7 @@ impl Worker {
         queue: Arc<Queue>,
         stop: Arc<AtomicBool>,
     ) -> io::Result<Self> {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel::<(Instant, Incoming)>();
         let tx = Inbox {
             tx,
             video_waiting: Arc::default(),
@@ -62,7 +62,8 @@ impl Worker {
             queue,
             stop,
             tx,
-            rx,
+            rx: Lanes::new(rx),
+            came: None,
             read: None,
             conns: BTreeMap::new(),
             next_conn: 0,
@@ -75,6 +76,7 @@ impl Worker {
             site_seen_enrolled,
             machine_epoch: 0,
             mc_failed: None,
+            mc_doubt: Default::default(),
         })
     }
 
@@ -132,7 +134,7 @@ impl Worker {
             ));
         }
         self.stat(|s| s.hx_key_requests += 1);
-        self.send_active(kind::METADATA, r#"<ndi_video request_keyframe="true"/>"#);
+        self.send_both(kind::METADATA, r#"<ndi_video request_keyframe="true"/>"#);
     }
 
     pub(super) fn send_active(&mut self, k: u16, xml: &str) {
@@ -164,6 +166,7 @@ impl Worker {
             self.release_due();
             self.release_ring_sound(false);
             self.expire_mc();
+            self.look_after_groups();
             let msg = match self.next_message(&mut retry_at) {
                 Next::Message(m) => m,
                 Next::Again => continue,
@@ -181,6 +184,9 @@ impl Worker {
     /// A command of the application: noted, and sent to the source where it is told.
     pub(super) fn on_command(&mut self, c: Command, retry_at: &mut Option<Instant>) {
         let is_metadata = matches!(c, Command::Metadata(_));
+        // What the source does once goes over one road; what each of its sessions with this
+        // input must know, over both.
+        let on_both = !is_metadata && !matches!(c, Command::Identify(_));
         let Some((k, xml)) = self.message_for(c, retry_at) else {
             return;
         };
@@ -194,6 +200,9 @@ impl Worker {
                 "metadata not sent: not connected to the source".into(),
             )),
             None => {}
+        }
+        if on_both {
+            self.send_second(k, &xml);
         }
     }
 
@@ -315,12 +324,14 @@ impl Worker {
             .map_or(most, |at| {
                 at.saturating_duration_since(Instant::now()).min(most)
             })
-            // A pipelined decoder's pictures are collected as they finish: while
-            // access units given to it within the last second still wait for their
-            // pictures. An idle decoder (or one holding a stream's last pictures until
-            // more input comes) is not looked at every 5 ms.
+            // A pipelined decoder's pictures are collected as they finish: it wakes this
+            // thread for each, or, one that can't, is looked at while access units given to
+            // it within the last second still wait for their pictures. An idle decoder (or
+            // one holding a stream's last pictures until more input comes) is not looked at
+            // every 5 ms.
             .min(
-                if self.session.source.decoder.is_some()
+                if !self.video.decoder_wakes
+                    && self.session.source.decoder.is_some()
                     && self
                         .session
                         .source
@@ -337,13 +348,15 @@ impl Worker {
 
     /// Waits for the next thing to arrive. What concerns the worker itself is dealt with
     /// here; a message is given to the loop, for [`Self::handle`].
-    fn next_message(&mut self, retry_at: &mut Option<Instant>) -> Next {
+    pub(super) fn next_message(&mut self, retry_at: &mut Option<Instant>) -> Next {
         let most = self.longest_wait();
         if let Some(s) = &self.sync {
             s.sleeps(Instant::now(), most);
         }
         let came = self.rx.recv_timeout(most);
-        self.read = came.as_ref().ok().map(|(at, _)| *at);
+        // (When it was handed in, however long it lay in its lane.)
+        let at = came.as_ref().ok().map(|(at, _)| *at);
+        (self.came, self.read) = (at, at);
         let came = came.map(|(_, m)| m);
         if let Some(s) = &self.sync {
             s.awake(Instant::now());
@@ -365,8 +378,13 @@ impl Worker {
                 }
                 Next::Again
             }
+            Ok(Incoming::Road(id, r)) => {
+                self.on_road(id, *r);
+                Next::Again
+            }
             Ok(Incoming::Decoded) => {
                 self.collect_ahead(false);
+                self.poll_decoder();
                 Next::Again
             }
             Ok(Incoming::Announced(a)) => {
@@ -494,7 +512,12 @@ impl Worker {
             self.retire_old_session(); // the link carries the media now
         }
         self.queue.via.add(what, via);
-        let received = Instant::now();
+        if matches!(f.kind, kind::VIDEO | kind::AUDIO) {
+            self.group_heard(via);
+        }
+        // A picture's time here counts from its arrival, the wait for this thread included.
+        // (Sound's from now: its receivers judge by when they had it.)
+        let came = self.came.take();
         match f.kind {
             kind::CONTROL | kind::METADATA => {
                 self.on_text(&f, from_conn);
@@ -502,8 +525,8 @@ impl Worker {
                     return Some(r);
                 }
             }
-            kind::VIDEO => self.on_video(f, via, received),
-            kind::AUDIO => self.on_audio(f, via, received),
+            kind::VIDEO => self.on_video(f, via, came.unwrap_or_else(Instant::now)),
+            kind::AUDIO => self.on_audio(f, via, Instant::now()),
             k => self.log(format!(
                 "<- unknown kind {k} ({} + {} bytes), ignored",
                 f.ext.len(),
@@ -561,6 +584,7 @@ impl Worker {
             // Dealt with where they arrive ([`Self::next_message`]).
             Incoming::Resolved(_)
             | Incoming::Upgrade(..)
+            | Incoming::Road(..)
             | Incoming::Decoded
             | Incoming::Announced(_)
             | Incoming::RouterLook(_)
@@ -571,6 +595,17 @@ impl Worker {
     /// A control connection ended. Returns `Some(reason)` when it was the active source's.
     fn control_closed(&mut self, c: u32, r: io::Result<Option<Frame>>) -> Option<String> {
         self.conns.remove(&c);
+        if self.session.roads.is_second(c) {
+            self.second_closed();
+            return None;
+        }
+        // Its other road goes on.
+        if c == self.active {
+            let closed = self.session.link.as_ref().and_then(|l| l.close_reason());
+            if self.take_over(closed.as_deref().unwrap_or("closed by the source"), false) {
+                return None;
+            }
+        }
         if c == self.active {
             // Also for a routed session: the routing source re-sends the route only when it
             // changes, so start again from it (§1.8).

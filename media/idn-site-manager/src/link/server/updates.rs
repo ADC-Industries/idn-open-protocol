@@ -282,8 +282,9 @@ impl SiteManager {
         }
     }
 
-    /// What machine `m` said last of an install (`node/update`): (state, version).
-    fn update_state(&self, m: &Machine) -> Option<(String, String)> {
+    /// What machine `m` said last of an install (`node/update`): (state, version), and the
+    /// error.
+    fn update_state(&self, m: &Machine) -> Option<((String, String), String)> {
         if m.topic.is_empty() {
             return None;
         }
@@ -296,7 +297,7 @@ impl SiteManager {
             .filter_map(|msg| serde_json::from_slice::<serde_json::Value>(&msg.payload).ok())
             .map(|v| {
                 let s = |k: &str| v["value"][k].as_str().unwrap_or("").to_owned();
-                (s("state"), s("version"))
+                ((s("state"), s("version")), s("error"))
             })
             .next()
     }
@@ -373,10 +374,14 @@ impl crate::updates::UpdateWay for LinkWay {
             .into_iter()
             .filter(|m| !m.revoked)
             .map(|m| {
+                let (update, error) = sm.update_state(&m).unzip();
                 let facts = crate::updates::UpdateFacts {
                     name: m.name.clone(),
                     carrier: m.carrier.clone(),
-                    update: sm.update_state(&m),
+                    update,
+                    error: error.unwrap_or_default(),
+                    // (Said again when the Node starts, an old one too.)
+                    heard_ms: None,
                     tags: m.tags.clone(),
                 };
                 (m.fingerprint, facts)

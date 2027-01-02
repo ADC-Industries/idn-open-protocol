@@ -802,6 +802,21 @@ impl NodeCore {
         true
     }
 
+    /// The active site is reached on the network at `at`: its link's addresses in numbers are
+    /// tried there too, before the others ([`crate::link::sites::urls_at`]); true when that is
+    /// new. Only for an address where the site has shown its certificate.
+    pub(in crate::server) fn link_to(&self, at: std::net::Ipv4Addr) -> bool {
+        use crate::link::sites::SiteStore as _;
+        let Ok(Some(site)) = self.active_checked() else {
+            return false;
+        };
+        let Some(urls) = crate::link::sites::urls_at(&site.urls, at) else {
+            return false;
+        };
+        self.keep_urls(&site.slot, &urls);
+        true
+    }
+
     /// Whether a site found on the network (its CA's fingerprint `ca`) is one this
     /// machine remembers already, joined or waiting (it is never asked to join again).
     pub(in crate::server) fn remembers_ca(&self, ca: &str) -> bool {

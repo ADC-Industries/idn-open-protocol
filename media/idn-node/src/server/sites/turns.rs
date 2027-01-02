@@ -56,6 +56,26 @@ const FOUND_LOST: Duration = Duration::from_secs(30);
 /// taken and never answered is not taken again every half minute).
 const FOUND_AGAIN: Duration = Duration::from_secs(60);
 
+/// How long the active site's Site Manager is out of reach before it is looked for at
+/// another address, and how often it is then looked for.
+const FOLLOW_AFTER: Duration = Duration::from_secs(10);
+const FOLLOW_EVERY: Duration = Duration::from_secs(30);
+
+/// Whether the Site Manager kept at `server` is to be looked for at another address `now`: an
+/// address in numbers, out of reach since `unreachable` ([`FOLLOW_AFTER`]), and the next look
+/// due. For as long as that lasts, and on whatever network this machine is: it may be there
+/// long before its Site Manager is.
+fn follow_due(
+    server: Option<&str>,
+    unreachable: Option<Instant>,
+    next_look: Instant,
+    now: Instant,
+) -> bool {
+    server.is_some_and(|a| kept_numbers(a).is_some())
+        && unreachable.is_some_and(|t| now.saturating_duration_since(t) >= FOLLOW_AFTER)
+        && now >= next_look
+}
+
 impl NodeCore {
     /// Each round of the site loop: the active site's record kept up to date (its id once
     /// it approved, its name, this machine's role, where it was reached, when it was last
@@ -386,26 +406,32 @@ impl NodeCore {
         next_look: &mut Instant,
         unreachable: Option<Instant>,
     ) {
-        let Some(since) = unreachable else {
+        if unreachable.is_none() {
             return;
-        };
-        let s = self.settings();
-        let numbers = s
-            .server
-            .as_deref()
-            .is_some_and(|a| kept_numbers(a).is_some());
+        }
+        let (s, now) = (self.settings(), Instant::now());
         if s.site.is_none()
-            || !numbers
-            || since.elapsed() < Duration::from_secs(10)
-            || Instant::now() < *next_look
+            || !follow_due(s.server.as_deref(), unreachable, *next_look, now)
             || self.runs_own_site_now(&s)
         {
             return;
         }
-        *next_look = Instant::now() + Duration::from_secs(30);
+        *next_look = now + FOLLOW_EVERY;
         self.look_for_site(|core, found| {
             core.follow_lan(found, &|slot, at| core.proves_site(slot, at));
         });
+    }
+
+    /// While the link is down and the active site's Site Manager is connected on the network:
+    /// the link tries it at that address too ([`Self::link_to`]). (Its addresses came from the
+    /// link itself alone: with all of them out of date it never came up again.)
+    pub(in crate::server) fn link_turn(&self) {
+        if self.link_now().is_none_or(|l| l.connected) || self.runs_own_site_now(&self.settings()) {
+            return;
+        }
+        if let Some(at) = self.active_address().and_then(|(_, a)| a.parse().ok()) {
+            self.link_to(at);
+        }
     }
 
     /// The network looked at for sites on a thread of its own, and `then` what was found.
@@ -649,6 +675,31 @@ mod tests {
             assert!(Instant::now() < end, "carried over, and the older one gone");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// A Site Manager out of reach at an address in numbers is looked for from 10 s on, every
+    /// 30 s without end, whichever network the address was of; one kept as a name isn't.
+    #[test]
+    fn a_site_manager_out_of_reach_is_looked_for_without_end() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        for server in ["192.168.10.10:5959", "10.20.30.40:5959", "172.16.0.5"] {
+            let mut looks = Vec::new();
+            let mut next = start;
+            for s in (0..6 * 3600).step_by(2) {
+                if follow_due(Some(server), Some(start), next, at(s)) {
+                    looks.push(s);
+                    next = at(s) + FOLLOW_EVERY;
+                }
+            }
+            assert_eq!(looks[..3], [10, 40, 70], "{server}");
+            assert!(looks.windows(2).all(|w| w[1] - w[0] == 30), "{server}");
+            assert!(looks.last().is_some_and(|s| s + 30 >= 6 * 3600), "{server}");
+        }
+        let due = |server, unreachable| follow_due(server, unreachable, start, at(60));
+        assert!(!due(Some("192.168.10.10:5959"), None), "it is reached");
+        assert!(!due(Some("sm.example:5959"), Some(start)));
+        assert!(!due(None, Some(start)));
     }
 
     /// The auto-switch's choice (§N.43.2): the one other remembered site found; none

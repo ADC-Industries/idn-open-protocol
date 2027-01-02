@@ -5,6 +5,7 @@ use super::*;
 use crate::gpu_planes::plane_sizes;
 #[cfg(target_os = "linux")]
 use crate::gpu_planes::read_back;
+use idn_common::sync::LockOk as _;
 
 /// A screen's pictures made planar on a GPU of the capture's own while what takes them
 /// takes them there (§E.27): a receiver whose SpeedHQ is encoded on the GPU (an NDI
@@ -17,6 +18,9 @@ pub(super) struct OnGpu {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) hand: idn_open_protocol::gpu::GpuHandIn,
     conv: idn_open_protocol::rgb_gpu::RgbToPlanes,
+    /// The first error its device reported, whoever worked there (the output's encoders do
+    /// too): the capture gives the GPU up on it.
+    errors: idn_open_protocol::gpu::ErrorSlot,
     /// Its pictures' read-back buffers.
     #[cfg(target_os = "linux")]
     down: idn_open_protocol::gpu::ReadBuffers,
@@ -34,7 +38,7 @@ impl OnGpu {
             return None;
         }
         // A second sink for the same output (the direct stream failed: the screen share
-        // instead) takes the device the first gave it: no second device opened and given
+        // instead) takes the device the first gave it: no second device opened and given.
         let hand = match output.gpu() {
             Some(hand) => hand,
             None => {
@@ -43,7 +47,10 @@ impl OnGpu {
                 hand
             }
         };
+        // (A capture's own, always: nobody else gave this output one.)
+        let errors = idn_open_protocol::gpu::catch_errors(&hand.device);
         Some(OnGpu {
+            errors,
             conv: idn_open_protocol::rgb_gpu::RgbToPlanes::new(&hand),
             hand,
             #[cfg(target_os = "linux")]
@@ -52,9 +59,15 @@ impl OnGpu {
         })
     }
 
+    /// `Err` once the device reported an error.
+    fn works(&self) -> io::Result<()> {
+        let error = self.errors.lock_ok().take();
+        error.map_or(Ok(()), |e| Err(io::Error::other(format!("GPU: {e}"))))
+    }
+
     /// A picture already planar on this GPU (a Wayland desktop's, DMA-BUF), timestamped
     /// `taken`, sent from there: its samples read back only while a receiver takes them
-    /// in memory.
+    /// in memory. Whether it was sent; `Err`: the GPU is to be given up.
     #[cfg(target_os = "linux")]
     pub(super) fn send_picture(
         &self,
@@ -63,7 +76,8 @@ impl OnGpu {
         h: usize,
         pic: &idn_open_protocol::gpu::GpuPicture,
         taken: Option<i64>,
-    ) {
+    ) -> io::Result<bool> {
+        self.works()?;
         if output.samples_wanted() {
             let sizes = plane_sizes(pic);
             match read_back(&sizes, pic, &self.hand, &self.down) {
@@ -74,16 +88,21 @@ impl OnGpu {
                         &pic.planes,
                     );
                 }
-                Err(e) => idn_open_protocol::log::log(&format!("capture: {e}")),
+                Err(e) => {
+                    idn_open_protocol::log::log(&format!("capture: {e}"));
+                    return Ok(false);
+                }
             }
         } else {
             OnGpu::send_sizes(output, w, h, pic, taken);
         }
+        Ok(true)
     }
 
     /// The picture (`data`, RGB rows `stride` apart, BGRA with `bgr`, its timestamp
     /// `taken`) sent from the GPU, `cpu` making its planes in memory if they are wanted
-    /// too; false (not sent) while nothing takes it on the GPU.
+    /// too; false (not sent) while nothing takes it on the GPU. `Err`, not sent: the GPU is to
+    /// be given up.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn send(
         &mut self,
@@ -96,6 +115,7 @@ impl OnGpu {
         taken: Option<i64>,
         cpu: impl FnOnce() -> io::Result<idn_open_protocol::api::PlanarFrame>,
     ) -> io::Result<bool> {
+        self.works()?;
         let on = output.wants_gpu_pictures();
         if on != self.on {
             self.on = on;
@@ -113,6 +133,7 @@ impl OnGpu {
             .conv
             .convert(data, w, h, stride, bgr, &cfg)
             .map_err(io::Error::other)?;
+        self.works()?;
         if output.samples_wanted() {
             let mut f = cpu()?;
             f.timestamp = taken;
@@ -150,8 +171,10 @@ impl OnGpu {
             planes: Arc::new(planes),
             timestamp: taken,
             timecode: None,
+            own_clock: false,
             audio: None,
             coded: None,
+            color: None,
         }
     }
 }

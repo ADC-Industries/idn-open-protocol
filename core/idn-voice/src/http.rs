@@ -8,6 +8,7 @@ use crate::model::{
     Access, Allowed, Channel, Kind, Latency, Settings, SwitchesGiven, channel_name_error,
     iem_source_error, valid_name,
 };
+use crate::pushes::DataAcks;
 use crate::{User, Voice};
 use axum::body::Bytes;
 use axum::extract::ws::WebSocketUpgrade;
@@ -546,6 +547,10 @@ struct WsQuery {
     have: Option<String>,
     /// `first`: signed in by the first message (`auth`), not the upgrade.
     auth: Option<String>,
+    /// `1`: the client acknowledges app data pushes, ...
+    data_ack: Option<String>,
+    /// ... and the stream of them it had (`data_from` of its last `hello`).
+    data_from: Option<String>,
 }
 
 async fn ws(
@@ -642,10 +647,11 @@ async fn ws(
     }));
     let resume = q.resume.filter(|_| who.handset.is_some());
     let have = q.have.filter(|_| resume.is_some());
+    let acks = DataAcks::of(q.data_ack.and_then(|v| v.parse().ok()), q.data_from);
     // (To the server 64 KiB, as the link's frames; from it up to 4 MiB, `MAX_FROM_SERVER`,
     // held to in session.rs.)
     up.max_message_size(crate::link::MAX_FRAME)
-        .on_upgrade(move |socket| crate::ws::session(v, socket, who, peer_ip, resume, have))
+        .on_upgrade(move |socket| crate::ws::session(v, socket, who, peer_ip, resume, have, acks))
 }
 
 #[derive(Deserialize)]

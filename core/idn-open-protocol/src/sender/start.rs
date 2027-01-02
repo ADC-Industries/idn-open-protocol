@@ -39,7 +39,7 @@ impl Sender {
             multicast,
             codec_hub,
         } = Output::start(cfg, site.clone())?;
-        let mc_demand = shared.mc_demand.clone();
+        let (mc_demand, sound) = (shared.mc_demand.clone(), shared.sound.clone());
         let mc_group = shared.announcement.as_ref().and_then(|a| a.group.clone());
         // What the sender keeps of it: the door takes the rest with it.
         let (clients, stop) = (shared.clients.clone(), shared.stop.clone());
@@ -60,6 +60,7 @@ impl Sender {
             accepting: Mutex::new(Some(accepting)),
             totals,
             multicast,
+            sound,
             mc_demand,
             mc_group,
             codec_hub,
@@ -67,6 +68,7 @@ impl Sender {
             taps: Mutex::default(),
             tap_wanted: Mutex::default(),
             taps_422: Mutex::default(),
+            taps_later: Mutex::default(),
             #[cfg(feature = "gpu")]
             gpu_copies: Default::default(),
             #[cfg(feature = "gpu")]
@@ -89,7 +91,7 @@ impl Sender {
 
     /// Goes on under the full name `name` with the encryption `secure`: for every receiver
     /// that comes in from now on, those here as they are. (For a sender that refused every
-    /// receiver so far.)
+    /// receiver so far, or sent unencrypted on this machine only.)
     pub(crate) fn set_site(&self, name: String, secure: crate::secure::SecureConfig) {
         *self.site.lock_ok() = Some((name, secure));
     }
@@ -179,6 +181,7 @@ fn codec_hub(cfg: &SenderConfig, cache: &EncodeCache) -> Option<Arc<CodecHub>> {
         slots: Mutex::default(),
         coded: Mutex::default(),
         plain: Default::default(),
+        deep: Default::default(),
         passed: Default::default(),
         encoded: Default::default(),
         #[cfg(feature = "gpu")]
@@ -195,28 +198,38 @@ struct Output {
 }
 
 impl Output {
-    /// Looks for the encoders, then starts the multicast stream where `cfg` has one.
+    /// Looks for the encoders, then starts the multicast stream where `cfg` has one, and the
+    /// sound's thread.
     fn start(cfg: SenderConfig, site: LaterSite) -> io::Result<Self> {
         let color = Arc::new(Mutex::new(cfg.color.clone()));
         let stop = Arc::new(AtomicBool::new(false));
-        let mc_demand: Arc<Mutex<(usize, usize)>> = Default::default();
+        let mc_demand: Arc<BoostMutex<(usize, usize)>> = Default::default();
         let cache: Arc<EncodeCache> = Default::default();
         let codec_hub = codec_hub(&cfg, &cache);
         if let Some(h) = &codec_hub {
             let _ = cache.codec.set(h.clone());
         }
-        let (multicast, announcement) = if cfg.multicast {
-            let (tx, offer) = start_multicast(
+        let (multicast, announcement, group) = if cfg.multicast {
+            let (tx, offer, group) = start_multicast(
                 cfg.quality,
                 &cfg.mc,
                 stop.clone(),
                 mc_demand.clone(),
                 cache.clone(),
             )?;
-            (Some(tx), Some(Arc::new(offer)))
+            (Some(tx), Some(Arc::new(offer)), Some(group))
         } else {
-            (None, None)
+            (None, None, None)
         };
+        let sound = Arc::new(SoundOut::default());
+        // (A routing source sends its receivers on, and no sound.)
+        if cfg.route.is_none()
+            && let Err(e) = sound.start(&cfg.name, cache.clone(), group)
+        {
+            // (The multicast stream's thread goes too.)
+            stop.store(true, Ordering::Relaxed);
+            return Err(e);
+        }
         Ok(Output {
             shared: Shared {
                 cfg,
@@ -226,6 +239,7 @@ impl Output {
                 metadata: Default::default(),
                 announcement,
                 mc_demand,
+                sound,
                 cache,
                 totals: Default::default(),
                 tally_hub: Default::default(),
@@ -248,7 +262,8 @@ struct Shared {
     stop: Arc<AtomicBool>,
     metadata: Arc<Mutex<Vec<(String, String, Trust)>>>,
     announcement: Option<Arc<McOffer>>,
-    mc_demand: Arc<Mutex<(usize, usize)>>,
+    mc_demand: Arc<BoostMutex<(usize, usize)>>,
+    sound: Arc<SoundOut>,
     cache: Arc<EncodeCache>,
     totals: Arc<SendTotals>,
     tally_hub: Arc<TallyHub>,
@@ -307,6 +322,7 @@ impl Shared {
             metadata: self.metadata.clone(),
             multicast_announcement: self.announcement.clone(),
             mc_demand: self.mc_demand.clone(),
+            sound: self.sound.clone(),
             cache: self.cache.clone(),
             client,
             unproven: self.unproven.clone(),
@@ -461,6 +477,7 @@ mod tests {
                     codec: None,
                     route: None,
                     identify: false,
+                    networks: Default::default(),
                 },
                 site: Default::default(),
                 clients: Default::default(),
@@ -468,6 +485,7 @@ mod tests {
                 metadata: Default::default(),
                 announcement: None,
                 mc_demand: Default::default(),
+                sound: Default::default(),
                 cache: Default::default(),
                 totals: Default::default(),
                 tally_hub: Default::default(),

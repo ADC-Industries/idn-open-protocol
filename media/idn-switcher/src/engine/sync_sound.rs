@@ -96,9 +96,9 @@ impl SyncSound {
 }
 
 /// Looks at each input whose frame synchroniser is at work, and notes how much of its sound's
-/// wait is for that: by the frame clock, each frame.
-pub(super) fn note_sound_held(inputs: &BTreeMap<u32, Arc<Slot>>, frame_ms: f32) {
-    for slot in inputs.values() {
+/// wait is for that: by the frame clock, each frame, by the frame's own `delays`.
+pub(super) fn note_sound_held(delays: &Delays, inputs: &BTreeMap<u32, Arc<Slot>>, frame_ms: f32) {
+    for (&id, slot) in inputs {
         let s = &slot.sound;
         let mut sync = s.sync.lock_ok();
         if !sync_works(slot) {
@@ -110,8 +110,9 @@ pub(super) fn note_sound_held(inputs: &BTreeMap<u32, Arc<Slot>>, frame_ms: f32) 
         }
         let hold = sync.look(&Seen {
             came: s.came_to.load(Ordering::Relaxed),
-            picture: s.picture_ts.load(Ordering::Relaxed),
-            waited_ms: slot.pics.sync_us.load(Ordering::Relaxed) as f32 / 1000.0,
+            picture: delays.time(id),
+            // (That picture's own wait, not the last one's that came.)
+            waited_ms: delays.wait_us(id) as f32 / 1000.0,
             short_ms: input_lined_up(slot).short_ms,
             frame_ms,
         });

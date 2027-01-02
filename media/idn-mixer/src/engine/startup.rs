@@ -192,6 +192,7 @@ pub(super) fn shared(
     let iem_meter_hz = desk.settings().iem_meter_hz;
     iem.set_frame_ms(desk.settings().iem_frame_ms);
     let behind_ms = desk.settings().behind_ms;
+    let mdns_fallback = desk.settings().mdns_fallback.unwrap_or(cfg.mdns_fallback);
     let rate = desk.rate_hz();
     let dir = cfg.state_dir.as_deref();
     let snapshot_order = taken(
@@ -323,6 +324,7 @@ pub(super) fn shared(
         feedback: Mutex::new(Some(Box::new(crate::feedback::Watch::new(rate)))),
         osc: Default::default(),
         late_node,
+        mdns_fallback: mdns_fallback.into(),
         cfg,
     })
 }
@@ -384,6 +386,7 @@ pub(super) fn router(shared: &Arc<Shared>, inputs: usize) -> io::Result<Option<R
             lossless: true,
             // The desk asks its inputs' transmitters to identify (§M.30).
             identify: true,
+            mdns_fallback: shared.mdns_fallback.clone(),
         },
         move |ev| routed.on_event(ev),
     );
@@ -455,6 +458,8 @@ impl RoutedInputs {
                 let block = Unnumbered {
                     rate: b.audio.header.sample_rate,
                     stamp: stamp_of(b.audio.header.timestamp),
+                    // (As the desk's network sources are waited for.)
+                    room: FeedRoom::Desk,
                 };
                 e.unnumbered_arrived(b.tx, block, channels, map, b.latency_ms)
             }

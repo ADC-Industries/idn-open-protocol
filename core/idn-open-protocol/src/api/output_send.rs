@@ -2,9 +2,16 @@
 //! tally, live settings and statistics.
 
 use super::*;
+use crate::picture::{Depth, Planes8};
 
 /// The longest side of a picture.
 const MAX_SIDE: usize = crate::shq::Limits::MAX_SIDE as usize;
+
+/// The clock mark of a picture (idn-clock.md §C.3): none on a clock of the source's own
+/// ([`VideoFrame::own_clock`]) or without a usable site clock.
+pub(super) fn picture_mark(own_clock: bool) -> Option<String> {
+    super::output_audio::sound_mark(own_clock, false)
+}
 
 impl Output {
     /// The full name receivers see, `HOST (name)`.
@@ -20,11 +27,13 @@ impl Output {
 
     /// Hands a frame to the output. Never blocks: if the previous frame hasn't been taken
     /// yet, it is replaced (the newest frame wins). Conversion and encoding happen on the
-    /// output's own thread.
+    /// output's own thread. Its sound, if it has any, doesn't wait for that: it goes out at
+    /// once, as with [`send_audio`](Output::send_audio), also when the picture is replaced.
     ///
     /// Errors: [`SendError::BadFrame`] if the size, stride or buffer length don't match;
-    /// [`SendError::Closed`] once the output is stopping.
-    pub fn send(&self, frame: VideoFrame) -> Result<(), SendError> {
+    /// [`SendError::BadAudio`] if its sound can't be sent; [`SendError::Closed`] once the
+    /// output is stopping.
+    pub fn send(&self, mut frame: VideoFrame) -> Result<(), SendError> {
         if self.shared.stop.load(Ordering::Relaxed) {
             return Err(SendError::Closed);
         }
@@ -69,57 +78,47 @@ impl Output {
         }
         if let Some(a) = &frame.audio {
             check_audio(a)?;
-            self.tell_node_channels(a);
         }
         self.say_large(w, h);
         // Counted only once accepted.
         self.shared.submitted.fetch_add(1, Ordering::Relaxed);
         *self.shared.size.lock_ok() = (frame.width, frame.height);
-        let mut frame = frame;
-        let own = frame.audio.as_ref().map_or(0, |a| a.channels[0].len());
-        let mut carried = 0;
-        let mut slot = self.shared.slot.lock_ok();
-        if let Some((old, _, _)) = slot.take() {
+        // The picture's times are those of its hand-over, not of when the worker gets to
+        // it. Both are settled here, before its sound leaves with the same ones.
+        let timestamp = *frame.timestamp.get_or_insert_with(now_100ns);
+        let timecode = self.picture_timecode(frame.timecode, Instant::now());
+        // Its sound goes now: it isn't kept waiting for a conversion, nor for the picture
+        // before this one.
+        if let Some(a) = frame.audio.take() {
+            self.send_audio(
+                a,
+                AudioOptions {
+                    timecode: Some(timecode),
+                    timestamp: Some(timestamp),
+                    own_clock: frame.own_clock,
+                    ..Default::default()
+                },
+            )?;
+        }
+        let old = self.shared.slot.lock_ok().replace((frame, timecode));
+        if old.is_some() {
             self.shared.replaced.fetch_add(1, Ordering::Relaxed);
-            // The replaced frame's picture is dropped, but not its audio: it goes out
-            // ahead of the new frame's, when the formats allow joining them.
-            frame.audio = match (old.audio, frame.audio.take()) {
-                (Some(mut o), Some(n))
-                    if o.sample_rate == n.sample_rate && o.channels.len() == n.channels.len() =>
-                {
-                    // At most a second is kept if the output falls far behind, and never
-                    // more than one block may carry (check_audio), or every receiver
-                    // would drop the joined block.
-                    let keep = (o.sample_rate as usize)
-                        .min(crate::media::MAX_AUDIO_SAMPLES)
-                        .min(crate::media::MAX_AUDIO_TOTAL / o.channels.len().max(1));
-                    // (Each channel taken back when nothing else holds it, else copied.)
-                    for (a, b) in o.channels.iter_mut().zip(n.channels) {
-                        let mut joined = std::mem::take(a).into_vec();
-                        joined.extend_from_slice(&b);
-                        let excess = joined.len().saturating_sub(keep);
-                        joined.drain(..excess);
-                        *a = joined.into();
-                    }
-                    Some(o)
-                }
-                (o, None) => o,
-                (_, n) => n,
-            };
-            carried = frame
-                .audio
-                .as_ref()
-                .map_or(0, |a| a.channels[0].len())
-                .saturating_sub(own);
         }
-        // The picture's time is when it was handed over, not when the worker gets to it.
-        if frame.timestamp.is_none() {
-            frame.timestamp = Some(now_100ns());
-        }
-        *slot = Some((frame, Instant::now(), carried));
-        drop(slot);
         self.shared.ready.notify_one();
         Ok(())
+    }
+
+    /// The timecode of a picture handed over at `at`: the caller's (`given`), else the
+    /// output's clock, evenly spaced while pictures keep coming at the frame rate.
+    fn picture_timecode(&self, given: Option<i64>, at: Instant) -> i64 {
+        let frame_dur = self.shared.format.lock_ok().frame_dur() as i64;
+        let mut expected = self.shared.picture_timecode.lock_ok();
+        let timecode = given.unwrap_or_else(|| {
+            let now = self.shared.clock.at(at);
+            clock_tc(now, *expected, frame_dur / 2, frame_dur / 8)
+        });
+        *expected = Some(timecode.saturating_add(frame_dur));
+        timecode
     }
 
     /// Sends an XML metadata message to the connected receivers (those that haven't turned
@@ -238,15 +237,27 @@ impl Output {
 
     /// As [`send_planes`](Output::send_planes), with the same picture above 8 bits beside
     /// it: `precise` has its Y, Cb and Cr at the same sizes, 16 bits a sample (an 8-bit
-    /// value v as v × 256, a 10-bit one as v × 64), and `f`'s planes the 8-bit rounding of
-    /// them, for receivers and taps that take no more. For 4:2:2 (SHQ2) and 4:2:0 (SHQ0)
-    /// pictures. Say the bits with [`set_bits`](Output::set_bits).
+    /// value v as v × 256, a 10-bit one as v × 64). `f`'s planes are the 8-bit rounding of
+    /// them, for receivers and taps that take no more, or have their sizes and no samples
+    /// ([`sizes_only`](crate::picture::sizes_only)): then they are made when, and only if,
+    /// somebody takes them. For 4:2:2 (SHQ2) and 4:2:0 (SHQ0) pictures. Say the bits with
+    /// [`set_bits`](Output::set_bits).
     ///
     /// Errors: [`SendError::BadFrame`] if either's planes don't match the layout and size.
     pub fn send_planes_precise(
         &self,
         f: PlanarFrame,
         precise: Arc<Vec<crate::shq::Plane16>>,
+    ) -> Result<(), SendError> {
+        self.send_planes_precise_by(f, precise, |m| self.sender.send(m))
+    }
+
+    /// [`send_planes_precise`](Output::send_planes_precise), the frame sent by `send`.
+    pub(super) fn send_planes_precise_by(
+        &self,
+        f: PlanarFrame,
+        precise: Arc<Vec<crate::shq::Plane16>>,
+        send: impl FnOnce(MediaFrame),
     ) -> Result<(), SendError> {
         let sizes = f.layout.plane_sizes(f.width, f.height);
         let ok = matches!(f.layout, Fourcc::Shq0 | Fourcc::Shq2)
@@ -262,7 +273,7 @@ impl Output {
                 f.width, f.height, f.layout
             )));
         }
-        self.send_planes_with(f, true, Some(precise), |m| self.sender.send(m))
+        self.send_planes_with(f, true, Some(precise), send)
     }
 
     /// [`send_planes`](Output::send_planes), the frame (unless compressed) sent by `send`.
@@ -342,6 +353,9 @@ impl Output {
         // Compressed only (no planes): for a source that skips making pictures while
         // nothing needs them ([`Output::needs_pictures`]).
         let coded_only = f.planes.is_empty() && f.coded.is_some();
+        // Above 8 bits, the 8-bit planes left to be made ([`Planes8`]).
+        let to_make = precise.is_some() && f.planes.iter().all(|p| p.data.is_empty());
+        let filled = samples && !to_make;
         let ok = w > 0
             && h > 0
             && w <= MAX_SIDE
@@ -350,7 +364,7 @@ impl Output {
                 || f.planes.len() == sizes.len()
                     && f.planes.iter().zip(&sizes).all(|(p, &(pw, ph))| {
                         (p.width, p.height) == (pw, ph)
-                            && p.data.len() == if samples { pw * ph } else { 0 }
+                            && p.data.len() == if filled { pw * ph } else { 0 }
                     }));
         if !ok {
             return Err(SendError::BadFrame(format!(
@@ -375,12 +389,17 @@ impl Output {
             Some(a) => (a.channels, a.sample_rate),
             None => (Vec::new(), 48_000),
         };
+        let planes = match &precise {
+            Some(p) if to_make => Planes8::from_sixteen(p.clone()),
+            _ => f.planes.into(),
+        };
         let m = MediaFrame {
             captions: self.shared.captions.lock_ok().take().unwrap_or_default(),
             fourcc: f.layout,
             width: w,
             height: h,
-            planes: f.planes,
+            planes,
+            color: f.color,
             frame_rate: format.frame_rate,
             // (Fields need samples to be taken apart, and 4:2:0 has no fields, §3.10.1.)
             interlaced: format.interlaced && samples && h > 1 && f.layout != Fourcc::Shq0,
@@ -389,8 +408,8 @@ impl Output {
             timecode,
             timestamp: f.timestamp.unwrap_or_else(now_100ns),
             // Site time, as sound sent alone says (§C.3): synced receivers on the same
-            // grandmaster need no measured offset (§E.14.3). Goes with its sound too.
-            metadata: clock_tag(),
+            // grandmaster need no measured offset (§E.14.3). Not on a clock of its own.
+            metadata: picture_mark(f.own_clock),
             content_id: Some(content_id),
             precise,
             ..Default::default()
@@ -453,10 +472,11 @@ impl Output {
 
     /// Calls `f` with each picture and audio block this output sends, from now on, until
     /// the returned [`Tap`] is dropped: what a recorder or streaming gateway needs
-    /// (`idn-ffmpeg`). `f` runs on the output's thread and must return at once (hand
-    /// the frame to another thread).
+    /// (`idn-ffmpeg`). `f` runs on the thread that sends (for sound the caller's of
+    /// [`send_audio`](Output::send_audio) or [`send`](Output::send)) and must return at once
+    /// (hand the frame to another thread).
     pub fn tap(&self, f: impl Fn(&TappedFrame) + Send + Sync + 'static) -> Tap {
-        self.tap_by(None, false, f)
+        self.tap_by(None, None, f)
     }
 
     /// As [`tap`](Output::tap), wanting pictures only while `wanted` says so (a gateway
@@ -468,21 +488,26 @@ impl Output {
         wanted: impl Fn() -> bool + Send + Sync + 'static,
         f: impl Fn(&TappedFrame) + Send + Sync + 'static,
     ) -> Tap {
-        self.tap_by(Some(Arc::new(wanted)), false, f)
+        self.tap_by(Some(Arc::new(wanted)), None, f)
     }
 
+    /// A tap, wanting pictures while `wanted` says so (`None`: always), that takes them on
+    /// the GPU with at most `on_gpu` a sample (`None`: not there).
     pub(super) fn tap_by(
         &self,
         wanted: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
-        on_gpu: bool,
+        on_gpu: Option<Depth>,
         f: impl Fn(&TappedFrame) + Send + Sync + 'static,
     ) -> Tap {
+        #[cfg(feature = "gpu")]
+        let (eight, gpu_of) = (self.sender.gpu_in_eight(), self.sender.gpu_of_frames());
         let call: crate::sender::FrameTap = Arc::new(move |m: &Arc<MediaFrame>| {
             f(&TappedFrame {
                 layout: m.fourcc,
                 width: m.width,
                 height: m.height,
-                planes: m.planes.clone(),
+                planes: m.planes.for_tap(),
+                color: m.color.unwrap_or_default(),
                 frame_rate: m.frame_rate,
                 timecode: m.timecode,
                 timestamp: m.timestamp,
@@ -491,12 +516,18 @@ impl Output {
                 account: m.account,
                 captions: m.captions.clone(),
                 #[cfg(feature = "gpu")]
-                gpu: m.gpu.clone(),
+                gpu: match on_gpu {
+                    Some(Depth::Sixteen) => m.gpu.clone(),
+                    Some(Depth::Eight) => eight(m),
+                    None => (m.gpu.clone()).filter(|g| g.desc.depth == Depth::Eight),
+                },
+                #[cfg(feature = "gpu")]
+                gpu_hand: m.gpu.as_ref().and_then(|_| gpu_of(m)),
                 precise: m.precise.clone(),
             })
         });
         #[cfg(feature = "gpu")]
-        let id = match (wanted, on_gpu) {
+        let id = match (wanted, on_gpu.is_some()) {
             (Some(w), true) => self.sender.tap_gpu_while(w, call),
             (Some(w), false) => self.sender.tap_while(w, call),
             (None, true) => self.sender.tap_gpu(call),
@@ -528,6 +559,38 @@ impl Output {
         fill: &mut crate::machine::PlaneFill,
     ) -> Result<(), SendError> {
         self.send_planes_by(f, false, |m| self.sender.send_filled(m, fill))
+    }
+
+    /// As [`send_planes`](Output::send_planes), `f`'s planes with their sizes and no samples:
+    /// these are read `from` where they are (memory the GPU wrote) by the thread of the first
+    /// receiver that takes them, never by this one, which waits for nothing. Receivers reading
+    /// this machine's shared memory get them straight into it while only they want any
+    /// ([`samples_wanted_off_ring`](Output::samples_wanted_off_ring) false as this is called),
+    /// else they are read into this process's memory once for every receiver. A receiver that is
+    /// behind passes pictures over; so does one whose picture `from` had to take back before it
+    /// was read ([`OutputStats::skipped_by`] counts both). An input of this same process
+    /// ([`InputConfig::local`](crate::input::InputConfig::local)) takes it as a receiver does, on
+    /// its own thread ([`InputStats::late`](crate::input::InputStats::late) counts those it
+    /// passed over). No [`tap`](Output::tap) that reads samples gets such a picture: with one
+    /// that wants them ([`taps_want_samples`](Output::taps_want_samples)) send it with its
+    /// samples.
+    pub fn send_planes_later(
+        &self,
+        f: PlanarFrame,
+        from: Arc<dyn crate::picture::SamplesLater>,
+    ) -> Result<(), SendError> {
+        let straight = !self.samples_wanted_off_ring();
+        self.send_planes_by(f, false, |mut m| {
+            m.planes = crate::picture::Planes8::later(m.planes.sizes(), from, straight);
+            self.sender.send(m);
+        })
+    }
+
+    /// Whether a [`tap`](Output::tap) wants pictures that come with their samples now (a
+    /// recorder, a gateway; not one that takes them on the GPU, nor an input of this same
+    /// process, which reads them itself: [`samples_wanted`](Output::samples_wanted) counts it).
+    pub fn taps_want_samples(&self) -> bool {
+        self.sender.taps_want_samples()
     }
 
     /// The output's clock now, in 100 ns units: the timecode a frame or audio block
@@ -566,7 +629,8 @@ impl Output {
     /// whose pictures come from files of different colours, one after another. Nothing is
     /// converted, and the RGBA of [`send`](Self::send) is still made Y'CbCr as
     /// [`OutputConfig::color`] says. Receivers stay connected. The range stays the one
-    /// configured: receivers are told it once, as they connect.
+    /// configured: receivers are told it once, as they connect. (A picture that says its own,
+    /// [`PlanarFrame::color`], goes by those.)
     pub fn set_color(&self, color: &crate::color::ColorConfig) {
         let mut now = self.color.lock_ok();
         let new = crate::ext::ColorInfo::from_config(color);
@@ -701,8 +765,15 @@ impl Output {
             codec_passed: self.sender.codec_counts().0,
             machine_readers: st.machine_readers,
             gpu_readers: st.gpu_readers,
+            small_readers: st.small_readers,
             shq_encodes: st.shq_encodes,
             codec_encoders: st.codec_encoders,
+            waited: st.waited,
+            skipped_by: st.skipped_by,
+            sound_dropped: st.sound_dropped,
+            sound_threads: st.sound_threads,
+            sound_late_turns: st.sound_late_turns,
+            sound_worst_turn: st.sound_worst_turn,
         }
     }
 }

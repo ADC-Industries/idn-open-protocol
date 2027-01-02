@@ -88,6 +88,8 @@ fn run_source(name: &str) -> std::io::Result<()> {
             InputEvent::CompressedAudio(a) => {
                 let _ = (&a.config, &a.data); // AAC for the host decoder
             }
+            // Of a source sent over two networks at once: on how many it runs now.
+            InputEvent::Networks { up, text } => println!("{up} networks: {text}"),
             InputEvent::Metadata { .. } | InputEvent::Log(_) | InputEvent::Error(_) => {}
         }
     }

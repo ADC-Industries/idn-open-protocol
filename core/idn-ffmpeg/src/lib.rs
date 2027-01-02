@@ -50,6 +50,7 @@ pub mod media;
 mod mux;
 mod opus;
 mod opus_feed;
+mod places;
 pub mod player;
 #[cfg(feature = "capture")]
 pub mod remote;
@@ -85,7 +86,7 @@ mod decode;
 mod download;
 mod encode;
 pub use backends::Backend;
-pub use choose::output_codec;
+pub use choose::{EncoderTrial, output_codec};
 pub(crate) use decode::*;
 pub use download::*;
 pub(crate) use encode::*;
@@ -104,6 +105,8 @@ pub fn prepare_gpu(hand: &idn_open_protocol::gpu::GpuHandIn) -> Vec<String> {
     #[cfg(any(target_os = "linux", windows))]
     {
         drop(gpu_convert::Converter::new(hand));
+        #[cfg(target_os = "linux")]
+        drop(gpu_convert::DeepConverter::new(hand));
         encode::gpu::prepare(hand)
     }
     #[cfg(not(any(target_os = "linux", windows)))]
@@ -120,9 +123,17 @@ pub struct Ffmpeg {
     /// Its render node: each encoder opens its own device there ([`Ffmpeg::encode_device`]).
     vaapi_path: Option<String>,
     encoders: Vec<(Codec, Backend)>,
-    /// The other GPU encoders that work here, each codec's (for measuring and choosing,
-    /// `IDN_GPU_ENCODER`).
+    /// The other GPU encoders that work here, each codec's: tried where the first doesn't
+    /// open, and before it where they were measured to keep up and it doesn't.
     gpu_alternatives: Vec<(Codec, Backend)>,
+    /// The encoders that take 10-bit pictures here: each codec's on the GPU, as they are
+    /// preferred, then the CPU's.
+    ten: Vec<(Codec, Backend)>,
+    /// How the alternatives are measured against the one used ([`Ffmpeg::set_encoder_trial`]).
+    trial: Option<EncoderTrial>,
+    /// The GPU and its driver, for what was measured to be remembered by; `None`: not known,
+    /// or nothing to measure.
+    driver: Option<Arc<str>>,
     /// FFmpeg's Vulkan device (Vulkan Video) and CUDA device (NVENC fed CUDA frames),
     /// where they open.
     vulkan: Arc<choose::LazyDevice>,
@@ -219,6 +230,9 @@ impl Ffmpeg {
             vaapi_path: self.vaapi_path.clone(),
             encoders: self.encoders.clone(),
             gpu_alternatives: self.gpu_alternatives.clone(),
+            ten: self.ten.clone(),
+            trial: self.trial,
+            driver: self.driver.clone(),
             vulkan: self.vulkan.clone(),
             cuda: self.cuda.clone(),
             cpu: self.cpu,
@@ -272,6 +286,7 @@ mod surface_probe {
             frame_rate: (30, 1),
             bitrate: 20_000_000,
             keyframe_interval: 60,
+            ..Default::default()
         };
         let mut e = open_ff_encoder(&ff.encode_device(), backend, &cfg, false).unwrap();
         let (hw, m) = e.enc.surface().expect("a mapped surface");
@@ -362,7 +377,10 @@ mod gpu_encode_tests {
         let y = |x: u32, r: u32| ((x / 8 + r / 4) % 200 + 20) as u8;
         let cb = |x: u32, _r: u32| (96 + (x / 16) % 64) as u8;
         let cr = |_x: u32, r: u32| (160 - (r / 8) % 64) as u8;
-        let (planes, bytes) = slot_layout(&[(w, h), (cw, h), (cw, h)]);
+        let (planes, bytes) = slot_layout(
+            &[(w, h), (cw, h), (cw, h)],
+            idn_open_protocol::picture::Depth::Eight,
+        );
         let mut data = vec![0u8; bytes as usize];
         for (k, p) in planes.iter().enumerate() {
             for r in 0..p.height {
@@ -383,10 +401,7 @@ mod gpu_encode_tests {
             mapped_at_creation: false,
         });
         hand.queue.write_buffer(&buffer, 0, &data);
-        let pic = GpuPicture {
-            buffer: Arc::new(buffer),
-            planes,
-        };
+        let pic = GpuPicture::eight(Arc::new(buffer), planes);
         for (backend, (ew, eh)) in backends
             .iter()
             .flat_map(|b| [(*b, (1920usize, 1080usize)), (*b, (960, 540))])
@@ -399,6 +414,7 @@ mod gpu_encode_tests {
                 frame_rate: (30, 1),
                 bitrate: 20_000_000,
                 keyframe_interval: 30,
+                ..Default::default()
             };
             let mut e = open_ff_encoder(&ff.device_for(backend), backend, &cfg, false).unwrap();
             let mut au = Vec::new();

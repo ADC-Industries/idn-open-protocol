@@ -76,6 +76,23 @@ impl Streams {
         left.is_empty()
     }
 
+    /// The encoders running for the streams and recordings, each with those that share it.
+    #[cfg(feature = "ffmpeg")]
+    pub(super) fn encoders(&self) -> Vec<super::state_schema::Encoder> {
+        let gateways = self.gateways();
+        let running = gateways.iter().flat_map(|g| g.encoders());
+        running
+            .map(|e| super::state_schema::Encoder {
+                id: e.id,
+                codec: e.codec.name().to_owned(),
+                size: e.size.map(|(w, h)| format!("{w}x{h}")),
+                video_kbps: f64::from(e.video_kbps),
+                own: e.own,
+                streams: e.destinations,
+            })
+            .collect()
+    }
+
     /// The fields `extra` of an event about the stream or recording `d`, with what says
     /// which it is.
     #[cfg(feature = "ffmpeg")]
@@ -214,6 +231,7 @@ impl Streams {
             state: state.to_owned(),
             error,
             reason: reason.map(str::to_owned),
+            encode: d.encode,
             overloaded: d.skipping,
             bytes: d.bytes,
             reconnects: d.reconnects as u64,
@@ -690,7 +708,7 @@ impl Streams {
         }
         let settings = StreamSettings {
             audio_tracks: 1 + tracks.len() as u8,
-            ..settings_of(site_settings(sw), v)?
+            ..settings_of(self.start_settings(sw), v)?
         };
         let gateway = self.new_gateway();
         // The program's sound, at the switcher's rate.
@@ -713,15 +731,10 @@ impl Streams {
                 return Err(e);
             }
         };
-        // The program's pictures only: its sound comes with the tracks above.
-        let g = gateway.clone();
-        let pictures = sw.program_output().tap(move |f| {
-            if !f.planes.is_empty() {
-                let mut p = f.clone();
-                p.audio.clear();
-                g.send(&p);
-            }
-        });
+        // The program's pictures only: its sound comes with the tracks above. (From the GPU
+        // where they are there, as the program's other recordings: taken from memory, each was
+        // read back on the frame clock for this one.)
+        let pictures = gateway.attach_pictures(sw.program_output());
         self.isos.lock_ok().insert(
             id,
             Iso {
@@ -759,7 +772,7 @@ impl Streams {
             let mix = u32::try_from(mix).map_err(|_| format!("no mix {mix}"))?;
             return self.add_mix_stream(sw, dest, opts, mix, v);
         }
-        let settings = settings_of(site_settings(sw), v)?;
+        let settings = settings_of(self.start_settings(sw), v)?;
         let id = self
             .gateway
             .add_opts(dest, settings, opts)
@@ -790,7 +803,7 @@ impl Streams {
         let gateway = self.new_gateway();
         // A mix's sound is at the switcher's rate.
         gateway.set_rate(sw.rate());
-        let settings = settings_of(site_settings(sw), v)?;
+        let settings = settings_of(self.start_settings(sw), v)?;
         let id = gateway
             .add_opts(dest, settings, opts)
             .map_err(|e| e.to_string())?;
@@ -916,7 +929,7 @@ impl Streams {
             // (An input's own sound comes at the switcher's rate, and is placed by its
             // numbers only at the file's own.)
             gateway.set_rate(sw.rate());
-            let mut settings = site_settings(sw);
+            let mut settings = self.start_settings(sw);
             if self.settings.lock_ok().iso_gives_way {
                 settings.file_buffer_mb = super::give_way::iso_buffer_mb(settings.file_buffer_mb);
             }
@@ -995,6 +1008,19 @@ const MARKS_WAIT: Duration = Duration::from_secs(3);
 /// How old a recording's disk space shown may be while its disk answers.
 #[cfg(feature = "ffmpeg")]
 const DISK_LOOK: Duration = Duration::from_secs(2);
+
+#[cfg(feature = "ffmpeg")]
+impl Streams {
+    /// The settings a stream or recording starts from: the site's ([`site_settings`]), and
+    /// whether recordings have an encoder of their own as set here.
+    fn start_settings(&self, sw: &Switcher) -> idn_ffmpeg::gateway::StreamSettings {
+        let mut st = site_settings(sw);
+        if let Some(own) = self.settings.lock_ok().own_encoder {
+            st.own_recording = own;
+        }
+        st
+    }
+}
 
 /// The settings a stream or recording starts from: the defaults with what the site sets
 /// for this machine as of now (`gateway.*`, §E.20), so a change is taken by the next

@@ -10,6 +10,7 @@
 //! programs are ([`paths`]), the speech-to-text models offered
 //! ([`speech`]), the log of who listened to what as the library and Voice keep and give it
 //! ([`listened`]), media files read and made in a program of their own ([`media_worker`]),
+//! pictures waiting between two threads, limited by time ([`waiting`]),
 //! and owned tokio runtimes
 //! (`runtime`, feature `tokio`), and the guard that keeps a panic of ours from ending the
 //! program that called us ([`entry`]). Only the standard library, the system's own interfaces
@@ -67,6 +68,7 @@ pub mod sync;
 #[doc(hidden)]
 pub mod testing;
 pub mod text;
+pub mod waiting;
 pub mod wav;
 #[cfg(windows)]
 pub mod win;

@@ -1,6 +1,7 @@
 //! App data end to end over the WebSocket: a request and its answer in no channel with
 //! voice and messaging off, each refusal, long messages in pieces both ways, pushes to
-//! every session of a person, and what the site's program is told of sessions.
+//! every session of a person, those kept until acknowledged, and what the site's program
+//! is told of sessions and pushes.
 
 use crate::handsets::{handset, provision, server};
 use crate::voice::{Client, login};
@@ -8,7 +9,10 @@ use futures_util::StreamExt as _;
 use idn_common::code::{Code, Refusal};
 use idn_common::sync::LockOk as _;
 use idn_voice::model::Settings;
-use idn_voice::{DataAnswer, DataFrom, DataHost, DataReply, DataRequest, SessionEvent, Voice};
+use idn_voice::{
+    DataAnswer, DataDelivery, DataFrom, DataHost, DataReply, DataRequest, PushState, SessionEvent,
+    Voice,
+};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,6 +22,22 @@ use std::time::Duration;
 pub(crate) struct Program {
     asked: Mutex<Vec<DataRequest>>,
     sessions: Mutex<Vec<(SessionEvent, DataFrom)>>,
+    delivered: Mutex<Vec<DataDelivery>>,
+}
+
+impl Program {
+    /// What it was told of pushes, once that is `n` things.
+    async fn told(&self, n: usize) -> Vec<(u64, u64, PushState)> {
+        let end = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let told = self.delivered.lock_ok().clone();
+            if told.len() >= n {
+                return told.iter().map(|d| (d.push, d.session, d.state)).collect();
+            }
+            assert!(tokio::time::Instant::now() < end, "{told:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
 }
 
 impl DataHost for Program {
@@ -43,6 +63,9 @@ impl DataHost for Program {
     }
     fn session(&self, what: SessionEvent, who: DataFrom) {
         self.sessions.lock_ok().push((what, who));
+    }
+    fn delivered(&self, d: DataDelivery) {
+        self.delivered.lock_ok().push(d);
     }
 }
 
@@ -150,7 +173,10 @@ async fn each_refusal_has_its_code() {
     let e = refused(&mut b, ask(10, "plain", "")).await;
     assert_eq!(e, ("too_many".into(), json!(10)));
 
-    let push = |topic: &str, payload: &str| v.send_data(&["nobody".into()], topic, payload);
+    let push = |topic: &str, payload: &str| {
+        let sent = v.send_data(&["nobody".into()], topic, payload);
+        sent.map(|d| d.sessions)
+    };
     let code = |r: Result<usize, Refusal>| r.unwrap_err().code;
     assert_eq!(code(push("no spaces", "x")), Code::BadRequest);
     assert_eq!(code(push("t", &long)), Code::TooLarge);
@@ -199,7 +225,7 @@ async fn long_messages_go_in_pieces_both_ways() {
 }
 
 /// Pushes reach each connected session of a person, from any thread; a session waiting to
-/// resume has none, now or later. The program is told of each session in order.
+/// resume has none, now or later, where its client doesn't acknowledge them. The program is told of each session in order.
 #[tokio::test(flavor = "multi_thread")]
 async fn pushes_reach_connected_sessions_and_the_program_knows_them() {
     let (addr, v, _told) = server().await;
@@ -211,11 +237,24 @@ async fn pushes_reach_connected_sessions_and_the_program_knows_them() {
     let mut b2 = Client::connect(addr, &bob, "").await;
     let voice = v.clone();
     let sent = std::thread::spawn(move || voice.send_data(&["bob".into()], "news", "hi"));
-    assert_eq!(sent.join().unwrap(), Ok(2));
+    let sent = sent.join().unwrap().unwrap();
+    assert_eq!((sent.sessions, sent.kept), (2, 0));
     for b in [&mut b1, &mut b2] {
         let m = json!({"t": "data", "topic": "news", "payload": "hi"});
         assert_eq!(b.wait("data").await, m);
+        assert!(b.hello["data_from"].is_null());
     }
+    // A client that doesn't acknowledge: no more is known, and that is said at once.
+    let told = program.told(2).await;
+    for b in [&b1, &b2] {
+        let sid = b.sid;
+        assert!(
+            told.contains(&(sent.push, sid, PushState::NoAck)),
+            "{told:?}"
+        );
+    }
+    assert_eq!(v.data_state(sent.push).unwrap().len(), 2);
+    assert!(v.data_state(sent.push - 1).is_none());
 
     let (id, cred) = provision(addr, &ann, "Truck 5").await;
     let key = format!("handset:{id}");
@@ -231,16 +270,14 @@ async fn pushes_reach_connected_sessions_and_the_program_knows_them() {
         assert!(tokio::time::Instant::now() < end, "still connected");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(
-        v.send_data(std::slice::from_ref(&key), "news", "missed"),
-        Ok(0)
-    );
+    let missed = v.send_data(std::slice::from_ref(&key), "news", "missed");
+    let missed = missed.unwrap();
+    assert_eq!((missed.sessions, missed.kept), (0, 0));
+    assert!(v.data_state(missed.push).unwrap().is_empty());
     let mut h = handset(addr, &cred, &format!("?resume={token}")).await;
     assert_eq!(h.hello["resumed"], true);
-    assert_eq!(
-        v.send_data(std::slice::from_ref(&key), "news", "got"),
-        Ok(1)
-    );
+    let got = v.send_data(std::slice::from_ref(&key), "news", "got");
+    assert_eq!(got.unwrap().sessions, 1);
     assert_eq!(h.wait("data").await["payload"], "got");
     h.send(json!({"t": "bye"})).await;
     while h.ws.next().await.is_some_and(|m| m.is_ok()) {}
@@ -259,6 +296,128 @@ async fn pushes_reach_connected_sessions_and_the_program_knows_them() {
     assert_eq!(of_handset(), [Started, Resumed, Ended]);
     assert_eq!(mine(&v), None);
     assert_eq!(v.hub.status()["data_dropped"], 0);
+}
+
+/// Once `key`'s session is as asked: connected, waiting to resume (`Some(false)`), gone.
+async fn until_on(v: &Voice, key: &str, on: Option<bool>) {
+    let end = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let all = v.data_sessions();
+        let now = all.iter().find(|(f, _)| f.key == key).map(|(_, on)| *on);
+        if now == on {
+            return;
+        }
+        assert!(tokio::time::Instant::now() < end, "{now:?}, not {on:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A handset whose client acknowledges: what it didn't acknowledge before its link was
+/// lost, and what was pushed while it was away, is there as it resumes, in order, each
+/// with its number; the program learns that each was delivered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handset_back_has_the_pushes_it_missed() {
+    let (addr, v, _told) = server().await;
+    let program = Arc::new(Program::default());
+    v.set_data_host(Some(program.clone()));
+    let ann = login(addr, "ann").await;
+    let (id, cred) = provision(addr, &ann, "Truck 5").await;
+    let key = format!("handset:{id}");
+    let push = |p: &str| {
+        let sent = v.send_data(std::slice::from_ref(&key), "news", p);
+        sent.unwrap()
+    };
+    let mut h = handset(addr, &cred, "?data_ack=1").await;
+    let sid = h.sid;
+    let had = push("0");
+    assert_eq!(
+        h.wait("data").await,
+        json!({"t": "data", "seq": 1, "topic": "news", "payload": "0"})
+    );
+    h.send(json!({"t": "data_ack", "seq": [1]})).await;
+    assert_eq!(
+        program.told(1).await,
+        [(had.push, sid, PushState::Delivered)]
+    );
+
+    // (Read, never acknowledged: its word was lost with the link.)
+    let mut sent = vec![push("1")];
+    assert_eq!((sent[0].sessions, sent[0].kept), (1, 0));
+    assert_eq!(h.wait("data").await["seq"], 2);
+    let word = |k: &str| h.hello[k].as_str().unwrap().to_owned();
+    let (token, from) = (word("resume"), word("data_from"));
+    drop(h);
+    until_on(&v, &key, Some(false)).await;
+    for p in ["2", "3"] {
+        let d = push(p);
+        assert_eq!((d.sessions, d.kept), (0, 1));
+        sent.push(d);
+    }
+    assert_eq!(
+        v.data_state(sent[2].push).unwrap()[0].state,
+        PushState::Waiting
+    );
+    let back = format!("?resume={token}&data_ack=1&data_from={from}");
+    let mut h = handset(addr, &cred, &back).await;
+    assert_eq!(h.hello["resumed"], true);
+    assert_eq!(h.hello["data_from"], from.as_str());
+    for (seq, p) in [(2, "1"), (3, "2"), (4, "3")] {
+        let m = h.wait("data").await;
+        assert_eq!((&m["seq"], &m["payload"]), (&json!(seq), &json!(p)));
+    }
+    h.send(json!({"t": "data_ack", "seq": [2, 3, 4]})).await;
+    let told = program.told(4).await;
+    let want = sent.iter().map(|d| (d.push, sid, PushState::Delivered));
+    assert_eq!(told[1..], want.collect::<Vec<_>>());
+    assert_eq!(v.hub.status()["data_dropped"], 0);
+
+    // Signed off with one not acknowledged: not kept for anyone.
+    let last = push("4");
+    h.send(json!({"t": "bye"})).await;
+    let told = program.told(5).await;
+    assert_eq!(told[4], (last.push, sid, PushState::NotInTime));
+}
+
+/// A site user's sessions don't resume: their app, back with its stream's name, has what
+/// was pushed meanwhile on its new session. Back without it, or not in time, it has none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_s_app_back_on_a_new_session_has_what_it_missed() {
+    let (addr, v, _told) = server().await;
+    let program = Arc::new(Program::default());
+    v.set_data_host(Some(program.clone()));
+    let bob = login(addr, "bob").await;
+    let b = Client::connect(addr, &bob, "?data_ack=1").await;
+    let (sid, from) = (b.sid, b.hello["data_from"].as_str().unwrap().to_owned());
+    drop(b);
+    until_on(&v, "bob", None).await;
+    let d = v.send_data(&["bob".into()], "news", "hi").unwrap();
+    assert_eq!((d.sessions, d.kept), (0, 1));
+    let again = format!("?data_ack=1&data_from={from}");
+    let mut b = Client::connect(addr, &bob, &again).await;
+    assert_ne!(b.sid, sid);
+    let m = b.wait("data").await;
+    assert_eq!((&m["seq"], &m["payload"]), (&json!(1), &json!("hi")));
+    b.send(json!({"t": "data_ack", "seq": [1]})).await;
+    let want = (d.push, sid, PushState::Delivered);
+    assert_eq!(program.told(1).await, [want]);
+
+    // The shortest time a site can set, past it: dropped, counted, and the program told.
+    set(&v, |s| s.data_keep_s = 1);
+    drop(b);
+    until_on(&v, "bob", None).await;
+    let late = v.send_data(&["bob".into()], "news", "late").unwrap();
+    assert_eq!(late.kept, 1);
+    let told = program.told(2).await;
+    assert_eq!((told[1].0, told[1].2), (late.push, PushState::NotInTime));
+    assert_eq!(v.hub.status()["data_dropped"], 1);
+    // None kept at all: as for a client that doesn't acknowledge.
+    set(&v, |s| s.data_keep_s = 0);
+    let mut b = Client::connect(addr, &bob, &again).await;
+    let d = v.send_data(&["bob".into()], "news", "now").unwrap();
+    assert_eq!((d.sessions, d.kept), (1, 0));
+    assert!(b.wait("data").await["seq"].is_null());
+    let told = program.told(3).await;
+    assert_eq!(told[2], (d.push, b.sid, PushState::NoAck));
 }
 
 /// A program that panics in its calls, or lets go of Voice in one: Voice goes on, its

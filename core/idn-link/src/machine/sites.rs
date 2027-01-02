@@ -20,6 +20,7 @@ use idn_open_protocol::trust::pki::KeyFile;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 /// The link's file in a slot.
@@ -468,6 +469,52 @@ pub fn keep_urls_in(dir: &Path, urls: &[String]) {
     }
 }
 
+/// The most addresses a link's list has once one is added to it ([`urls_at`]).
+const URLS_MOST: usize = 16;
+
+/// The host of the link address `url`, where it is an IPv4 address in numbers and not this
+/// machine itself.
+fn v4_host(url: &str) -> Option<(&str, Ipv4Addr)> {
+    let rest = url.split_once("://")?.1;
+    let (host, _) = idn_common::net::split_host(rest.split(['/', '?']).next()?);
+    let ip: Ipv4Addr = host.parse().ok()?;
+    (!ip.is_loopback()).then_some((host, ip))
+}
+
+/// The link addresses `urls` for a site whose Site Manager is reached at `at` now: each one
+/// in numbers also at `at`, with its own scheme, port and path, before all the others. Those
+/// stay, also of another network (the site may be back there tomorrow); past [`URLS_MOST`]
+/// the last ones of a private network go first. `None` when that changes nothing. Names are
+/// left as they are: they are looked up at each connection. Only where the link *tries*:
+/// every connection is checked against the site's CA.
+pub fn urls_at(urls: &[String], at: Ipv4Addr) -> Option<Vec<String>> {
+    if at.is_loopback() || at.is_unspecified() {
+        return None;
+    }
+    let mut all: Vec<String> = Vec::new();
+    for u in urls {
+        if let Some((host, _)) = v4_host(u) {
+            let there = u.replacen(host, &at.to_string(), 1);
+            if !all.contains(&there) {
+                all.push(there);
+            }
+        }
+    }
+    let first = all.len();
+    for u in urls {
+        if !all.contains(u) {
+            all.push(u.clone());
+        }
+    }
+    while all.len() > URLS_MOST {
+        let private =
+            |u: &String| v4_host(u).is_some_and(|(_, ip)| ip.is_private() || ip.is_link_local());
+        let last = all.iter().skip(first).rposition(private);
+        all.remove(last.map_or(all.len() - 1, |i| first + i));
+    }
+    (all != urls).then_some(all)
+}
+
 /// The revocation lists `der` (empty: none) of the site CA `ca`, and beside them what the
 /// ones kept in slot folder `dir` name that they don't (§E.10.6: a revocation is never taken
 /// back, by a site restored from a backup either). An error when `der` isn't that CA's, or
@@ -682,6 +729,43 @@ impl SiteStore for Standalone {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Site Manager at a new address, on another subnet too, is tried there first on the
+    /// link's own ports; the addresses had and the names stay, up to a number.
+    #[test]
+    fn the_links_addresses_move_with_the_site_manager() {
+        let list = |l: &[&str]| l.iter().map(|u| u.to_string()).collect::<Vec<_>>();
+        let had = list(&[
+            "idn://192.168.10.10:29206",
+            "wss://192.168.10.10:29207/idn/link",
+            "wss://sm.example/idn/link",
+        ]);
+        assert_eq!(urls_at(&had, Ipv4Addr::new(192, 168, 10, 10)), None);
+        let there = Ipv4Addr::new(10, 20, 30, 40);
+        let moved = urls_at(&had, there).unwrap();
+        assert_eq!(
+            moved[..2],
+            list(&[
+                "idn://10.20.30.40:29206",
+                "wss://10.20.30.40:29207/idn/link"
+            ])
+        );
+        assert_eq!(moved[2..], had);
+        assert_eq!(urls_at(&moved, there), None, "once");
+        // Names alone, this machine itself, no address at all: nothing to add.
+        let names = list(&["wss://sm.example/idn/link", "idn://127.0.0.1:29206"]);
+        assert_eq!(urls_at(&names, there), None);
+        assert_eq!(urls_at(&had, Ipv4Addr::LOCALHOST), None);
+        assert_eq!(urls_at(&[], there), None);
+        // Many moves: the newest first, and the name is never pushed out.
+        let mut now = had;
+        for net in 0..30 {
+            now = urls_at(&now, Ipv4Addr::new(10, 1, net, 9)).unwrap();
+        }
+        assert_eq!(now.len(), URLS_MOST);
+        assert_eq!(now[0], "idn://10.1.29.9:29206");
+        assert_eq!(now.last().unwrap(), "wss://sm.example/idn/link");
+    }
 
     /// A join keeps the last site until the new one is whole in its place, also when it is cut
     /// short at any point.

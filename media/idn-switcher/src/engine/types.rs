@@ -18,8 +18,12 @@ pub enum Source {
     /// the first `feed`.
     Feed,
     /// Another input shown `by_ms` milliseconds late (a delay input): the switcher keeps
-    /// that input's recent pictures and replays them delayed, to line a camera up with a
-    /// delayed feed or sound. Video only. `input` must already exist and not be this one.
+    /// that input's recent pictures and shows them delayed, to line a camera up with a
+    /// delayed feed or sound. Video only. `input` must already exist and not be this one. The
+    /// delay is the nearest whole number of the program's frames, one at least (100 ms at 25
+    /// a second is 120). The pictures it needs are kept however many they are, unless
+    /// [`SwitcherConfig::delay_mb`] says how much memory they may take: a longer delay is then
+    /// cut short, and the state says so.
     Delay { input: u32, by_ms: u32 },
     /// A scene (§S.12): layers placed, cropped, turned and blended over a transparent
     /// canvas — other inputs, other scenes, colours. Its layers are set with
@@ -265,6 +269,20 @@ pub struct Stinger {
     pub input: u32,
     pub duration: f32,
     pub cut: f32,
+}
+
+/// How late the program's pictures are by the switcher's own plan
+/// ([`Switcher::planned_delay`]). What sending them takes comes after, and is no part of it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PlannedDelay {
+    /// From the moment a frame is due, with which its picture and its sound are stamped, until
+    /// it is handed to the program's output: a frame while the GPU composes (none with
+    /// [`SwitcherConfig::same_frame`]).
+    pub output: Duration,
+    /// How much older a camera's picture is in the scene on the program than the camera's own
+    /// of that frame: zero but for a scene drawn ahead of the frames. The sound goes with it.
+    pub scene: Duration,
 }
 
 /// An input by name ([`Switcher::input_names`]): its id, its label, and whether it is a

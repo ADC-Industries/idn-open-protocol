@@ -922,6 +922,7 @@ impl Run {
             }
             InputEvent::Log(m) => idn_common::tool_line!("   {m}"),
             InputEvent::Error(m) => idn_common::tool_line!("<- {m}"),
+            InputEvent::Networks { text, .. } => idn_common::tool_line!("   {text}"),
             InputEvent::Metadata { kind, xml } => idn_common::tool_line!("<- kind {kind}: {xml}"),
             InputEvent::Compressed(c) => self.compressed(args, c)?,
             InputEvent::CompressedAudio(a) => self.compressed_audio(args, a)?,
@@ -1481,6 +1482,16 @@ impl Run {
             println!(
                 "  media events dropped (consumer behind): {} ({} pictures)",
                 st.dropped, st.video_dropped
+            );
+        }
+        let ring = &st.ring;
+        if !ring.copy_longest.is_zero() || ring.gone > 0 {
+            println!(
+                "  from this machine's memory: {} pictures gone before they were copied, {} passed over for a newer one, copying one {:.1} ms (longest {:.1} ms)",
+                ring.gone,
+                ring.passed,
+                ring.copy.as_secs_f64() * 1e3,
+                ring.copy_longest.as_secs_f64() * 1e3
             );
         }
         if sound_gaps > 0 {

@@ -248,6 +248,7 @@ fn handler(method: &str, name: &str) -> Option<MethodRouter<App>> {
         ("GET", "voice") => get(voice_info),
         ("GET", "voice_sessions") => get(app_data::sessions),
         ("POST", "voice_data") => post(app_data::push),
+        ("GET", "voice_push") => get(app_data::pushed),
         ("POST", "voice_data_answer") => post(app_data::answer),
         ("GET", "modules") => get(modules),
         ("PUT", "modules") => put(module_put),

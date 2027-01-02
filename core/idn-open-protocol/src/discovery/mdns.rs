@@ -419,22 +419,36 @@ fn shared_socket(iface: Ipv4Addr) -> io::Result<UdpSocket> {
 /// Its queries and one-shot sockets are the lookup engine's, as [`engine::Ask::SOURCES`]
 /// says.
 pub(super) struct MdnsQuerier {
-    /// The interfaces were chosen automatically (not given): [`refresh`] follows changes.
-    ///
-    /// [`refresh`]: MdnsQuerier::refresh
-    auto: bool,
-    pub(super) ifaces: Vec<Ipv4Addr>,
+    /// The interface given; `None`: every one.
+    interface: Option<Ipv4Addr>,
+    pub(super) ifaces: Vec<Card>,
     pub(super) shared: Option<UdpSocket>,
     /// The interfaces `shared` has joined the mDNS group on.
-    pub(super) joined: Vec<Ipv4Addr>,
-    pub(super) oneshot: Vec<(Ipv4Addr, UdpSocket)>,
+    pub(super) joined: Vec<Card>,
+    pub(super) oneshot: Vec<(Card, UdpSocket)>,
+}
+
+/// An interface: its address and the system's number for it ([`ifaces::Interface::index`]).
+pub(super) type Card = (Ipv4Addr, u32);
+
+/// Whether `list` has the interface `i`: with its address, and not a card that came back.
+fn has(list: &[Card], i: &Card) -> bool {
+    list.iter()
+        .any(|l| l.0 == i.0 && ifaces::same_index(l.1, i.1))
 }
 
 /// The interfaces to use: the given one, else every multicast-capable IPv4 interface
 /// (the unspecified address while there is none).
-pub(super) fn mdns_interfaces(opts: &BrowseOptions) -> Vec<Ipv4Addr> {
-    let mode = opts.interface.map_or(EVERY, engine::Interfaces::One);
-    mode.now().into_iter().map(|i| i.addr).collect()
+pub(super) fn mdns_interfaces(opts: &BrowseOptions) -> Vec<Card> {
+    cards(mode(opts.interface).now())
+}
+
+fn mode(interface: Option<Ipv4Addr>) -> engine::Interfaces {
+    interface.map_or(EVERY, engine::Interfaces::One)
+}
+
+fn cards(of: Vec<ifaces::Interface>) -> Vec<Card> {
+    of.into_iter().map(|i| (i.addr, i.index)).collect()
 }
 
 /// Every interface; the unspecified address while there is none.
@@ -445,7 +459,7 @@ const EVERY: engine::Interfaces = engine::Interfaces::All {
 impl MdnsQuerier {
     pub(super) fn open(opts: &BrowseOptions) -> io::Result<Self> {
         let mut q = MdnsQuerier {
-            auto: opts.interface.is_none(),
+            interface: opts.interface,
             ifaces: Vec::new(),
             shared: None,
             joined: Vec::new(),
@@ -458,10 +472,11 @@ impl MdnsQuerier {
         Ok(q)
     }
 
-    /// Opens and joins what `now` needs, drops what it no longer has.
-    pub(super) fn use_interfaces(&mut self, now: Vec<Ipv4Addr>) {
+    /// Opens and joins what `now` needs, drops what it no longer has. A card that went away
+    /// and came back with its address is joined, and asked through, anew.
+    pub(super) fn use_interfaces(&mut self, now: Vec<Card>) {
         if self.shared.is_none() {
-            self.shared = shared_socket(now[0]).ok();
+            self.shared = shared_socket(now[0].0).ok();
             self.joined.clear();
         }
         if let Some(s) = &self.shared {
@@ -470,13 +485,13 @@ impl MdnsQuerier {
             // first, the new one was refused and the old one then left: a changed address
             // ended what this socket heard.)
             self.joined.retain(|i| {
-                now.contains(i) || {
-                    let _ = s.leave_multicast_v4(&MDNS_GROUP, i);
+                has(&now, i) || {
+                    let _ = engine::leave_group(s, i.0, i.1);
                     false
                 }
             });
             for &i in &now {
-                if !self.joined.contains(&i) && s.join_multicast_v4(&MDNS_GROUP, &i).is_ok() {
+                if !has(&self.joined, &i) && s.join_multicast_v4(&MDNS_GROUP, &i.0).is_ok() {
                     self.joined.push(i);
                 }
             }
@@ -484,10 +499,10 @@ impl MdnsQuerier {
                 self.shared = None;
             }
         }
-        self.oneshot.retain(|(i, _)| now.contains(i));
+        self.oneshot.retain(|(i, _)| has(&now, i));
         for &i in &now {
-            if !self.oneshot.iter().any(|(o, _)| *o == i)
-                && let Ok(s) = engine::asking_socket(i, &engine::Ask::SOURCES)
+            if !self.oneshot.iter().any(|(o, _)| has(&[*o], &i))
+                && let Ok(s) = engine::asking_socket(i.0, &engine::Ask::SOURCES)
             {
                 self.oneshot.push((i, s));
             }
@@ -495,23 +510,21 @@ impl MdnsQuerier {
         self.ifaces = now;
     }
 
-    /// With automatic interfaces: picks up interfaces that came up or went away (DHCP
+    /// Picks up interfaces that came up or went away (DHCP
     /// finishing after start, a cable plugged in, a VPN), from the program's shared look at
-    /// them ([`ifaces::watched`]). One that couldn't be joined is tried again each time.
+    /// them ([`ifaces::watched`]); with an interface given, that one when it comes back. One
+    /// that couldn't be joined is tried again each time.
     /// Returns whether one was added, or joined at last.
     pub(super) fn refresh(&mut self) -> bool {
-        if !self.auto {
-            return false;
-        }
-        let now: Vec<Ipv4Addr> = EVERY.watched().into_iter().map(|i| i.addr).collect();
-        let complete = self.shared.is_some() && now.iter().all(|i| self.joined.contains(i));
+        let now = cards(mode(self.interface).watched());
+        let complete = self.shared.is_some() && now.iter().all(|i| has(&self.joined, i));
         if now == self.ifaces && complete {
             return false;
         }
-        let added = now.iter().any(|i| !self.ifaces.contains(i));
+        let added = now.iter().any(|i| !has(&self.ifaces, i));
         let had = self.joined.clone();
         self.use_interfaces(now);
-        added || self.joined.iter().any(|i| !had.contains(i))
+        added || self.joined.iter().any(|i| !has(&had, i))
     }
 
     /// Sends the PTR query plus follow-ups for what the cache still lacks. Fails only if
@@ -550,7 +563,7 @@ impl MdnsQuerier {
             record(s.send_to(q, dest));
         }
         if let Some(s) = &self.shared {
-            for i in &self.ifaces {
+            for (i, _) in &self.ifaces {
                 let r = socket2::SockRef::from(s).set_multicast_if_v4(i);
                 record(r.and_then(|_| s.send_to(q, dest)));
             }

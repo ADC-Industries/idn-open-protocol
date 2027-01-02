@@ -12,6 +12,7 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use idn_common::sync::LockOk as _;
+use idn_common::waiting::Ages;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
@@ -70,18 +71,43 @@ pub struct Queue<T> {
     /// Pictures never shown: dropped when the queue was full, or passed over for a newer
     /// one due by the same refresh.
     pub skipped: u64,
+    /// Refreshes that showed a picture again (a stop of [`STALE`] or longer aside).
+    pub repeated: u64,
+    /// Which way a picture about half a refresh from its moment goes, as the last one there
+    /// went: 1 shown early, -1 shown late, 0 none yet.
+    edge: i8,
+    /// The refresh a picture was last taken for.
+    last: Option<Instant>,
+    /// The screen's refreshes are steered, and the pictures' moments come evened out.
+    evened: bool,
 }
+
+/// How far the line between two refreshes is moved either way, by the pictures that fall
+/// about there: this part of a refresh.
+const EDGE_PART: u32 = 16;
 
 impl<T> Default for Queue<T> {
     fn default() -> Self {
         Queue {
             items: VecDeque::with_capacity(QUEUE + 1),
             skipped: 0,
+            repeated: 0,
+            edge: 0,
+            last: None,
+            evened: false,
         }
     }
 }
 
 impl<T> Queue<T> {
+    /// Whether the screen's refreshes are steered (`crate::genlock`). The moments come evened
+    /// out then (`genlock::Even`) and the plain [`choose`] decides, by nothing but them: every
+    /// screen of a wall picks the same picture for the same refresh, whatever each showed
+    /// before. On any other screen the queue holds to the side the last one went.
+    pub fn evened(&mut self, evened: bool) {
+        self.evened = evened;
+    }
+
     /// Adds `item`, to be shown at about `at`, in its place by moment.
     pub fn push(&mut self, at: Instant, item: T) {
         let k = self.items.partition_point(|(a, _)| *a <= at);
@@ -107,11 +133,54 @@ impl<T> Queue<T> {
         self.items.front().map(|(a, _)| *a)
     }
 
-    /// The picture [`choose`] gives for `refresh`, with its moment; the older ones are
-    /// dropped (they would never be shown now).
+    /// The picture for `refresh`, as [`choose`] gives it, but steadily: a source at nearly the
+    /// screen's rate (59.94 on 60) has its pictures' moments pass slowly over the line half
+    /// way between two refreshes, a little early and late in turn, and by [`choose`] alone
+    /// each that fell to the other side was repeated or passed over, a burst of them at each
+    /// passing. A picture near the line goes where the last one there went until one is
+    /// clearly past it: one picture repeated, or passed over, each time. (Not on a steered
+    /// screen: [`evened`](Self::evened).)
+    fn steady(&mut self, refresh: Instant, period: Duration) -> Option<usize> {
+        if period.is_zero() || self.evened {
+            self.edge = 0;
+            return choose(self.items.iter().map(|(a, _)| Some(*a)), refresh, period);
+        }
+        let part = (period / EDGE_PART).as_nanos() as i128;
+        let half = (period / 2).as_nanos() as i128;
+        let line = half + i128::from(self.edge) * part;
+        let mut out = None;
+        for (k, (at, _)) in self.items.iter().enumerate() {
+            let ahead = ns_between(refresh, *at);
+            if ahead > line {
+                if ahead < half + 2 * part && (ahead >= half + part || self.edge == 0) {
+                    self.edge = -1;
+                }
+                break;
+            }
+            out = Some(k);
+            if ahead > half - 2 * part && (ahead <= half - part || self.edge == 0) {
+                self.edge = 1;
+            }
+        }
+        out
+    }
+
+    /// The picture for `refresh` (the newest due by about half a `period` after it,
+    /// steadily where one is about there), with its moment; the older ones are dropped (they
+    /// would never be shown now).
     pub fn take(&mut self, refresh: Instant, period: Duration) -> Option<(Instant, T)> {
-        let k = choose(self.items.iter().map(|(a, _)| Some(*a)), refresh, period)?;
+        let k = self.steady(refresh, period)?;
         self.skipped += k as u64;
+        if !period.is_zero()
+            && let Some(gap) = self
+                .last
+                .replace(refresh)
+                .map(|was| refresh.saturating_duration_since(was))
+                .filter(|gap| *gap < STALE)
+        {
+            let refreshes = (gap.as_secs_f64() / period.as_secs_f64()).round() as u64;
+            self.repeated += refreshes.saturating_sub(1);
+        }
         self.items.drain(..k);
         self.items.pop_front()
     }
@@ -311,8 +380,9 @@ impl Timing {
     /// A picture shown `off_ms` after its moment (negative: before) on a screen
     /// refreshing every `period_ms`.
     pub fn record(&mut self, off_ms: f64, period_ms: f64) {
-        // (A hair of rounding over half a refresh is still on time.)
-        let half = period_ms / 2.0 + 0.05;
+        // (A hair of rounding over half a refresh is still on time, and so is a picture kept
+        // on its side of the line between two refreshes: `Queue::take`.)
+        let half = period_ms / 2.0 + period_ms / f64::from(EDGE_PART) + 0.05;
         if off_ms < -half {
             self.early += 1;
         } else if off_ms > half {
@@ -365,6 +435,16 @@ impl ScreenClock {
         *self.clock.lock_ok() = RefreshClock::new(Some(nominal));
     }
 
+    /// The screen refreshes every `nominal` from now on: as [`set_nominal`](Self::set_nominal)
+    /// where that is another period than before.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn expect(&self, nominal: Duration) {
+        let mut c = self.clock.lock_ok();
+        if c.nominal != Some(nominal) {
+            *c = RefreshClock::new(Some(nominal));
+        }
+    }
+
     /// How early a synced input hands its pictures over: a refresh (the mode's) and a
     /// little more.
     pub fn lead(&self) -> Duration {
@@ -385,6 +465,56 @@ impl ScreenClock {
     pub fn period(&self, now: Instant) -> Option<Duration> {
         let c = self.clock.lock_ok();
         c.next_after(now).and(c.period())
+    }
+}
+
+/// When a picture came to this machine, and when its source stamped it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Came {
+    here: Instant,
+    /// Known only where the source stamps by the clock this machine goes by.
+    stamped: Option<Instant>,
+}
+
+impl Came {
+    /// One that came at `here`, stamped `ago` before `now`.
+    pub fn new(here: Instant, ago: Option<Duration>, now: Instant) -> Self {
+        Self {
+            here,
+            stamped: ago.and_then(|a| now.checked_sub(a)),
+        }
+    }
+}
+
+/// How old the pictures are as they are shown.
+#[derive(Debug, Default)]
+pub struct ShownAges {
+    total: Ages,
+    here: Ages,
+}
+
+impl ShownAges {
+    /// A picture taken at `now`, on the screen at `shown` (`now` where its refresh isn't
+    /// known).
+    pub fn note(&mut self, now: Instant, shown: Instant, came: Came) {
+        if let Some(t) = came.stamped {
+            self.total.note(now, shown.saturating_duration_since(t));
+        }
+        self.here
+            .note(now, shown.saturating_duration_since(came.here));
+    }
+
+    /// As the status says it; `None` while no picture is shown.
+    pub fn told(&self, now: Instant) -> Option<crate::proto::AgeStats> {
+        let ms = |d: Duration| (d.as_secs_f64() * 1e4).round() / 10.0;
+        let here = self.here.told(now)?;
+        let total = self.total.told(now);
+        Some(crate::proto::AgeStats {
+            total_ms: total.map(|a| ms(a.mean)),
+            total_worst_ms: total.map(|a| ms(a.worst)),
+            here_ms: ms(here.mean),
+            here_worst_ms: ms(here.worst),
+        })
     }
 }
 
@@ -438,6 +568,85 @@ mod tests {
         // The next refresh: "d".
         assert_eq!(q.take(r + P60, P60).map(|x| x.1), Some("d"));
         assert!(q.is_empty());
+    }
+
+    /// Two minutes of a source at `source` a second on a screen at `screen`, each picture up to
+    /// 1 ms off its time, in pretend time: refreshes that showed one again, pictures passed
+    /// over, and the refreshes where either happened.
+    fn shown(source: f64, screen: f64) -> (u64, u64, Vec<u32>) {
+        let t0 = Instant::now();
+        let period = Duration::from_secs_f64(1.0 / screen);
+        let mut q = Queue::default();
+        let mut uneven = Vec::new();
+        let mut i = 0u32;
+        for r in 0..(120.0 * screen) as u32 {
+            let refresh = t0 + period * r;
+            // Handed over a refresh and a little early.
+            loop {
+                let jitter = f64::from(i * 7919 % 2001) / 1000.0;
+                let at = t0 + ms(100.0 + f64::from(i) * 1000.0 / source + jitter);
+                if at > refresh + period + LEAD_SLACK {
+                    break;
+                }
+                q.push(at, i);
+                i += 1;
+            }
+            let was = (q.repeated, q.skipped);
+            q.take(refresh, period);
+            if was != (q.repeated, q.skipped) {
+                uneven.push(r);
+            }
+        }
+        (q.repeated, q.skipped, uneven)
+    }
+
+    /// 59.94 on 60 and the reverse: one picture shown twice, or passed over, every 16.7 s
+    /// and never several at a time; 24 and 25 on 60 lose none.
+    #[test]
+    fn another_rates_pictures_are_repeated_or_dropped_evenly() {
+        let ntsc = 60_000.0 / 1001.0;
+        let apart = |at: &[u32]| at.windows(2).all(|w| w[1] - w[0] > 900);
+        let (repeated, skipped, at) = shown(ntsc, 60.0);
+        assert!(
+            (6..=8).contains(&repeated) && skipped == 0,
+            "{repeated}, {skipped}"
+        );
+        assert!(apart(&at), "{at:?}");
+        let (repeated, skipped, at) = shown(60.0, ntsc);
+        assert!(
+            (6..=8).contains(&skipped) && repeated == 0,
+            "{repeated}, {skipped}"
+        );
+        assert!(apart(&at), "{at:?}");
+        for source in [24.0, 25.0, 30.0] {
+            assert_eq!(shown(source, 60.0).1, 0, "{source}");
+        }
+        // At the screen's own rate nothing.
+        assert_eq!(shown(60.0, 60.0), (0, 0, Vec::new()));
+    }
+
+    /// On a steered screen the same picture is due by a refresh whatever was shown before; on
+    /// another one a picture near the line goes where the last one there went.
+    #[test]
+    fn a_steered_screen_goes_by_the_moments_alone() {
+        let t0 = Instant::now();
+        let near = |part: f64| t0 + P60.mul_f64(part);
+        for (evened, first, second) in [
+            (true, 0.48, Some(1)),
+            (true, 0.52, Some(1)),
+            (false, 0.48, Some(1)),
+            (false, 0.52, None),
+        ] {
+            let mut q = Queue::default();
+            q.evened(evened);
+            // One a little before or after the line, then one just before it.
+            q.push(near(first), 0);
+            q.take(t0, P60);
+            q.items.clear();
+            q.push(near(1.49), 1);
+            let got = q.take(t0 + P60, P60).map(|x| x.1);
+            assert_eq!(got, second, "{evened} {first}");
+        }
     }
 
     /// Readings every `p` from `t0`, `n` of them, each moved by `jitter(k)` ms, those in
@@ -567,9 +776,32 @@ mod tests {
         t.record(2.0, p);
         t.record(12.0, p);
         t.record(-9.0, p);
-        assert_eq!((t.early, t.on_time, t.late), (1, 2, 1));
-        assert_eq!(t.count(), 4);
+        t.record(-9.5, p);
+        assert_eq!((t.early, t.on_time, t.late), (1, 3, 1));
+        assert_eq!(t.count(), 5);
         assert_eq!(t.worst_ms, 12.0);
-        assert!((t.mean_ms() - (-8.3 + 2.0 + 12.0 - 9.0) / 4.0).abs() < 1e-9);
+        assert!((t.mean_ms() - (-8.3 + 2.0 + 12.0 - 9.0 - 9.5) / 5.0).abs() < 1e-9);
+    }
+
+    /// A picture's age runs to the refresh it is shown at, from its stamp and from its coming
+    /// here; without a stamp by this clock only the second is told, with no picture neither.
+    #[test]
+    fn a_shown_picture_says_how_old_it_is() {
+        let t = Instant::now() + ms(1000.0);
+        let mut a = ShownAges::default();
+        assert_eq!(a.told(t), None);
+        a.note(t, t + ms(5.0), Came::new(t - ms(10.0), Some(ms(40.0)), t));
+        let told = a.told(t).unwrap();
+        assert_eq!(
+            (told.total_ms, told.total_worst_ms),
+            (Some(45.0), Some(45.0))
+        );
+        assert_eq!((told.here_ms, told.here_worst_ms), (15.0, 15.0));
+        assert_eq!(a.told(t + ms(6000.0)), None);
+
+        let mut a = ShownAges::default();
+        a.note(t, t, Came::new(t - ms(10.0), None, t));
+        let told = a.told(t).unwrap();
+        assert_eq!((told.total_ms, told.here_ms), (None, 10.0));
     }
 }

@@ -79,38 +79,77 @@ pub(crate) fn slow_relay_holding(
     slow_to_server: bool,
     holds: Duration,
 ) -> u16 {
+    relay(port, slow_to_server, turns(bits_per_s, holds))
+}
+
+/// A relay to the server on `port` over a long way with room to spare: what the server sends
+/// arrives `later`, all of it.
+pub(crate) fn long_relay_from(port: u16, later: Duration) -> u16 {
+    relay(port, false, move |_| Some(Instant::now() + later))
+}
+
+/// As [`long_relay_from`], over a way that passes `bits_per_s` at most and holds only `holds`
+/// of packets before it: those that would wait longer are lost.
+pub(crate) fn short_queue_relay_from(
+    port: u16,
+    bits_per_s: u64,
+    holds: Duration,
+    later: Duration,
+) -> u16 {
+    let mut turn = turns(bits_per_s, holds);
+    relay(port, false, move |bytes| turn(bytes).map(|at| at + later))
+}
+
+/// When a packet of so many bytes is through a path of `bits_per_s`, after those before it;
+/// `None` for one that would wait longer than `holds`.
+fn turns(bits_per_s: u64, holds: Duration) -> impl FnMut(usize) -> Option<Instant> + Send {
+    let mut last = Instant::now();
+    move |bytes| {
+        let now = Instant::now();
+        if last.saturating_duration_since(now) > holds {
+            return None;
+        }
+        last = last.max(now) + Duration::from_micros(bytes as u64 * 8_000_000 / bits_per_s);
+        Some(last)
+    }
+}
+
+/// A relay to the server on `port` that holds the packets of one direction, those to the
+/// server or those from it, until the time `turn` gives for one of so many bytes (`None`: it
+/// is lost). The other direction passes at once.
+fn relay(
+    port: u16,
+    held_to_server: bool,
+    mut turn: impl FnMut(usize) -> Option<Instant> + Send + 'static,
+) -> u16 {
     let front = UdpSocket::bind("127.0.0.1:0").unwrap();
     let back = UdpSocket::bind("127.0.0.1:0").unwrap();
     back.connect(("127.0.0.1", port)).unwrap();
     for s in [&front, &back] {
         s.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+        crate::quic::room_for_bursts(s);
     }
     let relay_port = front.local_addr().unwrap().port();
     std::thread::spawn(move || {
         let mut client = None;
         let mut buf = vec![0u8; 65536];
         let mut waiting: std::collections::VecDeque<(Instant, Vec<u8>)> = Default::default();
-        let mut last = Instant::now();
-        // The slow way: a packet's turn, or its loss.
         let mut queue = |waiting: &mut std::collections::VecDeque<_>, packet: &[u8]| {
-            let now = Instant::now();
-            if last.saturating_duration_since(now) <= holds {
-                let takes = Duration::from_micros(packet.len() as u64 * 8_000_000 / bits_per_s);
-                last = last.max(now) + takes;
-                waiting.push_back((last, packet.to_vec()));
+            if let Some(at) = turn(packet.len()) {
+                waiting.push_back((at, packet.to_vec()));
             }
         };
         loop {
             while let Ok((n, from)) = front.recv_from(&mut buf) {
                 client = Some(from);
-                if slow_to_server {
+                if held_to_server {
                     queue(&mut waiting, &buf[..n]);
                 } else {
                     let _ = back.send(&buf[..n]);
                 }
             }
             while let Ok(n) = back.recv(&mut buf) {
-                if !slow_to_server {
+                if !held_to_server {
                     queue(&mut waiting, &buf[..n]);
                 } else if let Some(to) = client {
                     let _ = front.send_to(&buf[..n], to);
@@ -118,7 +157,7 @@ pub(crate) fn slow_relay_holding(
             }
             while waiting.front().is_some_and(|w| w.0 <= Instant::now()) {
                 let packet = waiting.pop_front().unwrap().1;
-                if slow_to_server {
+                if held_to_server {
                     let _ = back.send(&packet);
                 } else if let Some(to) = client {
                     let _ = front.send_to(&packet, to);

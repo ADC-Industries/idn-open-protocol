@@ -88,7 +88,8 @@ of the Voice server, and refused with `not_reached` while it doesn't answer.
   withdrawn when the Site Manager was last heard. A key of any other form and a cookie say nothing of
   themselves, and whether a named key of the site is good only the Site Manager knows.
 - A name and password can't be checked: `site_away` (503).
-- App data has nobody to go to: a request is refused with `site_away` at once.
+- App data has nobody to go to: a request is refused with `site_away` at once. What became of pushes
+  made before isn't told either; the program asks for it (`dataState()`) when the Site Manager is back.
 - Audit records and publications wait in `voice/host-queue.jsonl` (at most 10,000 and 2,000; past
   that the oldest go, an SOS last) and are handed over in order. One that waited has `happened_ms`
   in its detail. Each is taken once, a Site Manager killed while it takes some included: an audit
@@ -106,6 +107,7 @@ of the Voice server, and refused with `not_reached` while it doesn't answer.
   (`host-queue.jsonl.bad-…`) and a line in the log; a file that can't be read at all is moved aside
   under such a name.
 - After `IDN_VOICE_SITE_AWAY_S` the site's users' sessions end and the API key is no longer taken.
+  Pushes kept for their apps stay kept, `data_keep_s` from when each was made.
   Handsets, and tokens for names on no user list, go on. The time is counted by a clock that isn't
   set, so correcting the machine's changes nothing. Over a restart of the Voice server only the
   machine's own can tell: set forward or back in between, the time is that much shorter or longer.
@@ -166,7 +168,8 @@ says so already then, in the answer (`stop_first`) and in the log.
 
 A Voice server that is stopped tells the site's program that each session ended. One that was killed
 can't: the program hears no `ended` for them, and the new one numbers its sessions from 1 again. Read
-the sessions again (`voiceSessions()`) when Voice is back. The site's retained `presence` on MQTT
+the sessions again (`voiceSessions()`) when Voice is back. Pushes it kept for apps out of reach are
+gone with it, untold. The site's retained `presence` on MQTT
 stays as it was until the new one has written its own.
 
 ## Not there yet

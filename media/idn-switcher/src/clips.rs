@@ -28,7 +28,7 @@
 //! Pictures are read by such a program too, one each ([`Clips::picture`]).
 
 use crate::engine::FileStamp;
-use crate::service::{BadClip, PictureBounds};
+use crate::service::{BadClip, ClipNodeAway, PictureBounds};
 use idn_common::supervisor::{ChildSpec, Event, Keeper, Kept};
 use idn_common::sync::{CondvarOk as _, LockOk as _};
 use idn_ffmpeg::player::{
@@ -202,16 +202,21 @@ fn software_after(rule: BadClip) -> u32 {
 /// Told the address of a player whose program ended.
 type Ended = Box<dyn Fn(&str) + Send + Sync>;
 
+/// Told the address of a player, and whether it sends unencrypted.
+type Unencrypted = Box<dyn Fn(&str, bool) + Send + Sync>;
+
 /// How the switcher's clips are played, and the files marked bad, for all its inputs.
 #[derive(Default)]
 pub struct Clips {
     in_process: bool,
     no_node: bool,
+    node_away: ClipNodeAway,
     rule: BadClip,
     /// The program; `None`: `idn-codec` next to this one.
     exe: Option<PathBuf>,
     bad: Mutex<BadFiles>,
     ended: OnceLock<Ended>,
+    unencrypted: OnceLock<Unencrypted>,
     /// The graphics device ended a player as it was opened: when, and the driver then.
     no_gpu: Mutex<Option<(Instant, String)>>,
     /// Where those marked bad are kept.
@@ -220,6 +225,8 @@ pub struct Clips {
     pictures: PictureBounds,
     /// The pictures that failed, by path.
     pictures_failed: Mutex<BTreeMap<String, PictureFailure>>,
+    /// Those read in this process that nobody waits for any more, still under way.
+    pictures_left: Mutex<Vec<pictures::Left>>,
 }
 
 impl Clips {
@@ -233,6 +240,17 @@ impl Clips {
             pictures,
             ..Default::default()
         }
+    }
+
+    /// `what` its players do that start while the machine's IDN Node is away.
+    pub fn node_away(mut self, what: ClipNodeAway) -> Clips {
+        self.node_away = what;
+        self
+    }
+
+    /// What its players do that start while the machine's IDN Node is away.
+    pub fn when_node_away(&self) -> ClipNodeAway {
+        self.node_away
     }
 
     /// The files marked bad are those kept in `file`, and are kept there.
@@ -250,6 +268,14 @@ impl Clips {
     /// started there: whoever takes it needn't find out by its silence.
     pub fn when_ended(&self, f: impl Fn(&str) + Send + Sync + 'static) {
         let _ = self.ended.set(Box::new(f));
+    }
+
+    /// `f` told of each player that was to send with the site's encryption, as it is there,
+    /// whether it sends without it: the machine's IDN Node didn't answer it. Whoever takes it
+    /// refuses it otherwise. Told `false` too once the Node answers such a player (who connects
+    /// from then on is encrypted, a connection there is goes on), and when it is gone for good.
+    pub fn when_unencrypted(&self, f: impl Fn(&str, bool) + Send + Sync + 'static) {
+        let _ = self.unencrypted.set(Box::new(f));
     }
 
     /// Those of `paths` whose next player decodes them in software.
@@ -610,6 +636,8 @@ struct St {
     asks_node: bool,
     /// It waits for the machine's IDN Node, before it is there.
     node_away: bool,
+    /// It sends without the site's encryption, the Node being away.
+    unencrypted: bool,
     /// It waits for its file.
     file_away: bool,
     /// The files it was told to decode in software.
@@ -637,6 +665,8 @@ struct St {
     /// A list's items, by their ids, that couldn't be played when they were last tried (their
     /// files missing, say).
     cant_play: BTreeSet<u64>,
+    /// Which skip its player said last (`ListReport::skips`).
+    skips: u64,
     /// The place in the list asked for by hand, until it is moved on.
     wants: Option<usize>,
     /// The files being looked at because someone asked for them ([`Shared::look_behind`]).
@@ -687,6 +717,7 @@ impl ClipPlayer {
                 cant: None,
                 asks_node: false,
                 node_away: false,
+                unencrypted: false,
                 file_away: false,
                 software: Vec::new(),
                 no_gpu: false,
@@ -700,6 +731,7 @@ impl ClipPlayer {
                 killed: None,
                 left: Vec::new(),
                 cant_play: BTreeSet::new(),
+                skips: 0,
                 wants: None,
                 looking: Vec::new(),
                 waits: false,
@@ -1105,12 +1137,16 @@ impl ClipPlayer {
 
 impl Drop for ClipPlayer {
     fn drop(&mut self) {
-        let keeper = {
+        let (keeper, unencrypted) = {
             let mut st = self.shared.st.lock_ok();
             st.closed = true;
             st.told = false;
-            st.keeper.take()
+            (st.keeper.take(), std::mem::take(&mut st.unencrypted))
         };
+        // (Its port may be another's soon.)
+        if unencrypted {
+            self.shared.says_unencrypted(false);
+        }
         // (Without the lock: its last words wait for it.)
         if let Some(k) = keeper {
             k.stop();
@@ -1224,6 +1260,7 @@ impl Shared {
         st.no_gpu = st.gpu_failed || alone || self.clips.without_gpu(Instant::now());
         let (run, me) = (st.run, Arc::downgrade(self));
         let silent = self.clips.rule.silent;
+        let needs_node = self.site && self.clips.node_away == ClipNodeAway::Wait;
         let mut spec = ChildSpec::new(self.clips.exe())
             .args([
                 CLIP_PLAYER.to_owned(),
@@ -1233,6 +1270,7 @@ impl Shared {
                 self.port.to_string(),
             ])
             .args(self.site.then(|| "--site".to_owned()))
+            .args(needs_node.then(|| "--needs-node".to_owned()))
             .args(st.no_gpu.then(|| "--software".to_owned()))
             .args([
                 "--alive-ms".to_owned(),
@@ -1305,6 +1343,8 @@ impl Shared {
                 *at = None;
             }
             st.waits = false;
+            // (It counts its skips from the first again, and asks the Node anew.)
+            st.skips = 0;
             st.told = true;
             let words = st.what.first_words(&software);
             st.software = software;
@@ -1362,6 +1402,14 @@ impl Shared {
         }
     }
 
+    /// Whoever takes it is told whether it sends without the site's encryption. (Without the
+    /// lock: it goes to the switcher's inputs.)
+    fn says_unencrypted(&self, on: bool) {
+        if let Some(f) = self.clips.unencrypted.get() {
+            f(&self.address(), on);
+        }
+    }
+
     /// Its program says `r`.
     fn hears(&self, run: u64, kept: &Kept, r: Report) {
         // (Its keeper heard it, which is what it is for.)
@@ -1409,6 +1457,7 @@ impl Shared {
         let st = &mut *held;
         let paths = st.what.paths();
         let r = r.errors(|e| show_paths(e, &paths));
+        let mut sends = None;
         let plays =
             |s: &PlayerStatus| matches!(s.state, PlayerState::Playing | PlayerState::Paused);
         match (r, &mut st.what) {
@@ -1416,7 +1465,16 @@ impl Shared {
                 st.node_away = true;
                 what.waits();
             }
-            (Report::AsksNode, _) => st.asks_node = true,
+            (Report::AsksNode, _) => {
+                // (What the one before did says nothing of this one.)
+                (st.asks_node, st.unencrypted) = (true, false);
+            }
+            (Report::Unencrypted, _) => st.unencrypted = true,
+            (Report::Encrypted, _) => {
+                if std::mem::take(&mut st.unencrypted) {
+                    sends = Some(false);
+                }
+            }
             (Report::OpensDevice, what) => {
                 (st.opens_device, st.asks_node) = (true, false);
                 if std::mem::take(&mut st.node_away) {
@@ -1425,6 +1483,7 @@ impl Shared {
             }
             (Report::Hello, what) => {
                 (st.here, st.asks_node) = (true, false);
+                sends = self.site.then_some(st.unencrypted);
                 if std::mem::take(&mut st.gpu_failed) {
                     self.clips.gpu_failed(Instant::now());
                 }
@@ -1466,8 +1525,10 @@ impl Shared {
             ) => {
                 // (The one skipped last is said for as long as others play. One that is refused
                 // is skipped too.)
-                if let Some((id, _)) = &l.skipped
-                    && status.skipped.as_ref().is_none_or(|s| s.id != *id)
+                // (The same one skipped again is said by another number.)
+                let new = std::mem::replace(&mut st.skips, l.skips) != l.skips;
+                if new
+                    && let Some((id, _)) = &l.skipped
                     && let Some(i) = items.iter().find(|i| i.id == Some(*id))
                     && may_play(i, cfg, &st.cant_play)
                 {
@@ -1493,6 +1554,9 @@ impl Shared {
             _ => {}
         }
         drop(held);
+        if let Some(unencrypted) = sends {
+            self.says_unencrypted(unencrypted);
+        }
         self.changed.notify_all();
     }
 
@@ -2705,6 +2769,7 @@ pub(crate) mod tests {
             item: Some(2),
             error: Some("no such file".into()),
             skipped: Some((2, "no such file".into())),
+            skips: 1,
             ..Default::default()
         });
         // Item 1 is killed each time it is opened; without it, item 2 is tried and skipped.
@@ -2733,6 +2798,179 @@ pub(crate) mod tests {
         let all: Vec<_> = lines_of(&told).iter().map(refused).collect();
         assert_eq!(all, [0, 0, 0, 1, 0, 0, 0, 0], "left once, and back");
         assert!(p.shared.st.lock_ok().left.is_empty() && !clips.any_bad());
+    }
+
+    /// An item skipped, played and skipped again is noted as one that can't play each time.
+    #[test]
+    fn an_item_skipped_again_is_noted_again() {
+        let dir = TempDir::new("idn-sw-clip-skips");
+        let list = |item, skips, player| {
+            Report::List(ListReport {
+                count: 2,
+                item: Some(item),
+                skipped: Some((2, "no such file".into())),
+                skips,
+                player,
+                ..Default::default()
+            })
+            .line()
+        };
+        let plays = PlayerStatus {
+            state: PlayerState::Playing,
+            ..blank()
+        };
+        let script = format!(
+            "echo 'clip {{\"is\":\"here\"}}'\nread -r l\necho '{}'\necho '{}'\necho '{}'\n\
+             while read -r l; do :; done",
+            list(1, 1, None),
+            list(2, 1, Some(plays)),
+            list(1, 2, None),
+        );
+        let clips = clips(&dir, &script, 3);
+        let item = |name: &str| ListItem {
+            path: dir.join(name).to_string_lossy().into_owned(),
+            seconds: 1.0,
+            id: None,
+        };
+        let items = vec![item("a"), item("b")];
+        let cfg = ListConfig::default();
+        let p = ClipPlayer::list(clips.clone(), "List".into(), false, items, cfg).unwrap();
+        wait_for("the second skip", WITHIN, || {
+            p.shared.st.lock_ok().skips == 2
+        });
+        assert!(p.shared.st.lock_ok().cant_play.contains(&2));
+    }
+
+    /// Whoever takes a player's pictures is told that it sends unencrypted, the Node being
+    /// away, and that the next one, which the Node answered, doesn't.
+    #[test]
+    fn a_player_without_the_node_is_told_of() {
+        let dir = TempDir::new("idn-sw-clip-unencrypted");
+        let file = dir.join("clip");
+        std::fs::write(&file, "good\n").unwrap();
+        let first = dir.join("first");
+        // The first one has no Node, and ends once it is to play.
+        let script = format!(
+            "if [ -e {f} ]; then echo 'clip {{\"is\":\"asks_node\"}}'\n\
+             else echo 'clip {{\"is\":\"unencrypted\"}}'; fi\n{}",
+            opens(
+                &file,
+                &format!(
+                    "[ -e {f} ] || {{ : > {f}; read -r l; kill -SEGV $$; }}\n\
+                     while read -r l; do :; done",
+                    f = first.display()
+                )
+            ),
+            f = first.display(),
+        );
+        let mut clips = clips(&dir, &script, 3);
+        Arc::get_mut(&mut clips)
+            .expect("nobody else has it")
+            .no_node = false;
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let tells = told.clone();
+        clips.when_unencrypted(move |address, on| {
+            assert!(address.starts_with("127.0.0.1:"), "{address}");
+            tells.lock_ok().push(on);
+        });
+        let path = file.to_string_lossy().into_owned();
+        let p = ClipPlayer::open(clips, "Clip".into(), true, &path, false, &|| false);
+        let p = p.expect("opened");
+        assert_eq!(*told.lock_ok(), [true]);
+        p.play(FilePlay::default());
+        wait_for("the next player", WITHIN, || told.lock_ok().len() == 2);
+        assert_eq!(*told.lock_ok(), [true, false]);
+    }
+
+    /// The Node is back while a player sends unencrypted: whoever takes its pictures is told, and
+    /// the player goes on.
+    #[test]
+    fn a_player_the_node_answers_later_is_told_of() {
+        let dir = TempDir::new("idn-sw-clip-encrypted");
+        let file = dir.join("clip");
+        std::fs::write(&file, "good\n").unwrap();
+        let script = format!(
+            "echo 'clip {{\"is\":\"unencrypted\"}}'\n{}",
+            opens(
+                &file,
+                "read -r l\necho 'clip {\"is\":\"encrypted\"}'\nwhile read -r l; do :; done"
+            )
+        );
+        let mut clips = clips(&dir, &script, 3);
+        Arc::get_mut(&mut clips)
+            .expect("nobody else has it")
+            .no_node = false;
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let tells = told.clone();
+        clips.when_unencrypted(move |_, on| tells.lock_ok().push(on));
+        let path = file.to_string_lossy().into_owned();
+        let p = ClipPlayer::open(clips, "Clip".into(), true, &path, false, &|| false);
+        let p = p.expect("opened");
+        assert_eq!(*told.lock_ok(), [true]);
+        p.play(FilePlay::default());
+        wait_for("the Node", WITHIN, || told.lock_ok().len() == 2);
+        assert_eq!(*told.lock_ok(), [true, false]);
+        assert!(p.failures(Instant::now()).is_empty());
+        drop(p);
+        assert_eq!(told.lock_ok().len(), 2, "said once");
+    }
+
+    /// Set to wait for the Node, a player is started so, stays down until the Node is there, and
+    /// never sends unencrypted; by itself, or without a Node to use, it isn't.
+    #[test]
+    fn a_player_may_wait_for_the_node() {
+        let dir = TempDir::new("idn-sw-clip-needs-node");
+        let file = dir.join("clip");
+        std::fs::write(&file, "good\n").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let (args, node) = (dir.join("args"), dir.join("node"));
+        // (As the player does: without the Node it goes on only where it may.)
+        let script = format!(
+            "echo \"$*\" >> {a}\ncase \"$*\" in\n\
+             *--needs-node*) echo 'clip {{\"is\":\"asks_node\"}}'; echo 'clip {{\"is\":\"node_away\"}}'\n\
+             while [ ! -e {n} ]; do sleep 0.05; done;;\n\
+             *--site*) echo 'clip {{\"is\":\"unencrypted\"}}';;\nesac\n{o}",
+            a = args.display(),
+            n = node.display(),
+            o = opens(&file, "while read -r l; do :; done"),
+        );
+        let made = |what, no_node| {
+            let mut clips = clips(&dir, &script, 3);
+            let c = Arc::get_mut(&mut clips).expect("nobody else has it");
+            (c.no_node, c.node_away) = (no_node, what);
+            let told = Arc::new(Mutex::new(Vec::new()));
+            let tells = told.clone();
+            clips.when_unencrypted(move |_, on| tells.lock_ok().push(on));
+            (clips, told)
+        };
+        let open = |clips: Arc<Clips>| {
+            ClipPlayer::open(clips, "Clip".into(), true, &path, false, &|| false).expect("opened")
+        };
+        let (clips, told) = made(ClipNodeAway::Wait, false);
+        let item = ListItem {
+            path: path.clone(),
+            seconds: 1.0,
+            id: None,
+        };
+        let cfg = ListConfig::default();
+        let p = ClipPlayer::list(clips, "List".into(), true, vec![item], cfg).unwrap();
+        wait_for("it waits", WITHIN, || p.shared.st.lock_ok().node_away);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!p.shared.st.lock_ok().here && told.lock_ok().is_empty());
+        std::fs::write(&node, "").unwrap();
+        wait_for("its player", WITHIN, || p.shared.st.lock_ok().here);
+        wait_for("its word", WITHIN, || !told.lock_ok().is_empty());
+        assert_eq!(*told.lock_ok(), [false]);
+        drop(p);
+        let (clips, told) = made(ClipNodeAway::Unencrypted, false);
+        let _p = open(clips);
+        assert_eq!(*told.lock_ok(), [true]);
+        let (clips, _) = made(ClipNodeAway::Wait, true);
+        let _p = open(clips);
+        let needs: Vec<bool> = (lines_of(&args).iter())
+            .map(|l| l.contains("--needs-node"))
+            .collect();
+        assert_eq!(needs, [true, false, false]);
     }
 
     /// A file that needed software and is another by now is decoded as any other once it is

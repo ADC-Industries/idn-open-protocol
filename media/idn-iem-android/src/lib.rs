@@ -822,6 +822,7 @@ mod tests {
                 "desk" => "127.0.0.1:2".into(),
                 "transport" => "unicast".into(),
                 "net_wait" => "auto".into(),
+                "net_safety_pct" => 7.into(),
                 "ca_sha256" => "ab".repeat(32).into(),
                 "machine" => "cd".repeat(32).into(),
                 "plain" => true.into(),

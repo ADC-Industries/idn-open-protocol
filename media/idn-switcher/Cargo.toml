@@ -41,6 +41,10 @@ gpu = ["dep:wgpu", "dep:bytemuck", "dep:idn-shq-gpu", "idn-open-protocol/gpu", "
 card = ["idn-audio/asio"]
 ffmpeg = ["dep:idn-ffmpeg"]
 
+[[example]]
+name = "idct_bench"
+required-features = ["gpu"]
+
 [dev-dependencies]
 # The push channel's test (a WebSocket client).
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }

@@ -22,10 +22,16 @@ pub enum Bind {
     Write,
     /// `texture_2d<f32>` read texel by texel (`textureLoad`).
     Texels,
+    /// `texture_2d<u32>` read texel by texel: a texture of whole numbers (`R16Uint`,
+    /// `Rg16Uint`).
+    TexelsUint,
     /// `texture_2d<f32>` sampled with filtering.
     Sampled,
     /// `sampler`, a filtering one.
     Sampler,
+    /// `texture_storage_2d<…, write>` of this format: a texture the shader writes texel by
+    /// texel (`textureStore`).
+    Store(wgpu::TextureFormat),
 }
 
 impl Bind {
@@ -35,11 +41,12 @@ impl Bind {
             has_dynamic_offset: false,
             min_binding_size: None,
         };
-        let texture = |filterable| wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable },
+        let texture_of = |sample_type| wgpu::BindingType::Texture {
+            sample_type,
             view_dimension: wgpu::TextureViewDimension::D2,
             multisampled: false,
         };
+        let texture = |filterable| texture_of(wgpu::TextureSampleType::Float { filterable });
         match self {
             Bind::Uniform => buffer(wgpu::BufferBindingType::Uniform),
             Bind::UniformAt(bytes) => wgpu::BindingType::Buffer {
@@ -50,8 +57,14 @@ impl Bind {
             Bind::Read => buffer(wgpu::BufferBindingType::Storage { read_only: true }),
             Bind::Write => buffer(wgpu::BufferBindingType::Storage { read_only: false }),
             Bind::Texels => texture(false),
+            Bind::TexelsUint => texture_of(wgpu::TextureSampleType::Uint),
             Bind::Sampled => texture(true),
             Bind::Sampler => wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            Bind::Store(format) => wgpu::BindingType::StorageTexture {
+                access: wgpu::StorageTextureAccess::WriteOnly,
+                format,
+                view_dimension: wgpu::TextureViewDimension::D2,
+            },
         }
     }
 }
@@ -215,6 +228,8 @@ mod tests {
             (Bind::Texels, S::COMPUTE),
             (Bind::Sampled, S::FRAGMENT),
             (Bind::Sampler, S::FRAGMENT),
+            (Bind::Store(wgpu::TextureFormat::Rgba16Float), S::COMPUTE),
+            (Bind::TexelsUint, S::COMPUTE),
         ]);
         assert!(e.iter().zip(0u32..).all(|(e, k)| e.binding == k));
         assert!(e.iter().all(|e| e.count.is_none()));
@@ -240,6 +255,22 @@ mod tests {
         assert_eq!(
             e[6].ty,
             wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)
+        );
+        assert_eq!(
+            e[7].ty,
+            wgpu::BindingType::StorageTexture {
+                access: wgpu::StorageTextureAccess::WriteOnly,
+                format: wgpu::TextureFormat::Rgba16Float,
+                view_dimension: wgpu::TextureViewDimension::D2,
+            }
+        );
+        assert_eq!(
+            e[8].ty,
+            wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Uint,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            }
         );
     }
 
@@ -304,17 +335,15 @@ mod tests {
             pass.dispatch_workgroups(1, 1, 1);
         }
         hand.queue.submit([enc.finish()]);
-        let got = GpuPicture {
-            buffer: std::sync::Arc::new(dst),
-            planes: vec![PlaneAt {
-                offset: 0,
-                row_bytes: 16,
-                width: 16,
-                height: 1,
-            }],
-        }
-        .read_planes(&hand)
-        .expect("read back");
+        let one = PlaneAt {
+            offset: 0,
+            row_bytes: 16,
+            width: 16,
+            height: 1,
+        };
+        let got = GpuPicture::eight(std::sync::Arc::new(dst), vec![one])
+            .read_planes(&hand)
+            .expect("read back");
         let want: Vec<u8> = (1..17).collect();
         assert_eq!(got[0], want);
     }

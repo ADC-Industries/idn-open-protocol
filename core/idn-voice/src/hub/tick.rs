@@ -100,6 +100,7 @@ impl Hub {
         for &id in &gone {
             self.drop_session_locked(&mut st, id);
         }
+        self.pushes_tick(&mut st, now);
         self.sos_follow_locked(&mut st);
         self.sos_realert_locked(&mut st);
         self.enrols.lock_ok().prune();

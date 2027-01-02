@@ -2,20 +2,59 @@
 //! this machine's rings (§E.26).
 
 use super::*;
+use crate::picture::Depth;
+use idn_common::waiting::{Limit, Waited, make_room};
 
 impl MachineRing {
     /// The control page, made on first need.
     pub(super) fn control(&mut self) -> Option<Arc<crate::machine::Control>> {
         if self.control.is_none() {
             self.control = Some(Arc::new(crate::machine::Control::create().ok()?));
-            self.generation += 1;
+            self.generation = next_generation();
         }
         self.control.clone()
     }
+
+    /// The GPU ring replaced by `new` (`None`: let go), a new generation. Where there was one,
+    /// the picture ring goes with it: the GPU slots' stamps are on the control page, which
+    /// stays, so a receiver that hasn't taken the new offer yet would find the next pictures
+    /// there by its old picture ring, their stamps good, and copy what its old GPU ring still
+    /// has in those slots. So they aren't in that ring, and are gone for it. What was there is
+    /// given back, to be dropped with the rings free.
+    #[cfg(feature = "gpu")]
+    pub(super) fn change_gpu(&mut self, new: Option<Arc<crate::gpu::GpuRing>>) -> OldRings {
+        self.generation = next_generation();
+        let old = std::mem::replace(&mut self.gpu, new);
+        let pic = old.as_ref().and_then(|_| {
+            self.gpu_turn = self.generation;
+            self.gpu_written.clear();
+            self.pic.take()
+        });
+        (old, pic)
+    }
+
+    /// Tells the receivers that picture `seq` is in its ring; never an older one after a
+    /// newer one.
+    pub(super) fn ring_the_bell(&mut self, seq: u64) {
+        if seq > self.rung
+            && let Some(control) = &self.control
+        {
+            self.rung = seq;
+            control.publish(false, seq);
+        }
+    }
 }
 
-impl<'a> RingUse<'a> {
-    pub(super) fn new(machine: &'a MachineRings, precise: bool) -> Self {
+/// A generation no other set of rings of this program has or had: a receiver on this
+/// machine may be offered several (the full picture's, a smaller size's), and answers with
+/// the generation alone.
+pub(super) fn next_generation() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+impl<R: std::ops::Deref<Target = MachineRings>> RingUse<R> {
+    pub(super) fn new(machine: R, precise: bool) -> Self {
         {
             let mut m = machine.rings.lock_ok();
             m.users += 1;
@@ -26,43 +65,56 @@ impl<'a> RingUse<'a> {
     }
 }
 
-impl Drop for RingUse<'_> {
+impl<R: std::ops::Deref<Target = MachineRings>> Drop for RingUse<R> {
     fn drop(&mut self) {
-        let mut m = self.machine.rings.lock_ok();
-        m.users = m.users.saturating_sub(1);
-        m.precise_users = m.precise_users.saturating_sub(usize::from(self.precise));
-        if m.users == 0 {
-            // Freed; the generation keeps counting, so a new set is offered as new.
-            let generation = m.generation + 1;
-            *m = MachineRing {
-                generation,
-                ..Default::default()
-            };
-            self.machine.live.store(false, Ordering::Relaxed);
+        let old = {
+            let mut m = self.machine.rings.lock_ok();
+            m.users = m.users.saturating_sub(1);
+            m.precise_users = m.precise_users.saturating_sub(usize::from(self.precise));
+            (m.users == 0).then(|| {
+                self.machine.live.store(false, Ordering::Relaxed);
+                // Freed; a new generation, so a new set is offered as new.
+                let none = MachineRing {
+                    generation: next_generation(),
+                    ..Default::default()
+                };
+                std::mem::replace(&mut *m, none)
+            })
+        };
+        // (With the rings' lock free, which is the sound's too: their memory given back, and
+        // the numbers. A receiver that came meanwhile loses a picture's number at most.)
+        if old.is_some() {
             self.machine.numbers.lock_ok().1.clear();
         }
     }
 }
 
-impl<'a> Take<'a> {
-    pub(super) fn new(machine: &'a MachineRings, gpu: bool) -> Self {
-        let mut m = machine.rings.lock_ok();
-        if gpu {
-            m.gpu_takers += 1;
-        } else {
-            m.cpu_takers += 1;
+impl<R: std::ops::Deref<Target = MachineRings>> Take<R> {
+    pub(super) fn new(machine: R, gpu: Option<Depth>) -> Self {
+        {
+            let mut m = machine.rings.lock_ok();
+            match gpu {
+                Some(depth) => {
+                    m.gpu_takers += 1;
+                    m.gpu_takers_sixteen += usize::from(depth == Depth::Sixteen);
+                }
+                None => m.cpu_takers += 1,
+            }
         }
         Take { machine, gpu }
     }
 }
 
-impl Drop for Take<'_> {
+impl<R: std::ops::Deref<Target = MachineRings>> Drop for Take<R> {
     fn drop(&mut self) {
         let mut m = self.machine.rings.lock_ok();
-        if self.gpu {
-            m.gpu_takers = m.gpu_takers.saturating_sub(1);
-        } else {
-            m.cpu_takers = m.cpu_takers.saturating_sub(1);
+        match self.gpu {
+            Some(depth) => {
+                m.gpu_takers = m.gpu_takers.saturating_sub(1);
+                let sixteen = usize::from(depth == Depth::Sixteen);
+                m.gpu_takers_sixteen = m.gpu_takers_sixteen.saturating_sub(sixteen);
+            }
+            None => m.cpu_takers = m.cpu_takers.saturating_sub(1),
         }
     }
 }
@@ -73,46 +125,23 @@ impl InRing {
     }
 }
 
-/// `f` without its picture (its audio, if any, to keep).
-pub(crate) fn audio_part(old: &MediaFrame) -> Option<Arc<MediaFrame>> {
-    (!old.audio.is_empty() || old.hx_audio.is_some()).then(|| {
-        Arc::new(MediaFrame {
-            fourcc: old.fourcc,
-            frame_rate: old.frame_rate,
-            audio: old.audio.clone(),
-            sample_rate: old.sample_rate,
-            timecode: old.timecode,
-            timestamp: old.timestamp,
-            account: old.account,
-            hx_audio: old.hx_audio.clone(),
-            ..Default::default()
-        })
-    })
+/// Whether `f` has a picture, in any form.
+pub(super) fn has_picture(f: &MediaFrame) -> bool {
+    f.width > 0 || !f.planes.is_empty() || f.hx_video.is_some()
 }
 
-/// What a receiver's queue dropped to make room: pictures and blocks of sound apart (a
-/// skipped picture lowers the receiver's quality, lost sound doesn't).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Dropped {
-    pub(super) pictures: u64,
-    pub(super) sounds: u64,
-}
-
-impl Dropped {
-    /// Counts `f`, dropped whole.
-    fn count(&mut self, f: &MediaFrame) {
-        self.pictures += u64::from(f.width > 0 || f.hx_video.is_some());
-        self.sounds += u64::from(!f.audio.is_empty() || f.hx_audio.is_some());
-    }
+/// Whether `f` has sound, in any form.
+pub(super) fn has_sound(f: &MediaFrame) -> bool {
+    !f.audio.is_empty() || f.hx_audio.is_some()
 }
 
 /// How long `f`'s sound plays (at least 100 µs where it has any); zero without sound.
-pub(super) fn sound_len(f: &MediaFrame) -> Duration {
+pub(crate) fn sound_len(f: &MediaFrame) -> Duration {
     let samples = match &f.hx_audio {
         Some((_, samples, _)) => u64::from(*samples),
         None => f.audio.first().map_or(0, |c| c.len() as u64),
     };
-    if f.audio.is_empty() && f.hx_audio.is_none() {
+    if !has_sound(f) {
         return Duration::ZERO;
     }
     Duration::from_micros(samples * 1_000_000 / u64::from(f.sample_rate.max(1)))
@@ -123,123 +152,58 @@ impl QuicQueue {
     /// Pictures waiting for the driver, at most: more only make them late (the driver
     /// skips those it sees too late).
     pub(super) const PICTURES: usize = 8;
-    /// Sound waiting for the driver, at most: a driver held up for less loses none. Sound
-    /// older than this is too late for a live receiver.
-    pub(super) const SOUND: Duration = Duration::from_millis(500);
 
-    /// The queue, and the end the driver takes frames from ([`QuicWaiting::taken`] for
-    /// each).
+    /// The queue, and the end the driver takes pictures from (one off `waiting` for each).
     pub(super) fn new() -> (QuicQueue, std::sync::mpsc::Receiver<QuicFrame>) {
         let (tx, rx) = std::sync::mpsc::channel();
         let waiting = Arc::default();
         (QuicQueue { tx, waiting }, rx)
     }
 
-    /// Queues `f`, without its picture or its sound where there is no room for it. Gives
-    /// whether the picture and the sound were taken (true too where it has none).
-    /// Called from one thread, the receiver's session.
-    pub(super) fn send(&self, mut f: QuicFrame) -> (bool, bool) {
-        let w = &self.waiting;
-        let picture = f.msgs.iter().any(|m| m.0);
-        let sound = f.msgs.iter().any(|m| !m.0);
-        let picture_goes = !picture || w.pictures.load(Ordering::Relaxed) < Self::PICTURES;
-        let waits = Duration::from_micros(w.sound_us.load(Ordering::Relaxed));
-        // (A block longer than the bound goes when nothing waits.)
-        let sound_goes = !sound || waits.is_zero() || waits + f.sound <= Self::SOUND;
-        if !picture_goes {
-            f.msgs.retain(|m| !m.0);
-            (f.hx_key, f.regions_whole) = (None, None);
-        }
-        if !sound_goes {
-            f.msgs.retain(|m| m.0);
-        }
-        if !sound || !sound_goes {
-            f.sound = Duration::ZERO;
-        }
+    /// Queues picture `f`; false where there is no room for it. Called from one thread, the
+    /// receiver's session.
+    pub(super) fn send(&self, f: QuicFrame) -> bool {
         if f.msgs.is_empty() {
-            return (picture_goes, sound_goes);
+            return true;
         }
-        if picture && picture_goes {
-            w.pictures.fetch_add(1, Ordering::Relaxed);
+        if self.waiting.load(Ordering::Relaxed) >= Self::PICTURES {
+            return false;
         }
-        w.sound_us
-            .fetch_add(f.sound.as_micros() as u64, Ordering::Relaxed);
-        if self.tx.send(f).is_err() {
-            // (The driver has ended: the session ends at its next frame.)
-            return (!picture, !sound);
-        }
-        (picture_goes, sound_goes)
-    }
-}
-
-impl QuicWaiting {
-    /// The driver took `f` out of the queue.
-    pub(super) fn taken(&self, f: &QuicFrame) {
-        if f.msgs.iter().any(|m| m.0) {
-            self.pictures.fetch_sub(1, Ordering::Relaxed);
-        }
-        self.sound_us
-            .fetch_sub(f.sound.as_micros() as u64, Ordering::Relaxed);
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        // (An error: the driver has ended, and the session ends at its next look.)
+        self.tx.send(f).is_ok()
     }
 }
 
 impl FrameQueue {
+    /// Uncompressed pictures, at most, beside the time they may wait ([`Limit::of`]).
     const VIDEO: usize = 2;
     /// HX pictures, at most; with this many frames of any kind the receiver counts as far
     /// behind.
     pub(super) const MAX: usize = 64;
-    /// Sound on its own, at most, by the time it plays: a session held up for less loses
-    /// none (counted in frames, 64 blocks of 32 samples were 43 ms).
-    pub(super) const SOUND: Duration = QuicQueue::SOUND;
-    /// The most blocks of sound that can wait: [`SOUND`](Self::SOUND) of the shortest
-    /// [`sound_len`] gives.
-    pub(super) const SOUND_BLOCKS: usize = 5000;
 
     fn is_video(f: &MediaFrame) -> bool {
         !f.planes.is_empty() && f.hx_video.is_none()
     }
 
-    fn has_picture(f: &MediaFrame) -> bool {
-        f.width > 0 || !f.planes.is_empty() || f.hx_video.is_some()
-    }
-
-    /// How long `f` plays, a block of sound without a picture; zero for any other frame.
-    fn sound_alone(f: &MediaFrame) -> Duration {
-        if Self::has_picture(f) {
-            Duration::ZERO
-        } else {
-            sound_len(f)
-        }
-    }
-
-    /// Queues `f`; returns what was dropped to make room, or `None` once the receiver's
-    /// thread has ended.
-    pub(super) fn push(&self, f: Arc<MediaFrame>) -> Option<Dropped> {
-        self.push_keeping(f, &|_, _| {})
-    }
-
-    /// As [`push`](Self::push), telling `kept(frame, sound)` of each frame whose picture
-    /// was dropped and whose sound stays as `sound`.
-    pub(super) fn push_keeping(
-        &self,
-        mut f: Arc<MediaFrame>,
-        kept: &dyn Fn(&Arc<MediaFrame>, &Arc<MediaFrame>),
-    ) -> Option<Dropped> {
+    /// Queues `f`, a picture (or a message on its own); returns how many pictures were
+    /// dropped to make room, or `None` once the receiver's thread has ended.
+    pub(super) fn push(&self, f: Arc<MediaFrame>) -> Option<u64> {
         let mut g = self.q.lock_ok();
         let (q, closed, hx_need_key) = &mut *g;
         if *closed {
             return None;
         }
-        let mut dropped = Dropped::default();
-        if Self::is_video(&f) && q.iter().filter(|m| Self::is_video(m)).count() >= Self::VIDEO {
-            let i = q.iter().position(|m| Self::is_video(m)).unwrap();
-            let old = q.remove(i).unwrap();
-            dropped.pictures += 1;
-            // Keep the audio that came with the picture.
-            if let Some(a) = audio_part(&old) {
-                kept(&old, &a);
-                q.insert(i, a);
-            }
+        let mut dropped = 0;
+        if Self::is_video(&f) {
+            let now = Instant::now();
+            dropped += make_room(
+                q,
+                Limit::of(Self::VIDEO),
+                now,
+                |m| Self::is_video(m).then(|| m.handed.unwrap_or(now)),
+                |_| None,
+            );
         }
         if q.len() >= Self::MAX
             && let Some(first) = q.iter().position(|m| m.hx_video.is_some())
@@ -257,18 +221,9 @@ impl FrameQueue {
             let hx = q.iter().filter(|m| m.hx_video.is_some()).count();
             if key_at.is_some() || hx >= Self::MAX {
                 let rest = q.split_off(key_at.unwrap_or(q.len()));
-                dropped.pictures += q.iter().filter(|m| m.hx_video.is_some()).count() as u64;
-                *q = q
-                    .drain(..)
-                    .filter_map(|m| {
-                        if m.hx_video.is_some() {
-                            audio_part(&m).inspect(|a| kept(&m, a))
-                        } else {
-                            Some(m)
-                        }
-                    })
-                    .chain(rest)
-                    .collect();
+                dropped += q.iter().filter(|m| m.hx_video.is_some()).count() as u64;
+                q.retain(|m| m.hx_video.is_none());
+                q.extend(rest);
                 *hx_need_key = key_at.is_none();
             }
         }
@@ -276,56 +231,59 @@ impl FrameQueue {
             if *key {
                 *hx_need_key = false;
             } else if *hx_need_key {
-                dropped.pictures += 1;
-                match audio_part(&f) {
-                    Some(a) => {
-                        kept(&f, &a);
-                        f = a;
-                    }
-                    None => return Some(dropped),
-                }
+                return Some(dropped + 1);
             }
         }
         if q.len() >= Self::MAX {
-            // Behind by many blocks of sound: a picture waiting among them, without sound
-            // of its own, goes before any of them does.
-            let picture =
-                |m: &MediaFrame| Self::is_video(m) && m.audio.is_empty() && m.hx_audio.is_none();
-            // Frames that are neither (a message on its own) are bounded by their number.
-            let neither = |m: &MediaFrame| !Self::has_picture(m) && sound_len(m).is_zero();
-            let i = q.iter().position(|m| picture(m)).or_else(|| {
-                (q.iter().filter(|m| neither(m)).count() >= Self::MAX)
-                    .then(|| q.iter().position(|m| neither(m)))
-                    .flatten()
-            });
+            // Behind by many frames that are no pictures (messages on their own): a picture
+            // waiting among them goes, else the oldest of them.
+            let i = q.iter().position(|m| Self::is_video(m));
+            let i = i.or_else(|| q.iter().position(|m| !has_picture(m)));
             if let Some(old) = i.and_then(|i| q.remove(i)) {
-                dropped.count(&old);
+                dropped += u64::from(has_picture(&old));
             }
-        }
-        // Sound on its own has room by its time, whatever the length of its blocks: the
-        // oldest goes past that. (A block longer than the bound goes in when no other
-        // waits.)
-        let own = Self::sound_alone(&f);
-        let mut waits: Duration = q.iter().map(|m| Self::sound_alone(m)).sum();
-        while !waits.is_zero() && waits + own > Self::SOUND {
-            let Some(old) = q
-                .iter()
-                .position(|m| !Self::sound_alone(m).is_zero())
-                .and_then(|i| q.remove(i))
-            else {
-                break;
-            };
-            waits = waits.saturating_sub(Self::sound_alone(&old));
-            dropped.count(&old);
         }
         q.push_back(f);
         self.ready.notify_one();
         Some(dropped)
     }
 
+    /// Wakes the receiver's thread for something else than a frame (a path to open for its
+    /// sound, a writer that failed): [`recv_timeout`](Self::recv_timeout) returns at once,
+    /// without one. Never waits: called from the sound's thread. (Were the queue's lock held
+    /// just then, by somebody pushing or by the thread itself about to wait, the wake-up
+    /// could be missed, and the thread looks round at its next frame or after its 200 ms.)
+    pub(super) fn poke(&self) {
+        self.poked.store(true, Ordering::Release);
+        let held = (0..8).find_map(|_| {
+            let g = self.q.try_lock_ok();
+            if g.is_none() {
+                std::hint::spin_loop();
+            }
+            g
+        });
+        drop(held);
+        self.ready.notify_all();
+    }
+
     /// The receiving side is gone: nothing pushed here is ever taken.
     pub(super) fn is_closed(&self) -> bool {
         self.q.lock_ok().1
+    }
+
+    /// The pictures waiting now, compressed ones too, and how long since the oldest was
+    /// handed to the sender. (What was dropped is counted with the receiver.)
+    pub(super) fn waited(&self, now: Instant) -> Waited {
+        let g = self.q.lock_ok();
+        let mut waited = Waited::default();
+        for f in g.0.iter().filter(|f| has_picture(f)) {
+            waited.waiting += 1;
+            let age = f
+                .handed
+                .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+            waited.oldest = waited.oldest.max(age);
+        }
+        waited
     }
 
     /// Whether its HX waits for a keyframe (cut for being far behind).
@@ -346,10 +304,10 @@ impl FrameQueue {
     /// source that holds still may not send another soon), or the newest if none has one;
     /// and whether HX was dropped, so that its stream must start again on a keyframe.
     pub(super) fn newest(&self, mut f: Arc<MediaFrame>) -> (Arc<MediaFrame>, bool) {
-        let picture = |f: &MediaFrame| !f.planes.is_empty() || f.hx_video.is_some();
         let mut dropped_hx = false;
-        while let Some(n) = self.recv_timeout(Duration::ZERO) {
-            if picture(&n) || !picture(&f) {
+        let waiting = std::mem::take(&mut self.q.lock_ok().0);
+        for n in waiting {
+            if has_picture(&n) || !has_picture(&f) {
                 dropped_hx |= f.hx_video.is_some();
                 f = n;
             }
@@ -357,10 +315,37 @@ impl FrameQueue {
         (f, dropped_hx)
     }
 
+    /// Of picture `f`, just taken, and the uncompressed ones that wait behind it: the newest,
+    /// and how many were passed over for it. What else waits stays, in its order. For a
+    /// receiver whose pictures take longer to read than the source takes from one to the next:
+    /// its queue is always full, and the oldest there was two pictures old before its reading
+    /// began.
+    pub(super) fn newest_picture(&self, f: Arc<MediaFrame>) -> (Arc<MediaFrame>, u64) {
+        if !Self::is_video(&f) {
+            return (f, 0);
+        }
+        let mut g = self.q.lock_ok();
+        let q = &mut g.0;
+        let last = q.iter().rposition(|m| Self::is_video(m));
+        let Some(newest) = last.and_then(|i| q.remove(i)) else {
+            return (f, 0);
+        };
+        let waiting = q.len();
+        q.retain(|m| !Self::is_video(m));
+        (newest, 1 + (waiting - q.len()) as u64)
+    }
+
+    /// The next frame, waited for as long as `t`; `None` too when the thread was wanted for
+    /// something else ([`poke`](Self::poke)).
     pub(super) fn recv_timeout(&self, t: Duration) -> Option<Arc<MediaFrame>> {
         let mut g = self.q.lock_ok();
         let end = Instant::now() + t;
         loop {
+            // (Before the frames: they come without end, and what it was wanted for is
+            // looked at between two.)
+            if self.poked.swap(false, Ordering::AcqRel) {
+                return None;
+            }
             if let Some(f) = g.0.pop_front() {
                 return Some(f);
             }

@@ -38,7 +38,7 @@ fn settings_retry() -> Duration {
 /// take, the link not yet declared dead, never reached it), kept per machine while the
 /// Site Manager runs. A delivery always sends the settings as they are when it is made,
 /// one a machine at a time, so the newest wins and nothing older comes after it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Owed {
     /// Changes of its settings so far, and how many of them it has taken (it took the
     /// settings as they were after that many): owed while fewer.
@@ -49,11 +49,27 @@ pub(super) struct Owed {
     /// sent on that link once it answers. A link that went doesn't matter (its late items
     /// went with it, and a new link's hello carries the newest).
     late_on: Option<u64>,
-    /// The way it last took them.
+    /// The way it took the newest it answered for; none: it refused them.
     via: Option<Way>,
+    /// What was last logged of a try no way took: after how many changes, and why.
+    said: Option<(u64, String)>,
 }
 
 impl Owed {
+    /// Whether to log that the settings as they were after `n` changes weren't taken, for
+    /// `why`: once for a change, and again when the reason is another (they are tried again
+    /// every some seconds for as long as the machine is reached).
+    fn say(&mut self, n: u64, why: &str) -> bool {
+        let new = self
+            .said
+            .as_ref()
+            .is_none_or(|(of, was)| *of != n || was != why);
+        if new {
+            self.said = Some((n, why.to_owned()));
+        }
+        new
+    }
+
     /// Whether anything is still to be sent to it.
     fn owed(&self) -> bool {
         self.taken < self.wanted || self.late_on.is_some()
@@ -76,19 +92,24 @@ impl Owed {
     }
 
     /// After a delivery of the settings as they were after `n` changes, on link number
-    /// `link`: answered (taken, or refused: not tried again) on `way`, or not; and whether
-    /// a try on the link went out with no answer.
+    /// `link`: how it went (`tried`: taken, or refused, which isn't tried again, on `way`; or
+    /// no answer), and whether a try on the link went out with no answer.
     fn after(
         &mut self,
         n: u64,
         way: Option<Way>,
-        answered: bool,
+        tried: &Tried<()>,
         link_late: bool,
         link: Option<u64>,
     ) {
-        if answered {
+        if !matches!(tried, Tried::NoAnswer { .. }) {
+            if matches!(tried, Tried::Taken(())) {
+                self.via = way;
+            } else if n > self.taken {
+                // (Refused on the link once the LAN took the same: it has them.)
+                self.via = None;
+            }
             self.taken = self.taken.max(n);
-            self.via = way;
             if way == Some(Way::Link) {
                 self.late_on = None;
             }
@@ -422,12 +443,13 @@ impl SiteManager {
             let mut all = self.0.settings_owed.lock_ok();
             let o = all.entry(fp.to_owned()).or_default();
             let ways = o.ways(r, link_id);
-            (o.wanted, ways, *o)
+            (o.wanted, ways, o.clone())
         };
         if ways.is_empty() {
             return match was.via {
-                Some(w) if !was.owed() => w.name(),
-                _ => "pending",
+                _ if was.owed() => "pending",
+                Some(w) => w.name(),
+                None => "refused",
             };
         }
         // (Read after the count: a change after it is sent again by its own push.)
@@ -441,13 +463,15 @@ impl SiteManager {
             }
             Way::Trust => self.settings_on_lan(fp, &cfg),
         });
-        let answered = !matches!(tried, Tried::NoAnswer { .. });
-        self.0
-            .settings_owed
-            .lock_ok()
-            .entry(fp.to_owned())
-            .or_default()
-            .after(n, way, answered, link_late, link_id);
+        let say = {
+            let mut all = self.0.settings_owed.lock_ok();
+            let o = all.entry(fp.to_owned()).or_default();
+            o.after(n, way, &tried, link_late, link_id);
+            match &tried {
+                Tried::NoAnswer { why, .. } => o.say(n, why),
+                _ => true,
+            }
+        };
         let name = &r.name;
         match tried {
             Tried::Taken(()) => {
@@ -466,10 +490,12 @@ impl SiteManager {
                 "refused"
             }
             Tried::NoAnswer { why, .. } => {
-                self.log(&format!(
-                    "site manager: settings to {name}: not taken now ({why}); kept, sent \
-                     when it is next reached"
-                ));
+                if say {
+                    self.log(&format!(
+                        "site manager: settings to {name}: not taken now ({why}); kept, sent \
+                         when it is next reached"
+                    ));
+                }
                 "pending"
             }
         }
@@ -518,9 +544,27 @@ impl SiteManager {
             .authority
             .set_node_lan(fp, &[(LAN_SETTINGS, text.as_str())], PUSH_WAIT)
         {
-            Ok(_) => Tried::Taken(()),
+            Ok(reply) => lan_answer(&reply),
             Err(e) => crate::reach::no_answer(&e),
         }
+    }
+}
+
+/// A Node's answer to its settings on the trust connection: taken; `not_running` (its
+/// modules haven't started yet, the trust connection up before them) is no answer, so they
+/// stay owed and are sent again; any other no is a refusal, with its reason.
+fn lan_answer(reply: &idn_open_protocol::xml::Element) -> Tried<()> {
+    if reply.attr("ok") == Some("true") {
+        return Tried::Taken(());
+    }
+    let no = crate::machine_ops::node_refusal(reply, "the machine refused");
+    if no.code == idn_common::code::Code::NotRunning {
+        Tried::NoAnswer {
+            why: no.text,
+            sent: false,
+        }
+    } else {
+        Tried::Refused(no.text)
     }
 }
 
@@ -623,6 +667,11 @@ mod tests {
             held: true,
             ..Default::default()
         };
+        let took = Tried::Taken(());
+        let none = Tried::NoAnswer {
+            why: "no".into(),
+            sent: true,
+        };
         let mut o = Owed::default();
         assert!(!o.owed());
         assert!(o.ways(&both, Some(1)).is_empty());
@@ -631,24 +680,24 @@ mod tests {
         assert!(o.owed());
         assert_eq!(o.ways(&both, Some(1)), [Way::Link, Way::Trust]);
         // No way took it: still owed.
-        o.after(1, None, false, true, Some(1));
+        o.after(1, None, &none, true, Some(1));
         assert!(o.owed());
         assert_eq!(o.late_on, Some(1));
         // The LAN took it; the link's try may still arrive there, late.
-        o.after(1, Some(Way::Trust), true, true, Some(1));
+        o.after(1, Some(Way::Trust), &took, true, Some(1));
         assert_eq!((o.taken, o.via), (1, Some(Way::Trust)));
         assert!(o.owed());
         assert_eq!(o.ways(&both, Some(1)), [Way::Link]);
         // The newest taken on that link: nothing owed.
-        o.after(1, Some(Way::Link), true, false, Some(1));
+        o.after(1, Some(Way::Link), &took, false, Some(1));
         assert!(!o.owed());
         // Settings read before a newer change: the newer still owed.
         o.wanted = 3;
-        o.after(2, Some(Way::Link), true, false, Some(1));
+        o.after(2, Some(Way::Link), &took, false, Some(1));
         assert!(o.owed());
         assert_eq!(o.taken, 2);
         // A link try unanswered, then the link gone: nothing left to send.
-        o.after(3, Some(Way::Trust), true, true, Some(1));
+        o.after(3, Some(Way::Trust), &took, true, Some(1));
         assert!(o.owed());
         let lan_only = Reach {
             link: false,
@@ -656,5 +705,66 @@ mod tests {
         };
         assert!(o.ways(&lan_only, None).is_empty());
         assert!(!o.owed());
+    }
+
+    /// Settings not taken are logged once for a change, and again for another reason.
+    #[test]
+    fn not_taken_is_said_once_for_each_reason() {
+        let mut o = Owed::default();
+        assert!(o.say(1, "no modules here"));
+        assert!(!o.say(1, "no modules here"));
+        assert!(!o.say(1, "no modules here"));
+        assert!(o.say(1, "no answer in time"), "another reason");
+        assert!(!o.say(1, "no answer in time"));
+        assert!(o.say(2, "no answer in time"), "another change");
+        assert!(!o.say(2, "no answer in time"));
+    }
+
+    /// A Node's answer on the LAN: its modules not running yet leaves the change owed, any
+    /// other no is a refusal with its reason (not owed, and no way took it), yes is taken.
+    #[test]
+    fn a_no_on_the_lan_is_not_taken() {
+        let answer = |ok: &str| {
+            idn_open_protocol::xml::Element::new("idn_node_set_result").with_attr("ok", ok)
+        };
+        let no = |code: &str, why: &str| {
+            lan_answer(
+                &answer("false")
+                    .with_attr("error", why)
+                    .with_attr("code", code),
+            )
+        };
+        let mut o = Owed {
+            wanted: 1,
+            ..Default::default()
+        };
+
+        let t = no("not_running", "no modules here");
+        assert_eq!(
+            t,
+            Tried::NoAnswer {
+                why: "no modules here".into(),
+                sent: false
+            }
+        );
+        o.after(1, None, &t, false, None);
+        assert!(o.owed());
+
+        let t = lan_answer(&answer("true"));
+        assert_eq!(t, Tried::Taken(()));
+        o.after(1, Some(Way::Trust), &t, false, None);
+        assert_eq!((o.owed(), o.via), (false, Some(Way::Trust)));
+
+        o.wanted = 2;
+        let t = no("conflict", "another site");
+        assert_eq!(t, Tried::Refused("another site".into()));
+        o.after(2, Some(Way::Trust), &t, false, None);
+        assert_eq!((o.owed(), o.via), (false, None));
+
+        // No words, no code: refused all the same.
+        assert_eq!(
+            lan_answer(&answer("false")),
+            Tried::Refused("the machine refused".into())
+        );
     }
 }

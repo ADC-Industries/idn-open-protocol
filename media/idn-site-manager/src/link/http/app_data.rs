@@ -1,12 +1,13 @@
 //! App data on Voice's connection over HTTP, for an application that reads the event
-//! stream there (`GET /api/stream`): a `voice.data` request answered, a push, and the
-//! sessions there are. The checks and the work are
-//! [`SiteManager::answer_data`], [`SiteManager::send_data`] and
+//! stream there (`GET /api/stream`): a `voice.data` request answered, a push, what became
+//! of one, and the sessions there are. The checks and the work are
+//! [`SiteManager::answer_data`], [`SiteManager::send_data`], [`SiteManager::data_state`] and
 //! [`SiteManager::voice_sessions`], as an embedding program calls them. An administrator's
 //! (the API key is one): they speak as the site's program. Not audited, and a payload is
 //! shown nowhere.
 
 use super::*;
+use crate::link::server::sidecar::DeliveryNotice;
 use idn_common::code::{Code, Refusal};
 use idn_web::axum::refused as refused_as;
 
@@ -83,12 +84,23 @@ pub(super) struct PushBody {
     payload: String,
 }
 
-/// `POST /api/voice/data {"keys": […], "topic", "payload"}`: `{"sessions"}`, how many it
-/// was handed to.
+/// `POST /api/voice/data {"keys": […], "topic", "payload"}`: `{"sessions", "push", "kept"}`,
+/// how many it was handed to, its id, and how many apps away now it is kept for.
 pub(super) async fn push(State(app): State<App>, c: Caller, Json(b): Json<PushBody>) -> Response {
     done(&app, &c, link_needs("POST", "voice_data"), move |sm| {
-        let sessions = sm.send_data(&b.keys, &b.topic, &b.payload)?;
-        Ok(Json(serde_json::json!({ "sessions": sessions })).into_response())
+        let pushed = sm.send_data(&b.keys, &b.topic, &b.payload)?;
+        Ok(Json(pushed).into_response())
+    })
+    .await
+}
+
+/// `GET /api/voice/push/{push}`: `[{"push", "key", "session", "state"}]`, or 404 when it isn't
+/// known any more.
+pub(super) async fn pushed(State(app): State<App>, c: Caller, Path(push): Path<u64>) -> Response {
+    done(&app, &c, link_needs("GET", "voice_push"), move |sm| {
+        let all = sm.data_state(push)?;
+        let all: Vec<_> = all.into_iter().map(DeliveryNotice::from).collect();
+        Ok(Json(all).into_response())
     })
     .await
 }
@@ -309,10 +321,24 @@ mod tests {
             let body = json!({"keys": [key], "topic": topic, "payload": "now"});
             a.call("POST", "/api/voice/data", &body)
         };
-        assert_eq!(push("person:U17", "due"), (200, json!({"sessions": 1})));
+        let (status, sent) = push("person:U17", "due");
+        assert_eq!((status, &sent["sessions"]), (200, &json!(1)), "{sent}");
+        assert_eq!(sent["kept"], 0);
         let got = next(&mut ann, "t", "data");
         assert_eq!(got, json!({"t": "data", "topic": "due", "payload": "now"}));
-        assert_eq!(push("person:U18", "due"), (200, json!({"sessions": 0})));
+        // This client doesn't acknowledge: told so at once, and as long as it is asked for.
+        let became = json!({"push": sent["push"], "key": "person:U17",
+            "session": list[0]["session"], "state": "no_ack"});
+        assert_eq!(
+            next(&mut stream, "type", "voice.data_delivered")["body"],
+            became
+        );
+        let of = |push: &Value| a.call("GET", &format!("/api/voice/push/{push}"), &Value::Null);
+        assert_eq!(of(&sent["push"]), (200, json!([became])));
+        assert_eq!(code(of(&json!(7))), (404, "not_found".into()));
+        let (status, none) = push("person:U18", "due");
+        assert_eq!((status, &none["sessions"]), (200, &json!(0)));
+        assert_eq!(of(&none["push"]), (200, json!([])));
         let e = code(push("person:U17", "no spaces"));
         assert_eq!(e, (400, "bad_request".into()));
 
@@ -367,8 +393,8 @@ mod tests {
         assert_eq!(ask(&mut ann_a, &mut stream_a, "of-a"), n);
         assert_eq!(a.answer(n, &from_a).0, 204);
         assert_eq!(next(&mut ann_a, "t", "data_answer")["status"], "from_a");
-        let pushed = a.call("POST", "/api/voice/data", &push);
-        assert_eq!(pushed, (200, json!({"sessions": 1})));
+        let (status, pushed) = a.call("POST", "/api/voice/data", &push);
+        assert_eq!((status, &pushed["sessions"]), (200, &json!(1)));
         assert_eq!(next(&mut ann_a, "t", "data")["payload"], "from a");
         // B's still waited, and gets B's alone.
         assert_eq!(b.answer(n, &json!({"status": "from_b"})).0, 204);
@@ -464,9 +490,15 @@ mod tests {
             (&json!("r-1"), &json!("taken"))
         );
         let push = json!({"keys": ["person:U17"], "topic": "due", "payload": "now"});
-        let pushed = a.call("POST", "/api/voice/data", &push);
-        assert_eq!(pushed, (200, json!({"sessions": 1})));
+        let (status, pushed) = a.call("POST", "/api/voice/data", &push);
+        assert_eq!((status, &pushed["sessions"]), (200, &json!(1)));
         assert_eq!(next(&mut ann, "t", "data")["payload"], "now");
+        let became = next(&mut stream, "type", "voice.data_delivered");
+        assert_eq!(became["body"]["push"], pushed["push"]);
+        assert_eq!(became["body"]["state"], "no_ack");
+        let path = format!("/api/voice/push/{}", pushed["push"]);
+        let (status, all) = a.call("GET", &path, &none);
+        assert_eq!((status, &all[0]), (200, &became["body"]));
         let sessions = "/api/voice/sessions";
         let (status, list) = a.call("GET", sessions, &none);
         assert_eq!(

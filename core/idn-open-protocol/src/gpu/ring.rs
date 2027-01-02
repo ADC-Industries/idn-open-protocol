@@ -12,19 +12,24 @@ pub(super) struct Slot {
 }
 
 /// An output's GPU ring ([`GPU_SLOTS`] slots of `slot_bytes`), and the shader that copies
-/// a picture into a slot.
+/// a picture into a slot. One offered with 16 bits a sample may hold 8-bit pictures too:
+/// each says its own, beside its slot's number.
 pub struct GpuRing {
     pub(super) hand: GpuHandIn,
+    /// Its device's key.
+    pub(super) key: Option<u64>,
     pub(super) id: String,
     pub(super) slots: Vec<Slot>,
     pub(super) slot_bytes: u64,
+    pub(super) depth: Depth,
     pub(super) repack: Repack,
 }
 
 impl GpuRing {
-    /// A ring on `hand`'s GPU whose slots hold `need` bytes (laid out by [`slot_layout`]);
-    /// `Err` where this GPU (or this system) can't share memory.
-    pub fn create(hand: &GpuHandIn, need: u64) -> io::Result<GpuRing> {
+    /// A ring on `hand`'s GPU whose slots hold `need` bytes (laid out by [`slot_layout`]),
+    /// offered for pictures of up to `depth` a sample; `Err` where this GPU (or this
+    /// system) can't share memory.
+    pub fn create(hand: &GpuHandIn, need: u64, depth: Depth) -> io::Result<GpuRing> {
         let slot_bytes = need.next_multiple_of(ROW_ALIGN);
         if slot_bytes > MAX_SLOT_BYTES {
             return Err(io::Error::new(
@@ -41,15 +46,27 @@ impl GpuRing {
         Ok(GpuRing {
             repack: Repack::new(&hand.device),
             hand: hand.clone(),
+            key: device_key(&hand.device),
             id,
             slots,
             slot_bytes,
+            depth,
         })
+    }
+
+    /// Whether it is on the device with `key` ([`device_key`]).
+    pub(crate) fn is_on(&self, key: Option<u64>) -> bool {
+        self.key.is_some() && self.key == key
     }
 
     /// The bytes a slot holds.
     pub fn slot_bytes(&self) -> u64 {
         self.slot_bytes
+    }
+
+    /// The most a sample of its pictures has.
+    pub fn depth(&self) -> Depth {
+        self.depth
     }
 
     /// The offer's attributes (§E.27.1), added to `x_idn_machine`.
@@ -62,8 +79,12 @@ impl GpuRing {
         let s0 = &self.slots[0].exported;
         // (What keeps each name: dropped with the ring.)
         let _ = &s0.keep;
+        let bits = match self.depth {
+            Depth::Eight => "",
+            Depth::Sixteen => r#" gpu_bits="16""#,
+        };
         format!(
-            r#" gpu="{}" gpu_slots="{}" gpu_bytes="{}" gpu_memory="{}" gpu_alloc="{}""#,
+            r#" gpu="{}" gpu_slots="{}" gpu_bytes="{}" gpu_memory="{}" gpu_alloc="{}"{bits}"#,
             self.id,
             names.join(","),
             self.slot_bytes,
@@ -73,17 +94,25 @@ impl GpuRing {
     }
 
     /// Copies the planes `from` of `src` (a buffer of this ring's device, `STORAGE`) into
-    /// slot `slot`, laid out as `to`, and waits for the GPU to be done with it.
+    /// slot `slot`, laid out as `to`: handed to the GPU, not waited for. Both are given with
+    /// what their samples are kept in: 16-bit ones are rounded into an 8-bit slot. `src` may
+    /// be drawn into again by work handed over later (the GPU keeps the order); the slot is
+    /// to be read once the work given back is done.
     pub fn write(
         &self,
         slot: usize,
-        src: &wgpu::Buffer,
+        (src, src_depth): (&wgpu::Buffer, Depth),
         from: &[PlaneAt],
-        to: &[PlaneAt],
-    ) -> io::Result<()> {
+        (to, depth): (&[PlaneAt], Depth),
+    ) -> io::Result<GpuWork> {
+        if depth == Depth::Sixteen && self.depth == Depth::Eight {
+            return Err(unsupported("gpu/1: a ring of 8-bit pictures"));
+        }
         let dst = &self.slots[slot % self.slots.len()].buffer;
-        let sub = self.repack.run(&self.hand, src, dst, from, to)?;
-        wait(&self.hand.device, sub)
+        let sub = self
+            .repack
+            .run(&self.hand, (src, src_depth), (dst, depth), from, to)?;
+        Ok(GpuWork::new(&self.hand.device, sub))
     }
 }
 
@@ -95,6 +124,8 @@ pub struct GpuSlots {
     pub(super) bytes: u64,
     /// Buffers handed out earlier, taken back when no picture holds them any more.
     pub(super) pool: std::sync::Mutex<Buffers>,
+    /// Rounding 16-bit slots to 8 bits, made for the first one.
+    pub(super) narrow: std::sync::OnceLock<PlaneNarrow>,
 }
 
 impl GpuSlots {
@@ -151,6 +182,7 @@ impl GpuSlots {
                     | wgpu::BufferUsages::STORAGE,
                 4,
             )),
+            narrow: std::sync::OnceLock::new(),
         }))
     }
 
@@ -159,9 +191,18 @@ impl GpuSlots {
         self.pool.lock_ok().get(&self.hand.device, self.bytes)
     }
 
-    /// Slot `slot` copied into a buffer of the receiver's own, waited for (the caller then
-    /// checks the slot's stamp again, as for the CPU ring).
-    pub fn copy_out(&self, slot: usize, planes: Vec<PlaneAt>) -> io::Result<GpuPicture> {
+    /// Slot `slot`, whose `planes` have samples of `depth`, copied into a buffer of the
+    /// receiver's own, waited for (the caller then checks the slot's stamp again, as for the
+    /// CPU ring). A receiver that takes bytes only (`takes`) gets 16-bit samples rounded in
+    /// that one copy, its planes laid out by [`slot_layout`]; one that takes 16 bits gets the
+    /// planes as they lie, 8-bit ones too.
+    pub fn copy_out(
+        &self,
+        slot: usize,
+        planes: Vec<PlaneAt>,
+        depth: Depth,
+        takes: Depth,
+    ) -> io::Result<GpuPicture> {
         let src = &self.slots[slot % self.slots.len()];
         let used = planes
             .iter()
@@ -176,14 +217,28 @@ impl GpuSlots {
             return Err(io::Error::other("gpu/1: a picture larger than its slot"));
         }
         let dst = self.buffer();
-        let mut enc = self.hand.device.create_command_encoder(&Default::default());
-        enc.copy_buffer_to_buffer(src, 0, &dst, 0, used.next_multiple_of(4));
+        let device = &self.hand.device;
+        let mut enc = device.create_command_encoder(&Default::default());
+        let (planes, out) = if (depth, takes) == (Depth::Sixteen, Depth::Eight) {
+            let sizes: Vec<(u32, u32)> = planes.iter().map(|p| (p.width, p.height)).collect();
+            // (Never more bytes than the 16-bit rows checked above took, when those are as
+            // wide as they say, which recording it checks.)
+            let (to, _) = slot_layout(&sizes, Depth::Eight);
+            let narrow = self.narrow.get_or_init(|| PlaneNarrow::new(device));
+            narrow.encode(device, &mut enc, src, &dst, &plane_jobs(&planes, &to)?)?;
+            (to, Depth::Eight)
+        } else {
+            enc.copy_buffer_to_buffer(src, 0, &dst, 0, used.next_multiple_of(4));
+            (planes, depth)
+        };
         let sub = self.hand.queue.submit([enc.finish()]);
-        wait(&self.hand.device, sub)?;
-        Ok(GpuPicture {
-            buffer: dst,
-            planes,
-        })
+        wait(device, sub)?;
+        // (Its colours are said beside it, by the frame, and how many of 16 bits count.)
+        let mut pic = GpuPicture::eight(dst, planes);
+        if out == Depth::Sixteen {
+            (pic.desc.depth, pic.desc.bits) = (Depth::Sixteen, 16);
+        }
+        Ok(pic)
     }
 }
 
@@ -223,14 +278,22 @@ impl Uploads {
         from: &[PlaneAt],
     ) -> Option<GpuPicture> {
         let sizes: Vec<(u32, u32)> = from.iter().map(|p| (p.width, p.height)).collect();
-        let (planes, bytes) = slot_layout(&sizes);
+        let (planes, bytes) = slot_layout(&sizes, Depth::Eight);
         let buffer = self.pool.get(&self.hand.device, bytes);
         let copy = self
             .copy
             .get_or_insert_with(|| Repack::new(&self.hand.device));
-        let sub = copy.run(&self.hand, host, &buffer, from, &planes).ok()?;
+        let sub = copy
+            .run(
+                &self.hand,
+                (host, Depth::Eight),
+                (&buffer, Depth::Eight),
+                from,
+                &planes,
+            )
+            .ok()?;
         wait(&self.hand.device, sub).ok()?;
-        Some(GpuPicture { buffer, planes })
+        Some(GpuPicture::eight(buffer, planes))
     }
 
     /// A picture of planes `sizes`, `write` given the staging memory and where each plane
@@ -241,7 +304,7 @@ impl Uploads {
         sizes: &[(u32, u32)],
         write: impl FnOnce(&mut wgpu::WriteOnly<'_, [u8]>, &[PlaneAt]) -> bool,
     ) -> Option<GpuPicture> {
-        let (planes, bytes) = slot_layout(sizes);
+        let (planes, bytes) = slot_layout(sizes, Depth::Eight);
         let buffer = self.pool.get(&self.hand.device, bytes);
         let ok = self
             .staging
@@ -252,6 +315,6 @@ impl Uploads {
                 |enc, up| enc.copy_buffer_to_buffer(up, 0, &buffer, 0, bytes),
             )
             .ok()?;
-        ok.then_some(GpuPicture { buffer, planes })
+        ok.then(|| GpuPicture::eight(buffer, planes))
     }
 }

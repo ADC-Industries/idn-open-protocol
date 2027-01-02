@@ -51,6 +51,12 @@ impl Output {
         } else {
             std::net::Ipv4Addr::UNSPECIFIED
         };
+        // The multicast stream goes out on one network: the one the media is on.
+        let host = &publisher.0.host;
+        let mut mc = cfg.multicast.clone().unwrap_or_default();
+        if cfg.multicast.is_some() {
+            mc.interface = mc.outgoing((!host.all_interfaces).then_some(host.addr));
+        }
         let sender = Arc::new(Sender::start_on(
             on,
             cfg.port,
@@ -78,10 +84,15 @@ impl Output {
                 adapt_floor: cfg.adapt.then_some(cfg.quality_floor),
                 loss_pct: cfg.loss_pct,
                 regions: cfg.regions,
-                mc: cfg.multicast.clone().unwrap_or_default(),
+                mc,
                 codec: cfg.codec.clone(),
                 route,
                 identify: cfg.identify,
+                networks: cfg
+                    .networks
+                    .clone()
+                    .or_else(crate::roads::Networks::of_machine)
+                    .unwrap_or_default(),
             },
         )?);
         let shared = Arc::new(Shared {
@@ -97,6 +108,7 @@ impl Output {
             repeated: AtomicU64::new(0),
             size: Mutex::new((0, 0)),
             layout: Mutex::new(None),
+            picture_timecode: Mutex::new(None),
             audio_timecode: Mutex::new(None),
             clock: OutputClock::new(),
             format: Mutex::new(LiveFormat {
@@ -268,17 +280,24 @@ impl Output {
     /// Its [`name`](Output::name) may change (the IDN Node's name for the machine), and what
     /// [`set_audio_origin`](Output::set_audio_origin) was told before is to be told again.
     ///
-    /// An output that doesn't refuse (one that did this already too) stays as it is. Fails,
+    /// So does one that is on this machine's own address only
+    /// ([`PublisherConfig::local_only`](super::PublisherConfig::local_only)) and has no
+    /// encryption: receivers that are connected go on unencrypted, those that connect from
+    /// now on are encrypted. It stays on that address.
+    ///
+    /// Any other output (one that did this already too) stays as it is. Fails,
     /// with the output as it was, for a `publisher` without encryption or that refuses too,
     /// a name that can't be published, or a thread that can't be started.
     pub fn take_site(&self, publisher: &Publisher) -> io::Result<()> {
         let _one = self.changing.lock_ok();
-        let now = self
-            .presence
-            .lock_ok()
-            .as_ref()
-            .and_then(|p| p.publisher.0.secure.clone());
-        if now.is_none_or(|s| !s.is_refusing()) {
+        let waits = self.presence.lock_ok().as_ref().is_some_and(|p| {
+            let p = &p.publisher.0;
+            match &p.secure {
+                Some(s) => s.is_refusing(),
+                None => p.local_only,
+            }
+        });
+        if !waits {
             return Ok(());
         }
         let secure = publisher.0.secure.clone().filter(|s| !s.is_refusing());

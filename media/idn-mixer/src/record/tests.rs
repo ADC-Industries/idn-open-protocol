@@ -237,7 +237,7 @@ fn a_gap_too_long_ends_the_recording() {
 /// anything is stopped.
 #[test]
 fn a_write_that_fails_counts_what_the_files_hold() {
-    use super::recorder::{Files, Queued, write_loop};
+    use super::recorder::{Files, Mark, Queued, write_loop};
     use idn_sound::pass::Pass;
     let root = dir("cut");
     let (a, b) = (root.join("01 A.wav"), root.join("02 B.wav"));
@@ -280,12 +280,80 @@ fn a_write_that_fails_counts_what_the_files_hold() {
         &error,
         (&ended, &over, &at),
         None,
+        Mark::new(root.to_path_buf(), Duration::from_secs(3600)),
     );
     assert!(error.lock_ok().is_some() && ended.load(Ordering::Acquire));
     assert!(at.get().is_some());
     assert_eq!(frames.load(Ordering::Relaxed), 100, "the shortest track's");
     let frames_of = |p: &Path| WavIn::open(p).unwrap().frames;
     assert_eq!((frames_of(&a), frames_of(&b)), (70_096, 100));
+}
+
+/// The growing mark is said again while the recording is written, sound coming or not: one
+/// that was removed is there again, and one grown old is fresh.
+#[test]
+fn the_growing_mark_is_kept_while_it_records() {
+    use super::recorder::{Files, Mark, write_loop};
+    use idn_sound::pass::Pass;
+    let root = dir("mark-kept");
+    let lock = root.join(idn_library::recording::LOCK);
+    let a = root.join("01 A.wav");
+    let out = wav_out(&a, 48_000, Format::Float32).unwrap();
+    let mut peaks = vec![None];
+    let files = Files {
+        outs: vec![(a, out, 1u32)],
+        peaks: &mut peaks,
+        rate: 48_000,
+        format: Format::Float32,
+        failing: None,
+    };
+    let (queue, back) = (Pass::new(4), Pass::new(4));
+    let (frames, filled, tail, beat) = Default::default();
+    let (ended, over, at) = Default::default();
+    let error = Mutex::new(None);
+    let mark = Mark::new(root.to_path_buf(), Duration::from_millis(50));
+    let fresh = || {
+        let age = |m: std::fs::Metadata| m.modified().ok()?.elapsed().ok().or(Some(Duration::ZERO));
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end {
+            if std::fs::metadata(&lock)
+                .ok()
+                .and_then(age)
+                .is_some_and(|a| a < Duration::from_secs(60))
+            {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    };
+    // (Nothing is asserted before the writer is let go: it would be waited for without end.)
+    let (again, renewed) = std::thread::scope(|s| {
+        s.spawn(|| {
+            write_loop(
+                (&queue, &back),
+                files,
+                (&frames, &filled, &tail, &beat),
+                &error,
+                (&ended, &over, &at),
+                None,
+                mark,
+            );
+        });
+        // (None was made here: as one removed.)
+        let again = fresh();
+        let old = std::time::SystemTime::now() - 2 * idn_library::recording::STALE;
+        let aged = File::options()
+            .write(true)
+            .open(&lock)
+            .and_then(|f| f.set_modified(old));
+        let renewed = aged.map(|()| fresh());
+        queue.close();
+        (again, renewed)
+    });
+    assert!(again, "a mark removed is there again");
+    assert!(renewed.unwrap(), "an old mark is fresh again");
+    assert!(error.lock_ok().is_none());
 }
 
 /// Recorded tracks read back as they went in; the session maps them to their inputs;

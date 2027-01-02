@@ -25,6 +25,7 @@ mod tests;
 
 pub use answer::*;
 pub use lookup::*;
+pub(in crate::discovery) use net::leave_group;
 pub use net::{Interfaces, asking_socket, socket};
 pub use schedule::{BURST_EVERY, Schedule};
 pub use tap::Responses;
@@ -161,8 +162,8 @@ impl Engine {
     /// once (and again as [`Config::repeats`] says).
     pub fn start(config: Config, host: String, entries: Vec<Entry>) -> io::Result<Engine> {
         let main = config.interfaces.main();
-        // (One interface given: nothing to follow.)
-        let watch = matches!(config.interfaces, Interfaces::All { .. }).then(Watch::start);
+        // (One interface given: followed too, as its card may go away and come back.)
+        let watch = Watch::start();
         let sock = socket(
             main.unwrap_or(Ipv4Addr::UNSPECIFIED),
             config.own_groups_only,
@@ -352,7 +353,7 @@ struct State {
     /// Whether an address is on this host's networks, and when that was looked up.
     on_link: HashMap<Ipv4Addr, (Instant, bool)>,
     /// Follows the interfaces ([`Interfaces::All`]).
-    watch: Option<Watch>,
+    watch: Watch,
     /// When everything is announced again (with [`Config::reannounce`]).
     next_all: Option<Instant>,
     /// Interfaces that came up later, and when they get their second announcement.
@@ -416,7 +417,7 @@ impl Inner {
     /// The thread: announces, follows the interfaces and answers until stopped. It must
     /// outlive any one packet: an internal error on one is logged and it goes on (a dead
     /// responder makes everything it publishes unfindable).
-    fn run(&self, watch: Option<Watch>) {
+    fn run(&self, watch: Watch) {
         let now = Instant::now();
         let mut st = State {
             buf: vec![0u8; 9000],
@@ -458,7 +459,7 @@ impl Inner {
             st.next_all = self.config.reannounce.map(|d| now + d);
             self.announce(&self.content.lock_ok(), None, None);
         }
-        if st.watch.as_mut().is_some_and(Watch::due) {
+        if st.watch.due() {
             let added = self.net.rescan();
             if !added.is_empty() && self.config.refresh_all {
                 // Everything again, on every interface.

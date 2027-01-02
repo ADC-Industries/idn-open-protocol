@@ -47,14 +47,17 @@ impl Switcher {
         // rule.
         let (on_air, on_preview) = {
             let inputs = sh.inputs.lock_ok().clone();
-            let scenes = effective_scenes(sh);
+            let scenes = effective_scenes(sh, Instant::now());
             on_air_and_preview(&s, &scenes, &facts_of(sh, &inputs))
         };
+        // This machine's free memory, asked for once, where an input has a delay.
+        let memory = std::cell::OnceCell::new();
+        let free = || *memory.get_or_init(|| idn_common::machine::memory().map(|m| m.1));
         let inputs: Vec<Value> = sh
             .inputs
             .lock_ok()
             .values()
-            .map(|i| input_state(sh, i, &on_air, &on_preview, to_keep))
+            .map(|i| input_state(sh, i, (&on_air, &on_preview), &free, to_keep))
             .collect();
         let tiles: Vec<Value> = self
             .multiview_layout()
@@ -108,6 +111,8 @@ impl Switcher {
                 card_status: Some(json!(self.monitor_card_status())).filter(|v| !v.is_null()),
             },
             "receivers": sh.outs.program_out.receivers(),
+            // Pictures its receivers passed over, being behind, by how they take them.
+            "receivers_passed_over": passed_over(&sh.outs.program_out),
             // Announced on the network (§S.2); off: running, found by no receiver.
             "published": sh.outs.program_out.listed(),
             "compositor": *sh.comp.compositor.lock_ok(),
@@ -117,7 +122,10 @@ impl Switcher {
                 2 => "cpu",
                 _ => "",
             },
+            // Its pictures left out, the thread that sends them not keeping up.
+            "hdr_left_out": hdr_left_out(sh.outs.program_hdr.as_ref()),
             "chroma": self.chroma_status(&s),
+            "mixing": self.mixing_status(&s),
             "triggers": triggers_json(&s),
             "timers": timers,
             "frame_ms": sh.clock.frame_us.load(Ordering::Relaxed) as f64 / 1000.0,
@@ -134,6 +142,11 @@ impl Switcher {
                 "upload": sh.clock.gpu_parts[0].load(Ordering::Relaxed) as f64 / 1000.0,
                 "wait": sh.clock.gpu_parts[1].load(Ordering::Relaxed) as f64 / 1000.0,
                 "read": sh.clock.gpu_parts[2].load(Ordering::Relaxed) as f64 / 1000.0,
+                // By a receiver's thread, beside the frames: no part of `frame_ms`. Null while
+                // none reads it.
+                "read_apart": Some(sh.clock.read_apart.load(Ordering::Relaxed))
+                    .filter(|&us| us > 0)
+                    .map(|us| us as f64 / 1000.0),
             },
             // The scenes drawn on the GPU this frame, likewise (before composing).
             "scene_gpu_ms": {
@@ -144,6 +157,12 @@ impl Switcher {
             "frame_ms_worst_10s": sh.clock.worst.lock_ok().last.0 as f64 / 1000.0,
             "start_late_ms_worst_10s": sh.clock.worst.lock_ok().last.1 as f64 / 1000.0,
             "late_frames": sh.clock.late.load(Ordering::Relaxed),
+            // Of those, left out because the GPU was still busy with the frame before (with
+            // `same_frame`, those too that it wasn't done with in their own turn).
+            "gpu_late_frames": sh.clock.gpu_late.load(Ordering::Relaxed),
+            // The frame clock's thread ahead of ordinary work: "raised", "refused" (no
+            // right to it), "normal" (the CPU composes) or "off" (set so).
+            "picture_priority": Priority::name(sh.clock.priority.load(Ordering::Relaxed)),
             // What the frame clock follows: "site" (the site's time: frames at the same
             // moments and rate on every machine of the site) or "own".
             "clock_source": *sh.clock.source.lock_ok(),
@@ -157,6 +176,51 @@ impl Switcher {
             "clock_alive": !sh.clock.frame_beat.started() || sh.clock.frame_beat.alive(std::time::Duration::from_secs(2)),
             "clock_restarts": sh.clock.frame_beat.restarts(),
         });
+        // Blocks of the program's sound that receivers didn't get, counted for each, and how many
+        // threads send it.
+        let sound = sh.outs.program_out.stats();
+        state["receivers_sound_lost"] = json!(sound.sound_dropped);
+        state["sound_threads"] = json!(sound.sound_threads);
+        // Whether the scenes in use are drawn as part of the frames, and those left to their own
+        // thread all the same (too large for the GPU).
+        let left = sh.clock.scenes_left.lock_ok().clone();
+        state["scenes_on_clock"] = json!(left.is_some());
+        state["scenes_left"] = json!(left.unwrap_or_default());
+        // How late the program's pictures are by plan, up to the hand-over to its output.
+        state["program_delay"] = json!(program_delay(self.planned_delay()));
+        // Those of its receivers that had no time for some of its pictures, as they say.
+        let behind = sh.outs.program_out.receiver_reports().into_iter();
+        let behind = behind.filter(|(_, r)| r.v_late > 0).map(|(name, r)| {
+            json!({"name": name, "received": r.v_rx, "late": r.v_late, "gone": r.v_gone})
+        });
+        state["receivers_late"] = json!(behind.collect::<Vec<Value>>());
+        // A frame composed on the GPU goes out in its own turn (set at the start).
+        state["same_frame"] = json!(sh.clock.same_frame);
+        // They go out a turn late for now all the same.
+        state["same_frame_late"] = json!(sh.clock.own_turn_late.load(Ordering::Relaxed));
+        // What all inputs keep on the GPU beside the pictures they show, and the most of it.
+        #[cfg(feature = "gpu")]
+        let kept = {
+            let (now, most) = sh.comp.kept_on_gpu.bytes();
+            json!(t::GpuKept {
+                mb: mib(now),
+                mb_most: mib(most),
+                mixes: mixes_kept(&sh.comp.kept_on_gpu),
+            })
+        };
+        #[cfg(not(feature = "gpu"))]
+        let kept = Value::Null;
+        state["gpu_kept"] = kept;
+        // The memory delayed pictures may take as it is set, and who pays where it isn't enough.
+        #[allow(unused_mut)]
+        let mut delays = sh.comp.limits.state();
+        #[cfg(feature = "gpu")]
+        {
+            let (frames, last) = sh.comp.kept_on_gpu.left.late_for_it();
+            delays.late_frames = frames;
+            delays.late_ago_s = last.map(|t| (t.elapsed().as_secs_f64() * 10.0).round() / 10.0);
+        }
+        state["delay_memory"] = json!(delays);
         // The preview output's pictures its thread had no time for.
         state["preview_dropped_frames"] = json!(sh.outs.preview_dropped.load(Ordering::Relaxed));
         // Which clock the time is read from: the site's, or that as last heard, and for how
@@ -166,6 +230,8 @@ impl Switcher {
         state["clock_held_s"] = json!(clock.held_s());
         // Its outputs take no receiver: the Node hasn't answered yet.
         state["waiting_for_node"] = json!(sh.waits_for_node());
+        // Sources the site's list doesn't have are looked for on the local network.
+        state["mdns_fallback"] = json!(sh.mdns_fallback.is_on());
         state
     }
 
@@ -197,6 +263,8 @@ impl Switcher {
             // How long a source's network may make the sound wait, and the figure for it.
             "net_wait": s.net_wait.0,
             "net_wait_ms": s.net_wait.1,
+            // How much of its own way's delay is waited on top, in hundredths.
+            "net_safety_pct": s.net_safety_pct,
             // Each pair with sound routed to it, lined up with the picture: how late its
             // desk's processing has it, how long it is held back here, and what of the
             // lateness `delay_ms` was too short to take in.
@@ -225,23 +293,49 @@ impl Switcher {
             program_out: run.sent.name().to_owned(),
         }
     }
+
+    /// How the program is mixed, for the state (§S.9): the settings in `s`, the mode in use
+    /// and why, one that waits, and what the trial on this GPU found.
+    fn mixing_status(&self, s: &State) -> t::Mixing {
+        let run = self.shared.comp.mixing.lock_ok();
+        let c = &run.chooser;
+        let (switches, changed_on_air, cpu_frames) = c.counts();
+        let took = c.measured(&s.mixing);
+        let ms = |v: f64| (v * 100.0).round() / 100.0;
+        t::Mixing {
+            setting: s.mixing.setting.name().to_owned(),
+            knee: s.mixing.shoulder.knee as f64,
+            peak_nits: s.mixing.peak_nits() as f64,
+            mode: c.mode().name().to_owned(),
+            why: c.why(),
+            waiting: c.waiting().map(|m| m.name().to_owned()),
+            trial_ms: took.map(|(t, _)| ms(t)),
+            limit_ms: took.map(|(_, most)| ms(most)),
+            switches,
+            changed_on_air,
+            cpu_frames,
+        }
+    }
+}
+
+/// Bytes in MiB, to a tenth.
+fn mib(bytes: usize) -> f64 {
+    (bytes as f64 / 1_048_576.0 * 10.0).round() / 10.0
 }
 
 /// One input as the state has it (`on_air`, `on_preview`: the tally); `to_keep`: as
-/// [`Switcher::state_to_keep`] has it.
+/// [`Switcher::state_to_keep`] has it. `free`: this machine's memory now, bytes.
 fn input_state(
     sh: &Shared,
     i: &Arc<Slot>,
-    on_air: &std::collections::BTreeSet<u32>,
-    on_preview: &std::collections::BTreeSet<u32>,
+    (on_air, on_preview): (
+        &std::collections::BTreeSet<u32>,
+        &std::collections::BTreeSet<u32>,
+    ),
+    free: &dyn Fn() -> Option<u64>,
     to_keep: bool,
 ) -> Value {
-    let (w, h) = i
-        .pics
-        .latest
-        .lock_ok()
-        .as_ref()
-        .map_or((0, 0), |f| (f.width, f.height));
+    let (w, h) = newest_now(i).map_or((0, 0), |n| (n.pic.width, n.pic.height));
     let mut v = serde_json::to_value(t::Input {
         id: i.id,
         label: i.label.lock_ok().clone(),
@@ -249,6 +343,11 @@ fn input_state(
         connected: i.status.connected.load(Ordering::Relaxed),
         // Receiving now (§S.3): in use (or kept active); else disconnected.
         active: i.link.active.load(Ordering::Relaxed),
+        found_by: {
+            let input = i.link.input.lock_ok();
+            let by = input.as_ref().and_then(|x| x.found_by());
+            by.map(|f| f.name().to_owned())
+        },
         keep_active: i.link.keep_active.load(Ordering::Relaxed),
         on_air_snapshot: i
             .on_air_snapshot
@@ -270,22 +369,90 @@ fn input_state(
             let input = i.link.input.lock_ok();
             input.as_ref().map_or(0, |x| x.stats().thinned) as u64
         },
+        rate: {
+            let (placed, repeated, dropped) = i.pics.rate.lock_ok().state();
+            t::InputRate {
+                placed,
+                repeated,
+                dropped,
+            }
+        },
+        fields: {
+            let set = *i.pics.fields.lock_ok();
+            t::InputFields {
+                deinterlace: set.deinterlace.name().to_owned(),
+                order: set.order.name().to_owned(),
+                interlaced: i.status.woven.load(Ordering::Relaxed),
+                deinterlaced: i.status.deinterlaced.load(Ordering::Relaxed),
+            }
+        },
+        colours: i
+            .status
+            .colours
+            .lock_ok()
+            .as_ref()
+            .map(|c| t::InputColours {
+                matrix: c.said.matrix.clone(),
+                range: c.said.range.clone(),
+                primaries: c.said.primaries.clone(),
+                transfer: c.said.transfer.clone(),
+                converted: c.converted,
+            }),
         delay: {
             let (picture_ms, sound_ms) = delays_of(i);
             let sound = input_lined_up(i);
             let (pictures, bytes) = held_now(i);
-            let mb = |b: usize| (b as f64 / 1_048_576.0 * 10.0).round() / 10.0;
+            let needs = delays_need(i, sh.cfg.fps.0 as f64 / sh.cfg.fps.1.max(1) as f64);
+            #[cfg(feature = "gpu")]
+            let on_gpu = i.pics.store.lock_ok().beside(Frame::bytes_on_gpu);
+            #[cfg(not(feature = "gpu"))]
+            let on_gpu = 0;
+            // (What is on the GPU still is to come here.)
+            let here = bytes.saturating_sub(on_gpu);
+            let (one_in, left_out) = i.pics.store.lock_ok().one_in();
+            let short = (needs > 0)
+                .then(|| need_short(needs, here, free()))
+                .flatten();
             t::InputDelay {
                 picture_ms,
                 sound_ms,
                 desk_late_ms: hundredths(sound.late_ms),
                 desk_short_ms: hundredths(sound.short_ms),
                 held: pictures as u32,
-                held_mb: mb(bytes),
-                held_mb_most: mb(i.pics.held_most),
-                hold_ms: picture_hold_ms(i),
-                reached_ms: i.pics.reached_ms.load(Ordering::Relaxed),
+                held_mb: mib(bytes),
+                held_mb_most: mib(i.pics.limits.held()),
+                delay_mb_most: Some(i.pics.limits.delay())
+                    .filter(|most| *most != usize::MAX)
+                    .map(mib),
+                hold_ms: asked_ms(i),
+                reached_ms: reached_ms(i),
                 cut_short: cut_by(i).map(|c| c.name().to_owned()),
+                needs_mb: mib(needs),
+                needs_short_mb: short.map(mib),
+                gpu_mb: mib(on_gpu),
+                #[cfg(feature = "gpu")]
+                gpu_mb_most: Some(mib(i.pics.on_gpu.most())),
+                #[cfg(not(feature = "gpu"))]
+                gpu_mb_most: None,
+                #[cfg(feature = "gpu")]
+                brought_down: i.pics.on_gpu.counts().0,
+                #[cfg(not(feature = "gpu"))]
+                brought_down: 0,
+                #[cfg(feature = "gpu")]
+                gpu_stuck: i.pics.on_gpu.counts().1,
+                #[cfg(not(feature = "gpu"))]
+                gpu_stuck: 0,
+                #[cfg(feature = "gpu")]
+                gpu_over_s: (i.pics.on_gpu.over_for(Instant::now()))
+                    .map(|t| (t.as_secs_f64() * 10.0).round() / 10.0),
+                #[cfg(not(feature = "gpu"))]
+                gpu_over_s: None,
+                one_in,
+                left_out,
+                #[cfg(feature = "gpu")]
+                shown_again: i.pics.on_gpu.shown_again(),
+                #[cfg(not(feature = "gpu"))]
+                shown_again: 0,
             }
         },
         camera: sh.cams.cameras.lock_ok().get(&i.id).map(|c| {
@@ -344,6 +511,8 @@ fn input_state(
         filters: i.pics.filters.lock_ok().as_ref().map_or(Vec::new(), |c| {
             c.items().iter().map(crate::filter::Item::to_json).collect()
         }),
+        filters_slow_ms: (i.pics.ahead_slow.load(Ordering::Relaxed))
+            .then(|| f64::from(i.pics.ahead_us.load(Ordering::Relaxed)) / 1000.0),
         // Tally: shown on program (on air) or on preview, itself or in a scene.
         program: on_air.contains(&i.id),
         preview: on_preview.contains(&i.id),
@@ -359,6 +528,15 @@ fn input_state(
         crate::address::hide_addresses(&mut v);
     }
     v
+}
+
+/// How late the program's pictures are by plan, for the state.
+fn program_delay(d: PlannedDelay) -> t::ProgramDelay {
+    let ms = |d: Duration| (d.as_micros() as f64 / 10.0).round() / 100.0;
+    t::ProgramDelay {
+        planned_ms: ms(d.output),
+        scene_ms: ms(d.scene),
+    }
 }
 
 /// Where an input's pictures come from, with what its source is doing now.
@@ -570,6 +748,29 @@ fn mixes_state(s: &State) -> Vec<t::Mix> {
         .collect::<Vec<_>>()
 }
 
+/// What the mixes keep on the GPU of scenes with a picture delay.
+#[cfg(feature = "gpu")]
+pub(super) fn mixes_kept(all: &AllKept) -> Vec<t::MixKept> {
+    let now = Instant::now();
+    let of = |m: &Arc<MixStore>| {
+        let store = m.store.lock_ok();
+        let (on_gpu, (one_in, left_out)) = (store.beside(Frame::bytes_on_gpu), store.one_in());
+        drop(store);
+        let over = m.on_gpu.over_for(now);
+        t::MixKept {
+            mix: m.of.0,
+            scene: m.of.1,
+            mb: mib(on_gpu),
+            mb_most: mib(m.on_gpu.most()),
+            stuck: m.on_gpu.counts().1,
+            over_s: over.map(|t| (t.as_secs_f64() * 10.0).round() / 10.0),
+            one_in,
+            left_out,
+        }
+    };
+    all.of_mixes().iter().map(of).collect()
+}
+
 /// The triggers: each one's event and action.
 fn triggers_json(s: &State) -> Vec<Value> {
     s.triggers
@@ -611,6 +812,23 @@ pub(super) fn decode_state(path: u8, decoder: &'static str) -> &'static str {
         (2, _) => "gpu",
         _ => "cpu",
     }
+}
+
+/// The HDR program's pictures that its sender had no time for (none without one).
+fn hdr_left_out(hdr: Option<&hdr_sender::HdrSender>) -> t::HdrLeftOut {
+    let n = hdr.map(hdr_sender::HdrSender::left_out).unwrap_or_default();
+    let ago = |t: Instant| (t.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+    t::HdrLeftOut {
+        pictures: n.pictures,
+        recorded: n.recorded,
+        recorded_ago_s: n.recorded_at.map(ago),
+    }
+}
+
+/// Pictures passed over for `out`'s receivers, by how they take them.
+fn passed_over(out: &Output) -> Value {
+    let by = out.stats().skipped_by;
+    json!({ "connection": by.connection, "memory": by.memory, "gpu": by.gpu })
 }
 
 #[cfg(test)]

@@ -1154,10 +1154,6 @@ fn join(code: &str) -> std::io::Result<()> {
             "code_expired" => {
                 Some("no code waits at the site (expired or used): ask for a new one".to_owned())
             }
-            "pending" => Some(format!(
-                "the site doesn't take codes: waiting for approval, code {}",
-                idn_open_protocol::trust::show_code(&a("code"))
-            )),
             "error" => Some(format!("error: {}", a("error"))),
             _ => None,
         };

@@ -6,6 +6,7 @@ use super::handsets::{CREDENTIAL_PREFIX, expired, same};
 use super::{FrameQueue, HandsetTag, Hub, Out, Sid, State, Who, is_dispatch, may, now_ms, send};
 use crate::data::SessionEvent;
 use crate::model::{Handset, UserSettings};
+use crate::pushes::DataAcks;
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::hash::sha256_hex;
 use idn_open_protocol::random;
@@ -182,7 +183,8 @@ impl Hub {
         tx: tokio::sync::mpsc::UnboundedSender<Out>,
         have: Option<&HashMap<Sid, u32>>,
     ) -> Option<(Sid, Arc<FrameQueue>, u64)> {
-        self.handset_resume_on(handset, token, super::out::OutTx::plain(tx), have)
+        let acks = DataAcks::default();
+        self.handset_resume_on(handset, token, super::out::OutTx::plain(tx), have, &acks)
     }
 
     /// [`Self::handset_resume`] on a connection's own queue.
@@ -192,6 +194,7 @@ impl Hub {
         token: &str,
         tx: super::out::OutTx,
         have: Option<&HashMap<Sid, u32>>,
+        acks: &DataAcks,
     ) -> Option<(Sid, Arc<FrameQueue>, u64)> {
         let find = |st: &State| {
             st.sessions
@@ -232,6 +235,8 @@ impl Hub {
         // (A talk on the connection it left ends cleanly: its floor goes.)
         self.stop_talk_locked(&mut st, sid, reason::talk::LINK_LOST);
         let dispatch = is_dispatch(&who, &st.settings);
+        let had = st.sessions.get(&sid)?.pushes;
+        let pushes = Self::pushes_opened(&mut st, had, sid, &who, acks);
         let s = st.sessions.get_mut(&sid)?;
         if s.away.is_none() {
             // The connection it left isn't known lost yet: told, and let go.
@@ -244,6 +249,7 @@ impl Hub {
         let frames = Arc::new(FrameQueue::take_from(&s.frames, have));
         s.frames = frames.clone();
         s.data = Default::default();
+        s.pushes = pushes;
         self.data_event(SessionEvent::Resumed, sid, &who);
         // The token it came with is the one it is known to have; those sent after it
         // stay good too, with the new one: two of the client's tries resuming with the
@@ -260,6 +266,7 @@ impl Hub {
         hello["backlog"] = json!(frames.pending());
         let chans: Vec<u32> = st.sessions[&sid].channels.keys().copied().collect();
         let s = &st.sessions[&sid];
+        Self::pushes_again(&st, s, &mut hello);
         send(s, hello);
         for c in chans {
             send(s, Self::members_message(&st, c, &s.who));
@@ -291,6 +298,12 @@ impl Hub {
             return;
         }
         let resume = st.settings.resume_s > 0;
+        if bye {
+            Self::pushes_over(&mut st, sid);
+        }
+        let Some(s) = st.sessions.get(&sid) else {
+            return;
+        };
         if s.who.handset.is_none() || bye || !resume {
             self.drop_session_locked(&mut st, sid);
         } else {
@@ -538,6 +551,9 @@ impl Hub {
                     // (What waits was for the one before; the program knows sessions by
                     // whose they are.)
                     s.data.clear();
+                    if let Some(p) = s.pushes {
+                        st.pushes.now_of(p, who.key());
+                    }
                     self.data_event(SessionEvent::Ended, sid, &old);
                     self.data_event(SessionEvent::Started, sid, who);
                 }

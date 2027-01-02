@@ -52,7 +52,8 @@ mod negotiate;
 mod tls;
 pub use config::{Creds, SecureConfig, StickyStore, trusted_files, trusted_names};
 pub use negotiate::{
-    Negotiated, REFUSAL_HOLD, REQUIRES, WAITS, negotiate_receiver, negotiate_sender, remember_peer,
+    Negotiated, REFUSAL_HOLD, REQUIRES, WAITS, negotiate_receiver, negotiate_sender,
+    negotiate_stranger, remember_peer,
 };
 pub(crate) use negotiate::{instance_at, tell_refused};
 use tls::SiteVerifier;

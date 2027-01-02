@@ -7,21 +7,42 @@
 
 #[cfg(feature = "gpu")]
 use idn_common::sync::LockOk as _;
+use idn_open_protocol::color::ColorConfig;
+#[cfg(feature = "gpu")]
+use idn_open_protocol::gpu::ReadBuffers;
 use idn_open_protocol::scale::Letterbox;
 use idn_open_protocol::shq::{CoefPicture, Fourcc, Picture, Plane};
 use std::sync::Arc;
+#[cfg(feature = "gpu")]
+use std::{cell::Cell, time::Duration};
 
-/// An HDR source's picture at full precision (R.24 stage 2, idn-switcher.md §S.34): its
-/// 16-bit Y, Cb, Cr (4:2:2, P216's scale), in its transfer, beside the 8-bit [`Frame`] the
-/// rest of the switcher uses. An HDR program's compositor takes these instead of lifting
-/// the 8-bit picture, so the source keeps its highlights. Empty planes: none at 16 bits,
-/// but the 8-bit samples are already in that transfer (copied up, not lifted).
+/// A picture as its source sent it, with more than 8 bits a sample or in colours of its own
+/// (HDR), beside the 8-bit [`Frame`] the rest of the switcher uses: the program's compositor
+/// takes this one, so the source keeps its shades and its highlights (idn-switcher.md §S.34).
+/// It has no alpha: where a picture's alpha counts, its 8-bit samples are taken.
 #[derive(Debug, PartialEq)]
-pub struct Hdr16 {
-    pub transfer: idn_open_protocol::color::Transfer,
-    pub y: Vec<u16>,
-    pub cb: Vec<u16>,
-    pub cr: Vec<u16>,
+pub struct Original {
+    pub color: ColorConfig,
+    pub samples: Samples,
+}
+
+/// Where an [`Original`]'s samples are.
+#[derive(Debug, PartialEq)]
+pub enum Samples {
+    /// Here: 16-bit Y, Cb and Cr, 4:2:2 (P216's scale).
+    Here([Vec<u16>; 3]),
+    /// On the compositor's GPU, 8 or 16 bits a sample, 4:2:2 or 4:2:0.
+    OnGpu(Arc<OnGpu>),
+}
+
+impl Original {
+    /// The memory it takes, bytes.
+    fn bytes(&self) -> usize {
+        match &self.samples {
+            Samples::Here(planes) => planes.iter().map(|p| p.capacity() * 2).sum(),
+            Samples::OnGpu(g) => g.bytes(),
+        }
+    }
 }
 
 /// How a picture's chroma is laid out (§S.2a): every row (4:2:2) or every other row
@@ -117,18 +138,33 @@ pub struct Frame {
     /// reconstructed where samples are needed ([`Frame::pixels`], [`Frame::scaled`]).
     pub coefs: Option<Arc<CoefPicture>>,
     /// A picture kept on the GPU (§E.27: a source on this machine's, or one decoded there),
-    /// its planes empty: copied into the compositor's buffers on the GPU, read back where
-    /// samples are needed ([`Frame::pixels`]).
+    /// its planes empty (`a` is `Some(empty)` when it has alpha there): copied into the
+    /// compositor's buffers on the GPU, read back where samples are needed
+    /// ([`Frame::pixels`]). Of 8 bits a sample, or of 16 (one filtered in 16 bits).
     pub gpu: Option<Arc<OnGpu>>,
-    /// An HDR source's picture at full precision, or the mark that its 8-bit samples are
-    /// already in the HDR program's transfer ([`Hdr16`]), for an HDR program's compositor.
-    /// Only the picture as it came has it: a copy ([`Clone`]) or a picture made from it,
-    /// scaled or filtered, has none and is lifted. (It was kept in a process-wide table
-    /// beside the picture, searched under one lock for every picture.)
-    pub hdr16: Option<Arc<Hdr16>>,
+    /// The colours of its samples: BT.709 limited, or an HDR source's own where the
+    /// program is HDR in the same transfer (they are then taken up as they are). A copy and a
+    /// scaled picture keep them.
+    pub color: ColorConfig,
+    /// The picture as its source sent it, where that is more than these samples. Only the
+    /// picture as it came has it: a copy ([`Clone`]), one made from it (scaled, filtered) or
+    /// written to has none. (It was kept in a process-wide table beside the picture, searched
+    /// under one lock for every picture.)
+    pub original: Option<Arc<Original>>,
+    /// Read from the GPU for a long delay ([`Frame::brought_down`]).
+    #[cfg(feature = "gpu")]
+    brought: bool,
 }
 
-/// A picture on the compositor's GPU: its planes (4:2:0 or 4:2:2) in a buffer there.
+#[cfg(feature = "gpu")]
+thread_local! {
+    /// How long pictures that were read from the GPU took to go up there again on this thread
+    /// since the last look ([`Frame::gone_up`]).
+    static GONE_UP: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
+/// A picture on the compositor's GPU: its planes (4:2:0 or 4:2:2, and its alpha if it has
+/// one) in a buffer there.
 pub struct OnGpu {
     #[cfg(feature = "gpu")]
     pub picture: idn_open_protocol::gpu::GpuPicture,
@@ -254,10 +290,45 @@ impl PartialEq for OnGpu {
 }
 
 impl OnGpu {
+    /// Its Y, Cb and Cr with all their bits, 4:2:2 (P216's scale); `through`: the reader's own
+    /// buffers, not its source's.
+    #[cfg(feature = "gpu")]
+    fn read_deep(&self, through: Option<&ReadBuffers>) -> Result<[Vec<u16>; 3], String> {
+        let planes = self
+            .picture
+            .read_planes16_kept(&self.hand, through.unwrap_or(&self.reads.1))
+            .map_err(|e| e.to_string())?;
+        let at = &self.picture.planes;
+        let (Some(luma), Some(chroma)) = (at.first(), at.get(1)) else {
+            return Err("a picture without its planes".into());
+        };
+        let (cw, h) = (chroma.width as usize, luma.height as usize);
+        // (4:2:0: each row of chroma twice.)
+        let rows = |c: Vec<u16>| {
+            if c.len() == cw * h {
+                return Some(c);
+            }
+            let half = c.len() == cw * h.div_ceil(2);
+            half.then(|| {
+                let mut twice = vec![0; cw * h];
+                rows_twice(&c, cw, &mut twice);
+                twice
+            })
+        };
+        let mut planes = planes.into_iter();
+        let (Some(y), Some(cb), Some(cr)) = (planes.next(), planes.next(), planes.next()) else {
+            return Err("a picture without its planes".into());
+        };
+        match (rows(cb), rows(cr)) {
+            (Some(cb), Some(cr)) => Ok([y, cb, cr]),
+            _ => Err("a picture with planes of other sizes".into()),
+        }
+    }
+
     /// Its samples, read back (4:2:2, or 4:2:0 as decoded).
     #[cfg(feature = "gpu")]
     fn read(&self) -> Result<Picture, String> {
-        self.read_of(&self.picture)
+        self.read_of(&self.picture, None)
     }
 
     /// Shrunk to `w` × `h` on the GPU, then read back: a tile's worth, not the whole
@@ -294,13 +365,18 @@ impl OnGpu {
         let small = shrink
             .run(&self.hand, &self.picture, &sizes)
             .ok_or("not shrunk on the GPU")?;
-        self.read_of(&small)
+        self.read_of(&small, None)
     }
 
+    /// `picture`'s samples, read back (`through` as in [`read_deep`](Self::read_deep)).
     #[cfg(feature = "gpu")]
-    fn read_of(&self, picture: &idn_open_protocol::gpu::GpuPicture) -> Result<Picture, String> {
+    fn read_of(
+        &self,
+        picture: &idn_open_protocol::gpu::GpuPicture,
+        through: Option<&ReadBuffers>,
+    ) -> Result<Picture, String> {
         let planes = picture
-            .read_planes_kept(&self.hand, &self.reads.1)
+            .read_planes_kept(&self.hand, through.unwrap_or(&self.reads.1))
             .map_err(|e| e.to_string())?;
         let at = &picture.planes;
         let (w, h) = (at[0].width as usize, at[0].height as usize);
@@ -355,8 +431,7 @@ impl Ycc {
 }
 
 /// The switcher's Y'CbCr: BT.709, limited range (the library's colour terms).
-static BT709: std::sync::LazyLock<idn_open_protocol::color::ColorConfig> =
-    std::sync::LazyLock::new(idn_open_protocol::color::ColorConfig::default);
+static BT709: std::sync::LazyLock<ColorConfig> = std::sync::LazyLock::new(ColorConfig::default);
 
 /// A sample of the switcher's Y'CbCr (BT.709, limited; fractions allowed) as R'G'B', 0 to
 /// 1, not clamped.
@@ -438,7 +513,7 @@ fn three(planes: &mut [Plane]) -> [&mut [u8]; 3] {
 impl Clone for Frame {
     /// A copy sharing this picture's Y, Cb and Cr (copied only when one of the two is
     /// written to), its alpha copied (in pooled memory). Without the picture's
-    /// [`hdr16`](Frame::hdr16): a copy is mostly made to be changed.
+    /// [`original`](Frame::original): a copy is mostly made to be changed.
     fn clone(&self) -> Frame {
         Frame {
             width: self.width,
@@ -448,14 +523,17 @@ impl Clone for Frame {
             sampling: self.sampling,
             coefs: self.coefs.clone(),
             gpu: self.gpu.clone(),
-            hdr16: None,
+            color: self.color,
+            original: None,
+            #[cfg(feature = "gpu")]
+            brought: false,
         }
     }
 }
 
 impl PartialEq for Frame {
     /// The same picture: sizes, samples (not where they are kept), layout, alpha, and the
-    /// same coefficients, GPU picture and HDR picture.
+    /// same coefficients, GPU picture, colours and original.
     fn eq(&self, o: &Frame) -> bool {
         (self.width, self.height, self.sampling) == (o.width, o.height, o.sampling)
             && self.y() == o.y()
@@ -464,7 +542,8 @@ impl PartialEq for Frame {
             && self.a == o.a
             && self.coefs == o.coefs
             && self.gpu == o.gpu
-            && self.hdr16 == o.hdr16
+            && self.color == o.color
+            && self.original == o.original
     }
 }
 
@@ -502,7 +581,10 @@ impl Frame {
             a: None,
             coefs: None,
             gpu: None,
-            hdr16: None,
+            color: ColorConfig::default(),
+            original: None,
+            #[cfg(feature = "gpu")]
+            brought: false,
         }
     }
 
@@ -530,26 +612,31 @@ impl Frame {
     /// Its luma to write to (copied first if the planes are shared: take it once, not per
     /// sample).
     pub fn y_mut(&mut self) -> &mut [u8] {
+        self.original = None;
         &mut own(&mut self.planes)[0].data
     }
 
     /// Its Cb to write to (as [`y_mut`](Self::y_mut)).
     pub fn cb_mut(&mut self) -> &mut [u8] {
+        self.original = None;
         &mut own(&mut self.planes)[1].data
     }
 
     /// Its Cr to write to (as [`y_mut`](Self::y_mut)).
     pub fn cr_mut(&mut self) -> &mut [u8] {
+        self.original = None;
         &mut own(&mut self.planes)[2].data
     }
 
     /// Y, Cb and Cr to write to at once (as [`y_mut`](Self::y_mut)).
     pub fn planes_mut(&mut self) -> [&mut [u8]; 3] {
+        self.original = None;
         three(own(&mut self.planes))
     }
 
     /// Y, Cb and Cr to write to, and the alpha (`None`: opaque).
     pub fn planes_alpha_mut(&mut self) -> ([&mut [u8]; 3], Option<&mut [u8]>) {
+        self.original = None;
         let a = self.a.as_deref_mut();
         (three(own(&mut self.planes)), a)
     }
@@ -557,6 +644,7 @@ impl Frame {
     /// Its planes replaced by these (laid out as its [`sampling`](Self::sampling) at its
     /// size); the old ones go back to the decoder when they were this frame's alone.
     pub fn set_planes(&mut self, y: Vec<u8>, cb: Vec<u8>, cr: Vec<u8>) {
+        self.original = None;
         let new = trio(self.width, self.height, self.sampling, [y, cb, cr]);
         let old = std::mem::replace(&mut self.planes, new);
         if let Ok(old) = Arc::try_unwrap(old) {
@@ -569,6 +657,7 @@ impl Frame {
     /// is written before the caller's copy), or, when they are shared (an output still
     /// sending them), memory dropped frames handed back, not a copy of what is there.
     pub fn planes_sized(&mut self, width: usize, height: usize, s: Sampling) -> [&mut [u8]; 3] {
+        self.original = None;
         (self.width, self.height, self.sampling) = (width, height, s);
         let (cw, ch) = (Frame::chroma_width(width), s.chroma_height(height));
         let sizes = [(width, height), (cw, ch), (cw, ch)];
@@ -587,6 +676,7 @@ impl Frame {
     /// Made `width` × `height` with chroma `s` and its planes' sizes only, no samples (a
     /// picture left on the GPU, or read later); its own planes' memory kept for later.
     pub fn clear_planes(&mut self, width: usize, height: usize, s: Sampling) {
+        self.original = None;
         (self.width, self.height, self.sampling) = (width, height, s);
         if Arc::get_mut(&mut self.planes).is_none() {
             self.planes = trio(width, height, s, Default::default());
@@ -601,7 +691,7 @@ impl Frame {
     }
 
     /// The memory it takes, bytes: its samples here, its buffer on the GPU, its
-    /// coefficients, its full-precision planes, each as allocated (its room, not only what
+    /// coefficients, its original's samples, each as allocated (its room, not only what
     /// is used of it). (Only the samples here were counted: an input's held pictures on
     /// the GPU showed as 0 MB while they took gigabytes there. Then only what was used: a
     /// plane in memory a bigger picture handed back, a 1080p chroma plane in a 2160p
@@ -616,9 +706,28 @@ impl Frame {
                     .map(|p| p.blocks.capacity() * 4 + p.values.capacity() * 2)
                     .sum()
             })
-            + self.hdr16.as_ref().map_or(0, |h| {
-                (h.y.capacity() + h.cb.capacity() + h.cr.capacity()) * 2
-            })
+            + self.original.as_ref().map_or(0, |o| o.bytes())
+    }
+
+    /// What of that is on the GPU: its buffer there, and its original's.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn bytes_on_gpu(&self) -> usize {
+        let original = match self.original.as_ref().map(|o| &o.samples) {
+            Some(Samples::OnGpu(g)) => g.bytes(),
+            _ => 0,
+        };
+        self.gpu.as_ref().map_or(0, |g| g.bytes()) + original
+    }
+
+    /// The memory it takes, or would take once read back from the GPU, bytes.
+    pub(crate) fn bytes_here(&self) -> usize {
+        if self.gpu.is_none() {
+            return self.bytes();
+        }
+        let samples = self.width * self.height;
+        let alpha = if self.a.is_some() { samples } else { 0 };
+        let deep = if self.original.is_some() { 4 } else { 0 };
+        samples * (2 + deep) + alpha
     }
 
     /// Its memory made what it uses where it has much more room than that (a quarter or
@@ -650,10 +759,10 @@ impl Frame {
                 fit(&mut p.values);
             }
         }
-        if let Some(h) = self.hdr16.as_mut().and_then(Arc::get_mut) {
-            for v in [&mut h.y, &mut h.cb, &mut h.cr] {
-                fit(v);
-            }
+        if let Some(o) = self.original.as_mut().and_then(Arc::get_mut)
+            && let Samples::Here(planes) = &mut o.samples
+        {
+            planes.iter_mut().for_each(fit);
         }
     }
 
@@ -713,6 +822,44 @@ impl Frame {
             }
         }
         std::mem::replace(&mut self.planes, Arc::new(Vec::new()))
+    }
+
+    /// Its samples, in the colours `from` says, made BT.709 limited (what every frame here
+    /// is): another matrix or range in place, PQ and HLG tone-mapped. Its alpha stays. For
+    /// a picture whose samples are here.
+    pub fn to_bt709(&mut self, from: &ColorConfig) {
+        use idn_open_protocol::color::{Transfer, recolor, to_bt709};
+        if !self.has_samples() {
+            return;
+        }
+        let (w, h) = (self.width, self.height);
+        self.color = ColorConfig::default();
+        if from.transfer == Transfer::Sdr {
+            let t = recolor::terms(from.matrix, from.limited);
+            let [y, cb, cr] = self.planes_mut();
+            recolor::planes(y, cb, cr, w, Frame::chroma_width(w), &t);
+            return;
+        }
+        let layout = match self.sampling {
+            Sampling::S422 => Fourcc::Shq2,
+            Sampling::S420 => Fourcc::Shq0,
+        };
+        let mut made = to_bt709(&self.planes, w, h, layout, from).into_iter();
+        if let (Some(y), Some(cb), Some(cr)) = (made.next(), made.next(), made.next()) {
+            self.set_planes(y.data, cb.data, cr.data);
+        }
+    }
+
+    /// Its two woven fields made one picture by `with` (its source's), the top field kept
+    /// or the bottom one. For a picture whose samples are here.
+    pub fn deinterlace(&mut self, with: &mut idn_open_protocol::fields::Deinterlacer, top: bool) {
+        if !self.has_samples() {
+            return;
+        }
+        let sizes = self.sizes();
+        for ((k, p), (w, h)) in self.planes_mut().into_iter().enumerate().zip(sizes) {
+            with.plane(k, p, w, h, top);
+        }
     }
 
     /// The chroma planes replaced by `cb` and `cr` for chroma `s` (Y kept: moved when the
@@ -873,7 +1020,10 @@ impl Frame {
                     sampling: Sampling::S420,
                     coefs: None,
                     gpu: None,
-                    hdr16: None,
+                    color: ColorConfig::default(),
+                    original: None,
+                    #[cfg(feature = "gpu")]
+                    brought: false,
                 };
             }
         }
@@ -893,6 +1043,23 @@ impl Frame {
             && fits(&p.planes[1], cw)
             && fits(&p.planes[2], cw)
             && (!p.fourcc.has_alpha() || p.planes.get(3).is_some_and(|a| fits(a, w)));
+        // 4:2:0, each plane exactly its size: the luma as it is, only the chroma copied.
+        let ch = Sampling::S420.chroma_height(h);
+        let half = p.fourcc == Fourcc::Shq0
+            && p.planes.len() == 3
+            && fits(&p.planes[0], w)
+            && (p.planes[1..].iter())
+                .all(|pl| pl.width == cw && pl.height == ch && pl.data.len() == cw * ch);
+        if half {
+            let mut planes = p.planes.into_iter().map(|pl| pl.data);
+            let [y, cb, cr] = std::array::from_fn(|_| planes.next().unwrap_or_default());
+            let twice = |c: Vec<u8>| {
+                let out = double_rows(&c, cw, h);
+                recycle(c);
+                out
+            };
+            return Frame::from_planes(w, h, Sampling::S422, y, twice(cb), twice(cr));
+        }
         if !as_is {
             let f = Frame::from_picture(&p);
             p.recycle();
@@ -911,7 +1078,10 @@ impl Frame {
             sampling: Sampling::S422,
             coefs: None,
             gpu: None,
-            hdr16: None,
+            color: ColorConfig::default(),
+            original: None,
+            #[cfg(feature = "gpu")]
+            brought: false,
         }
     }
 
@@ -980,14 +1150,171 @@ impl Frame {
         #[cfg(feature = "gpu")]
         if let Some(g) = &self.gpu {
             return match g.read() {
-                Ok(p) => g.reads.read(Frame::from_owned_as(p, keep_420)),
-                Err(e) => g.reads.failed(e, (self.width, self.height), keep_420),
+                Ok(p) => g
+                    .reads
+                    .read(self.recoloured(Frame::from_owned_as(p, keep_420))),
+                Err(e) => {
+                    let mut f = g.reads.failed(e, (self.width, self.height), keep_420);
+                    // (The last one read may be of this source without its key, or with it:
+                    // it stands in with an alpha exactly where this one has one.)
+                    match (&self.a, &f.a) {
+                        (None, Some(_)) => f.a = None,
+                        (Some(_), None) => f.a = Some(vec![255; f.width * f.height]),
+                        _ => {}
+                    }
+                    f
+                }
             };
         }
         match &self.coefs {
-            Some(c) => Frame::from_owned_as(idn_open_protocol::shq::reconstruct(c), keep_420),
+            Some(c) => self.recoloured(Frame::from_owned_as(
+                idn_open_protocol::shq::reconstruct(c),
+                keep_420,
+            )),
             None => self.clone(),
         }
+    }
+
+    /// As [`pixels`](Self::pixels), but `None` for one kept on the GPU that can't be read back
+    /// (with no other in its place).
+    #[cfg(feature = "gpu")]
+    pub(crate) fn pixels_read(&self) -> Option<Frame> {
+        let Some(g) = &self.gpu else {
+            return Some(self.pixels());
+        };
+        let p = g.read().ok()?;
+        Some(
+            g.reads
+                .read(self.recoloured(Frame::from_owned_as(p, false))),
+        )
+    }
+
+    /// This picture in this memory with all its bits: for one that is kept a while, and would
+    /// take a buffer of the GPU's for as long; read through `down`. `Err`: a part of it can't be
+    /// read.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn brought_down(&self, down: &ReadBuffers) -> Result<Frame, String> {
+        if let Some(f) = self.sixteen_down(down)? {
+            return Ok(f.into_brought());
+        }
+        let mut f = match &self.gpu {
+            // (Not the one that stands in for others that can't be read: it is an old one.)
+            Some(g) => {
+                let read = g.read_of(&g.picture, Some(down))?;
+                self.recoloured(Frame::from_owned_as(read, false))
+            }
+            None => self.clone(),
+        };
+        f.original = self.original_through(Some(down))?;
+        f.fit_memory();
+        Ok(f.into_brought())
+    }
+
+    /// This picture as one that was read from the GPU.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn into_brought(mut self) -> Frame {
+        self.brought = true;
+        self
+    }
+
+    /// Whether it was read from the GPU, and goes up there again each time it is to be shown.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn to_go_up(&self) -> bool {
+        self.brought
+    }
+
+    /// What of it goes up then, bytes: its samples, and those of 16 bits it is kept with while
+    /// the program takes them.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn up_bytes(&self) -> usize {
+        let deep = match self.original.as_ref().map(|o| &o.samples) {
+            Some(Samples::Here(planes)) => planes.iter().map(|p| p.len() * 2).sum(),
+            _ => 0,
+        };
+        self.y().len() + self.cb().len() + self.cr().len() + deep
+    }
+
+    /// It went up, or a part of it, and this thread took that long over it: noted where it was
+    /// read from there.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn went_up(&self, took: Duration) {
+        if self.brought {
+            GONE_UP.set(GONE_UP.get() + took);
+        }
+    }
+
+    /// How long that took on this thread since the last look.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn gone_up() -> Duration {
+        GONE_UP.take()
+    }
+
+    /// The same for one of 16 bits a sample itself, without an alpha: read once, its 8 bits
+    /// rounded from those here (it was read twice, 32 MB each time at 2160p). `None`: another.
+    #[cfg(feature = "gpu")]
+    fn sixteen_down(&self, down: &ReadBuffers) -> Result<Option<Frame>, String> {
+        use idn_open_protocol::picture::Depth;
+        let (w, h) = (self.width, self.height);
+        let Some(g) = self.gpu.as_ref().filter(|g| {
+            let at = &g.picture.planes;
+            g.picture.desc.depth == Depth::Sixteen
+                && self.original.is_none()
+                && at.len() == 3
+                && at[1].width as usize == Frame::chroma_width(w)
+        }) else {
+            return Ok(None);
+        };
+        let deep = g.read_deep(Some(down))?;
+        // (Rounded as `Plane16::to_8bit` does.)
+        let [y, cb, cr] = deep.each_ref().map(|plane| {
+            let mut out = Plane::buffer(plane.len());
+            for (out, v) in out.iter_mut().zip(plane) {
+                *out = ((u32::from(*v) + 128) >> 8).min(255) as u8;
+            }
+            out
+        });
+        let eight = Frame::from_planes(w, h, Sampling::S422, y, cb, cr);
+        let mut f = self.recoloured(eight);
+        f.original = Some(Arc::new(Original {
+            color: self.color,
+            samples: Samples::Here(deep),
+        }));
+        f.fit_memory();
+        Ok(Some(f))
+    }
+
+    /// What it has of more than 8 bits, in this memory; `None`: it has no such.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn original_here(&self) -> Result<Option<Arc<Original>>, String> {
+        self.original_through(None)
+    }
+
+    /// The same, `through` the reader's own buffers.
+    #[cfg(feature = "gpu")]
+    fn original_through(
+        &self,
+        through: Option<&ReadBuffers>,
+    ) -> Result<Option<Arc<Original>>, String> {
+        use idn_open_protocol::picture::Depth;
+        let deep = |color, g: &OnGpu| -> Result<Arc<Original>, String> {
+            let samples = Samples::Here(g.read_deep(through)?);
+            Ok(Arc::new(Original { color, samples }))
+        };
+        Ok(match (&self.original, &self.gpu) {
+            (Some(o), _) => match &o.samples {
+                Samples::Here(_) => Some(o.clone()),
+                Samples::OnGpu(g) => Some(deep(o.color, g)?),
+            },
+            // One of 16 bits itself.
+            (None, Some(g)) if g.picture.desc.depth == Depth::Sixteen => Some(deep(self.color, g)?),
+            _ => None,
+        })
+    }
+
+    /// `f`, made of this picture's samples, said to be in its colours.
+    fn recoloured(&self, mut f: Frame) -> Frame {
+        f.color = self.color;
+        f
     }
 
     /// Whether its samples aren't here (coefficients, or kept on the GPU): those who need
@@ -997,7 +1324,7 @@ impl Frame {
     }
 
     /// A picture kept on the GPU (§E.27), as decoded or received there: its sizes, no
-    /// samples here. `reads`: its source's.
+    /// samples here (one of four planes has alpha). `reads`: its source's.
     #[cfg(feature = "gpu")]
     pub fn on_gpu(
         picture: idn_open_protocol::gpu::GpuPicture,
@@ -1009,6 +1336,8 @@ impl Frame {
             picture.planes[0].height as usize,
         );
         let mut f = Frame::from_planes(w, h, Sampling::S422, Vec::new(), Vec::new(), Vec::new());
+        f.color = picture.desc.color;
+        f.a = (picture.planes.len() > 3).then(Vec::new);
         f.gpu = Some(Arc::new(OnGpu {
             picture,
             hand,
@@ -1104,7 +1433,7 @@ impl Frame {
         let fit = Letterbox::fit(self.width, self.height, width, height, 1);
         let (ox, oy, sw, sh) = fit.rect();
         let scaled = self.scaled((0.0, 0.0, 1.0, 1.0), sw, sh);
-        let mut out = Frame::black(width, height);
+        let mut out = self.recoloured(Frame::black(width, height));
         if self.a.is_some() {
             out.a = Some(vec![0; width * height]);
         }
@@ -1130,13 +1459,15 @@ impl Frame {
     pub fn scaled(&self, crop: (f64, f64, f64, f64), width: usize, height: usize) -> Frame {
         #[cfg(feature = "gpu")]
         if let Some(g) = &self.gpu
+            // (Shrunk there without an alpha.)
+            && self.a.is_none()
             && crop == (0.0, 0.0, 1.0, 1.0)
             && width <= self.width
             && height <= self.height
             && let Ok(p) = g.read_shrunk(width, height)
         {
             // Shrunk there: the size asked for exactly.
-            return g.reads.read(Frame::from_owned(p));
+            return g.reads.read(self.recoloured(Frame::from_owned(p)));
         }
         if self.gpu.is_some() {
             return self.pixels().scaled(crop, width, height);
@@ -1148,7 +1479,9 @@ impl Frame {
             let half = width <= shown(crop.0, crop.2, self.width)
                 && height <= shown(crop.1, crop.3, self.height);
             let src = if half {
-                Frame::from_owned(idn_open_protocol::shq::reconstruct_half(c))
+                self.recoloured(Frame::from_owned(idn_open_protocol::shq::reconstruct_half(
+                    c,
+                )))
             } else {
                 self.pixels()
             };
@@ -1174,7 +1507,7 @@ impl Frame {
             out.next().unwrap_or_default(),
             out.next().unwrap_or_default(),
         );
-        let mut f = Frame::from_planes(width, height, Sampling::S422, y, cb, cr);
+        let mut f = self.recoloured(Frame::from_planes(width, height, Sampling::S422, y, cb, cr));
         f.a = out.next();
         f
     }

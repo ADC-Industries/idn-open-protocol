@@ -167,7 +167,12 @@ const { status, payload } = await voice.requestData('orders/open', JSON.stringif
   the program may or may not have had it. To try again, give both tries the same `id` (a text
   of 1 to 64 bytes, told to the program); Voice does not remove repeats. An `id` still
   waiting for its answer is refused here (`bad_request`).
-- A push reaches only a session that is connected then; nothing is queued for later.
+- **Pushes** are acknowledged by the library once the listeners have run, and the program can
+  learn that. One that wasn't (the link lost, the computer asleep) is kept by the server for 60 s
+  unless the site says otherwise (`data_keep_s`), and comes after the reconnect, in order;
+  the library drops one it has had. A page loaded again starts afresh: what was kept for the
+  one before is lost, as is what is kept past that time, so ask the program for the present
+  state after the first `hello`, and after one that comes later than that.
 - A long message goes in pieces (`data_part`), with sound and other commands (an SOS) between
   them; the library cuts and joins them. One goes at a time, the others in order.
 

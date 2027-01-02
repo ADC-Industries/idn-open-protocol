@@ -5,13 +5,14 @@
 //! connection's thread never waits long on a lookup and stops when asked; the connect
 //! itself watched in short steps, so it stops when asked too).
 
+use crate::line::Line;
 use crate::vmx::{Profile, Vmx};
 use crate::wire::{self, Frame, msg};
 use idn_common::sync::LockOk as _;
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver as Rx, SyncSender, sync_channel};
+use std::sync::mpsc::Receiver as Rx;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -91,7 +92,9 @@ pub fn sources(timeout: Duration) -> Vec<String> {
 
 struct Shared {
     source: String,
-    events: SyncSender<Event>,
+    /// For the program: pictures by their time and [`PICTURES_WAITING`], everything else
+    /// in its turn.
+    events: Line<Event>,
     /// The video connection, for sending tally and metadata.
     video_out: Mutex<Option<TcpStream>>,
     /// The audio connection, shut down when the receiver is dropped (its thread waits in a
@@ -101,13 +104,13 @@ struct Shared {
     /// Previews asked for ([`Receiver::set_preview`]).
     preview: AtomicBool,
     stop: AtomicBool,
-    /// Decoded pictures waiting to be taken: at most [`PICTURES_WAITING`] (16 of 8K
-    /// pictures was gigabytes).
-    pictures: std::sync::atomic::AtomicUsize,
 }
 
-/// Decoded pictures that may wait at once (more are dropped: the program is behind).
+/// Decoded pictures that may wait at once (16 of 8K pictures was gigabytes): with more the
+/// oldest goes, the program being behind.
 const PICTURES_WAITING: usize = 2;
+/// Events of any kind waiting at once; sound and metadata past it wait for room.
+const EVENTS_WAITING: usize = 16;
 /// The largest picture taken, in pixels (as IDN's own SpeedHQ).
 const MAX_PIXELS: usize = idn_open_protocol::shq::Limits::MAX_PIXELS as usize;
 /// TCP keepalive on the receiver's connections: the first probe after this long without
@@ -344,23 +347,20 @@ impl Lookup {
 /// A receiver of one OMT source; stops when dropped.
 pub struct Receiver {
     sh: Arc<Shared>,
-    events: Rx<Event>,
 }
 
 impl Receiver {
     /// Receives `source` ([`resolve`]): its video (decoded) and metadata, and its audio
     /// when `audio`.
     pub fn start(source: &str, audio: bool) -> io::Result<Receiver> {
-        let (tx, rx) = sync_channel(16);
         let sh = Arc::new(Shared {
             source: source.to_owned(),
-            events: tx,
+            events: Line::new(PICTURES_WAITING, EVENTS_WAITING),
             video_out: Mutex::new(None),
             audio_in: Mutex::new(None),
             tally: Mutex::new((false, false)),
             preview: AtomicBool::new(false),
             stop: AtomicBool::new(false),
-            pictures: std::sync::atomic::AtomicUsize::new(0),
         });
         let s = sh.clone();
         std::thread::Builder::new()
@@ -378,16 +378,18 @@ impl Receiver {
                 return Err(e);
             }
         }
-        Ok(Receiver { sh, events: rx })
+        Ok(Receiver { sh })
     }
 
     /// The next event, waiting up to `timeout`.
     pub fn recv(&self, timeout: Duration) -> Option<Event> {
-        let e = self.events.recv_timeout(timeout).ok()?;
-        if matches!(e, Event::Video(_)) {
-            self.sh.pictures.fetch_sub(1, Ordering::Relaxed);
-        }
-        Some(e)
+        self.sh.events.next(timeout)
+    }
+
+    /// The pictures waiting for the program now: how many, how long the oldest has waited,
+    /// and how many were dropped so far, the program being behind.
+    pub fn waited(&self) -> idn_common::waiting::Waited {
+        self.sh.events.waited()
     }
 
     /// Tells the source whether it is on program and/or preview (its tally light).
@@ -448,18 +450,10 @@ fn send(sh: &Shared, xml: &str) {
 }
 
 fn emit(sh: &Shared, e: Event) {
-    // Pictures are dropped when the program falls behind; everything else waits.
+    // The oldest pictures are dropped when the program falls behind; everything else waits.
     match e {
-        Event::Video(_) => {
-            if sh.pictures.fetch_add(1, Ordering::Relaxed) >= PICTURES_WAITING
-                || sh.events.try_send(e).is_err()
-            {
-                sh.pictures.fetch_sub(1, Ordering::Relaxed);
-            }
-        }
-        e => {
-            let _ = sh.events.send(e);
-        }
+        Event::Video(_) => sh.events.picture(std::time::Instant::now(), e),
+        e => sh.events.other_in_turn(e, &sh.stop),
     }
 }
 

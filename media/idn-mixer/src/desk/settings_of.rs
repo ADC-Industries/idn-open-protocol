@@ -390,6 +390,8 @@ impl Settings {
             level_ramp_ms: LEVEL_RAMP_MS,
             net_wait: NetWait::Auto.name().into(),
             net_wait_ms: NetWait::USUAL_MS,
+            net_safety_pct: Safety::USUAL_PCT,
+            mdns_fallback: None,
             net_kept_days: NET_KEPT_DAYS,
             clock_held_max: CLOCK_HELD_MAX,
             clock_restarted_keep_s: CLOCK_RESTARTED_KEEP_S,
@@ -595,6 +597,7 @@ impl Settings {
             LEVEL_RAMP_MS
         };
         self.net_wait_ms = self.net_wait_ms.min(NetWait::MOST_MS);
+        self.net_safety_pct = self.net_safety_pct.min(Safety::MOST_PCT);
         if !NetWait::MODES.contains(&self.net_wait.as_str()) {
             self.net_wait = NetWait::Auto.name().into();
         }

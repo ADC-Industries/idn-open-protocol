@@ -575,6 +575,11 @@ impl Elsewhere {
                         host.session(what, whose(who));
                     }
                 }
+                SaidOne::Delivery(d) => {
+                    if let Some(host) = host {
+                        host.delivered(d);
+                    }
+                }
                 SaidOne::Request {
                     request,
                     from,

@@ -42,27 +42,29 @@ impl PreviewOut {
         po: &Output,
         sh: &Shared,
         s: &State,
-        inputs: &BTreeMap<u32, Arc<Slot>>,
+        pics: &Pictures,
         black: &Arc<Frame>,
         stamps: (i64, i64),
     ) {
         if let Some(p) = self.pictures.as_mut() {
-            // (As it came: whatever it needs is done on the thread.)
-            let pic = || {
-                s.preview
-                    .and_then(|i| inputs.get(&i))
-                    .and_then(|slot| shown(slot))
-                    .unwrap_or_else(|| black.clone())
-            };
+            let pic = || preview_picture(s, pics, black);
             p.frame(po.pictures_taken(), pic, stamps, &sh.outs.preview_dropped);
         }
     }
 }
 
+/// The preview's picture of this frame (`black` for an empty bus), as it came: whatever it
+/// needs is done on the preview's thread.
+pub(super) fn preview_picture(s: &State, pics: &Pictures, black: &Arc<Frame>) -> Arc<Frame> {
+    s.preview
+        .and_then(|i| pics.picture(i))
+        .unwrap_or_else(|| black.clone())
+}
+
 /// What the preview's thread is given.
 enum PreviewJob {
     Picture {
-        /// The input's newest picture, as it came.
+        /// The input's picture of the frame, as it came.
         pic: Arc<Frame>,
         /// (Timecode, timestamp.)
         stamps: (i64, i64),
@@ -316,6 +318,7 @@ impl PreviewMaker {
     fn draw(&mut self, made: &mut Made) {
         let (w, h) = self.size;
         if let Some(g) = &made.raw.gpu
+            && g.picture.desc.depth == idn_open_protocol::picture::Depth::Eight
             && laid_out_as_sent(&g.picture.planes, self.size)
         {
             made.there = Some(made.raw.clone());
@@ -375,7 +378,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let tx = Mutex::new(tx);
         let tap = out.tap(move |f| {
-            let _ = tx.lock_ok().send(f.planes.clone());
+            let _ = tx.lock_ok().send(f.planes.made().clone());
         });
         (tap, rx)
     }

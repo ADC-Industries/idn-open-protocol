@@ -290,6 +290,7 @@ fn put(
         return Err(tests::CANNOT_BE.into());
     }
     let (iem_meter_hz, iem_frame_ms, behind_ms) = (s.iem_meter_hz, s.iem_frame_ms, s.behind_ms);
+    let mdns_fallback = s.mdns_fallback.unwrap_or(sh.cfg.mdns_fallback);
     // (What it needs is made here first, and what it replaces freed here, below.)
     let old = put_in_force(sh, at, before, s, slow)?;
     // To the mix moves' writer while it records (§M.35).
@@ -297,6 +298,7 @@ fn put(
     sh.iem_meter_hz.store(iem_meter_hz, Ordering::Relaxed);
     sh.iem.set_frame_ms(iem_frame_ms);
     sh.behind.set_threshold_ms(behind_ms);
+    sh.mdns_fallback.set(mdns_fallback);
     drop(old);
     Ok(())
 }

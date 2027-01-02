@@ -32,6 +32,7 @@ impl Dest {
                 id,
                 target: String::new(),
                 state: State::Connecting,
+                encode: 0,
                 bytes: 0,
                 reconnects: 0,
                 dropped: 0,
@@ -65,6 +66,12 @@ impl Dest {
         });
         d.status.lock_ok().target = d.target.describe();
         d
+    }
+
+    /// Told to stop: what is queued is written, then its file or connection is closed.
+    pub(super) fn end(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.ready.notify_all();
     }
 
     /// Queues a packet; `true` if the destination needs a keyframe: it was too slow and lost
@@ -246,7 +253,7 @@ impl Dest {
 
     /// The end of a file or connection. A file is whole only once its end is written: an
     /// error there (a full disk, a share gone) is the recording's.
-    fn end(&self, mux: Muxer) -> io::Result<()> {
+    fn close(&self, mux: Muxer) -> io::Result<()> {
         if !self.target.is_file() {
             return Ok(()); // (dropped: the trailer as far as the connection takes it)
         }
@@ -405,6 +412,7 @@ impl Dest {
         // or the first one after a stall of the disk) and that part (holding the sound
         // written last), for the encoder version they are of.
         let mut split: Option<(u64, Arc<Pkt>, Part)> = None;
+        let mut was_paused = false;
         loop {
             // (A recording split while it was being stopped writes what is queued into its
             // next part first.)
@@ -499,9 +507,20 @@ impl Dest {
                 };
                 self.adapt(g, p.made.elapsed());
                 // Paused: drop what comes; the part notes where its time stops.
-                if self.paused.load(Ordering::Relaxed) {
-                    part.pause();
+                // (The pictures of before the pause may still be in the encoder: they come
+                // after the sound of their time, and are written.)
+                let paused = self.paused.load(Ordering::Relaxed);
+                if paused && !part.owes(&p) {
+                    was_paused = true;
+                    if !part.pictures_behind() {
+                        part.pause();
+                    }
                     continue;
+                }
+                if was_paused && !paused {
+                    // Resumed before they had all come.
+                    was_paused = false;
+                    part.pause();
                 }
                 // The disk fell too far behind and packets were left out before this one:
                 // this file ends here, whole, and the recording goes on in a new one (counted
@@ -546,7 +565,7 @@ impl Dest {
                 if out.mux.is_none() && self.stopping(g) && self.part.load(Ordering::Relaxed) == 0 {
                     out.open(None)?;
                 }
-                out.mux.take().map_or(Ok(()), |m| self.end(m))
+                out.mux.take().map_or(Ok(()), |m| self.close(m))
             });
             match r {
                 Ok(()) if self.stopping(g) && split.is_none() => {

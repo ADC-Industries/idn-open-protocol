@@ -286,10 +286,36 @@ fn transcript(
 /// used for sticky secure.
 #[doc(hidden)]
 pub fn negotiate_receiver(
+    s: TcpStream,
+    cfg: &SecureConfig,
+    our_version: &str,
+    source: &str,
+) -> io::Result<Negotiated> {
+    receiver_side(s, cfg, our_version, source, false)
+}
+
+/// The same with a source found on the local network because the site doesn't have its name:
+/// no credentials are used whatever it announces (`our_version` must offer none), and what
+/// `cfg` refuses without encryption is refused.
+#[doc(hidden)]
+pub fn negotiate_stranger(
+    s: TcpStream,
+    cfg: &SecureConfig,
+    our_version: &str,
+    source: &str,
+) -> io::Result<Negotiated> {
+    receiver_side(s, cfg, our_version, source, true)
+}
+
+/// Why a source the site doesn't have is refused.
+const STRANGER: &str = "the source was found on the local network, the site's list not having its name, so it gets none of the site's encryption";
+
+fn receiver_side(
     mut s: TcpStream,
     cfg: &SecureConfig,
     our_version: &str,
     source: &str,
+    stranger: bool,
 ) -> io::Result<Negotiated> {
     let ours = crate::control::parse_element(our_version)
         .ok_or_else(|| io::Error::other("bad version"))?;
@@ -301,7 +327,8 @@ pub fn negotiate_receiver(
         std::time::Duration::from_secs(1),
         end,
     )?;
-    let Some(creds) = peer.as_ref().and_then(|p| cfg.choose(&ours, p)) else {
+    let known = peer.as_ref().filter(|_| !stranger);
+    let Some(creds) = known.and_then(|p| cfg.choose(&ours, p)) else {
         let unencrypted = !cfg.sticky_refuses(source) && !cfg.site_refuses(peer.as_ref());
         if (cfg.requires() || !unencrypted) && source_waits(&mut s, end) {
             return Err(refuse(
@@ -309,10 +336,11 @@ pub fn negotiate_receiver(
             ));
         }
         if cfg.requires() {
-            return Err(refuse(&format!(
-                "{}, and \"require encryption\" is on",
-                no_match(peer.as_ref(), "the source")
-            )));
+            let why = match stranger {
+                true => STRANGER.to_owned(),
+                false => no_match(peer.as_ref(), "the source"),
+            };
+            return Err(refuse(&format!("{why}, and \"require encryption\" is on")));
         }
         if cfg.sticky_refuses(source) {
             return Err(refuse(
@@ -324,9 +352,12 @@ pub fn negotiate_receiver(
                 &s,
                 "this receiver is in a site and takes IDN connections only from its members",
             );
+            let why = match stranger {
+                true => STRANGER.to_owned(),
+                false => site_reason(peer.as_ref(), "the source"),
+            };
             return Err(refuse(&format!(
-                "{}; this device is in a site and takes IDN connections only with the site's certificates",
-                site_reason(peer.as_ref(), "the source")
+                "{why}; this device is in a site and takes IDN connections only with the site's certificates"
             )));
         }
         return Ok(Negotiated {

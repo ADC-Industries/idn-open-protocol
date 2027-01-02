@@ -19,6 +19,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod chroma_choice;
+mod clock_scenes;
+mod delays;
 mod desk_sound;
 mod ending;
 mod frame_clock;
@@ -27,13 +29,24 @@ mod gpu_again;
 mod hdr_sender;
 mod inputs;
 mod iso_sound;
+mod kept_limits;
 mod lags;
 mod last_stage;
+#[cfg(feature = "gpu")]
+mod left_over;
+mod mix_scenes;
 mod mixes;
 mod mixing;
+mod mixing_choice;
 mod owed_sound;
+mod picture_store;
+mod pictures;
 mod preview;
 mod program_sound;
+mod rate_rule;
+#[cfg(feature = "gpu")]
+mod read_down;
+mod ready;
 mod slides;
 mod sound_switch;
 mod sync_sound;
@@ -50,6 +63,8 @@ mod triggering;
 mod usage;
 mod views;
 use chroma_choice::*;
+use clock_scenes::*;
+use delays::*;
 use desk_sound::*;
 pub(crate) use ending::Alive;
 pub use ending::EngineEnd;
@@ -58,13 +73,26 @@ use frame_clock::*;
 use gpu_again::{Again, NewGpu, gpu_label};
 use inputs::*;
 use iso_sound::*;
+pub use kept_limits::DelayMemory;
+use kept_limits::KeptLimits;
 use lags::*;
 pub use last_stage::LastStage;
+#[cfg(feature = "gpu")]
+use left_over::*;
+use mix_scenes::*;
 use mixes::*;
 use mixing::*;
+use mixing_choice::MixRun;
 use owed_sound::*;
+use picture_store::*;
+use pictures::*;
 use preview::*;
 use program_sound::*;
+use rate_rule::*;
+#[cfg(feature = "gpu")]
+use read_down::*;
+use ready::*;
+pub use ready::{Deinterlace, FieldOrder, Fields};
 use slides::*;
 use sound_switch::*;
 use sync_sound::*;
@@ -99,14 +127,14 @@ pub(crate) use support::gpu_from;
 use support::make_gpu;
 use support::{
     EXTRA_OUTPUTS, MONITOR_OUTPUT, MULTIVIEW_OUTPUT, PREVIEW_OUTPUT, bump, complete, complete_mix,
-    data_row, effective_scenes, fed_output_config, filter_time, filtered, gpu_pictures,
-    heard_lately, multiview_every, multiview_rate, output_config, put_on_preview, put_on_program,
-    redraw_title, resolve_bus, resolve_with, row_value, run_event, set_ftb, shown,
-    slide_action_name, stinger_of, to_planes,
+    data_row, effective_scenes, fed_output_config, filtered, gpu_pictures, heard_lately,
+    multiview_every, multiview_rate, newest_now, output_config, put_on_preview, put_on_program,
+    redraw_title, resolve_bus, resolve_with, row_value, run_event, set_ftb, slide_action_name,
+    stinger_of, to_planes,
 };
 pub use types::{
-    AudioSource, FileStamp, InputName, PictureLoader, SlideAction, Slideshow, Source, Stinger,
-    TimerAction, TimerMode, TitlePictureLoader, TitlePictureStamp, Trigger, TriggerAction,
+    AudioSource, FileStamp, InputName, PictureLoader, PlannedDelay, SlideAction, Slideshow, Source,
+    Stinger, TimerAction, TimerMode, TitlePictureLoader, TitlePictureStamp, Trigger, TriggerAction,
     TriggerEvent, View,
 };
 
@@ -152,6 +180,11 @@ pub struct SwitcherConfig {
     /// Find sources (and announce) through this Discovery Server. `None`: the IDN Node's when
     /// `secure` has its membership (followed as it changes), else mDNS.
     pub discovery_server: Option<String>,
+    /// Look for a source the Discovery Server doesn't have on the local network (mDNS), on the
+    /// terms of [`InputConfig::mdns_fallback`]. What holds until
+    /// [`Switcher::mdns_fallback`] says otherwise (the service's `mdns_fallback`, kept over a
+    /// restart). Default: on (`IDN_MDNS_FALLBACK=off`: off).
+    pub mdns_fallback: bool,
     /// A decoder for compressed video (NDI|HX, `codec/1`), from `idn-ffmpeg`. The switcher
     /// service sets it, over what is given here, and `out_codec` too.
     pub codec: Option<idn_open_protocol::codec::CodecInput>,
@@ -175,15 +208,72 @@ pub struct SwitcherConfig {
     /// How long after the compositor's GPU failed it is tried again, and the longest such
     /// wait: each try that fails doubles it. The switcher composes on the CPU meanwhile, and
     /// goes back to the GPU between two frames once it has composed a picture there; the
-    /// program is then a frame later, as it always is on the GPU. The outputs, the preview
-    /// output and the inputs go on from memory until the switcher starts again. A first
-    /// wait of zero: never tried again. Default 60 s and 30 minutes.
+    /// program is then a frame later, as it always is on the GPU. The inputs' SpeedHQ is
+    /// made there again too, and an input that connects from then on keeps its pictures
+    /// there; the outputs and the preview output go on from memory until the switcher
+    /// starts again. A first wait of zero: never tried again. Default 60 s and 30 minutes.
     pub gpu_retry: (Duration, Duration),
+    /// How long the frame clock looks for the GPU to be done with the frame before when a
+    /// frame is due. Not done by then, this frame is left out: receivers keep the last
+    /// picture, the mixes, the preview and the state go on, and it counts in the state's
+    /// `gpu_late_frames` (and `late_frames`). `None` (the default): half a frame. Never
+    /// more than a frame.
+    pub gpu_wait: Option<Duration>,
+    /// The program without the frame composing on the GPU adds: each frame read out in the turn
+    /// it was composed in, for a GPU that is done well inside a frame. It is looked for up to
+    /// [`gpu_wait`](Self::gpu_wait) after it was handed over; not done by then, the picture goes
+    /// out a frame late (the first such turn has none), its sound where it was, and it counts in
+    /// `gpu_late_frames`; so do the pictures after it, until the GPU has been done in time for
+    /// [`same_frame_after`](Self::same_frame_after). For the whole run: it moves the program's sound, so nothing changes it
+    /// on air. The state's `same_frame` and `program_delay` follow it. Default off;
+    /// `IDN_SWITCHER_SAME_FRAME=1` turns it on too.
+    pub same_frame: bool,
+    /// With `same_frame`, once a picture has gone out a frame late: how many turns in a row the
+    /// GPU must be done in time before they go out in their own turn again. Each way back lets
+    /// one frame go, and each way there shows one twice, so a GPU at its limit stays a frame
+    /// late. Twice as many each time it is late again soon after a way back, up to
+    /// [`same_frame_after_most`](Self::same_frame_after_most), and as many as at first again once
+    /// it has been in time for that long. Default 60; 0: always with the first.
+    pub same_frame_after: u32,
+    /// The most turns in a row it must be done in time for that, and how many after a way back
+    /// count as soon. Default 10800 (3 minutes at 60 frames a second).
+    pub same_frame_after_most: u32,
+    /// How long all pictures of an input must have been there early enough for one frame earlier
+    /// before its frame synchroniser shows them a frame earlier again, after one that came later
+    /// had moved them a frame back; and the longest such time: it is twice as long each time they
+    /// are moved back again sooner than that after it. Each way back passes one picture over, and
+    /// each way there shows one twice. (Where they come half a frame early and more it may be
+    /// sooner, §S.2.) Default 10 s and 10 minutes; a first time of zero: only those.
+    pub frame_sync_back: (Duration, Duration),
+    /// The thread that makes the program's pictures runs ahead of the machine's ordinary
+    /// work while it composes on the GPU, and behind its sound (the state's
+    /// `picture_priority` says whether it does). Without the right to it, it runs as it
+    /// did. Default on; `IDN_SWITCHER_PICTURE_PRIORITY=0` turns it off too.
+    pub picture_priority: bool,
+    /// The scenes in use are drawn on the GPU as part of the frame that shows them, from the
+    /// very pictures that frame is made of: a camera in a scene is as late as on its own.
+    /// Off, and without a GPU, a thread of their own draws them ahead of the frames, by half a
+    /// frame to two as long as drawing takes: a camera whose picture comes after that is a
+    /// frame older in them, or two; one whose picture is there by then isn't. Default on;
+    /// `IDN_SWITCHER_SCENES_ON_CLOCK=0` turns it off too.
+    pub scenes_on_clock: bool,
+    /// Where that thread draws the scenes: how long the program goes on with what it showed
+    /// before when a scene that wasn't in use goes straight on it, until the scene has been
+    /// drawn. (Its picture was the one of the last time it was in use, for a frame or two.)
+    /// And how long it stays at its last frame at most once the GPU has failed, until what it
+    /// shows has come again in memory. Zero: not at all. Default 500 ms.
+    pub scene_wait: Duration,
     /// The program in HDR (roadmap R.24 stage 1): `Pq` or `Hlg`, BT.2100, 16-bit with its
     /// colour described; SDR inputs and graphics mapped in as BT.2408 does (white at 203
     /// nits). `Sdr` (the default): BT.709 as always. The preview, the multiview, the
     /// monitor and the mixes stay SDR.
     pub hdr: idn_open_protocol::color::Transfer,
+    /// How the GPU compositor mixes the program: in linear light or on its coded samples
+    /// ([`Switcher::set_compositor_mixing`] changes the setting later), and what decides it.
+    /// Default auto: linear where a trial at the start shows that the GPU keeps up. (With the
+    /// switcher service what was saved wins, unless
+    /// [`crate::service::ServiceConfig::mixing`] is given.)
+    pub mixing: crate::mixing::MixingPrefs,
     /// Where titles' own data sources may read from (§S.20): files only in its folders,
     /// addresses never on this machine unless allowed. Default: no files, no local
     /// addresses (the switcher service adds its media folder and its own folder).
@@ -193,10 +283,49 @@ pub struct SwitcherConfig {
     /// (converted by their encoders). Default [`DEFAULT_RATE`]. The switcher service doesn't
     /// use this one: [`crate::service::ServiceConfig::rate`].
     pub rate: u32,
-    /// The memory each input's held pictures (its picture delay) may take at most, MiB, 64 to
-    /// 65536. `None`: `IDN_SWITCHER_HELD_MB`, else 2048 (2 s of 2160p60 in 4:2:0 is
-    /// 1.5 GiB).
+    /// The memory each input's held pictures (its picture delay) may take at most, MiB, 64 or
+    /// more, and no more than this machine has; past it, or past 300 pictures, the oldest are shown
+    /// early. `None`: `IDN_SWITCHER_HELD_MB`, else 2048 (2 s of 2160p60 in 4:2:0 is 1.5 GiB).
     pub held_mb: Option<u32>,
+    /// The memory the pictures of one input that are kept for its delay inputs
+    /// ([`Source::Delay`]) may take at most, MiB, 64 or more; past it the delay is cut short,
+    /// and the state says so. `None`: `IDN_SWITCHER_DELAY_MB`, else no limit: what the longest
+    /// delay needs (30 s of 1080p60 is 7 GiB).
+    pub delay_mb: Option<u32>,
+    /// Who pays where delayed pictures don't fit in the memory they may take on the GPU
+    /// ([`kept_gpu_mb`](Self::kept_gpu_mb)) and the program's frames leave no time to read them
+    /// from there. Off (the default): the delay, it shows fewer pictures, and the program keeps
+    /// its frames. On: the program. Every delayed picture is kept and shown, read whatever the
+    /// frames leave over ([`kept_gpu_read`](Self::kept_gpu_read) isn't looked at); the program's
+    /// frames may be late for it, which is counted and is a problem in the state, and the
+    /// pictures of a camera may come in slower. Where an input's pictures can't be read from the
+    /// GPU at all it keeps fewer all the same. Also on with `IDN_SWITCHER_DELAYS_WHOLE`. This one
+    /// and the four limits beside it can be changed while the switcher runs
+    /// ([`Switcher::set_delay_memory`]).
+    pub delays_whole: bool,
+    /// The memory on the GPU the pictures one input keeps beside the one it shows (held back
+    /// by its picture delay, or kept for its delay inputs) may take, MiB; past it the newest
+    /// are read into this machine's memory as far as the program's frames leave time for that
+    /// ([`kept_gpu_read`](Self::kept_gpu_read)), and no delay is cut for it. `None`:
+    /// `IDN_SWITCHER_KEPT_GPU_MB`, else 512 (40 pictures of 2160p in 4:2:0).
+    pub kept_gpu_mb: Option<u32>,
+    /// And those of all inputs together, MiB: past it the inputs that keep most there keep less,
+    /// the same each. `None`: `IDN_SWITCHER_KEPT_GPU_TOTAL_MB`, else a quarter of the GPU's
+    /// memory, 1024 where that isn't known (Direct3D 12, Metal).
+    pub kept_gpu_total_mb: Option<u32>,
+    /// The most of each frame's time that reading those pictures may take, percent: the
+    /// program's frames come first. It never gets more than a third of what the frame left over,
+    /// nothing after a late one, and nothing for a while after one that was late for it
+    /// ([`kept_gpu_back`](Self::kept_gpu_back)). What can't be read in that isn't kept: the
+    /// delayed pictures are shown less often, evenly (one in two, in three), and the state says
+    /// so (`inputs[].delay.one_in`). 0: none are ever read. `None`:
+    /// `IDN_SWITCHER_KEPT_GPU_READ`, else 25.
+    pub kept_gpu_read: Option<u32>,
+    /// How long all must have gone well before more of them are kept again, or any are read after
+    /// a frame was late for that; and the longest such time: it is twice as long each time that
+    /// was too much again soon after. Never less than twice the longest of the delays, but where
+    /// reading itself made a frame late: that shows at once. Default 10 s and 10 minutes.
+    pub kept_gpu_back: (Duration, Duration),
     /// How often the program output's encrypted multicast members without a session of
     /// their own are counted, while it goes out 4:2:0 (§S.2a: one such member makes it go
     /// out 4:2:2). Each count walks the output's receivers. Default 1 s.
@@ -306,6 +435,10 @@ pub(crate) const NET_WAIT: (&str, u32) = (
     idn_sound::delay::NetWait::USUAL_MS,
 );
 
+/// How much of its own way's delay a source is waited for on top where nothing is set, in hundredths
+/// ([`Switcher::audio_net_safety`]).
+pub(crate) const NET_SAFETY_PCT: u32 = idn_sound::safety::Safety::USUAL_PCT;
+
 /// Mixes besides the program, at most (§S.15).
 pub const MIXES: usize = 4;
 /// The routable receiver's channels (§S.26): the program's pair, then a pair for each mix
@@ -399,9 +532,15 @@ struct State {
     audio_denoise: bool,
     /// What the outputs' sound ends in.
     last_stage: LastStage,
+    /// Whether sources the site's list doesn't have are looked for on the local network, where
+    /// it was set ([`Switcher::mdns_fallback`]).
+    mdns_fallback: Option<bool>,
     /// How long a source's network may make the sound wait: the mode
     /// (`idn_sound::delay::NetWait`) and its figure, ms.
     net_wait: (&'static str, u32),
+    /// How much of its own way's delay a source is waited for on top, in hundredths
+    /// (`idn_sound::safety::Safety`).
+    net_safety_pct: u32,
     /// The program takes a desk's feed by itself while one is routed to its pair (an
     /// option; mixes always do), whatever its own source says.
     take_feed: bool,
@@ -416,6 +555,8 @@ struct State {
     monitor: Monitor,
     /// The compositor's chroma setting (§S.2a): auto, 4:2:2 or 4:2:0; graphics; the hold.
     chroma: crate::chroma::ChromaPrefs,
+    /// How the GPU compositor mixes (§S.9): auto, linear or coded, and what decides it.
+    mixing: crate::mixing::MixingPrefs,
 }
 
 /// The switcher's monitor (§S.24): what the operator hears, as streamed. The stream's
@@ -492,9 +633,8 @@ type DeskLink = (Arc<idn_open_protocol::input::Input>, Option<Instant>);
 /// Each part's locks guard what they guarded before.
 ///
 /// Its locks are taken after the switcher's `inputs` (see [`Shared`]'s lock order). Held
-/// together now, the outer first: `sound.sync` before `pics.sync`; `rec.iso`,
-/// `pics.fitted`, `pics.fitted_420`, `pics.tile` and
-/// `pics.tile_small` each before `pics.latest`; and in the state as the API reads it,
+/// together now, the outer first: `sound.sync` before `pics.sync`; `pics.store` before
+/// `pics.filters` (a picture made ahead of its frame); and in the state as the API reads it,
 /// `label`, `on_air_snapshot`, `status.last_error`, `status.lost`, `link.input`,
 /// `pics.filters` in that order.
 struct Slot {
@@ -549,6 +689,14 @@ struct SlotLink {
     /// Its connection, not made yet, is to be opened again: the site's encryption is known
     /// now.
     reopen: AtomicBool,
+    /// It is to be opened again at a moment that nobody sees: once it is off the program, or
+    /// loses its connection (one of the switcher's own players has its encryption back; the
+    /// program is mixed another way and takes other pictures).
+    reopen_unseen: AtomicBool,
+    /// Its connection asked its source for more than 8 bits (`mixing_choice::asks_deep`).
+    asked_deep: AtomicBool,
+    /// Its source's pictures have more than 8 bits, or are HDR.
+    comes_deep: AtomicBool,
     stop: AtomicBool,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -561,8 +709,8 @@ struct SlotStatus {
     /// Pictures a second arriving (×100), measured by the frame clock: an input decoding
     /// slower than it is sent shows here.
     fps: std::sync::atomic::AtomicU32,
-    /// The count of pictures that came, for `fps` (`pics.seq` also counts a moving
-    /// filter's redraws and a disconnect: such an input showed the program's rate; bug
+    /// The count of pictures that came, for `fps` (the pictures' own numbers also count a
+    /// moving filter's redraws and a disconnect: such an input showed the program's rate; bug
     /// run 2026-12).
     arrived: AtomicU64,
     /// Of those, the pictures passed over for the site's grid (§S.2, picked by the grid).
@@ -578,6 +726,11 @@ struct SlotStatus {
     /// Its pictures' chroma as they arrive (`chroma::Native::code`: 0 none yet, 1 4:2:0,
     /// 2 4:2:2, 3 4:4:4), for the compositor's choice (§S.2a).
     chroma_in: std::sync::atomic::AtomicU8,
+    /// The colours its pictures come in, and whether they are made the program's.
+    colours: Mutex<Option<ColoursIn>>,
+    /// Its source says its pictures are two woven fields; pictures deinterlaced so far.
+    woven: AtomicBool,
+    deinterlaced: AtomicU64,
     /// The receiver's last error and when (an 8K picture was refused with
     /// nothing said), in the state for 30 s.
     last_error: Mutex<Option<(Instant, String)>>,
@@ -588,28 +741,25 @@ struct SlotStatus {
 
 /// An input's pictures: as they came, as shown, and fitted (`Slot::pics`).
 struct SlotPictures {
-    /// The count of pictures (`latest`'s).
-    seq: AtomicU64,
-    /// The newest picture as shown (through its filters), with a count of pictures.
-    latest: Mutex<Option<Arc<Frame>>>,
-    /// The newest picture as it came, and when (filtered again when the filters change,
-    /// and each frame for a scroll on a still).
-    raw: Mutex<Option<(Arc<Frame>, Instant)>>,
+    /// The pictures themselves, each with the time it is due to be shown: the one shown,
+    /// those that wait, and those the delay inputs of this one will ask for.
+    store: Mutex<PictureStore>,
+    /// An input that shows another's pictures (a delay input, a preset input): the number of
+    /// the one it took last (`u64::MAX`: none yet).
+    taken: AtomicU64,
+    /// A delay input: how much later than its source its picture is, ms.
+    behind_ms: std::sync::atomic::AtomicU32,
     /// Its picture delay as asked (§S.28; ms, 0–2000).
     delay_ms: std::sync::atomic::AtomicU32,
     /// Its pictures held back: each shown this long after it came, ms. Its picture delay,
     /// and its sound delay below zero (the picture waits instead), added.
     hold_ms: std::sync::atomic::AtomicU32,
-    /// The pictures waiting for that, oldest first: when each came, the picture as
-    /// shown (through its filters), as it came, and its timestamp. `holding` while there are any (the
-    /// frame clock looks at it every frame).
-    held: Mutex<std::collections::VecDeque<inputs::Held>>,
-    holding: AtomicBool,
-    /// The memory they may take at most, bytes ([`SwitcherConfig::held_mb`]).
-    held_most: usize,
-    /// How long the picture shown last was held, ms: its hold, or less when the most
-    /// held sent it on early (the state's `delay.reached_ms`).
-    reached_ms: std::sync::atomic::AtomicU32,
+    /// The memory they may take at most ([`SwitcherConfig::held_mb`]), and that of those kept for
+    /// the delay inputs that show it ([`SwitcherConfig::delay_mb`]), as it is set now.
+    limits: Arc<KeptLimits>,
+    /// What all those take on the GPU, and the most of it (`read_down`).
+    #[cfg(feature = "gpu")]
+    on_gpu: KeptHere,
     /// Its hold cut short by the most held (pictures or memory), while it is
     /// (`cut_short` for a look without the lock).
     cut: Mutex<Option<inputs::HoldCut>>,
@@ -618,8 +768,16 @@ struct SlotPictures {
     /// µs (0: none; for a look without the lock).
     sync: Mutex<inputs::FrameSync>,
     sync_us: std::sync::atomic::AtomicU32,
+    /// Its place in the rule for rates other than the program's.
+    rate: Mutex<RateRule>,
+    /// Whether, and how, its pictures are deinterlaced.
+    fields: Mutex<Fields>,
     /// Its filters (§S.17), when it has any on.
     filters: Mutex<Option<Arc<crate::filter::Chain>>>,
+    /// How long they take where they run ahead of the frames, µs (0: not known yet), and
+    /// whether that is too long for every frame ([`slow_filters_ahead`]).
+    ahead_us: std::sync::atomic::AtomicU32,
+    ahead_slow: AtomicBool,
     /// The switcher's runner of filters on its GPU (`Shared`'s), for its pictures as
     /// they come.
     #[cfg(feature = "gpu")]
@@ -643,8 +801,6 @@ struct SlotPictures {
 
 /// An input's sound, and the stamps it is placed with its pictures by (`Slot::sound`).
 struct SlotSound {
-    /// The newest picture's timestamp (0: none yet).
-    picture_ts: std::sync::atomic::AtomicI64,
     /// Its sound delay as asked (§S.28; ms, −500 to 2000): above zero its sound waits
     /// that long after its picture, below zero its picture waits instead.
     sound_delay_ms: std::sync::atomic::AtomicI32,
@@ -654,6 +810,8 @@ struct SlotSound {
     /// How late its source, a desk, says it has the sound (µs): held back that much less
     /// ([`input_lined_up`]).
     desk_late_us: std::sync::atomic::AtomicU32,
+    /// What that desk's last stage adds to it (µs), which the sound's numbers have.
+    desk_last_us: std::sync::atomic::AtomicU32,
     /// The time just past the last sound block that came (the source's, 100 ns; 0: none
     /// yet).
     came_to: std::sync::atomic::AtomicI64,
@@ -693,7 +851,7 @@ type StingerHook = Arc<dyn Fn(u32) + Send + Sync>;
 /// and stand to the parts' locks only as the pairs below say.
 ///
 /// The pairs held together now, the outer lock first:
-/// - `inputs` before `state` (a delay input's worker), before `layers.globals`,
+/// - `inputs` before `layers.globals`,
 ///   `layers.scenes` and `titling.titles` (adding an input), and before any input's lock;
 /// - `state` before `outs.mix_outs` (adding a mix, the desks' watcher) and before
 ///   `layers.layer_fades` (the frame clock moving the state on);
@@ -725,6 +883,9 @@ type StingerHook = Arc<dyn Fn(u32) + Send + Sync>;
 /// Any other lock is taken alone: take it after letting the others go, or add it here.
 struct Shared {
     cfg: SwitcherConfig,
+    /// Whether sources the site's list doesn't have are looked for on the local network, as it
+    /// is now: every input has a clone.
+    mdns_fallback: idn_open_protocol::input::MdnsFallback,
     state: Mutex<State>,
     changed: Condvar,
     inputs: Mutex<BTreeMap<u32, Arc<Slot>>>,
@@ -894,17 +1055,26 @@ struct GpuParts {
     /// on when it is restarted).
     #[cfg(feature = "gpu")]
     gpu_again: Mutex<Again<NewGpu>>,
-    /// The GPU has failed since the start. One made again composes; the outputs and the
-    /// inputs stay in memory.
+    /// The GPU has failed since the start. One made again composes and takes the inputs'
+    /// pictures; the outputs stay in memory.
     #[cfg(feature = "gpu")]
     gpu_lost: AtomicBool,
     /// Inputs' filters on the compositor's GPU (§S.23), once it has one; each input holds
     /// it too (its `Slot`'s `pics`).
     #[cfg(feature = "gpu")]
     gpu_filters: Arc<crate::gpu_filter::GpuFilters>,
+    /// The memory delayed pictures may take, and who pays where it isn't enough.
+    limits: Arc<KeptLimits>,
+    /// What all inputs keep on the GPU beside the pictures they show, and the most of it there
+    /// may be ([`SwitcherConfig::kept_gpu_total_mb`]; `read_down`).
+    #[cfg(feature = "gpu")]
+    kept_on_gpu: Arc<AllKept>,
     /// Virtual shots are drawn by the compositor's scene drawer on the GPU, each frame
     /// (their workers make no pictures then).
     views_on_gpu: AtomicBool,
+    /// The last frame's pictures were too much for the GPU together: composed on the CPU, which
+    /// takes the shots' own pictures, whole ones then.
+    too_large: AtomicBool,
     /// The mixes (§S.15) are drawn by the scene drawer on the GPU, virtual shots cropped
     /// there from their cameras too.
     mixes_on_gpu: AtomicBool,
@@ -916,6 +1086,11 @@ struct GpuParts {
     /// The compositor's chroma as chosen frame to frame (§S.2a), and the program output's
     /// layout as last sent.
     chroma: Mutex<ChromaRun>,
+    /// The compositor's mixing as chosen (§S.9). Its lock is never held while another is
+    /// taken.
+    mixing: Mutex<MixRun>,
+    /// The program is mixed in linear light now.
+    linear: AtomicBool,
 }
 
 /// The program's sound and the sounds made beside it (`Shared::sound`).
@@ -957,19 +1132,24 @@ struct RoutingParts {
     /// The site's encryption from a Node reached after the start, for the connections
     /// opened from then on (its Discovery Server is followed with it).
     late: Mutex<Option<idn_open_protocol::secure::SecureConfig>>,
+    /// The addresses, on this machine, of the switcher's own players that send unencrypted
+    /// for now ([`Switcher::source_unencrypted`]). (No other lock is taken with it held.)
+    unencrypted: Mutex<std::collections::BTreeSet<String>>,
 }
 
 /// The other sources on the network (`Shared::sources`).
 struct SourceLists {
     /// The text-only sources on the network (IDN Data's feeds, `text/1`), by name.
     text_sources: Mutex<Vec<String>>,
-    /// The other sources on the network (cameras, computers, desks), by name: the
-    /// choices for a network input.
-    other_sources: Mutex<Vec<String>>,
+    /// The other sources on the network (cameras, computers, desks), by name, each with where
+    /// it was found: the choices for a network input.
+    other_sources: Mutex<Vec<(String, idn_open_protocol::input::FoundBy)>>,
     /// Every source listed on the network with its address (`IP:port`, "" unknown), and
     /// whether the list has been read yet: a network input's source gone or renamed
     /// (§S.37).
     listed: Mutex<Option<Vec<(String, String)>>>,
+    /// The site's list has answered: what isn't in it, the site doesn't have.
+    site_answered: AtomicBool,
 }
 
 /// The monitor (§S.24): its sound and meters, told to Listen as it comes, and its sound card
@@ -1009,14 +1189,34 @@ struct ClockParts {
     /// What the last frame had in use, made once per frame by the frame clock: for
     /// the virtual shots' workers.
     usage: Mutex<Arc<Usage>>,
+    /// The scenes the frame clock leaves to their thread ([`scene_worker`]): those too large
+    /// for the GPU, while it draws the others itself; `None`: all of them.
+    scenes_left: Mutex<Option<std::collections::BTreeSet<u32>>>,
+    /// The scenes drawn now, by the frame clock or by that thread, each with the first picture
+    /// made of it since it came into use: one before that is of the last time.
+    scenes_drawn: Mutex<BTreeMap<u32, First>>,
+    /// How late the program's pictures are by the switcher's own plan ([`Delays::planned`]).
+    planned: Mutex<PlannedDelay>,
+    /// Frames composed on the GPU go out in their own turn ([`same_frame_set`]).
+    same_frame: bool,
+    /// They go out a turn late for now, the GPU having been late with one.
+    own_turn_late: AtomicBool,
     /// The last frame's compositing time, µs, and frames late.
     frame_us: AtomicU64,
     late: AtomicU64,
+    /// Of those, the frames left out because the GPU was still busy with the one before (with
+    /// `same_frame` those too that it wasn't done with in their own turn).
+    gpu_late: AtomicU64,
+    /// Whether the frame clock's thread runs ahead of ordinary work ([`Priority`]).
+    priority: std::sync::atomic::AtomicU8,
     /// Its parts, µs: composing, the multiview, sending.
     parts: [AtomicU64; 3],
     /// On the GPU, composing's parts, µs: writing the pictures up, waiting for the GPU,
     /// reading the program back.
     gpu_parts: [AtomicU64; 3],
+    /// Reading the last program its receivers read themselves, on their threads, µs: no part
+    /// of a frame.
+    read_apart: AtomicU64,
     /// Scenes drawn on the GPU this frame, µs, summed: making their operations and writing
     /// their pictures up, waiting for the GPU, reading them back.
     scene_parts: [AtomicU64; 3],
@@ -1059,7 +1259,7 @@ pub struct Switcher {
     triggers: Option<std::thread::JoinHandle<()>>,
     /// Takes desks' feeds (§S.26), with a Node.
     desks: Option<std::thread::JoinHandle<()>>,
-    filters: Option<std::thread::JoinHandle<()>>,
+    filters: Vec<std::thread::JoinHandle<()>>,
     titles: Option<std::thread::JoinHandle<()>>,
     data: Option<std::thread::JoinHandle<()>>,
     title_files: Option<std::thread::JoinHandle<()>>,
@@ -1204,7 +1404,7 @@ impl Drop for Switcher {
         if let Some(t) = self.desks.take() {
             let _ = t.join();
         }
-        if let Some(t) = self.filters.take() {
+        for t in self.filters.drain(..) {
             let _ = t.join();
         }
         if let Some(t) = self.titles.take() {
@@ -1232,20 +1432,8 @@ impl Drop for Switcher {
     }
 }
 
-/// The newest picture received and not yet made the input's (with an HDR source's
-/// full-precision planes, R.24), and whether receiving ended.
-#[allow(clippy::type_complexity)]
-type Mailbox = (
-    Mutex<(
-        Option<(
-            idn_open_protocol::shq::Picture,
-            i64,
-            Option<Arc<crate::frame::Hdr16>>,
-        )>,
-        bool,
-    )>,
-    Condvar,
-);
+/// The newest picture received and not yet made the input's, and whether receiving ended.
+type Mailbox = (Mutex<(Option<Came>, bool)>, Condvar);
 
 /// Closed captions on the program (§S.29).
 #[derive(Debug)]
@@ -1306,14 +1494,24 @@ struct SceneDrawer {
     /// The next mix's picture kept on the GPU ([`layers`](Self::layers)): for an output
     /// that sends it from there (§E.27). Taken by the drawing it is for.
     keep_mix: bool,
+    /// Scenes with an alpha are left there too: for what is drawn on the frame clock, which
+    /// waits for no GPU.
+    // (Used by the GPU path only.)
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    keep_alpha: bool,
+    /// Drawn on the GPU or not at all: what it doesn't take is `refused` (and drawn elsewhere).
+    // (Used by the GPU path only.)
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    gpu_only: bool,
+    refused: bool,
     /// The scene being drawn kept so (set from `keep_mix` for one drawing).
     // (Used by the GPU path only.)
     #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     keep: bool,
     /// Opaque scenes left on the GPU (the compositor takes them there; what needs their
-    /// samples reads them back): set by the scene worker while the compositor is on the
-    /// GPU. A 2160p scene read back each frame and uploaded again was two copies of 12 MB
-    /// for nothing.
+    /// samples reads them back): set by whoever draws the scenes in use while the compositor
+    /// is on the GPU. A 2160p scene read back each frame and uploaded again was two copies
+    /// of 12 MB for nothing.
     // (Used by the GPU path only.)
     #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     keep_scenes: bool,

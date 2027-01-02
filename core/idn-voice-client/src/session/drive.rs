@@ -463,10 +463,7 @@ pub(super) async fn drive(
                 ping(sh, &conn, &mut live);
             }
             _ = async { tokio::time::sleep_until(retry_at.unwrap_or(start)).await }, if quic_retry && retry_at.is_some() => {
-                let (resume, link) = {
-                    let st = sh.state.lock_ok();
-                    (st.resume(), st.link)
-                };
+                let (back, link) = sh.back();
                 // The next try a wait after this one begins, whatever its end (once on
                 // QUIC there's nothing more to try on this connection).
                 retry.failed(Instant::now().into_std());
@@ -475,7 +472,7 @@ pub(super) async fn drive(
                 candidate = Some(Task(tokio::spawn(async move {
                     match timeout(
                         to.budget(link.connect),
-                        conn::quic(&sh2.cfg, &to, &sh2.endpoints, link.times(), resume.as_ref()),
+                        conn::quic(&sh2.cfg, &to, &sh2.endpoints, link.times(), &back),
                     )
                     .await
                     {

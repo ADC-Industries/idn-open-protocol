@@ -427,6 +427,7 @@ impl Shared {
         self.jitter_settings(&v["link"], &v["channels"]);
         self.data_feature(&v["features"]);
         self.data_limits(&v["link"], true);
+        self.data_stream(v["data_from"].as_str(), first);
         out.hello = true;
         self.emit(Event::Hello { resumed, hello: v });
         if let Some(driver) = driver_changed {

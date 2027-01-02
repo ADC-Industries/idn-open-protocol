@@ -70,7 +70,8 @@ const MAX_HANDSHAKES: usize = 64;
 /// frames. Other than on the other QUIC carriers (a stream's window half of the connection's),
 /// the windows alone keep no room for the sound: with a stream for each picture a stream's
 /// window wouldn't bound the pictures together. Here it is the skipping by queueing delay
-/// ([`LinkMedia::send`]) that does, and the sound being written first.
+/// ([`LinkMedia::send`]) that does, what may wait over the congestion window ([`OnTheWay`]),
+/// and the sound being written first.
 const SEND_WINDOW: u64 = 2 << 20;
 /// Sound is skipped only with this much of it waiting.
 const SOUND_LIMIT: u64 = 2 << 20;
@@ -265,15 +266,12 @@ pub struct LinkRepairs {
 pub struct LinkMedia {
     queue: MediaQueue,
     conn: quinn::Connection,
-    /// The lowest smoothed round trip seen on this connection lately (µs): the path's
-    /// delay without queueing, which [`queueing`] measures against.
-    rtt_floor: Mutex<RttFloor>,
-    /// Video skipping: the accumulated share of frames to skip, and when the last video
-    /// message was accepted.
-    pace: Mutex<(f64, Instant)>,
-    /// Per-frame streams: the deadline (µs) and the frames abandoned at it.
+    /// Which pictures the connection's queueing delay leaves out.
+    skipping: Mutex<Skipping>,
+    /// The time a picture has to arrive (µs).
     deadline_us: Arc<AtomicU64>,
-    resets: Arc<AtomicU64>,
+    /// Per-frame streams: the pictures on their way.
+    on_the_way: Option<Arc<OnTheWay>>,
 }
 
 /// The sender's link endpoint: QUIC on UDP at the sender's TCP port number (§E.11.1).
@@ -304,6 +302,9 @@ pub struct LinkClient {
     /// what its reader still hands over belongs to no session (an input's own flag, see
     /// `Input::link_sink`).
     pub ended: Arc<std::sync::atomic::AtomicBool>,
+    /// Set by the receiver once this link is one of two roads to the sender: its media is
+    /// compared with the other's from then on (an input's own, see `Input::link_sink`).
+    pub(crate) tap: crate::input::RoadTap,
 }
 
 /// Makes every link server ignore incoming connections, as if UDP were blocked. For

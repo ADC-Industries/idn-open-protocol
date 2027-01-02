@@ -3,6 +3,7 @@
 //! audio, metadata), its tally, whether it wants previews and the quality it suggests.
 //! Each connection has its own queue: a slow receiver loses frames, the others don't wait.
 
+use crate::line::Line;
 use crate::vmx::{Profile, Vmx};
 use crate::wire::{self, Frame, msg};
 use idn_common::sync::LockOk as _;
@@ -12,7 +13,6 @@ use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,8 +20,11 @@ const WANT_VIDEO: u8 = 1;
 const WANT_AUDIO: u8 = 2;
 const WANT_METADATA: u8 = 4;
 
-/// Frames queued for one connection, at most (then they are dropped).
-const QUEUE: usize = 6;
+/// Pictures queued for one connection, at most, beside the time they may wait: then the
+/// oldest goes, so that a slow receiver gets current pictures.
+const PICTURES_QUEUED: usize = 4;
+/// Frames of any kind queued for one connection, at most (then the oldest goes).
+const QUEUE: usize = 24;
 
 /// Settings for [`Sender::start`].
 #[derive(Debug, Clone)]
@@ -55,7 +58,8 @@ impl SenderConfig {
 }
 
 struct Conn {
-    tx: SyncSender<Arc<Vec<u8>>>,
+    /// The frames for it, taken by its writing thread.
+    queue: Line<Arc<Vec<u8>>>,
     wants: AtomicU8,
     preview: AtomicBool,
     /// Its tally (program, preview) and suggested profile.
@@ -136,6 +140,18 @@ impl Sender {
     /// Receivers connected now (each makes one or two connections).
     pub fn connections(&self) -> usize {
         self.sh.conns.lock_ok().len()
+    }
+
+    /// The pictures waiting for the receivers connected now: how many in all, how long the
+    /// oldest has waited, and how many were dropped for receivers that were behind.
+    pub fn waited(&self) -> idn_common::waiting::Waited {
+        let mut all = idn_common::waiting::Waited::default();
+        for w in self.sh.conns.lock_ok().iter().map(|c| c.queue.waited()) {
+            all.waiting += w.waiting;
+            all.oldest = all.oldest.max(w.oldest);
+            all.dropped += w.dropped;
+        }
+        all
     }
 
     /// The tally receivers give it: (on program, on preview).
@@ -260,7 +276,7 @@ impl Sender {
             } else {
                 full.get_or_insert_with(|| Arc::new(f.encode(None)))
             };
-            queue(&c, b.clone());
+            c.queue.picture(Instant::now(), b.clone());
         }
         Ok(())
     }
@@ -311,10 +327,9 @@ impl Drop for Sender {
     }
 }
 
+/// Sound or metadata for `c`.
 fn queue(c: &Conn, b: Arc<Vec<u8>>) {
-    if let Err(TrySendError::Disconnected(_)) = c.tx.try_send(b) {
-        c.alive.store(false, Ordering::Relaxed);
-    }
+    c.queue.other(b);
 }
 
 fn accept_loop(listener: TcpListener, sh: &Arc<Shared>) {
@@ -415,9 +430,8 @@ fn start_conn(s: TcpStream, from: IpAddr, sh: &Arc<Shared>) -> io::Result<()> {
         Duration::from_secs(10),
         3,
     );
-    let (tx, rx) = sync_channel::<Arc<Vec<u8>>>(QUEUE);
     let c = Arc::new(Conn {
-        tx,
+        queue: Line::new(PICTURES_QUEUED, QUEUE),
         wants: AtomicU8::new(0),
         preview: AtomicBool::new(false),
         tally: Mutex::new((false, false)),
@@ -431,14 +445,11 @@ fn start_conn(s: TcpStream, from: IpAddr, sh: &Arc<Shared>) -> io::Result<()> {
         .name("idn-omt-send".into())
         .spawn(move || {
             while wc.alive.load(Ordering::Relaxed) {
-                match rx.recv_timeout(Duration::from_millis(500)) {
-                    Ok(b) => {
-                        if w.write_all(&b).is_err() {
-                            break;
-                        }
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(_) => break,
+                // (Woken as a frame comes; the time is only for a look at `alive`.)
+                if let Some(b) = wc.queue.next(Duration::from_millis(500))
+                    && w.write_all(&b).is_err()
+                {
+                    break;
                 }
             }
             wc.alive.store(false, Ordering::Relaxed);

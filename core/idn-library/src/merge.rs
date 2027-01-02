@@ -454,14 +454,16 @@ pub(crate) fn copy_bytes(
     Ok(())
 }
 
-/// Refused when something is at `to`.
+/// Refused when something is at `to`, or when that can't be told (a rename would replace what
+/// is there).
 fn free_yet(to: &Path) -> io::Result<()> {
     match std::fs::symlink_metadata(to) {
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("{}: something is there already", to.display()),
         )),
-        Err(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
 

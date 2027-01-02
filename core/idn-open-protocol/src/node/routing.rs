@@ -134,7 +134,7 @@ impl ReceiverKind {
 
 /// How a routed channel's sound arrives (§A.16), from the transport its blocks came by
 /// ([`AudioIn::via`](crate::input::AudioIn::via)): `machine` (this machine's shared-memory
-/// ring, `machine/1`, or in the same process) or `network`, and on the network
+/// ring, `machine/2`, or in the same process) or `network`, and on the network
 /// `multicast` or `unicast`.
 pub fn via_of(transport: &str) -> (&'static str, Option<&'static str>) {
     match transport {

@@ -23,6 +23,7 @@ pub mod hub;
 pub mod link;
 pub mod model;
 pub mod ogg;
+mod pushes;
 pub mod record;
 mod session;
 pub mod store;
@@ -34,7 +35,10 @@ pub use clips::{
     ClipFuture, ClipPlaces, ClipSettings, ClipSize, ClipStatus, ClipStore, ClipsConfig,
     MemoryClips, Recordings,
 };
-pub use data::{DataAnswer, DataFrom, DataHost, DataReply, DataRequest, SessionEvent};
+pub use data::{
+    DataAnswer, DataDelivery, DataFrom, DataHost, DataPushed, DataReply, DataRequest, PushState,
+    SessionEvent,
+};
 pub use link::{LinkName, LinkOffer, VoiceLink};
 pub use store::ClipPlace;
 pub use transcripts::{

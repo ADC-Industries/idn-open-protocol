@@ -87,6 +87,7 @@ impl Service {
                 idle,
                 cec,
                 decode_limit,
+                genlock,
             } => {
                 let name = self.resolve(&g, &screen)?;
                 let mut s = g
@@ -139,6 +140,9 @@ impl Service {
                 }
                 if let Some(d) = decode_limit {
                     s.decode_limit = d.trim().to_ascii_lowercase();
+                }
+                if let Some(l) = genlock {
+                    s.genlock = l;
                 }
                 s.check()?;
                 let old = g.saved.get(&name).cloned();

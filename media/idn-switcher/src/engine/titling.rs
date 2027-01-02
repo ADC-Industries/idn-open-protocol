@@ -78,6 +78,7 @@ fn text_config(sh: &Shared, name: &str) -> idn_open_protocol::input::InputConfig
         receiver_name: sh.cfg.name.clone(),
         secure,
         discovery_server,
+        mdns_fallback: sh.mdns_fallback.clone(),
         kind: Some(idn_open_protocol::node::routing::ReceiverKind::Switcher),
         ..idn_open_protocol::input::InputConfig::new(name)
     }
@@ -569,18 +570,23 @@ const TITLE_RETRY: Duration = Duration::from_secs(5);
 
 /// Timers reaching their end (their trigger events), and titles showing a clock or a
 /// timer drawn again when what they show changes. Its own thread, four times a second; the
-/// inputs' read-back buffers no longer used are let go there too.
+/// inputs' pictures no delay input will show any more, and their read-back buffers no longer
+/// used, are let go there too.
 pub(super) fn titles_tick(sh: &Arc<Shared>) {
     let mut shown: BTreeMap<String, u64> = BTreeMap::new();
     // Titles that couldn't be drawn, and when (each kept for `TITLE_RETRY`).
     let mut failed: BTreeMap<u32, Instant> = BTreeMap::new();
     while !sh.stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(250));
-        #[cfg(feature = "gpu")]
         {
             // (With the list let go: freeing a large buffer takes a moment.)
             let slots: Vec<Arc<Slot>> = sh.inputs.lock_ok().values().cloned().collect();
             for slot in slots {
+                let mut gone = Gone::new();
+                let mut kept = slot.pics.store.lock_ok();
+                kept.let_go(slot.pics.limits.delay(), &mut gone);
+                drop(kept);
+                #[cfg(feature = "gpu")]
                 slot.pics.reads.let_go_unused();
             }
         }
@@ -729,6 +735,7 @@ pub(super) fn watch_desks(sh: &Arc<Shared>) {
             interface: None,
             discovery_server: discovery.clone(),
             secure: secure.clone(),
+            mdns_fallback: Some(sh.mdns_fallback.clone()),
         });
         if b.is_ok() {
             let nodes = || secure.as_ref()?.site.as_ref()?.list_address().0;
@@ -790,10 +797,17 @@ pub(super) fn watch_desks(sh: &Arc<Shared>) {
             && Instant::now() >= look
         {
             look = Instant::now() + Duration::from_secs(2);
+            // (The desks and the data feeds: what the site's list has, where there is one. To
+            // pick an input's source from, and to know one that is gone, also what only the
+            // local network has.)
             let all = browser.sources();
+            let found = browser.sources_found();
+            let answered = browser.list_answered();
+            sh.sources.site_answered.store(answered, Ordering::Relaxed);
             *sh.sources.listed.lock_ok() = Some(
-                all.iter()
-                    .map(|s| {
+                found
+                    .iter()
+                    .map(|(s, _)| {
                         let at = s.socket_addr().map(|a| a.to_string()).unwrap_or_default();
                         (s.name.clone(), at)
                     })
@@ -804,10 +818,10 @@ pub(super) fn watch_desks(sh: &Arc<Shared>) {
                 .filter(|s| s.offers("text"))
                 .map(|s| s.name.clone())
                 .collect();
-            *sh.sources.other_sources.lock_ok() = all
-                .iter()
-                .filter(|s| !s.offers("text"))
-                .map(|s| s.name.clone())
+            *sh.sources.other_sources.lock_ok() = found
+                .into_iter()
+                .filter(|(s, _)| !s.offers("text"))
+                .map(|(s, by)| (s.name, by))
                 .collect();
             let here: Vec<String> = all
                 .into_iter()
@@ -825,6 +839,7 @@ pub(super) fn watch_desks(sh: &Arc<Shared>) {
                     receiver_name: sh.cfg.name.clone(),
                     secure: secure.clone(),
                     discovery_server: discovery.clone(),
+                    mdns_fallback: sh.mdns_fallback.clone(),
                     receive_video: false,
                     audio_channels: Some(Vec::new()),
                     kind: Some(idn_open_protocol::node::routing::ReceiverKind::Switcher),

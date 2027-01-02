@@ -10,13 +10,30 @@ impl Enrollment {
     /// ([`TrustState::Error`], or not connected once enrolled) and
     /// [`lookup_error`](Self::lookup_error) say so meanwhile.
     pub fn start(cfg: EnrollmentConfig) -> io::Result<Arc<Self>> {
-        let site = cfg
-            .passphrase
+        let site = Self::site_key_of(&cfg)?;
+        Self::start_with_site_key(cfg, site)
+    }
+
+    /// As [`Enrollment::start`], the first join already with the code typed
+    /// ([`join_with_code`](Self::join_with_code)): one started without it asks the site for
+    /// approval at once. Whatever the site answers, it is never asked without a code until
+    /// the person asks for that ([`retry_now`](Self::retry_now)): the code proves the site,
+    /// and one that only turned it away could approve the next join itself. A connection lost
+    /// before the code was used is made again, with the code. Refused when the code isn't six
+    /// digits, and with this device's certificate in the folder (it is in the site).
+    pub fn start_with_code(cfg: EnrollmentConfig, code: &str) -> io::Result<Arc<Self>> {
+        let code = join_code_typed(code)?;
+        let site = Self::site_key_of(&cfg)?;
+        Self::start_inner(cfg, site, false, Some(code))
+    }
+
+    /// The key of the passphrase set, if one is.
+    fn site_key_of(cfg: &EnrollmentConfig) -> io::Result<Option<Arc<SiteKey>>> {
+        cfg.passphrase
             .as_deref()
             .filter(|p| !p.is_empty())
             .map(SiteKey::from_passphrase)
-            .transpose()?;
-        Self::start_with_site_key(cfg, site)
+            .transpose()
     }
 
     /// As [`Enrollment::start`] with the passphrase's key already derived (the IDN Node
@@ -26,7 +43,7 @@ impl Enrollment {
         cfg: EnrollmentConfig,
         site: Option<Arc<SiteKey>>,
     ) -> io::Result<Arc<Self>> {
-        Self::start_inner(cfg, site, false)
+        Self::start_inner(cfg, site, false, None)
     }
 
     /// As [`Enrollment::start_with_site_key`], with [`Enrollment::confirm_codes`] on from
@@ -35,13 +52,14 @@ impl Enrollment {
         cfg: EnrollmentConfig,
         site: Option<Arc<SiteKey>>,
     ) -> io::Result<Arc<Self>> {
-        Self::start_inner(cfg, site, true)
+        Self::start_inner(cfg, site, true, None)
     }
 
     fn start_inner(
         cfg: EnrollmentConfig,
         site: Option<Arc<SiteKey>>,
         confirm: bool,
+        code: Option<String>,
     ) -> io::Result<Arc<Self>> {
         std::fs::create_dir_all(&cfg.state_dir)?;
         let key = KeyFile::load_or_create(&cfg.state_dir.join("device.key"))?;
@@ -68,9 +86,15 @@ impl Enrollment {
                 .unwrap_or_default(),
         );
         e.confirm_codes = AtomicBool::new(confirm);
+        let with_code = code.is_some();
+        e.typed_code = Mutex::new(code);
+        e.only_with_code = AtomicBool::new(with_code);
         let e = Arc::new(e);
         let _ = e.me.set(Arc::downgrade(&e));
         e.load_creds();
+        if with_code && e.creds().is_some() {
+            return Err(already_in_site());
+        }
         if with_server {
             let weak = Arc::downgrade(&e);
             std::thread::Builder::new()
@@ -164,23 +188,22 @@ impl Enrollment {
     /// to it); once, whatever the answer. Refused when it isn't six digits, when this
     /// membership is the IDN Node's (type it there), or once enrolled.
     pub fn join_with_code(&self, code: &str) -> io::Result<()> {
-        let code = super::super::codes::normalize(code).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "a join code is six digits")
-        })?;
+        let code = join_code_typed(code)?;
         if self.node.is_some() {
             return Err(err(
                 "this membership is the IDN Node's: type the code there",
             ));
         }
         if self.creds().is_some() {
-            return Err(io::Error::other(
-                idn_common::code::Code::InSite.why("already in the site"),
-            ));
+            return Err(already_in_site());
         }
-        *self.typed_code.lock_ok() = Some(code);
         // Until the site answers: no earlier answer shown as this code's.
         self.set(TrustState::Starting);
-        self.retry_now();
+        // (Both under the lock: see `join_once`.)
+        let mut typed = self.typed_code.lock_ok();
+        *typed = Some(code);
+        // (Not `retry_now`: a code typed is no leave to join without one.)
+        self.end_wait();
         Ok(())
     }
 
@@ -209,6 +232,11 @@ impl Enrollment {
             let mut t = self.typed_code.lock_ok();
             if *t == used {
                 *t = None;
+                // The wait after it is the whole one. (A code typed while a join was under
+                // way had its "now" left over: a join without the code followed at once.)
+                if used.is_some() {
+                    self.kick.store(false, Ordering::Relaxed);
+                }
             }
         }
         match r {
@@ -224,6 +252,22 @@ impl Enrollment {
         }
     }
 }
+
+/// A join code as typed, its six digits alone.
+fn join_code_typed(code: &str) -> io::Result<String> {
+    super::super::codes::normalize(code)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a join code is six digits"))
+}
+
+fn already_in_site() -> io::Error {
+    io::Error::other(idn_common::code::Code::InSite.why("already in the site"))
+}
+
+/// The [`TrustState::Error`] of a join that only goes with a code, at a site that lets no
+/// device in now.
+const CODE_TURNED_AWAY: &str = "this site lets no device in now, so the join code was not \
+    taken: check that it is the right site; then type a code again, or ask again without one to \
+    join by approval";
 
 /// The longest a device waits before it joins again because the authority said "too many
 /// wrong codes", whatever the wait the authority names.
@@ -315,6 +359,14 @@ fn run(weak: std::sync::Weak<Enrollment>) {
                 crate::log::log("trust: this device's certificate is in its folder now: enrolled");
                 Duration::ZERO
             }
+            // The code was used up, and only the person may ask without one: the answer stays
+            // shown. (A site that had turned the code away was asked for approval seconds
+            // later, and could give it itself.)
+            None if e.only_with_code.load(Ordering::Relaxed)
+                && e.typed_code.lock_ok().is_none() =>
+            {
+                Duration::from_secs(365 * 24 * 3600)
+            }
             None => match e.join_once(server) {
                 Ok(JoinOutcome::Enrolled) => {
                     no_authority.reset();
@@ -322,7 +374,11 @@ fn run(weak: std::sync::Weak<Enrollment>) {
                 }
                 Ok(JoinOutcome::Closed) => {
                     no_authority.reset();
-                    e.set(TrustState::WaitingForPairing);
+                    // (Waiting for nothing, where the site isn't asked again by itself.)
+                    e.set(match e.only_with_code.load(Ordering::Relaxed) {
+                        true => TrustState::Error(CODE_TURNED_AWAY.into()),
+                        false => TrustState::WaitingForPairing,
+                    });
                     Duration::from_secs(3)
                 }
                 Ok(JoinOutcome::Denied) => {
@@ -353,6 +409,11 @@ fn run(weak: std::sync::Weak<Enrollment>) {
                 }
                 Ok(JoinOutcome::CodeExpired) => {
                     e.set(TrustState::CodeExpired);
+                    Duration::from_secs(365 * 24 * 3600)
+                }
+                Ok(JoinOutcome::CodeNotTaken) => {
+                    crate::log::log(&format!("trust: {CODE_NOT_TAKEN}"));
+                    e.set(TrustState::Error(CODE_NOT_TAKEN.into()));
                     Duration::from_secs(365 * 24 * 3600)
                 }
                 // The site's mode may change: asked again now and then.

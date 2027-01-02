@@ -7,8 +7,14 @@
 // half up after clamping to 0–255. Invocation (y, x) first puts coefficient 8·y + x in
 // place, then makes row y's part of column x, then sample (y, x). `T` is f64, the CPU's
 // precision, or f32 where the GPU has no f64 (a sample one step off now and then).
+//
+// Samples of `BYTES` bytes: 1, or 2 with 3 fraction bits (`idct_8x8_hi`: 8 times the sum,
+// rounded so, clamped to 0–2047, in the upper bits).
 
 alias T = SCALAR;
+const BYTES: u32 = SAMPLE_BYTES;
+// Samples in a word.
+const PER: u32 = 4u / BYTES;
 
 struct Job {
     // The plane's width and height in samples, its blocks across and down.
@@ -17,7 +23,7 @@ struct Job {
     // plane's first byte; the dispatch's width in workgroups.
     offs: vec4<u32>,
     // Each sample row written x times (2: 4:2:0 chroma into 4:2:2 planes), down to y
-    // rows; z bytes from one row to the next (0: the plane's width).
+    // rows; z bytes from one row to the next (0: the plane's width of samples).
     rep: vec4<u32>,
 };
 
@@ -81,14 +87,21 @@ fn main(
             s = s + basis[8u * y + v] * tmp[8u * v + x];
         }
     }
-    let cl = clamp(s, T(0), T(255));
-    let i = u32(cl);
-    // A flat block (no mask): its value.
-    samples[t] = select(i + select(0u, 1u, cl - T(i) >= T(0.5)), start & 0xFFu, (lo | hi) == 0u);
+    // A flat block (no mask): its value, kept at 16 bits.
+    if BYTES == 1u {
+        let cl = clamp(s, T(0), T(255));
+        let i = u32(cl);
+        samples[t] = select(i + select(0u, 1u, cl - T(i) >= T(0.5)), start >> 8u, (lo | hi) == 0u);
+    } else {
+        let cl = clamp(T(8) * s, T(0), T(2047));
+        let i = u32(cl);
+        let eighths = i + select(0u, 1u, cl - T(i) >= T(0.5));
+        samples[t] = select(eighths << 5u, start, (lo | hi) == 0u);
+    }
     workgroupBarrier();
-    // Four samples to a word: stored whole where the word is this block's alone, else
-    // byte by byte into the cleared buffer.
-    if b >= blocks || (x & 3u) != 0u {
+    // Four samples to a word (two of 16 bits): stored whole where the word is this block's
+    // alone, else one by one into the cleared buffer.
+    if b >= blocks || (x & (PER - 1u)) != 0u {
         return;
     }
     let px = (b % job.dims.z) * 8u + x;
@@ -96,21 +109,24 @@ fn main(
     if py >= job.dims.y || px >= job.dims.x {
         return;
     }
-    let w = samples[t] | (samples[t + 1u] << 8u) | (samples[t + 2u] << 16u)
-        | (samples[t + 3u] << 24u);
+    var w = samples[t] | (samples[t + 1u] << (8u * BYTES));
+    if BYTES == 1u {
+        w = w | (samples[t + 2u] << 16u) | (samples[t + 3u] << 24u);
+    }
     for (var k = 0u; k < job.rep.x; k++) {
         let oy = py * job.rep.x + k;
         if oy >= job.rep.y {
             return;
         }
-        let addr = job.offs.z + oy * select(job.dims.x, job.rep.z, job.rep.z != 0u) + px;
-        if (addr & 3u) == 0u && px + 4u <= job.dims.x {
+        let addr = job.offs.z + oy * select(job.dims.x * BYTES, job.rep.z, job.rep.z != 0u)
+            + px * BYTES;
+        if (addr & 3u) == 0u && px + PER <= job.dims.x {
             atomicStore(&pics[addr >> 2u], w);
             continue;
         }
-        for (var j = 0u; j < 4u; j++) {
+        for (var j = 0u; j < PER; j++) {
             if px + j < job.dims.x {
-                let a = addr + j;
+                let a = addr + j * BYTES;
                 atomicOr(&pics[a >> 2u], samples[t + j] << ((a & 3u) * 8u));
             }
         }

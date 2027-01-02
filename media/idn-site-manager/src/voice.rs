@@ -15,7 +15,7 @@ use axum::http::HeaderMap;
 use idn_authority::Authority;
 use idn_common::code::Refusal;
 use idn_common::sync::LockOk as _;
-use idn_voice::{Host, LoginRefused, User, Voice, VoiceConfig};
+use idn_voice::{DataDelivery, DataPushed, Host, LoginRefused, User, Voice, VoiceConfig};
 use idn_web::{Logins, TrustedProxies};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
@@ -414,10 +414,18 @@ pub(crate) fn send_data(
     keys: &[String],
     topic: &str,
     payload: &str,
-) -> Result<usize, Refusal> {
+) -> Result<DataPushed, Refusal> {
     match v.ok_or_else(not_running)? {
         Asked::Here(v) => v.send_data(keys, topic, payload),
         Asked::Elsewhere(e) => e.server(elsewhere::AT_ONCE).push(keys, topic, payload),
+    }
+}
+
+/// What became of push `push` ([`asks::data_state`]).
+pub(crate) fn data_state(v: Option<Asked>, push: u64) -> Result<Vec<DataDelivery>, Refusal> {
+    match v.ok_or_else(not_running)? {
+        Asked::Here(v) => asks::data_state(&v, push),
+        Asked::Elsewhere(e) => e.server(elsewhere::AT_ONCE).data_state(push),
     }
 }
 

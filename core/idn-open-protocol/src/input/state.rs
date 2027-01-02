@@ -11,6 +11,9 @@ pub(super) struct VideoState {
     pub(super) quality: &'static str,
     /// When an idle decoder was last polled for pictures ([`Worker::tick`]).
     pub(super) decoder_polled: Instant,
+    /// The decoder says by itself that a picture is ready
+    /// ([`VideoDecoder::wake_by`](crate::codec::VideoDecoder::wake_by)).
+    pub(super) decoder_wakes: bool,
     /// The last compressed picture's counter (§7.1.4). Kept from session to session: a
     /// resume says it (§E.4), and a session's first picture is a keyframe whatever it is.
     pub(super) hx_last_counter: Option<u64>,
@@ -29,6 +32,7 @@ impl VideoState {
         VideoState {
             quality: if low_bandwidth { "low" } else { "high" },
             decoder_polled: Instant::now(),
+            decoder_wakes: false,
             hx_last_counter: None,
             #[cfg(feature = "gpu")]
             uploads: None,
@@ -152,6 +156,12 @@ pub(super) struct Finding {
     /// Where the source was last found by name, and the Discovery Server that named it: the
     /// address is remembered ([`known`]) once the source there announces itself.
     pub(super) listed: Option<(String, SocketAddr)>,
+    /// The source (where it is, or was last tried) was found on the local network, the site not
+    /// having its name ([`Found::stranger`]): nothing of the site's is offered to it, nor to
+    /// where it routes this input.
+    pub(super) stranger: bool,
+    /// That it was has been logged: once, until the site has its name.
+    pub(super) stranger_said: bool,
     /// Instance of the sender before the last reconnect, for `x_idn_resume`.
     pub(super) resume_from: Option<String>,
     pub(super) fast_until: Option<Instant>,
@@ -190,6 +200,8 @@ impl Finding {
             peer_name: None,
             expect_name: None,
             listed: None,
+            stranger: false,
+            stranger_said: false,
             resume_from: None,
             fast_until: None,
             next_fast: Instant::now(),

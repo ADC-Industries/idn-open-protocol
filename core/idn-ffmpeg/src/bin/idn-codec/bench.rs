@@ -16,7 +16,10 @@ pub(super) fn bench_gpu_encoders() {
         return;
     };
     let (w, h) = (1920u32, 1080u32);
-    let (planes, bytes) = idn_open_protocol::gpu::slot_layout(&[(w, h), (w / 2, h), (w / 2, h)]);
+    let (planes, bytes) = idn_open_protocol::gpu::slot_layout(
+        &[(w, h), (w / 2, h), (w / 2, h)],
+        idn_open_protocol::picture::Depth::Eight,
+    );
     // A moving pattern: a new picture each time, as a screen with motion.
     let pattern = |t: u32| -> Vec<u8> {
         let mut d = vec![128u8; bytes as usize];
@@ -42,10 +45,7 @@ pub(super) fn bench_gpu_encoders() {
             | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     }));
-    let pic = idn_open_protocol::gpu::GpuPicture {
-        buffer: buffer.clone(),
-        planes: planes.clone(),
-    };
+    let pic = idn_open_protocol::gpu::GpuPicture::eight(buffer.clone(), planes.clone());
     let frames: Vec<Vec<u8>> = (0..4).map(pattern).collect();
     let cfg = EncoderConfig {
         codec: idn_open_protocol::codec::Codec::H264,
@@ -54,6 +54,7 @@ pub(super) fn bench_gpu_encoders() {
         frame_rate: (30, 1),
         bitrate: 8_000_000,
         keyframe_interval: 60,
+        ..Default::default()
     };
     let n = 120u32;
     println!("1080p, {n} pictures each, 8 Mbit/s; per picture:");

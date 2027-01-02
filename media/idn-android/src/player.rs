@@ -101,6 +101,8 @@ pub struct PlayerConfig {
     pub codecs: Vec<Codec>,
     /// The site's Discovery Server, if known.
     pub discovery_server: Option<String>,
+    /// Whether a name it doesn't have is looked for on the local network too.
+    pub mdns_fallback: idn_open_protocol::input::MdnsFallback,
     /// Encryption and site trust, once the device is in a site.
     pub secure: Option<idn_open_protocol::secure::SecureConfig>,
     /// The folders the fallback's files are found in.

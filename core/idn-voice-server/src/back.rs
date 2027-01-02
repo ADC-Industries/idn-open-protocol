@@ -10,7 +10,9 @@ use crate::not_running;
 use crate::pass;
 use crate::remote::Remote;
 use crate::start::Running;
-use crate::wire::{self, Copied, Door, FeaturesAsk, OriginsAsk, PushAsk, Pushed, SessionsNow};
+use crate::wire::{
+    self, Copied, Door, FeaturesAsk, OriginsAsk, PushAsk, PushStateAsk, PushStateNow, SessionsNow,
+};
 use axum::extract::{ConnectInfo, Request};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
@@ -241,8 +243,12 @@ impl Back {
             ("POST", wire::PUSH) => {
                 let ask: PushAsk = read(body)?;
                 let v = self.voice()?;
-                let sessions = v.send_data(&ask.keys, &ask.topic, &ask.payload)?;
-                json(&Pushed { sessions })
+                json(&v.send_data(&ask.keys, &ask.topic, &ask.payload)?)
+            }
+            ("POST", wire::PUSH_STATE) => {
+                let ask: PushStateAsk = read(body)?;
+                let sessions = asks::data_state(&self.voice()?, ask.push)?;
+                json(&PushStateNow { sessions })
             }
             ("POST", wire::ANSWER) => {
                 self.waiting.answer(read(body)?);

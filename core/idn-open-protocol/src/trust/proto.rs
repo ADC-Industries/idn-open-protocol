@@ -263,6 +263,16 @@ pub fn relayed_message(from: &str, to: &str, at: &str, n: &[u8]) -> Vec<u8> {
 pub const ADDRESS_ASKED: &str = "idn_address";
 pub const ADDRESS_SAID: &str = "idn_address_result";
 
+/// On an enrolled device's trust connection, its question whether the authority is still
+/// there, asked as the connection starts and when nothing has come from it for some seconds,
+/// and the authority's answer, sent at once whatever else it is doing for the device (§E.10.2).
+/// Neither has attributes. A device that gets nothing for 10 s after asking ends the connection
+/// and looks for its site again, on any system: what TCP says of a peer that vanished differs
+/// between them. Not where the authority has never answered on that connection: it may not know
+/// the question, and isn't asked again.
+pub const PING: &str = "idn_ping";
+pub const PING_ANSWERED: &str = "idn_ping_result";
+
 /// What a joining device signs with its own key to prove it holds it (§E.10.4,
 /// §E.10.10): `"IDN join key proof" ‖ f(device SPKI) ‖ f(CA SPKI) ‖ f(fresh) ‖ f(Nd)`,
 /// where `f(v)` is v's length as 4 bytes big-endian, then v. `fresh` is the authority's

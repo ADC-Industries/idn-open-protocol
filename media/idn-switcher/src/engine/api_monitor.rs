@@ -2,6 +2,7 @@
 
 use super::*;
 use idn_sound::delay::NetWait;
+use idn_sound::safety::Safety;
 
 impl Switcher {
     /// The monitor (§S.24): what the operator hears, as streamed — the stream's sound,
@@ -300,6 +301,26 @@ impl Switcher {
     /// [`audio_net_wait`](Self::audio_net_wait) as it is set: the mode and its figure, ms.
     pub fn net_wait(&self) -> (&'static str, u32) {
         self.shared.state.lock_ok().net_wait
+    }
+
+    /// How much a source is waited for on top of what its connection itself needs, as a
+    /// desk's: `pct` hundredths of that, 0 to [`Safety::MOST_PCT`], and never less than 0.3 ms (0:
+    /// that alone). A single block later than all before it is heard so, on a long way too.
+    /// With a fixed wait it is 0.3 ms, and a ceiling holds for both together.
+    pub fn audio_net_safety(&self, pct: u32) -> Result<(), String> {
+        if pct > Safety::MOST_PCT {
+            return Err(format!("net_safety_pct: 0 to {}", Safety::MOST_PCT));
+        }
+        self.edit(|s| {
+            s.net_safety_pct = pct;
+            self.shared.sound.timed.set_safety_pct(pct);
+            Ok(())
+        })
+    }
+
+    /// [`audio_net_safety`](Self::audio_net_safety) as it is set, in hundredths.
+    pub fn net_safety(&self) -> u32 {
+        self.shared.state.lock_ok().net_safety_pct
     }
 
     /// The sound's levels (§S.24): each input's own, the stream's as it goes out and the

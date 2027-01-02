@@ -1,4 +1,4 @@
-//! Pictures and sound between programs on one machine (`machine/1`,
+//! Pictures and sound between programs on one machine (`machine/2`,
 //! spec/extensions/idn-extensions.md §E.26; within one program, [`crate::local`] does without
 //! any connection): an output puts each picture's planes and each block of sound, as they
 //! are, into rings of shared memory that its receivers on this machine read. Nothing is
@@ -7,13 +7,14 @@
 //!
 //! An output has a control page (the newest picture's and block's numbers, and a doorbell
 //! rung after each is written) and two rings: pictures ([`PIC_SLOTS`] slots) and sound
-//! ([`AUDIO_SLOTS`]). A slot starts with a stamp (twice the item's number, plus one while it
+//! ([`sound_slots`]). A slot starts with a stamp (twice the item's number, plus one while it
 //! is being written) and the bytes used, then the item. A reader copies the item out and
 //! checks the stamp before and after: an item written over meanwhile (the reader was too
 //! slow) is dropped, never a mix of two used. A receiver's watcher waits on the doorbell
 //! (a futex on Linux; elsewhere it looks every millisecond) and hands the new items' numbers
 //! to the input.
 
+use crate::picture::Depth;
 use crate::shq::{Format, Fourcc, Picture, Plane, Plane16};
 use idn_common::shm::{Namespace, Region};
 use idn_sound::time::{ACCOUNT_BYTES, Account};
@@ -22,8 +23,19 @@ use std::time::Duration;
 
 /// Picture slots: the picture being read, the next ones, and room.
 pub const PIC_SLOTS: usize = 4;
-/// Sound slots: 128 ms of 2 ms blocks, more of longer ones.
+/// The fewest slots of a sound ring, where [`MAX_SOUND_RING`] has room for them.
 pub const AUDIO_SLOTS: usize = 64;
+/// The most slots a ring has.
+pub const MAX_SLOTS: usize = 1024;
+/// How much sound a ring holds, as far as [`MAX_SLOTS`] do: what a receiver may be held up
+/// for without losing any, as much as it keeps waiting of sound from the network.
+pub const SOUND_HELD: Duration = Duration::from_millis(500);
+/// The most memory a sound ring takes. (All of it counts as used on Windows, and an output
+/// may have one each.) Blocks so large that [`SOUND_HELD`] of them take more have fewer slots.
+pub const MAX_SOUND_RING: usize = 16 << 20;
+/// With fewer slots than this each block is written over by the next but one or sooner: blocks
+/// that large stay on the connection.
+const LEAST_SOUND_SLOTS: usize = 2;
 /// A slot's own header: the stamp and the bytes used.
 const SLOT_HEAD: usize = 16;
 /// A picture's description in its slot, before its planes.
@@ -51,6 +63,9 @@ const FLAG_HIGH_PRECISION: u32 = 2;
 /// The 16-bit planes are in the slot too, after the metadata (a reader that wants 8 bits
 /// stops before them).
 const FLAG_PRECISE: u32 = 4;
+/// The planes in the GPU slot have 16 bits a sample. Only while every reader that takes
+/// pictures there said it takes them so ([`gpu_answer`]): others don't look at this.
+const FLAG_GPU_SIXTEEN: u32 = 8;
 
 fn invalid(m: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, m.to_owned())
@@ -194,6 +209,13 @@ fn futex_wake(_word: &AtomicU32) {}
 // ---------------------------------------------------------------------------------------
 // Rings of stamped slots.
 
+/// The size of a slot for items of `need` bytes: an eighth more, in whole pages.
+fn slot_bytes_for(need: usize) -> usize {
+    (need + need / 8 + SLOT_HEAD)
+        .clamp(4096, MAX_SLOT_BYTES)
+        .next_multiple_of(4096)
+}
+
 /// A ring of `slots` slots of `slot_bytes` each.
 pub struct Ring {
     region: Region,
@@ -205,9 +227,15 @@ impl Ring {
     /// A new ring whose slots hold `need` bytes, with an eighth more room; for receivers of
     /// this account and of the trusted group's other accounts.
     pub fn create(prefix: &str, need: usize, slots: usize) -> std::io::Result<Ring> {
-        let slot_bytes = (need + need / 8 + SLOT_HEAD)
-            .clamp(4096, MAX_SLOT_BYTES)
-            .next_multiple_of(4096);
+        Self::with_slots(prefix, slot_bytes_for(need), slots)
+    }
+
+    /// The same with slots of `slot_bytes`, their header in it ([`sound_ring`]).
+    pub(crate) fn with_slots(
+        prefix: &str,
+        slot_bytes: usize,
+        slots: usize,
+    ) -> std::io::Result<Ring> {
         Ok(Ring {
             region: Region::create_shared(prefix, slot_bytes * slots)?,
             slot_bytes,
@@ -224,7 +252,7 @@ impl Ring {
     ) -> std::io::Result<Ring> {
         if !(4096..=MAX_SLOT_BYTES).contains(&slot_bytes)
             || !slot_bytes.is_multiple_of(4096)
-            || !(1..=1024).contains(&slots)
+            || !(1..=MAX_SLOTS).contains(&slots)
         {
             return Err(invalid("a ring's slots"));
         }
@@ -241,6 +269,11 @@ impl Ring {
 
     pub fn slot_bytes(&self) -> usize {
         self.slot_bytes
+    }
+
+    /// How many slots it has.
+    pub fn slots(&self) -> usize {
+        self.slots
     }
 
     /// The ring's mapping: where it is in this process, and its length.
@@ -345,6 +378,8 @@ pub struct Shared {
     pub metadata: Option<String>,
     /// The picture is in the output's GPU ring too (§E.27): (slot, number there).
     pub gpu: Option<(u32, u64)>,
+    /// What its samples are kept in there ([`Depth::Eight`] when it isn't there).
+    pub gpu_depth: Depth,
     /// Only there: the planes here are empty.
     pub gpu_only: bool,
 }
@@ -367,6 +402,8 @@ pub struct Parts<'a> {
     pub metadata: Option<&'a str>,
     /// In the output's GPU ring too: (slot, number there).
     pub gpu: Option<(u32, u64)>,
+    /// What its samples are kept in there.
+    pub gpu_depth: Depth,
     /// Leave the planes' samples out (every reader takes the GPU's).
     pub gpu_only: bool,
 }
@@ -489,6 +526,10 @@ fn pic_header(s: &Parts) -> Option<Vec<u8>> {
         (gpu_only, FLAG_GPU_ONLY),
         (s.high_precision, FLAG_HIGH_PRECISION),
         (precise_of(s).is_some(), FLAG_PRECISE),
+        (
+            s.gpu.is_some() && s.gpu_depth == Depth::Sixteen,
+            FLAG_GPU_SIXTEEN,
+        ),
     ] {
         if on {
             flags |= flag;
@@ -508,6 +549,7 @@ struct PicHead {
     timecode: i64,
     timestamp: i64,
     gpu: Option<(u32, u64)>,
+    gpu_depth: Depth,
     gpu_only: bool,
     high_precision: bool,
     /// The 16-bit planes are in the slot, after the metadata.
@@ -560,6 +602,11 @@ fn pic_head(r: &Region, at: usize, used: usize) -> Option<PicHead> {
         timecode: i64_at(28),
         timestamp: i64_at(36),
         gpu,
+        gpu_depth: if gpu.is_some() && u32_at(PIC_FLAGS) & FLAG_GPU_SIXTEEN != 0 {
+            Depth::Sixteen
+        } else {
+            Depth::Eight
+        },
         gpu_only: gpu.is_some() && u32_at(PIC_FLAGS) & FLAG_GPU_ONLY != 0,
         high_precision: u32_at(PIC_FLAGS) & FLAG_HIGH_PRECISION != 0,
         has_precise: u32_at(PIC_FLAGS) & FLAG_PRECISE != 0,
@@ -603,6 +650,7 @@ impl PicHead {
             high_precision: self.high_precision,
             metadata,
             gpu: self.gpu,
+            gpu_depth: self.gpu_depth,
             gpu_only: self.gpu_only,
         })
     }
@@ -682,14 +730,15 @@ pub fn get_picture(ring: &Ring, seq: u64, precise: bool) -> Option<Shared> {
 }
 
 /// Picture `seq` without its samples, when the source has it in its GPU ring too (§E.27):
-/// what is needed to take it from there. `None`: it isn't in that ring, is gone, or has
-/// 16-bit planes and `precise` asks for them. (Its samples were copied into memory first,
+/// what is needed to take it from there. `None`: it isn't in that ring, is gone, or
+/// `precise` asks for 16 bits and only its planes here have them. (Its samples were copied into memory first,
 /// every time, and thrown away once the GPU had copied it.)
 #[cfg(feature = "gpu")]
 pub(crate) fn get_picture_in_gpu_ring(ring: &Ring, seq: u64, precise: bool) -> Option<Shared> {
     ring.read(seq, |r, at, used| {
         let head = pic_head(r, at, used)?;
-        if head.gpu.is_none() || (precise && head.has_precise) {
+        let only_here = head.has_precise && head.gpu_depth == Depth::Eight;
+        if head.gpu.is_none() || (precise && only_here) {
             return None;
         }
         let samples = if head.gpu_only { 0 } else { head.samples() };
@@ -799,6 +848,7 @@ impl Shared {
             high_precision: self.high_precision,
             metadata: self.metadata.as_deref(),
             gpu: self.gpu,
+            gpu_depth: self.gpu_depth,
             gpu_only: self.gpu_only,
         }
     }
@@ -850,6 +900,26 @@ pub struct Sound {
     pub metadata: Option<String>,
     /// Where it lies on the sample timeline, when the source says so.
     pub account: Option<Account>,
+}
+
+/// The slots of a ring for blocks of `samples` samples a channel: [`SOUND_HELD`] of them,
+/// [`AUDIO_SLOTS`] to [`MAX_SLOTS`]. A power of two, so that blocks a little shorter need no
+/// other ring.
+pub fn sound_slots(samples: usize, sample_rate: u32) -> usize {
+    let held = SOUND_HELD.as_millis() as u64 * u64::from(sample_rate) / 1000;
+    let blocks = held.div_ceil(samples.max(1) as u64);
+    let slots = blocks.clamp(AUDIO_SLOTS as u64, MAX_SLOTS as u64);
+    slots.next_power_of_two() as usize
+}
+
+/// The sound ring for blocks of `need` bytes ([`sound_bytes`]) and `samples` samples a channel:
+/// the bytes of a slot and the slots, [`sound_slots`] or as many as [`MAX_SOUND_RING`] has room
+/// for. `None`: too large for any.
+pub(crate) fn sound_ring(need: usize, samples: usize, sample_rate: u32) -> Option<(usize, usize)> {
+    let slot_bytes = slot_bytes_for(need);
+    let most = MAX_SOUND_RING / slot_bytes;
+    let slots = sound_slots(samples, sample_rate).min(most);
+    (slots >= LEAST_SOUND_SLOTS).then_some((slot_bytes, slots))
 }
 
 /// The bytes a block takes in a slot; `account`: with one.
@@ -1015,12 +1085,38 @@ pub fn offer_xml(
     }
     if let Some(r) = sound {
         x += &format!(
-            r#" audio_ring="{}" audio_slot_bytes="{}""#,
+            r#" audio_ring="{}" audio_slot_bytes="{}" audio_slots="{}""#,
             r.name(),
-            r.slot_bytes()
+            r.slot_bytes(),
+            r.slots()
         );
     }
     x + gpu + "/>"
+}
+
+/// What the GPU slots an offer or its answer (`e`) speaks of may hold (`gpu_bits`, beside
+/// `gpu`): 16 bits a sample when it says `16`; not said, or anything else, 8.
+pub(crate) fn gpu_depth(e: &crate::control::Element) -> Depth {
+    if e.attr("gpu").is_some() && e.attr("gpu_bits") == Some("16") {
+        Depth::Sixteen
+    } else {
+        Depth::Eight
+    }
+}
+
+/// What a receiver's answer to `offer` says of the GPU slots: nothing unless it `opened`
+/// them, and that it takes 16 bits a sample there when the offer has them and it wants more
+/// than 8 (`precise`). A source keeps 8 bits there for a receiver that doesn't say so.
+pub(crate) fn gpu_answer(
+    offer: &crate::control::Element,
+    opened: bool,
+    precise: bool,
+) -> &'static str {
+    match (opened, gpu_depth(offer)) {
+        (false, _) => "",
+        (true, Depth::Sixteen) if precise => r#" gpu="1" gpu_bits="16""#,
+        (true, _) => r#" gpu="1""#,
+    }
 }
 
 /// Whether `ip` is this machine: loopback, or one of its own addresses.

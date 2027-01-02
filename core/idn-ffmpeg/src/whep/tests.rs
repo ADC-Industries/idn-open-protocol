@@ -396,8 +396,10 @@ fn a_bt601_source_is_shown_as_bt709() {
                     planes: planes.clone(),
                     timestamp: None,
                     timecode: None,
+                    own_clock: false,
                     audio: None,
                     coded: None,
+                    color: None,
                 });
                 std::thread::sleep(Duration::from_millis(40));
                 while let Ok(m) = rx.try_recv() {

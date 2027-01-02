@@ -617,6 +617,7 @@ impl Filter for KalmanFilter {
         super::FilterUpdate {
             next_update: None,
             mean_delay: Some(Duration::from_seconds(self.running_filter.mean_delay())),
+            stepped: false,
         }
     }
 
@@ -667,11 +668,15 @@ impl KalmanFilter {
         }
     }
 
-    fn step<C: crate::Clock>(&mut self, clock: &mut C, offset: f64) {
+    /// Steps the clock; whether it did.
+    fn step<C: crate::Clock>(&mut self, clock: &mut C, offset: f64) -> bool {
         if clock.step_clock(Duration::from_seconds(-offset)).is_ok() {
             log::info!("Stepped clock by {}s", -offset);
             self.running_filter.absorb_offset_steer(-offset);
             self.wander_filter.absorb_offset_steer(-offset);
+            true
+        } else {
+            false
         }
     }
 
@@ -702,12 +707,14 @@ impl KalmanFilter {
                     self.config.steer_time.seconds(),
                 )),
                 mean_delay: Some(Duration::from_seconds(self.running_filter.mean_delay())),
+                stepped: false,
             }
         } else {
-            self.step(clock, error);
+            let stepped = self.step(clock, error);
             super::FilterUpdate {
                 next_update: None,
                 mean_delay: Some(Duration::from_seconds(self.running_filter.mean_delay())),
+                stepped,
             }
         }
     }

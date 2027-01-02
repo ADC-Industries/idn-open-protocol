@@ -4,6 +4,9 @@ use super::*;
 
 impl Worker {
     pub(super) fn on_text(&mut self, f: &Frame, from_conn: Option<u32>) {
+        if from_conn.is_some_and(|c| self.session.roads.is_second(c)) {
+            return self.on_second_text(f);
+        }
         self.stat(|s| s.metadata += 1);
         let xml = match f.text_payload() {
             Ok(x) => x.to_owned(),
@@ -30,29 +33,22 @@ impl Worker {
                 // in the trusted group: `idn_common::shm`), else the connection carries on
                 // as it is.
                 "x_idn_machine" if from_active && !self.cfg.machine => {
-                    self.send_active(kind::CONTROL, "<x_idn_machine_no/>");
+                    self.send_active(kind::CONTROL, &machine_no(&e));
                 }
                 // Where the source's pictures or sound left the connection for the rings:
                 // from these on, through the rings (those the watcher passed on already,
                 // still there, taken now).
-                "x_idn_machine_from"
-                    if from_active
-                        && self
-                            .session
-                            .machine
-                            .as_ref()
-                            .is_some_and(|m| Some(m.generation.as_str()) == e.attr("gen")) =>
-                {
+                "x_idn_machine_from" if from_active && self.session.rings_named(&e).is_some() => {
                     self.on_machine_from(&e);
                     return;
                 }
                 // The same rings again (a repeated offer): taken already.
                 "x_idn_machine"
                     if from_active
-                        && self.session.machine.as_ref().is_some_and(|m| {
-                            Some(m.generation.as_str()) == e.attr("gen")
-                                && Some(m.control.as_str()) == e.attr("control")
-                        }) =>
+                        && self
+                            .session
+                            .rings_named(&e)
+                            .is_some_and(|m| Some(m.control.as_str()) == e.attr("control")) =>
                 {
                     self.on_machine_again(&e);
                 }
@@ -88,6 +84,7 @@ impl Worker {
                 }
                 "x_idn_sender_stats" if from_active && self.session.ext.has("stats") => {
                     let r = crate::ext::SenderReport::parse(&e);
+                    self.group_sent(r.v_tx, r.group_a_tx);
                     self.stat(|s| s.sender_report = Some(r));
                     return;
                 }
@@ -111,6 +108,11 @@ impl Worker {
                     self.on_identify_request(&e);
                     return;
                 }
+                // The source sends over two networks, and says where it can be reached.
+                crate::roads::OFFER if from_active => {
+                    self.on_roads_offer(&e);
+                    return;
+                }
                 // Extension messages are never shown as metadata.
                 n if n.starts_with("x_idn_") => return,
                 _ => {}
@@ -127,6 +129,7 @@ impl Worker {
         {
             self.join_multicast(&xml);
         }
+        self.text_told(&xml);
         self.emit(InputEvent::Metadata { kind: f.kind, xml });
     }
 
@@ -185,15 +188,34 @@ impl Worker {
 
     /// `x_idn_machine_from`: where the source's pictures or sound left the connection for
     /// the rings. Its sound waits for the last block the source sent over the connection
-    /// (`sound_after`, its timecode), where that isn't in yet.
+    /// (`sound_after`, its timecode), where that isn't in yet. The pictures come from one
+    /// set of rings at a time (the full picture's, a smaller size's): the others' go
+    /// unread from here on. `pic="off"`: from none, over the connection.
     pub(super) fn on_machine_from(&mut self, e: &control::Element) {
         let num = |k: &str| e.attr(k).and_then(|v| v.parse::<u64>().ok());
         let last = self.session.source.last_audio.as_ref().map(|a| a.timecode);
-        let Some(m) = self.session.machine.as_mut() else {
+        let Some(epoch) = self.session.rings_named(e).map(|m| m.epoch) else {
             return;
         };
-        let (epoch, seen) = (m.epoch, m.seen);
+        if e.attr("pic") == Some("off") {
+            if let Some(m) = self.session.rings_mut(epoch) {
+                m.from.0 = None;
+            }
+            self.session.small.clear();
+            return;
+        }
+        if num("pic").is_some() {
+            self.session.small.retain(|m| m.epoch == epoch);
+            if let Some(m) = self.session.machine.as_mut().filter(|m| m.epoch != epoch) {
+                m.from.0 = None;
+            }
+        }
+        let Some(m) = self.session.rings_mut(epoch) else {
+            return;
+        };
+        let seen = m.seen;
         let mut again = Vec::new();
+        let mut sound_gone = 0;
         if let (Some(p), None) = (num("pic"), m.from.0) {
             m.from.0 = Some(p);
             let oldest = seen.0.saturating_sub(crate::machine::PIC_SLOTS as u64 - 1);
@@ -210,11 +232,12 @@ impl Worker {
                     until: Instant::now() + RING_SOUND_WAIT,
                     blocks: Vec::new(),
                 });
-            let oldest = seen
-                .1
-                .saturating_sub(crate::machine::AUDIO_SLOTS as u64 - 1);
+            let slots = m.sound_slots() as u64;
+            let oldest = (seen.1 + 1).saturating_sub(slots);
+            sound_gone = oldest.saturating_sub(a.max(1)) as usize;
             again.extend((a.max(oldest)..=seen.1).map(|q| (true, q)));
         }
+        self.count_sound_gone(sound_gone);
         for (sound, q) in again {
             self.machine_item(epoch, sound, q);
         }
@@ -223,24 +246,23 @@ impl Worker {
     /// `x_idn_machine` for the rings taken already: answered as before.
     fn on_machine_again(&mut self, e: &control::Element) {
         #[cfg(feature = "gpu")]
-        let gpu = self
-            .session
-            .machine
-            .as_ref()
-            .is_some_and(|m| m.gpu.is_some());
+        let gpu = self.session.rings_named(e).is_some_and(|m| m.gpu.is_some());
         #[cfg(not(feature = "gpu"))]
         let gpu = false;
         let ok = format!(
-            r#"<x_idn_machine_ok gen="{}"{}/>"#,
+            r#"<x_idn_machine_ok gen="{}"{}{}/>"#,
             e.attr("gen").unwrap_or(""),
-            if gpu { r#" gpu="1""# } else { "" }
+            crate::machine::gpu_answer(e, gpu, self.cfg.wants_precise()),
+            small_mark(e)
         );
         self.send_active(kind::CONTROL, &ok);
     }
 
     /// `x_idn_machine`, a new offer of the source's rings: opened and watched, or refused
-    /// when they can't be opened here.
+    /// when they can't be opened here or nothing can watch them. Those of the smaller picture
+    /// asked for (`size`) are taken beside the others, and answered as such.
     fn on_machine_offer(&mut self, e: &control::Element) {
+        let small = e.attr("size");
         let generation = e.attr("gen").unwrap_or("").to_owned();
         let num = |k: &str| e.attr(k).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
         // Where the names are (Windows: the global namespace or the source's
@@ -253,52 +275,41 @@ impl Worker {
         let opened =
             crate::machine::Control::open(e.attr("control").unwrap_or(""), ns).and_then(|c| {
                 let pic = ring(e.attr("ring"), num("slot_bytes"), crate::machine::PIC_SLOTS)?;
-                let sound = ring(
-                    e.attr("audio_ring"),
-                    num("audio_slot_bytes"),
-                    crate::machine::AUDIO_SLOTS,
-                )?;
+                let (bytes, slots) = (num("audio_slot_bytes"), num("audio_slots"));
+                let sound = ring(e.attr("audio_ring"), bytes, slots)?;
                 Ok((c, pic, sound))
             });
-        match opened {
-            Ok((control, pic, sound)) => {
+        // (Without their watcher nobody would read what leaves the connection for them.)
+        let epoch = self.machine_epoch + 1;
+        let watched = opened.and_then(|(control, pic, sound)| {
+            let (name, seen) = (control.name().to_owned(), control.heads());
+            let (inbox, sound_only) = (self.tx.clone(), !self.cfg.receive_video);
+            // (As opened: what the offer says of a ring it doesn't name is not looked at.)
+            let slots = super::rings::sound_ring_slots(sound.as_ref());
+            let stop = start_watching(control, inbox, epoch, seen, slots, sound_only)?;
+            Ok((name, pic, sound, seen, stop))
+        });
+        match watched {
+            Ok((control, pic, sound, seen, stop)) => {
+                self.machine_epoch = epoch;
                 // The GPU ring too, where both are on this GPU (§E.27).
                 #[cfg(feature = "gpu")]
-                let gpu = self.open_gpu_ring(e, control.name());
+                let gpu = self.open_gpu_ring(e, &control);
                 #[cfg(feature = "gpu")]
                 let gpu_ok = gpu.is_some();
                 #[cfg(not(feature = "gpu"))]
                 let gpu_ok = false;
                 self.log(format!(
-                    "<- media: through shared memory on this machine ({}{}{})",
-                    control.name(),
+                    "<- media: through shared memory on this machine ({control}{}{}{})",
+                    small.map_or(String::new(), |s| format!(", at {s}")),
                     pic.as_ref()
                         .map_or(String::new(), |r| format!(", pictures {}", r.name())),
                     sound
                         .as_ref()
                         .map_or(String::new(), |r| format!(", sound {}", r.name()))
                 ));
-                let stop = Arc::new(AtomicBool::new(false));
-                let (inbox, stop2) = (self.tx.clone(), stop.clone());
-                self.machine_epoch += 1;
-                let epoch = self.machine_epoch;
-                let name = control.name().to_owned();
-                let seen = control.heads();
-                // (For sound alone: real-time as the input's own thread.)
-                let sound_only = !self.cfg.receive_video;
-                let _ = std::thread::Builder::new()
-                    .name("idn-machine-watch".into())
-                    .spawn(move || {
-                        if sound_only {
-                            idn_common::rt::audio_this_thread_quick();
-                        }
-                        watch_machine(control, inbox, stop2, epoch, seen)
-                    });
-                // (The rings before these, if any, and their watcher go; what is held of
-                // their sound is handed over first.)
-                self.release_ring_sound(true);
-                self.session.machine = Some(MachineIn {
-                    control: name,
+                let rings = MachineIn {
+                    control,
                     generation: generation.clone(),
                     epoch,
                     #[cfg(feature = "gpu")]
@@ -308,22 +319,39 @@ impl Worker {
                     from: (None, None),
                     seen,
                     held: None,
+                    behind: false,
+                    copying: None,
                     stop,
                     #[cfg(feature = "gpu")]
                     gpu,
-                });
-                let gpu = if gpu_ok { r#" gpu="1""# } else { "" };
+                };
+                if small.is_some() {
+                    // (Those the pictures come from now go on until these take over.)
+                    self.session.small.retain(|m| m.from.0.is_some());
+                    self.session.small.push(rings);
+                } else {
+                    // (The rings before these, if any, and their watcher go; what is held of
+                    // their sound is handed over first.)
+                    self.release_ring_sound(true);
+                    self.session.machine = Some(rings);
+                }
+                let gpu = crate::machine::gpu_answer(e, gpu_ok, self.cfg.wants_precise());
                 self.send_active(
                     kind::CONTROL,
-                    &format!(r#"<x_idn_machine_ok gen="{generation}"{gpu}/>"#),
+                    &format!(
+                        r#"<x_idn_machine_ok gen="{generation}"{gpu}{}/>"#,
+                        small_mark(e)
+                    ),
                 );
             }
             Err(err) => {
-                self.session.machine = None;
+                if small.is_none() {
+                    self.session.machine = None;
+                }
                 self.log(format!(
                     "<- media: the source's shared memory: {err}; over the connection"
                 ));
-                self.send_active(kind::CONTROL, "<x_idn_machine_no/>");
+                self.send_active(kind::CONTROL, &machine_no(e));
             }
         }
     }
@@ -375,6 +403,8 @@ impl Worker {
         self.session.ext =
             crate::ext::Active::negotiate_with(e.attr("x_idn_ext"), self.cfg.identify);
         self.queue.identify.lock_ok().supported = self.session.ext.has("identify");
+        self.intake
+            .source_sends_short(self.session.ext.has("udp-short"));
         self.session.peer_instance = e.attr("x_idn_instance").map(str::to_owned);
         if let Some(i) = &self.session.peer_instance {
             self.finding.met(i);
@@ -423,9 +453,7 @@ impl Worker {
 
     /// A request sent to the source on the session's connection.
     fn ask_again(&mut self, xml: &str) {
-        if let Some(s) = self.conns.get_mut(&self.active) {
-            let _ = send_text(s, kind::CONTROL, xml);
-        }
+        self.send_both(kind::CONTROL, xml);
     }
 
     /// The extensions this session runs with, for the input's stats: those agreed, the
@@ -568,4 +596,18 @@ impl Worker {
             None => self.log("ndi_routing without a usable ip; ignored"),
         }
     }
+}
+
+/// What the answer to the offer `offer` carries when that is of the smaller picture asked
+/// for (§E.26): which of the two it answers.
+fn small_mark(offer: &control::Element) -> &'static str {
+    match offer.attr("size") {
+        Some(_) => r#" size="1""#,
+        None => "",
+    }
+}
+
+/// The answer to an offer of rings that aren't taken.
+fn machine_no(offer: &control::Element) -> String {
+    format!("<x_idn_machine_no{}/>", small_mark(offer))
 }

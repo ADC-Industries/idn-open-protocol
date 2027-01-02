@@ -10,9 +10,8 @@ use crate::desk::{
 use crate::dsp::to_db;
 use crate::plugins::{self, Plugins};
 use idn_common::sync::{BoostMutex, LockOk as _};
-use idn_open_protocol::api::{
-    AudioBlock, AudioOptions, Output, OutputConfig, Publisher, PublisherConfig,
-};
+use idn_open_protocol::api::{AudioBlock, Output, OutputConfig, Publisher, PublisherConfig};
+use idn_open_protocol::input::{FoundBy, MdnsFallback};
 use idn_open_protocol::node::Node;
 use idn_open_protocol::node::routing::{
     AudioReceiver, ReceiverKind, Router, RouterConfig, RouterEvent,
@@ -51,6 +50,7 @@ mod problems;
 pub mod scoped;
 mod state;
 pub use controls::controls;
+pub use idn_audio::timed_desk::FeedRoom;
 pub use state::{BehindState, ClockHeldState, DeskState, InputOrigin, InputSource};
 
 /// The site's transmitters' origins: `HOST (name)` → (machine, origin) (§M.28.3).
@@ -114,6 +114,11 @@ pub struct ConsoleConfig {
     /// Find sources (and announce) through this Discovery Server. `None`: the IDN Node's when
     /// `secure` has its membership (followed as it changes), else mDNS.
     pub discovery_server: Option<String>,
+    /// Look for a source the Discovery Server doesn't have on the local network (mDNS), on the
+    /// terms of [`InputConfig::mdns_fallback`](idn_open_protocol::input::InputConfig::mdns_fallback).
+    /// What holds until the desk's own setting says otherwise (`desk {"mdns_fallback": …}`, kept
+    /// with the desk). Default: on (`IDN_MDNS_FALLBACK=off`: off).
+    pub mdns_fallback: bool,
     /// Samples a block (32, 64, 128 or 256: `desk::BLOCKS`; `--block`); any other value
     /// is ignored. `None` (or ignored): as the desk was saved (its Setup's choice), else
     /// the machine's default (the `IDN_DESK_BLOCK` switch, else 128).
@@ -193,6 +198,7 @@ impl Default for ConsoleConfig {
             secure: None,
             mdns: None,
             discovery_server: None,
+            mdns_fallback: MdnsFallback::usual(),
             block: None,
             rate: None,
             keep_up: KeepUpConfig::default(),
@@ -225,13 +231,16 @@ impl Default for ConsoleConfig {
 /// (where the sender gives one), and when last told.
 pub(crate) type Talkers = BTreeMap<String, (Vec<(String, Option<String>)>, Instant)>;
 
-/// A host-fed input: its name among the desk's sources ([`switcher_link::feed_key`]), and
-/// its channels' map to desk inputs (channel, desk input).
-type HostFeed = (Arc<str>, Arc<[(usize, u16)]>);
+/// A host-fed input: its name among the desk's sources ([`switcher_link::feed_key`]), its
+/// channels' map to desk inputs (channel, desk input), and the room the host gives it.
+type HostFeed = (Arc<str>, Arc<[(usize, u16)]>, FeedRoom);
 
 struct Shared {
     /// As it started ([`late_node::secure`]: the encryption in use now).
     cfg: ConsoleConfig,
+    /// Whether sources the site's list doesn't have are looked for on the local network, as it
+    /// is now: every input of the desk has a clone.
+    mdns_fallback: MdnsFallback,
     /// What a desk that started without its Node takes from it once it answers.
     late_node: late_node::LateNode,
     /// The desk's sample rate, Hz ([`Desk::rate_hz`]): chosen at the start, the same for
@@ -454,6 +463,8 @@ struct Saving {
 #[derive(Default, Clone)]
 struct AfvStatus {
     connected: bool,
+    /// Where the switcher was found.
+    found_by: Option<&'static str>,
     program: String,
     on_air: Vec<String>,
     inputs: Vec<String>,

@@ -257,6 +257,10 @@ look-ahead, counted in).
   `"fixed"` waits exactly the figure from the first packet on and never grows or falls
   (`buffer_ms` is not used). What comes later than that is covered and counted
   (`counters.late`). It is learned all the same: `net_learned_ms`. Set when connecting.
+  On top of it comes a share of that wait (the frame itself is not counted), so that a
+  packet a little later than was learned is still heard: `net_safety_pct` (0 to 50, 5 by
+  default), and never less than 0.3 ms (0: those alone). A fixed wait has the 0.3 ms alone,
+  and a ceiling holds for both together.
 - **A frame that isn't there when its time comes** is covered by the codec (Opus PLC) for
   20 ms, then by the engine, which fades to silence and back. One that comes after its cover
   was made and before its time still takes the cover's place; one that comes later, or after

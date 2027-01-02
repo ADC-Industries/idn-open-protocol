@@ -1478,6 +1478,24 @@ fn a_services_program_recording_gets_its_pictures() {
         std::fs::metadata(&file).map(|m| m.len()).ok(),
         svc.state()["streams"]
     );
+    // One with an input's sound on a track of its own gets them too, and doesn't have each
+    // brought into memory on the frame clock for it.
+    let blue = svc.state()["inputs"][0]["id"].clone();
+    let file = dir.join("tracks.mkv");
+    svc.command(
+        "stream_add",
+        &json!({"file": file.to_string_lossy(), "tracks": [blue]}),
+    )
+    .expect("a recording with tracks started");
+    #[cfg(feature = "gpu")]
+    assert!(!svc.switcher().program_output().taps_want_samples());
+    assert!(
+        idn_common::testing::wait_until(Duration::from_secs(15), || {
+            std::fs::metadata(&file).is_ok_and(|m| m.len() > 20_000)
+        }),
+        "the recording with tracks has no pictures: {}",
+        svc.state()["streams"]
+    );
 }
 
 /// A saved destination that runs isn't started again; one that failed or ended is. A

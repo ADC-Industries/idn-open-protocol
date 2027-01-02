@@ -15,7 +15,7 @@ fn a_frame_that_panics_is_dropped_and_the_output_keeps_running() {
     // Bypasses send()'s checks: a buffer far too small for its size, so the
     // conversion panics on the worker thread.
     let bad = VideoFrame::rgba(64, 64, vec![0u8; 16].into(), AlphaMode::Opaque);
-    *out.shared.slot.lock_ok() = Some((bad, Instant::now(), 0));
+    *out.shared.slot.lock_ok() = Some((bad, 0));
     out.shared.ready.notify_one();
     let taken = |out: &Output| {
         let end = Instant::now() + std::time::Duration::from_secs(5);
@@ -350,8 +350,10 @@ fn the_codec_monitored_is_the_layout_sent() {
         planes: Arc::new(vec![plane(w, h), plane(w, h), plane(w, h)]),
         timestamp: None,
         timecode: None,
+        own_clock: false,
         audio: None,
         coded: None,
+        color: None,
     })
     .unwrap();
     assert_eq!(codec_property(&out.shared), "shq4");
@@ -395,8 +397,10 @@ fn planes_above_8_bits_go_out_beside_their_rounding() {
         planes: Arc::new(precise(layout).iter().map(Plane16::to_8bit).collect()),
         timestamp: None,
         timecode: None,
+        own_clock: false,
         audio: None,
         coded: None,
+        color: None,
     };
     for layout in [Fourcc::Shq2, Fourcc::Shq0] {
         out.send_planes_precise(frame(layout), Arc::new(precise(layout)))
@@ -416,6 +420,137 @@ fn planes_above_8_bits_go_out_beside_their_rounding() {
     refused(frame(Fourcc::Shq2), precise(Fourcc::Shq0));
     refused(frame(Fourcc::Shq2), precise(Fourcc::Shq2)[..2].to_vec());
     refused(frame(Fourcc::Shq4), precise(Fourcc::Shq4));
+}
+
+/// An 8-bit picture reaches a tap as the very planes that were sent; one above 8 bits, sent
+/// with its 8-bit planes' sizes only, has them made when a tap uses them and not before, and
+/// sent again it is the same picture. Planes of the wrong size are refused as ever.
+#[test]
+fn eight_bits_are_made_only_when_asked_for() {
+    use crate::picture::sizes_only;
+    use crate::shq::Plane16;
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let out = Output::new(&publisher, OutputConfig::new("Asked")).unwrap();
+    let got: Arc<Mutex<Vec<TappedFrame>>> = Arc::default();
+    let g = got.clone();
+    let _tap = out.tap(move |f: &TappedFrame| g.lock_ok().push(f.clone()));
+    let (w, h) = (16usize, 8usize);
+    let sizes = Fourcc::Shq2.plane_sizes(w, h);
+    let frame = |planes: Vec<Plane>| PlanarFrame {
+        width: w,
+        height: h,
+        planes: Arc::new(planes),
+        ..Default::default()
+    };
+    let eight: Vec<Plane> = sizes
+        .iter()
+        .map(|&(width, height)| Plane {
+            width,
+            height,
+            data: vec![7; width * height],
+        })
+        .collect();
+    let f = frame(eight);
+    let sent = f.planes.clone();
+    out.send_planes(f).unwrap();
+    let first = got.lock_ok().pop().expect("tapped");
+    assert!(first.planes.is_made());
+    assert!(Arc::ptr_eq(first.planes.made(), &sent), "no copy of it");
+    assert_eq!(first.desc().depth, crate::picture::Depth::Eight);
+
+    let precise: Arc<Vec<Plane16>> = Arc::new(
+        sizes
+            .iter()
+            .map(|&(width, height)| Plane16 {
+                width,
+                height,
+                data: vec![514 << 6; width * height],
+            })
+            .collect(),
+    );
+    let f = frame(sizes_only(&sizes));
+    for _ in 0..2 {
+        out.send_planes_precise(f.clone(), precise.clone()).unwrap();
+    }
+    assert_eq!(out.stats().repeated, 1, "the same picture again");
+    let deep = got.lock_ok().pop().expect("tapped");
+    assert!(!deep.planes.is_made(), "nobody asked for 8 bits");
+    assert_eq!(deep.planes.sizes(), sizes);
+    assert_eq!(deep.desc().depth, crate::picture::Depth::Sixteen);
+    assert_eq!(deep.planes[1].data[..], [129; 64], "rounded up");
+    assert!(deep.planes.is_made());
+
+    let wrong = frame(sizes_only(&Fourcc::Shq0.plane_sizes(w, h)));
+    assert!(matches!(
+        out.send_planes_precise(wrong, precise),
+        Err(SendError::BadFrame(_))
+    ));
+    assert!(
+        matches!(out.send_planes(f), Err(SendError::BadFrame(_))),
+        "no samples at all"
+    );
+}
+
+/// A picture's own colours go out with it in place of the output's; the next one that says
+/// none is in the output's again.
+#[test]
+fn a_picture_says_its_own_colours() {
+    use crate::color::{ColorConfig, Matrix, Primaries, Transfer};
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let out = Output::new(&publisher, OutputConfig::new("Own colours")).unwrap();
+    let got: Arc<Mutex<Vec<ColorConfig>>> = Arc::default();
+    let g = got.clone();
+    let _tap = out.tap(move |f: &TappedFrame| g.lock_ok().push(f.color));
+    let (w, h) = (16usize, 8usize);
+    let plane = |(width, height): (usize, usize)| Plane {
+        width,
+        height,
+        data: vec![128; width * height],
+    };
+    let hlg = ColorConfig {
+        matrix: Matrix::Bt2020,
+        transfer: Transfer::Hlg,
+        primaries: Primaries::Bt2020,
+        ..Default::default()
+    };
+    for color in [None, Some(hlg), None] {
+        out.send_planes(PlanarFrame {
+            width: w,
+            height: h,
+            planes: Arc::new(
+                Fourcc::Shq2
+                    .plane_sizes(w, h)
+                    .into_iter()
+                    .map(plane)
+                    .collect(),
+            ),
+            color,
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    let said: Vec<_> = got
+        .lock_ok()
+        .iter()
+        .map(|c| (c.matrix, c.transfer, c.primaries))
+        .collect();
+    let usual = (Matrix::Bt709, Transfer::Sdr, Primaries::Bt709);
+    assert_eq!(
+        said,
+        [
+            usual,
+            (Matrix::Bt2020, Transfer::Hlg, Primaries::Bt2020),
+            usual
+        ]
+    );
 }
 
 #[test]
@@ -456,6 +591,142 @@ fn sound_on_a_clock_of_its_own_is_not_marked() {
     assert_eq!(mark(true, true), None);
     crate::node::clock::forget_here();
     assert_eq!(mark(false, true), None);
+}
+
+/// A picture on a clock of its source's own goes out without the site clock's mark, and the
+/// sound with it too, by every way pictures are sent; any other carries it. Its sound goes
+/// before it, on its own.
+#[test]
+fn pictures_on_a_clock_of_their_own_are_not_marked() {
+    crate::node::clock::set_test("00-1d-00-00-00-00-5e-14");
+    let tag = crate::ext::clock_metadata("00-1d-00-00-00-00-5e-14");
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let out = Output::new(&publisher, OutputConfig::new("Own clock")).unwrap();
+    // Each frame sent: whether it is a picture, whether it has sound, its mark.
+    type Sent = (bool, bool, Option<String>);
+    let got: Arc<Mutex<Vec<Sent>>> = Arc::default();
+    let g = got.clone();
+    out.sender.tap(Arc::new(move |m: &Arc<MediaFrame>| {
+        g.lock_ok()
+            .push((m.width > 0, !m.audio.is_empty(), m.metadata.clone()));
+    }));
+    let sound = || Some(AudioBlock::new(48_000, vec![vec![0.5; 480]]));
+    let planes = |samples: bool| {
+        let sizes = Fourcc::Shq2.plane_sizes(16, 8);
+        Arc::new(
+            sizes
+                .into_iter()
+                .map(|(width, height)| Plane {
+                    width,
+                    height,
+                    data: vec![128; if samples { width * height } else { 0 }],
+                })
+                .collect::<Vec<_>>(),
+        )
+    };
+    for own_clock in [false, true] {
+        let mark = (!own_clock).then(|| tag.clone());
+        let both = vec![(false, true, mark.clone()), (true, false, mark.clone())];
+        let frame = |samples: bool| PlanarFrame {
+            width: 16,
+            height: 8,
+            planes: planes(samples),
+            own_clock,
+            audio: sound(),
+            ..Default::default()
+        };
+        out.send_planes(frame(true)).unwrap();
+        assert_eq!(std::mem::take(&mut *got.lock_ok()), both, "planes");
+        let deep = Fourcc::Shq2.plane_sizes(16, 8).into_iter();
+        let deep = deep.map(|(width, height)| crate::shq::Plane16 {
+            width,
+            height,
+            data: vec![514 << 6; width * height],
+        });
+        out.send_planes_precise(frame(false), Arc::new(deep.collect()))
+            .unwrap();
+        assert_eq!(std::mem::take(&mut *got.lock_ok()), both, "16 bits");
+        // (A picture whose samples are written elsewhere isn't a tap's: its sound is.)
+        out.send_planes_filled(frame(false), &mut |_| false)
+            .unwrap();
+        let filled = std::mem::take(&mut *got.lock_ok());
+        assert_eq!(filled[0], both[0], "filled in place");
+        // The RGBA ones, made on the output's own thread.
+        let mut f = VideoFrame::rgba(16, 8, vec![9; 16 * 8 * 4].into(), AlphaMode::Opaque);
+        (f.own_clock, f.audio) = (own_clock, sound());
+        out.send(f).unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        while got.lock_ok().len() < 2 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(std::mem::take(&mut *got.lock_ok()), both, "RGBA");
+    }
+    crate::node::clock::forget_here();
+}
+
+/// Sound attached to pictures that give no timecode leaves before them, with exactly the
+/// timecode each picture then goes out with, however unevenly they are handed over. The
+/// sound of a picture that was replaced goes out all the same.
+#[test]
+fn attached_sound_has_its_pictures_timecode() {
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let out = Output::new(&publisher, OutputConfig::new("Attached")).unwrap();
+    // The timecodes of the sound sent, and of the pictures.
+    type Times = (Vec<i64>, Vec<i64>);
+    let got: Arc<Mutex<Times>> = Arc::default();
+    let g = got.clone();
+    out.sender.tap(Arc::new(move |m: &Arc<MediaFrame>| {
+        let mut g = g.lock_ok();
+        if m.width > 0 {
+            g.1.push(m.timecode);
+        } else {
+            g.0.push(m.timecode);
+        }
+    }));
+    let send = |n: u8| {
+        let mut f = VideoFrame::rgba(16, 8, vec![n; 16 * 8 * 4].into(), AlphaMode::Opaque);
+        f.audio = Some(AudioBlock::new(48_000, vec![vec![0.5; 1600]]));
+        out.send(f).unwrap();
+    };
+    // Waits for the picture of the newest sound: the last one is never replaced.
+    let newest_is_out = || {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            {
+                let g = got.lock_ok();
+                if g.1.last().is_some() && g.1.last() == g.0.last() {
+                    return true;
+                }
+            }
+            if Instant::now() > end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    for n in 0..12u8 {
+        send(n);
+        assert!(newest_is_out(), "picture {n}: {:?}", got.lock_ok());
+        std::thread::sleep(Duration::from_millis([33, 27, 41, 60][n as usize % 4]));
+    }
+    {
+        let g = got.lock_ok();
+        assert_eq!((g.0.len(), &g.0), (12, &g.1), "each at its picture's time");
+    }
+    // Faster than they can all be made: some pictures are replaced, no sound is.
+    (0..100).for_each(send);
+    assert!(newest_is_out(), "{:?}", got.lock_ok());
+    let g = got.lock_ok();
+    assert_eq!(g.0.len(), 112, "every sound");
+    assert!(g.1.iter().all(|t| g.0.contains(t)), "{g:?}");
 }
 
 #[test]
@@ -531,8 +802,10 @@ fn send_woven(out: &Output, w: usize, h: usize, planes: &Arc<Vec<Plane>>) {
         planes: planes.clone(),
         timestamp: None,
         timecode: None,
+        own_clock: false,
         audio: None,
         coded: None,
+        color: None,
     })
     .unwrap();
 }
@@ -664,8 +937,10 @@ fn only_the_same_ready_planes_keep_their_id() {
         planes: planes.clone(),
         timestamp: None,
         timecode: None,
+        own_clock: false,
         audio: None,
         coded: None,
+        color: None,
     };
     let (a, b) = (planes(1), planes(1));
     let id = |p: &Arc<Vec<Plane>>| out.planes_id(&frame(p), true, None);

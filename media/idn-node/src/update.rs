@@ -469,8 +469,10 @@ pub fn check_new(
         || (!registered.is_empty() && registered == m.version)
     {
         return Err(bad(format!(
-            "{} {} is the version installed here already",
-            m.product, m.version
+            "{} {} {}",
+            m.product,
+            m.version,
+            up::INSTALLED_ALREADY
         )));
     }
     let here = match registered.is_empty() {

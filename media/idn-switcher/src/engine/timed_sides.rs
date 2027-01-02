@@ -921,7 +921,7 @@ mod tests {
         r.all.side_figures(&mut sides);
         assert_eq!(sides[0].1.missing, 0);
         let more = sides[0].1.wait_ns - r.all.figures().wait_ns;
-        let safety = r.settings.safety_ns;
+        let safety = r.settings.safety.least_ns;
         let want = length_ns(64, RATE) + 1_000_000 + safety;
         assert!((more - want).abs() <= 2, "{more}, {want}");
         let h = &r.heard[&1];

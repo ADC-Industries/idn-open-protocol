@@ -46,7 +46,7 @@ fn file(dir: &Path, name: &str) -> Value {
 }
 
 /// The files of a setup.
-const OF_A_SETUP: [&str; 12] = [
+const OF_A_SETUP: [&str; 13] = [
     "sources.json",
     "global-layers.json",
     "scenes.json",
@@ -56,6 +56,7 @@ const OF_A_SETUP: [&str; 12] = [
     "filters.json",
     "cameras.json",
     "audio-offsets.json",
+    "input-fields.json",
     "scene-snapshots.json",
     "timers.json",
     "show.json",
@@ -117,6 +118,11 @@ fn set_all(svc: &Service) {
         "input_delay",
         json!({"id": cam, "picture_ms": 40, "sound_ms": 120}),
     );
+    cmd(
+        svc,
+        "input_fields",
+        json!({"id": cam, "deinterlace": "on", "order": "bottom"}),
+    );
     cmd(svc, "keep_active", json!({"id": cam, "on": true}));
     cmd(
         svc,
@@ -140,7 +146,14 @@ fn set_all(svc: &Service) {
         "compositor_chroma",
         json!({"setting": "422", "graphics_422": true, "hold_s": 2.0}),
     );
+    cmd(
+        svc,
+        "compositor_mixing",
+        json!({"setting": "coded", "knee": 0.75, "peak_nits": 4000.0}),
+    );
     cmd(svc, "clock", json!({"follow": "own", "frame_sync": false}));
+    cmd(svc, "delay_memory", json!({"whole": true, "gpu_mb": 128}));
+    cmd(svc, "mdns_fallback", json!({"on": false}));
     cmd(svc, "screen", json!({"screen": "1", "output": ""}));
     cmd(
         svc,
@@ -229,6 +242,10 @@ fn expected(dir: &Path) -> BTreeMap<&'static str, Value> {
             by(&cam, json!({"picture_ms": 40, "sound_ms": 120})),
         ),
         (
+            "input-fields.json",
+            by(&cam, json!({"deinterlace": "on", "order": "bottom"})),
+        ),
+        (
             "scene-snapshots.json",
             by(&scene, json!({"desk": "FOH", "snapshot": "Open"})),
         ),
@@ -252,7 +269,17 @@ fn expected(dir: &Path) -> BTreeMap<&'static str, Value> {
             "chroma.json",
             json!({"setting": "422", "graphics_422": true, "hold_s": 2.0}),
         ),
+        (
+            "mixing.json",
+            json!({"setting": "coded", "knee": 0.75, "peak_nits": 4000.0}),
+        ),
         ("clock.json", json!({"follow": "own", "frame_sync": false})),
+        (
+            "delay-memory.json",
+            json!({"whole": true, "held_mb": null, "delay_mb": null, "gpu_mb": 128,
+                   "gpu_total_mb": null}),
+        ),
+        ("network.json", json!({"mdns_fallback": false})),
         ("screens.json", json!([])),
         (
             "destinations.json",
@@ -339,11 +366,14 @@ fn each_file_is_as_it_always_was() {
     let st = svc.state();
     assert_eq!(st["setups"], json!({"list": ["Kept"], "current": "Kept"}));
     assert_eq!(st["format_next"], "1080p60");
+    assert_eq!(st["mdns_fallback"], false);
     assert_eq!(st["destinations"][0]["name"], "Church");
     assert_eq!(st["show"]["saved"], json!(["Sunday"]));
     cmd(&svc, "monitor", json!({}));
     cmd(&svc, "clock", json!({"frame_sync": false}));
+    cmd(&svc, "delay_memory", json!({"whole": true}));
     cmd(&svc, "compositor_chroma", json!({}));
+    cmd(&svc, "compositor_mixing", json!({}));
     assert_kept(&dir, &want, "started again");
     cmd(&svc, "setup_load", json!({"name": "Kept"}));
     assert_kept(&dir, &want, "its setup loaded");

@@ -62,6 +62,58 @@ impl Switcher {
         }
     }
 
+    /// The switcher's own player at `address` sends without the site's encryption (`on`), as the
+    /// machine's IDN Node was away when it was started, or with it again: the inputs taking it
+    /// connect likewise. (With the encryption they refuse one without.) Without it at once;
+    /// with it again, one that is connected and on the program only once it is off the program.
+    /// Only for an address on this machine, at which nothing comes from the network.
+    #[cfg(feature = "ffmpeg")]
+    pub(crate) fn source_unencrypted(&self, address: &str, on: bool) {
+        if !address.starts_with("127.0.0.1:") {
+            return;
+        }
+        let changed = {
+            let mut all = self.shared.routing.unencrypted.lock_ok();
+            match on {
+                true => all.insert(address.to_owned()),
+                false => all.remove(address),
+            }
+        };
+        if !changed {
+            return;
+        }
+        if on {
+            idn_open_protocol::log::log(&format!(
+                "switcher: the player at {address} runs without the IDN Node, which doesn't \
+                 answer: its input takes it unencrypted, on this machine only"
+            ));
+        }
+        for slot in self.shared.inputs.lock_ok().values() {
+            if (slot.link.input_cfg.get()).is_some_and(|c| c.source == address) {
+                let when = match on {
+                    true => &slot.link.reopen,
+                    false => &slot.link.reopen_unseen,
+                };
+                when.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Whether input `id` takes one of the switcher's own players that sends without the site's
+    /// encryption, or still has the connection it made to it then.
+    #[cfg(feature = "ffmpeg")]
+    pub(crate) fn taken_unencrypted(&self, id: u32) -> bool {
+        let slot = self.shared.inputs.lock_ok().get(&id).cloned();
+        slot.is_some_and(|s| {
+            let connects = s.link.active.load(Ordering::Relaxed);
+            connects && s.link.reopen_unseen.load(Ordering::Relaxed)
+                || s.link.input_cfg.get().is_some_and(|c| {
+                    let all = self.shared.routing.unencrypted.lock_ok();
+                    all.contains(&c.source)
+                })
+        })
+    }
+
     /// The sound of input `id`, a stream's, of three or more channels is played as `how` mixes
     /// it down.
     pub(crate) fn set_downmix(&self, id: u32, how: Arc<crate::downmix::Downmix>) {
@@ -137,6 +189,7 @@ impl Switcher {
                     receiver_name: sh.cfg.name.clone(),
                     secure,
                     discovery_server,
+                    mdns_fallback: sh.mdns_fallback.clone(),
                     codec: sh.cfg.codec.clone(),
                     // Small until it's used (§S.3).
                     max_size: Some((640, 360)),
@@ -151,7 +204,8 @@ impl Switcher {
                     // 2160p30 program had every picture decoded.
                     picture_rate: Some(sh.cfg.fps),
                     // An HDR program (R.24 stage 2): HDR and 10-bit sources decoded with
-                    // their extra precision (the others still as coefficients).
+                    // their extra precision (the others still as coefficients). (Mixed in
+                    // linear light, whatever the program: `connection` asks for all bits.)
                     precise_hdr: (sh.cfg.hdr != idn_open_protocol::color::Transfer::Sdr)
                         .then_some(sh.cfg.hdr),
                     // What it is, in its health reports: the source lists the switcher among
@@ -190,6 +244,9 @@ impl Switcher {
                     use_changed: Condvar::new(),
                     active: AtomicBool::new(false),
                     reopen: AtomicBool::new(false),
+                    reopen_unseen: AtomicBool::new(false),
+                    asked_deep: AtomicBool::new(false),
+                    comes_deep: AtomicBool::new(false),
                     stop: AtomicBool::new(false),
                     thread: Mutex::new(None),
                 },
@@ -203,24 +260,30 @@ impl Switcher {
                     decode_path: std::sync::atomic::AtomicU8::new(0),
                     decoder: Mutex::new(""),
                     chroma_in: std::sync::atomic::AtomicU8::new(0),
+                    colours: Mutex::new(None),
+                    woven: AtomicBool::new(false),
+                    deinterlaced: AtomicU64::new(0),
                     last_error: Mutex::new(None),
                     lost: Mutex::new(None),
                 },
                 pics: SlotPictures {
-                    seq: AtomicU64::new(0),
-                    latest: Mutex::new(None),
-                    raw: Mutex::new(None),
+                    store: Mutex::default(),
+                    taken: AtomicU64::new(u64::MAX),
+                    behind_ms: std::sync::atomic::AtomicU32::new(0),
                     delay_ms: std::sync::atomic::AtomicU32::new(0),
                     hold_ms: std::sync::atomic::AtomicU32::new(0),
-                    held: Mutex::default(),
-                    holding: AtomicBool::new(false),
-                    held_most: held_bytes_most(sh.cfg.held_mb),
-                    reached_ms: std::sync::atomic::AtomicU32::new(0),
+                    limits: sh.comp.limits.clone(),
+                    #[cfg(feature = "gpu")]
+                    on_gpu: KeptHere::new(sh.comp.kept_on_gpu.clone()),
                     cut: Mutex::new(None),
                     cut_short: AtomicBool::new(false),
                     sync: Mutex::default(),
                     sync_us: std::sync::atomic::AtomicU32::new(0),
+                    rate: Mutex::default(),
+                    fields: Mutex::default(),
                     filters: Mutex::new(None),
+                    ahead_us: std::sync::atomic::AtomicU32::new(0),
+                    ahead_slow: AtomicBool::new(false),
                     #[cfg(feature = "gpu")]
                     gpu_filters: sh.comp.gpu_filters.clone(),
                     #[cfg(feature = "gpu")]
@@ -231,10 +294,10 @@ impl Switcher {
                     tile_small: Mutex::new(None),
                 },
                 sound: SlotSound {
-                    picture_ts: std::sync::atomic::AtomicI64::new(0),
                     sound_delay_ms: std::sync::atomic::AtomicI32::new(0),
                     audio_offset_ms: std::sync::atomic::AtomicU32::new(0),
                     desk_late_us: std::sync::atomic::AtomicU32::new(0),
+                    desk_last_us: std::sync::atomic::AtomicU32::new(0),
                     came_to: std::sync::atomic::AtomicI64::new(0),
                     came_mono: std::sync::atomic::AtomicI64::new(0),
                     tap: Mutex::new(None),
@@ -262,15 +325,11 @@ impl Switcher {
             _ => None,
         };
         // Its worker first, held until the input is what it is to be: without a thread for
-        // it nothing has changed. (The place was filled then, and stayed without a worker.)
+        // it nothing has changed. (The place was filled then, and stayed without a worker.) A
+        // delay input and a preset input have none: each frame picks theirs ([`Pictures`]).
         let works = matches!(
             source,
-            Source::Network(_)
-                | Source::Feed
-                | Source::Delay { .. }
-                | Source::Slideshow(_)
-                | Source::Ptz { .. }
-                | Source::Virtual { .. }
+            Source::Network(_) | Source::Feed | Source::Slideshow(_) | Source::Virtual { .. }
         );
         let worker = if works {
             let (s2, sh2, ctl) = (slot.clone(), Arc::downgrade(sh), slides.clone());
@@ -281,8 +340,7 @@ impl Switcher {
                     return;
                 }
                 match (s2.source(), ctl) {
-                    (Source::Delay { .. }, _) => delay_worker(&s2, &sh2),
-                    (Source::Ptz { .. } | Source::Virtual { .. }, _) => follow_worker(&s2, &sh2),
+                    (Source::Virtual { .. }, _) => follow_worker(&s2, &sh2),
                     (Source::Slideshow(show), Some(ctl)) => slideshow_worker(&s2, &sh2, &ctl, show),
                     _ => connection(&s2, &sh2),
                 }
@@ -414,6 +472,23 @@ impl Switcher {
             slot.link.use_changed.notify_all();
         }
         self.edit(|_| Ok(()))
+    }
+
+    /// Whether a source the site's Discovery Server doesn't have is looked for on the local
+    /// network ([`InputConfig::mdns_fallback`]), by every input from its next look-up; one
+    /// that receives is left alone. `None`: as [`SwitcherConfig::mdns_fallback`] says.
+    pub fn mdns_fallback(&self, on: Option<bool>) -> Result<(), String> {
+        let sh = &self.shared;
+        self.edit(|s| {
+            s.mdns_fallback = on;
+            sh.mdns_fallback.set(on.unwrap_or(sh.cfg.mdns_fallback));
+            Ok(())
+        })
+    }
+
+    /// [`mdns_fallback`](Self::mdns_fallback) where it was set.
+    pub(crate) fn mdns_fallback_set(&self) -> Option<bool> {
+        self.shared.state.lock_ok().mdns_fallback
     }
 
     /// Scene `id`'s desk snapshot recalled when it goes to program (`None`: none): desk
@@ -734,17 +809,17 @@ impl Switcher {
             .insert(id, Instant::now() + Duration::from_secs(5));
         let w = width.clamp(64, 1280) & !1;
         let h = ((w * sh.cfg.height.max(1)) / sh.cfg.width.max(1)).max(2) & !1;
-        let defs = effective_scenes(sh);
+        let defs = effective_scenes(sh, Instant::now());
         let inputs = sh.inputs.lock_ok().clone();
         let mut drawn = BTreeMap::new();
         let mut drawer = SceneDrawer::default();
         super::mixing::draw_scene(id, &defs, &inputs, w, h, 0, &mut drawn, &mut drawer);
-        let f = drawn
-            .get(&id)
-            .cloned()
-            .unwrap_or_else(|| Arc::new(Frame::black(w, h)));
+        // (Through its own filters, as it shows on a bus.)
+        let f = (drawn.get_mut(&id))
+            .and_then(|d| d.shown(id, &inputs, false))
+            .map_or_else(|| Arc::new(Frame::black(w, h)), |(f, _)| f);
         // (Coded from the drawn scene itself at its size: no copy of it first.)
-        if (f.width, f.height) == (w, h) {
+        if (f.width, f.height) == (w, h) && !f.deferred() {
             return Ok(f.jpeg(75));
         }
         Ok(f.fitted(w, h).jpeg(75))
@@ -754,7 +829,7 @@ impl Switcher {
     /// a grey chequerboard where it is transparent: a title designer's preview.
     pub fn input_jpeg(&self, id: u32, width: usize) -> Result<Vec<u8>, String> {
         let slot = self.slot(id)?;
-        let f = slot.pics.latest.lock_ok().clone().ok_or("no picture yet")?;
+        let f = newest_now(&slot).ok_or("no picture yet")?.pic;
         // At most 1920 × 2160: a tall, narrow picture is fitted by its height (64 × 8192
         // at 1920 wide was 245 760 tall, 1.4 GB, and wrapped the JPEG's 16-bit height).
         let mut w = width.clamp(64, 1920) & !1;
@@ -812,9 +887,24 @@ impl Switcher {
         Ok(delays_of(&*self.slot(id)?))
     }
 
+    /// Whether an input's pictures are deinterlaced, and which of their fields was first,
+    /// from its next picture on. One picture a frame comes out: the first field, the
+    /// other's lines rebuilt where the picture moved. Only pictures from a source are;
+    /// a still or a title has no fields.
+    pub fn input_fields(&self, id: u32, fields: Fields) -> Result<(), String> {
+        *self.slot(id)?.pics.fields.lock_ok() = fields;
+        self.edit(|_| Ok(()))
+    }
+
+    /// An input's setting for interlaced pictures now ([`input_fields`](Self::input_fields)).
+    pub fn input_fields_now(&self, id: u32) -> Result<Fields, String> {
+        Ok(*self.slot(id)?.pics.fields.lock_ok())
+    }
+
     /// Sets an input's filters (§S.17), as a whole, in order (an empty list: none). They
-    /// run on each new picture as it arrives, so the input is filtered wherever it shows; a
-    /// still is filtered again at once. A LUT file or a mask picture that can't be read is
+    /// run on each new picture as it arrives, so the input is filtered wherever it shows; the
+    /// picture it shows is filtered again at once, and those it holds back before they are
+    /// shown, each in its place. A LUT file or a mask picture that can't be read is
     /// an error, and the filters stay as they were. A LUT is kept by its place in the folder
     /// it is in (`looks/warm.cube`), given that way or by its full path: a setup finds it on
     /// another machine.
@@ -848,13 +938,12 @@ impl Switcher {
         let chain = crate::filter::Chain::new(items, load)?.kept_as(kept);
         let keep = !chain.items().is_empty();
         *slot.pics.filters.lock_ok() = keep.then(|| Arc::new(chain));
-        // The last picture again, through the new filters (a still has no next one); a
-        // scene is drawn again each frame anyway.
-        let last = slot.pics.raw.lock_ok().clone();
-        if !matches!(slot.source(), Source::Scene)
-            && let Some((f, _)) = last
-        {
-            store(&slot, f, None);
+        // (How long the new ones take isn't known yet.)
+        slot.pics.ahead_us.store(0, Ordering::Relaxed);
+        // What is there already, through the new filters; a scene is drawn again each frame
+        // anyway.
+        if !matches!(slot.source(), Source::Scene) {
+            refilter(&slot);
         }
         self.edit(|_| Ok(()))
     }
@@ -999,9 +1088,19 @@ impl Switcher {
     }
 
     /// The sources on the network that aren't data feeds, by name ("HOST (name)"), to
-    /// pick a network input from.
-    pub fn network_sources(&self) -> Vec<String> {
+    /// pick a network input from, each with where it was found: the site's, then, while
+    /// [`mdns_fallback`](Self::mdns_fallback) is on, those the site's list doesn't have and
+    /// only the local network does.
+    pub fn network_sources(&self) -> Vec<(String, idn_open_protocol::input::FoundBy)> {
         self.shared.sources.other_sources.lock_ok().clone()
+    }
+
+    /// Whether sources are looked for in a site's list (a Discovery Server set for the
+    /// switcher, or the IDN Node's) and it has answered.
+    pub(crate) fn has_site_list(&self) -> bool {
+        let (secure, server) = self.shared.site();
+        let nodes = || secure.as_ref()?.site.as_ref()?.list_address().0;
+        self.shared.sources.site_answered.load(Ordering::Relaxed) && server.or_else(nodes).is_some()
     }
 
     /// Every source listed on the network with its address (`IP:port`, "" unknown);

@@ -62,6 +62,38 @@ pub struct Client {
     failed: Arc<Mutex<Option<String>>>,
 }
 
+/// One media stream of a [`Client`], fed from another thread than the client's: a
+/// receiver's sound. The stream ends once the client has let go of it
+/// ([`Client::close`]) and this is dropped too.
+pub(crate) struct StreamSender {
+    kind: Kind,
+    tx: tokio::sync::mpsc::UnboundedSender<Bytes>,
+    backlog: Arc<Backlog>,
+}
+
+impl StreamSender {
+    /// Queues one media message, its own buffer handed on; false if it was skipped (sound:
+    /// only far behind) or the stream has ended. Never waits.
+    pub(crate) fn send(&self, frame_bytes: impl Into<Bytes>) -> bool {
+        let frame_bytes = frame_bytes.into();
+        let len = message_len(&frame_bytes);
+        if !self.backlog.takes(self.kind, len) {
+            return false;
+        }
+        self.backlog.add(self.kind, len);
+        let queued = self.tx.send(frame_bytes).is_ok();
+        if !queued {
+            self.backlog.done(self.kind, len);
+        }
+        queued
+    }
+
+    /// Bytes queued here and not yet handed to quinn.
+    pub(crate) fn waiting(&self) -> u64 {
+        self.backlog.waiting(self.kind)
+    }
+}
+
 impl Client {
     /// Connects to `peer` and completes the stub handshake within `timeout`.
     pub fn connect(peer: SocketAddr, timeout: Duration) -> io::Result<Self> {
@@ -159,6 +191,17 @@ impl Client {
         id
     }
 
+    /// A second hand for media stream `stream` (as
+    /// [`open_media_stream`](Self::open_media_stream) gave it), for another thread.
+    pub(crate) fn sender(&self, stream: u64) -> Option<StreamSender> {
+        let s = self.streams.get(&stream)?;
+        Some(StreamSender {
+            kind: s.kind,
+            tx: s.tx.clone(),
+            backlog: self.backlog.clone(),
+        })
+    }
+
     /// Queues one media message (`msg_len` prefix + frame bytes, §2.3.2) on a stream.
     pub fn send_message(&mut self, stream: u64, frame_bytes: &[u8]) {
         self.queue(stream, Bytes::copy_from_slice(frame_bytes));
@@ -191,11 +234,6 @@ impl Client {
     /// of the pictures' wait.
     pub(crate) fn waiting(&self, kind: Kind) -> u64 {
         self.backlog.waiting(kind)
-    }
-
-    /// Whether a sound message goes: it is skipped only far behind.
-    pub(crate) fn takes_sound(&self, frame_bytes: &[u8]) -> bool {
-        self.backlog.takes(Kind::Sound, message_len(frame_bytes))
     }
 
     /// Why the connection ended ("idle timeout" when the receiver went silent).
@@ -345,15 +383,16 @@ mod tests {
         let mut c = Client::connect(relay, Duration::from_secs(5)).unwrap();
         let v = c.open_media_stream(0, 1);
         let a = c.open_media_stream(1, 2);
+        let sound = c.sender(a).unwrap();
         crate::carrier::testing::sound_stays_whole(
             |is_video, m| {
-                let goes = if is_video {
-                    c.waiting(Kind::Pictures) < crate::carrier::pictures_limit(m.len() as u64)
-                } else {
-                    c.takes_sound(&m)
-                };
+                if !is_video {
+                    return sound.send(m);
+                }
+                let goes =
+                    c.waiting(Kind::Pictures) < crate::carrier::pictures_limit(m.len() as u64);
                 if goes {
-                    c.send_message_owned(if is_video { v } else { a }, m);
+                    c.send_message_owned(v, m);
                 }
                 goes
             },
@@ -398,16 +437,17 @@ mod tests {
         let mut c = Client::connect(relay, Duration::from_secs(5)).unwrap();
         let v = c.open_media_stream(0, 1);
         let a = c.open_media_stream(1, 2);
+        let sound = c.sender(a).unwrap();
         let late = crate::carrier::testing::sound_lateness(
             15,
             |is_video, m| {
-                let goes = if is_video {
-                    c.waiting(Kind::Pictures) < crate::carrier::pictures_limit(m.len() as u64)
-                } else {
-                    c.takes_sound(&m)
-                };
+                if !is_video {
+                    return sound.send(m);
+                }
+                let goes =
+                    c.waiting(Kind::Pictures) < crate::carrier::pictures_limit(m.len() as u64);
                 if goes {
-                    c.send_message_owned(if is_video { v } else { a }, m);
+                    c.send_message_owned(v, m);
                 }
                 goes
             },

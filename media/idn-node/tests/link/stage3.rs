@@ -417,11 +417,13 @@ fn first_picture(h: &Hub, session: &str) -> Vec<u8> {
 }
 
 /// A machine on the trust connection only, reporting as a Node, whose `site_settings`
-/// pushes (idn-node.md §N.45) are kept as they come and answered taken.
+/// pushes (idn-node.md §N.45) are kept as they come and answered taken, or refused with the
+/// code `no` while that is set.
 struct LanSettings {
     e: std::sync::Arc<idn_open_protocol::trust::Enrollment>,
     fp: String,
     got: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    no: std::sync::Arc<std::sync::Mutex<Option<&'static str>>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     _ds: idn_open_protocol::discovery::DiscoveryServer,
 }
@@ -437,6 +439,11 @@ impl LanSettings {
     /// The newest settings it was pushed (null before any).
     fn last(&self) -> serde_json::Value {
         self.got.lock().unwrap().last().cloned().unwrap_or_default()
+    }
+
+    /// How many pushes came.
+    fn pushes(&self) -> usize {
+        self.got.lock().unwrap().len()
     }
 }
 
@@ -454,31 +461,83 @@ fn lan_settings_machine(d: &Path, h: &Hub, name: &str) -> LanSettings {
     });
     let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let stop = std::sync::Arc::new(AtomicBool::new(false));
-    let (e2, got2, stop2) = (e.clone(), got.clone(), stop.clone());
+    let no = std::sync::Arc::new(std::sync::Mutex::new(None::<&'static str>));
+    let (e2, got2, no2, stop2) = (e.clone(), got.clone(), no.clone(), stop.clone());
     std::thread::spawn(move || {
         while !stop2.load(Ordering::Relaxed) {
             let Some(m) = e2.next_node_set(Duration::from_millis(200)) else {
                 continue;
             };
+            // (Held until the push is counted: the count then says how each was answered.)
+            let refused = no2.lock().unwrap();
             if let Some(v) = m.attr("site_settings")
                 && let Ok(v) = serde_json::from_str::<serde_json::Value>(v)
             {
                 got2.lock().unwrap().push(v);
             }
-            e2.send_to_authority(
-                &idn_open_protocol::xml::Element::new("idn_node_set_result")
-                    .with_attr("id", m.attr("id").unwrap_or("0"))
-                    .with_attr("ok", "true"),
-            );
+            let reply = idn_open_protocol::xml::Element::new("idn_node_set_result")
+                .with_attr("id", m.attr("id").unwrap_or("0"));
+            e2.send_to_authority(&match *refused {
+                Some(code) => reply
+                    .with_attr("ok", "false")
+                    .with_attr("error", "not now")
+                    .with_attr("code", code),
+                None => reply.with_attr("ok", "true"),
+            });
         }
     });
     LanSettings {
         e,
         fp,
         got,
+        no,
         stop,
         _ds: ds,
     }
+}
+
+/// Settings a LAN machine answers with `not_running` (its modules not started yet) are sent
+/// again until it takes them; refused for another reason, or taken, they aren't.
+#[test]
+fn settings_refused_on_the_lan_while_modules_start_are_sent_again() {
+    // (Before anything else runs in this test.)
+    unsafe { std::env::set_var("IDN_SETTINGS_RETRY_S", "1") };
+    let d = dir("lan-settings-no");
+    let h = hub(&d);
+    let lan = lan_settings_machine(&d.join("lan"), &h, "Lan");
+    let put = |name: &str| {
+        let text =
+            format!("[[modbus]]\nenabled = false\nname = \"{name}\"\naddress = \"127.0.0.1:1\"\n");
+        h.rt.block_on(h.sm.put_module("site", name, &text)).unwrap();
+    };
+    // Nothing more comes over more than two rounds of the retry.
+    let quiet = |what: &str| {
+        let n = lan.pushes();
+        std::thread::sleep(Duration::from_millis(2500));
+        assert_eq!(lan.pushes(), n, "{what}");
+    };
+
+    *lan.no.lock().unwrap() = Some("not_running");
+    put("one");
+    let n = lan.pushes();
+    assert!(n >= 1, "sent at once");
+    wait("sent again while its modules start", 10, || {
+        lan.pushes() > n
+    });
+    let n = {
+        let mut no = lan.no.lock().unwrap();
+        *no = None;
+        lan.pushes()
+    };
+    wait("sent once more, and taken", 10, || lan.pushes() > n);
+    assert!(lan.last()["modules"]["one"].is_string());
+    quiet("taken: not sent again");
+
+    *lan.no.lock().unwrap() = Some("conflict");
+    put("two");
+    quiet("refused: not sent again");
+    drop(lan);
+    h.rt.shutdown_timeout(Duration::from_secs(2));
 }
 
 /// One settings store (E6, idn-site-manager.md §SM.5.4): one write (a site option, then

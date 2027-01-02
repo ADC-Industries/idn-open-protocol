@@ -369,6 +369,20 @@ pub struct Settings {
     /// other messages between them, bytes. 1024–16384, default 4096.
     #[serde(default = "d_data_piece")]
     pub data_piece_bytes: u32,
+    /// An app data push is kept this long for a client that acknowledges them and hasn't
+    /// (asleep, out of reach), and sent again once it is back, seconds. 0: none is kept.
+    /// 0–3600, default 60.
+    #[serde(default = "d_data_keep")]
+    pub data_keep_s: u32,
+    /// So many are kept for one app at most; past it the oldest goes. 1–256, default 32.
+    #[serde(default = "d_data_keep_count")]
+    pub data_keep_count: u32,
+    /// And so many bytes of them (one alone may be longer). 32768–8388608, default 524288.
+    #[serde(default = "d_data_keep_bytes")]
+    pub data_keep_bytes: u32,
+    /// What became of a push can be asked for this long, seconds. 10–3600, default 300.
+    #[serde(default = "d_data_state")]
+    pub data_state_s: u32,
     /// What Voice was started with last ([`Settings::start_with`]). No setting: neither
     /// told nor taken as one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -577,6 +591,18 @@ fn d_data_per_min() -> u32 {
 fn d_data_piece() -> u32 {
     H::DATA_PIECE_BYTES.default
 }
+fn d_data_keep() -> u32 {
+    60
+}
+fn d_data_keep_count() -> u32 {
+    32
+}
+fn d_data_keep_bytes() -> u32 {
+    512 << 10
+}
+fn d_data_state() -> u32 {
+    300
+}
 fn d_max_channels() -> u32 {
     100
 }
@@ -718,6 +744,10 @@ impl Settings {
         within("data_per_min", self.data_per_min, 10, 6000)?;
         within("data_timeout_s", self.data_timeout_s, 1, 60)?;
         range(H::DATA_PIECE_BYTES, self.data_piece_bytes)?;
+        within("data_keep_s", self.data_keep_s, 0, 3600)?;
+        within("data_keep_count", self.data_keep_count, 1, 256)?;
+        within("data_keep_bytes", self.data_keep_bytes, 32 << 10, 8 << 20)?;
+        within("data_state_s", self.data_state_s, 10, 3600)?;
         within("max_channels", self.max_channels, 1, 2000)?;
         within("resume_s", self.resume_s, 0, 3600)?;
         within("store_forward_s", self.store_forward_s, 0, 300)?;
@@ -1555,6 +1585,8 @@ mod tests {
         // App data.
         assert!(s.data_on);
         assert_eq!((s.data_per_min, s.data_timeout_s), (600, 10));
+        assert_eq!((s.data_keep_s, s.data_keep_count), (60, 32));
+        assert_eq!((s.data_keep_bytes, s.data_state_s), (524_288, 300));
         assert_eq!(s.link()["data_max_bytes"], 16_384);
         assert_eq!(s.link()["data_piece_bytes"], 4096);
         for (name, lo, hi) in [
@@ -1562,6 +1594,9 @@ mod tests {
             ("data_per_min", 10, 6000),
             ("data_timeout_s", 1, 60),
             ("data_piece_bytes", 1024, 16_384),
+            ("data_keep_count", 1, 256),
+            ("data_keep_bytes", 32_768, 8_388_608),
+            ("data_state_s", 10, 3600),
         ] {
             for (v, ok) in [(lo - 1, false), (lo, true), (hi, true), (hi + 1, false)] {
                 let mut given = serde_json::json!({});

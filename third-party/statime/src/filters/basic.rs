@@ -80,6 +80,8 @@ impl Filter for BasicFilter {
 
             if let Err(error) = clock.step_clock(-offset) {
                 log::error!("Could not step clock: {:?}", error);
+            } else {
+                update.stepped = true;
             }
             return update;
         }

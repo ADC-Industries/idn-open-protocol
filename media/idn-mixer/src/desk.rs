@@ -5,6 +5,7 @@ use crate::dsp::{DeEss, Dynamics, Filter, KeyFilter, Meter, Shape, SlopeFilter, 
 use idn_iem::levels::pan_law;
 use idn_plugin_host::protocol::ChainAudio;
 use idn_sound::delay::NetWait;
+use idn_sound::safety::Safety;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;

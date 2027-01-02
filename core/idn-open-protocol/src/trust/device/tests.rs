@@ -11,6 +11,12 @@ fn trust_connections_notice_a_vanished_authority() {
         s.write_timeout().unwrap(),
         Some(crate::transport::WRITE_TIMEOUT)
     );
+    // (With a report on its way no keepalive probe is sent.)
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        socket2::SockRef::from(&s).tcp_user_timeout().unwrap(),
+        Some(crate::transport::UNACKNOWLEDGED)
+    );
 }
 
 #[test]
@@ -359,8 +365,13 @@ fn the_revocations_held_are_offered_to_a_site_that_lacks_them() {
 }
 
 /// A stand-in at a Discovery Server's address: shows `ca` (public: anyone has it) and
-/// serves TLS with `creds`. What becomes of each connection goes to the receiver.
-fn stand_in(ca: Vec<u8>, creds: Arc<DeviceCreds>) -> (SocketAddr, std::sync::mpsc::Receiver<Seen>) {
+/// serves TLS with `creds`. What becomes of each connection goes to the receiver, and with
+/// `keep` the TLS session to it, still open.
+fn stand_in(
+    ca: Vec<u8>,
+    creds: Arc<DeviceCreds>,
+    keep: Option<std::sync::mpsc::Sender<TcpStream>>,
+) -> (SocketAddr, std::sync::mpsc::Receiver<Seen>) {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -382,7 +393,12 @@ fn stand_in(ca: Vec<u8>, creds: Arc<DeviceCreds>) -> (SocketAddr, std::sync::mps
                     let config = creds.server_config(proto::TRUST_ALPN).unwrap();
                     let conn = rustls::ServerConnection::new(Arc::new(config)).unwrap();
                     match crate::secure::wrap(s, rustls::Connection::Server(conn)) {
-                        Ok(_) => Seen::Taken,
+                        Ok(tls) => {
+                            if let Some(k) = &keep {
+                                let _ = k.send(tls);
+                            }
+                            Seen::Taken
+                        }
                         Err(_) => Seen::Refused,
                     }
                 }
@@ -394,6 +410,130 @@ fn stand_in(ca: Vec<u8>, creds: Arc<DeviceCreds>) -> (SocketAddr, std::sync::mps
         }
     });
     (addr, rx)
+}
+
+/// An authority that answers is asked again when it is quiet, once, and is there as long as
+/// anything comes from it; with nothing for the limit after the question it is gone. One that
+/// never answered isn't asked again nor gone, whatever else it says.
+#[test]
+fn an_authority_that_stops_answering_is_gone() {
+    use super::connect::{Presence, Quiet};
+    let start = Instant::now();
+    let at = |s: u64| start + Duration::from_secs(s);
+    let mut p = Presence::new(Duration::from_secs(5), Duration::from_secs(10));
+    assert_eq!(p.quiet(0, at(60)), Quiet::Wait, "never answered");
+    p.heard(at(60));
+    assert_eq!(p.quiet(0, at(600)), Quiet::Wait, "nor by another message");
+    p.answered(start);
+    assert_eq!(p.quiet(0, at(4)), Quiet::Wait);
+    assert_eq!(p.quiet(0, at(5)), Quiet::Ask);
+    assert_eq!(p.quiet(0, at(14)), Quiet::Wait, "asked once");
+    // Answered late, or something else came: it is there.
+    p.heard(at(14));
+    assert_eq!(p.quiet(0, at(16)), Quiet::Wait);
+    assert_eq!(p.quiet(0, at(19)), Quiet::Ask);
+    // A long message still coming counts; one that stopped half-way doesn't.
+    assert_eq!(p.quiet(700, at(28)), Quiet::Wait);
+    assert_eq!(p.quiet(900, at(32)), Quiet::Wait);
+    assert_eq!(p.quiet(900, at(37)), Quiet::Ask);
+    assert_eq!(p.quiet(900, at(46)), Quiet::Wait);
+    assert_eq!(p.quiet(900, at(47)), Quiet::Gone);
+}
+
+/// An enrolled device in a session with a stand-in for its authority, which it asks after
+/// 100 ms of quiet and gives `limit`: the device, the stand-in's end, and the session's thread.
+#[allow(clippy::type_complexity)]
+fn watched_session(
+    dir: &std::path::Path,
+    limit: Duration,
+) -> (
+    Arc<Enrollment>,
+    TcpStream,
+    std::thread::JoinHandle<io::Result<()>>,
+) {
+    use crate::trust::pki::Ca;
+    let site = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+    let key = KeyFile::generate().unwrap();
+    let (cert_der, _) = site.issue(&key.spki(), "Site", "authority").unwrap();
+    let authority = Arc::new(DeviceCreds {
+        key,
+        cert_der,
+        anchor: Arc::new(Anchor::new(site.cert_der()).unwrap()),
+    });
+    let key = KeyFile::load_or_create(&dir.join("device.key")).unwrap();
+    let (cert, _) = site.issue(&key.spki(), "Booth", "app").unwrap();
+    install_issued(dir, &site.cert_der(), &cert).unwrap();
+    let e = Enrollment::start(EnrollmentConfig {
+        discovery_server: String::new(),
+        state_dir: dir.to_path_buf(),
+        name: "Booth".into(),
+        role: DeviceRole::App,
+        passphrase: None,
+    })
+    .unwrap();
+    let (keep, kept) = std::sync::mpsc::channel();
+    let (addr, _seen) = stand_in(site.cert_der(), authority, Some(keep));
+    let (e2, creds) = (e.clone(), e.creds().unwrap());
+    let session = std::thread::spawn(move || {
+        let presence = super::connect::Presence::new(Duration::from_millis(100), limit);
+        e2.session_while(addr, creds, presence)
+    });
+    let tls = kept.recv_timeout(Duration::from_secs(20)).unwrap();
+    tls.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    (e, tls, session)
+}
+
+/// A session whose authority answers goes on; once it stops answering, its connection still
+/// open, the device ends the session itself. On every system: nothing here is TCP's doing.
+#[test]
+fn a_session_ends_when_the_authority_stops_answering() {
+    let dir = idn_common::testing::TempDir::new("idn-trust-silent");
+    let limit = Duration::from_secs(3);
+    let (e, mut tls, session) = watched_session(&dir, limit);
+    let asked = |tls: &mut TcpStream| {
+        while proto::recv(tls).unwrap().expect("open").name != proto::PING {}
+    };
+    let mut last = Instant::now();
+    for _ in 0..2 {
+        asked(&mut tls);
+        last = Instant::now();
+        proto::send(&mut tls, &Element::new(proto::PING_ANSWERED).to_xml()).unwrap();
+    }
+    asked(&mut tls);
+    assert!(!session.is_finished(), "answered: it goes on");
+    let r = session.join().unwrap();
+    assert!(last.elapsed() >= limit, "{:?}", last.elapsed());
+    let why = r.unwrap_err().to_string();
+    assert!(why.contains("doesn't answer any more"), "{why}");
+    // Its end of the connection is closed.
+    while let Ok(Some(_)) = proto::recv(&mut tls) {}
+    e.close();
+}
+
+/// An authority that doesn't know the question is asked once, as the session starts, and its
+/// session goes on however long it is quiet, until the connection ends.
+#[test]
+fn a_session_goes_on_with_an_authority_that_never_answers() {
+    let dir = idn_common::testing::TempDir::new("idn-trust-unasked");
+    let (e, mut tls, session) = watched_session(&dir, Duration::from_millis(100));
+    // (The device looks once a second: well past its question and the limit.)
+    let end = Instant::now() + Duration::from_secs(4);
+    tls.set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    // Another message of its changes nothing.
+    proto::send(&mut tls, "<idn_directory_change/>").unwrap();
+    let (mut partial, mut asked) = (Vec::new(), 0);
+    while Instant::now() < end {
+        match proto::recv_into(&mut tls, &mut partial, proto::MAX_MESSAGE) {
+            Ok(m) => asked += usize::from(m.expect("open").name == proto::PING),
+            Err(e) => assert!(crate::transport::is_poll_timeout(&e), "{e}"),
+        }
+    }
+    assert_eq!(asked, 1);
+    assert!(!session.is_finished());
+    drop(tls);
+    let _ = session.join().unwrap();
+    e.close();
 }
 
 /// An enrolled device speaks to its own site's authority only: not to one of another CA at
@@ -422,7 +562,7 @@ fn a_session_goes_to_the_sites_own_authority_only() {
         // (The authority itself is taken: the stand-in works.)
         (2, site.cert_der(), &creds("authority"), Seen::Taken),
     ] {
-        let (addr, seen) = stand_in(ca, as_kind.clone());
+        let (addr, seen) = stand_in(ca, as_kind.clone(), None);
         let why = match want {
             Seen::Closed => "a different site authority",
             Seen::Refused => "not the site authority",

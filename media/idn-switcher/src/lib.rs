@@ -35,6 +35,7 @@ pub(crate) mod gpu_hdr;
 pub mod gpu_scene;
 mod guard;
 mod json_num;
+pub mod mixing;
 pub mod show;
 /// The GPU reconstruction of SpeedHQ pictures (in `idn-shq-gpu`, shared with the OBS
 /// plugin).
@@ -50,13 +51,15 @@ pub mod scene;
 pub mod service;
 pub mod streams;
 pub mod title;
+mod way_back;
 
 pub use compose::{Direction, Kind};
 pub use engine::{
-    AudioSource, EngineEnd, FileStamp, InputTap, LastStage, MAX_GLOBAL_LAYERS, MAX_SLIDES, MIXES,
-    PictureLoader, STINGERS, SlideAction, Slideshow, Source, Stinger, Switcher, SwitcherConfig,
-    TapLevel, TimerAction, TimerMode, TitlePictureLoader, TitlePictureStamp, TracksTap, Trigger,
-    TriggerAction, TriggerEvent, View,
+    AudioSource, Deinterlace, DelayMemory, EngineEnd, FieldOrder, Fields, FileStamp, InputTap,
+    LastStage, MAX_GLOBAL_LAYERS, MAX_SLIDES, MIXES, PictureLoader, PlannedDelay, STINGERS,
+    SlideAction, Slideshow, Source, Stinger, Switcher, SwitcherConfig, TapLevel, TimerAction,
+    TimerMode, TitlePictureLoader, TitlePictureStamp, TracksTap, Trigger, TriggerAction,
+    TriggerEvent, View,
 };
 pub use frame::{Frame, Ycc};
 #[cfg(feature = "gpu")]

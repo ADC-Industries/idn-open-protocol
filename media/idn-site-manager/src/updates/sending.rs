@@ -1,6 +1,7 @@
 //! Which machines a release can reach, and sending it to them each the way it is reached.
 
 use super::*;
+use idn_open_protocol::update::INSTALLED_ALREADY;
 
 impl Updates {
     // ---- which machine, which way
@@ -89,9 +90,20 @@ impl Updates {
             .collect()
     }
 
-    /// Why machine `facts` doesn't take release `r` (another carrier or none, a track
-    /// that doesn't take it, an install under way); `None`: it does.
+    /// Why machine `facts` isn't sent release `r` with others: it can't take it
+    /// ([`unfit`](Self::unfit)), or has it. `None`: it is.
     pub(super) fn refusal(&self, fp: &str, facts: &UpdateFacts, r: &Release) -> Option<String> {
+        let m = &r.manifest;
+        self.unfit(fp, facts, r).or_else(|| {
+            // (Its Node would refuse it: as the first machine, that stopped the rollout.)
+            has_version(facts, &m.version)
+                .then(|| format!("{} {} {INSTALLED_ALREADY}", m.product, m.version))
+        })
+    }
+
+    /// Why machine `facts` can't take release `r` (another carrier or none, a track that
+    /// doesn't take it, an install under way); `None`: it can.
+    pub(super) fn unfit(&self, fp: &str, facts: &UpdateFacts, r: &Release) -> Option<String> {
         let (product, track) = (&r.manifest.product, &r.manifest.track);
         if facts.carrier.is_empty() {
             return Some(
@@ -197,7 +209,7 @@ impl Updates {
         downgrade: bool,
         by: &str,
     ) -> Result<Via, String> {
-        let (via, res) = match self.refusal(fp, facts, r) {
+        let (via, res) = match self.unfit(fp, facts, r) {
             Some(why) => (None, Err(why)),
             None => {
                 // The way it last went out on with no answer, if any.
@@ -229,7 +241,10 @@ impl Updates {
                     Tried::NoAnswer { sent: true, .. } => {
                         let on = unanswered_on.unwrap_or("lan");
                         self.withdraw_others(fp, on, by);
-                        let since = (r.manifest.version.clone(), Instant::now());
+                        let mut before = AtOffer::default();
+                        before.note(ways.first().map_or("lan", |w| w.name()), facts);
+                        before.on_lan_now();
+                        let since = (r.manifest.version.clone(), Instant::now(), before);
                         self.unanswered.lock_ok().insert(fp.to_owned(), since);
                         (Some(on), Ok(Via::Unanswered))
                     }
@@ -237,16 +252,29 @@ impl Updates {
                 }
             }
         };
+        self.audit_delivery(fp, r, when, by, via, &res);
+        res
+    }
+
+    /// How sending `r` to machine `fp` went, in the audit (`via`: the way, if it went).
+    pub(super) fn audit_delivery(
+        &self,
+        fp: &str,
+        r: &Release,
+        when: &str,
+        by: &str,
+        via: Option<&str>,
+        res: &Result<Via, String>,
+    ) {
         self.audit(
             by,
             fp,
             "update.delivery",
             json!({
                 "product": r.manifest.product, "version": r.manifest.version, "when": when,
-                "via": via, "result": delivery_state(&res), "why": res.as_ref().err(),
+                "via": via, "result": delivery_state(res), "why": res.as_ref().err(),
             }),
         );
-        res
     }
 
     /// Anything held for machine `fp` on the ways other than `kept` withdrawn: the newest
@@ -258,6 +286,29 @@ impl Updates {
             }
         }
     }
+}
+
+/// Whether a machine reports that it has `version`: installed from here, or gone back to.
+fn has_version(facts: &UpdateFacts, version: &str) -> bool {
+    facts
+        .update
+        .as_ref()
+        .is_some_and(|(s, v)| v == version && matches!(s.as_str(), "done" | "rolled_back"))
+}
+
+/// Whether a machine refused `version` when last offered it, as it had it then. It may have
+/// another by now (its report stays until the next offer): asked all the same, but not as the
+/// first.
+pub(super) fn had_version(facts: &UpdateFacts, version: &str) -> bool {
+    facts
+        .update
+        .as_ref()
+        .is_some_and(|(s, v)| v == version && s == "failed" && has_it(&facts.error))
+}
+
+/// Whether a refusal with `why` says that the machine has the version.
+pub(super) fn has_it(why: &str) -> bool {
+    why.contains(INSTALLED_ALREADY)
 }
 
 /// The way a release went to a machine, as the API and the audit say it (`lan`, `link`;

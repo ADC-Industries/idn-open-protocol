@@ -13,6 +13,7 @@ use crate::refused::{self, Code};
 use crate::server::{Change, NodeCore};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::discovery::{Browser, BrowserConfig};
+use idn_open_protocol::input::FoundBy;
 use idn_web::{self as web, Request, Response, Sessions};
 use serde_json::{Value, json};
 use std::io;
@@ -440,6 +441,7 @@ impl State {
                         interface,
                         discovery_server: Some(sv.clone()),
                         secure: None,
+                        mdns_fallback: None,
                     })
                     .map_err(|e| format!("Discovery Server {sv}: {e}")),
                 );
@@ -449,11 +451,13 @@ impl State {
         let (_, browsers, since) = b.as_ref().expect("set above");
         let mut all = std::collections::BTreeMap::new();
         let mut errors = Vec::new();
-        for br in browsers {
+        // (The Discovery Server's first: a name both have is the site's.)
+        let by = [FoundBy::LocalNetwork, FoundBy::Site];
+        for (br, by) in browsers.iter().zip(by).rev() {
             match br {
                 Ok(br) => {
                     for x in br.sources() {
-                        all.entry(x.name.clone()).or_insert(x);
+                        all.entry(x.name.to_lowercase()).or_insert((x, by));
                     }
                 }
                 Err(e) => errors.push(e.clone()),
@@ -468,9 +472,10 @@ impl State {
         }
         Value::Array(
             all.into_values()
-                .map(|x| {
+                .map(|(x, by)| {
                     json!({
                         "name": x.name,
+                        "found_by": by.name(),
                         "address": x.addr.map(|a| a.to_string()),
                         "port": x.port,
                         "idn": !x.idn_ext.is_empty(),

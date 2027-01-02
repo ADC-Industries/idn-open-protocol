@@ -2,8 +2,9 @@
 //! connection Voice already has. The program takes requests as a [`DataHost`]
 //! ([`Voice::set_data_host`](crate::Voice::set_data_host)) and pushes with
 //! [`Voice::send_data`](crate::Voice::send_data). Voice reads no payload, keeps none and
-//! shows none: the `Debug` of these types gives sizes alone. At most once, and nothing is
-//! kept for someone who isn't connected.
+//! shows none: the `Debug` of these types gives sizes alone. At most once. A push is kept
+//! for a client that acknowledges them until it has (`pushes.rs`), for `data_keep_s` at
+//! most; nothing is kept for any other.
 //!
 //! Here too, what waits for one connection (`DataQueue`) and the pieces a long message
 //! travels in on a WebSocket. The hub's side is in `hub/data.rs`.
@@ -13,6 +14,7 @@ use idn_common::code::{Code, Refusal};
 use idn_common::sync::LockOk as _;
 use idn_voice_audio::data::{Joined, Joiner, cut};
 use idn_voice_audio::hello::DATA_MAX_BYTES;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::fmt;
@@ -114,8 +116,60 @@ pub enum SessionEvent {
     Ended,
 }
 
-/// The program's side of app data. Neither call may block: they come on the threads that
-/// carry everyone's sound. Both may call back into Voice.
+/// What became of a push for one session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PushState {
+    /// Kept: its app hasn't acknowledged it yet. The one state that isn't final.
+    Waiting,
+    /// The app has it.
+    Delivered,
+    /// Not acknowledged within `data_keep_s`, or let go before (past the limits kept, the
+    /// person signed out). It may have arrived all the same.
+    NotInTime,
+    /// Handed to the session's connection, and nothing more is known: the client doesn't
+    /// acknowledge, or the site keeps no pushes (`data_keep_s` 0).
+    NoAck,
+}
+
+impl PushState {
+    /// As in JSON.
+    pub fn word(self) -> &'static str {
+        match self {
+            PushState::Waiting => "waiting",
+            PushState::Delivered => "delivered",
+            PushState::NotInTime => "not_in_time",
+            PushState::NoAck => "no_ack",
+        }
+    }
+}
+
+/// One push and one session it was for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataDelivery {
+    /// The push ([`DataPushed::push`]).
+    pub push: u64,
+    /// Whose session ([`DataFrom::key`]).
+    pub key: String,
+    /// The session it was handed to, or whose app it was kept for. (An app back on a new
+    /// session may have had it there: this is still the first one.)
+    pub session: u64,
+    pub state: PushState,
+}
+
+/// What [`Voice::send_data`](crate::Voice::send_data) did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataPushed {
+    /// The sessions connected then, which it was handed to.
+    pub sessions: usize,
+    /// The push's id: up to 2^53, and above every one before.
+    pub push: u64,
+    /// The apps away then that it is kept for, should they be back in time.
+    pub kept: usize,
+}
+
+/// The program's side of app data. None of these calls may block: they come on the threads that
+/// carry everyone's sound. All may call back into Voice.
 pub trait DataHost: Send + Sync + 'static {
     /// A request from a session, answered through `answer` whenever the answer is there.
     fn request(&self, r: DataRequest, answer: DataReply);
@@ -123,6 +177,9 @@ pub trait DataHost: Send + Sync + 'static {
     /// A handset given another driver has ended for the one and started for the other,
     /// with the same number.
     fn session(&self, what: SessionEvent, who: DataFrom);
+    /// What became of a push for one session: once for each, never
+    /// [`PushState::Waiting`]. It may come before `send_data` has returned.
+    fn delivered(&self, _d: DataDelivery) {}
 }
 
 /// The site's limits for app data now.
@@ -176,7 +233,7 @@ pub(crate) fn status_ok(s: &str) -> bool {
     (1..=32).contains(&s.len()) && s.bytes().all(fits)
 }
 
-/// Pushes waiting for one connection at most; past it the oldest goes.
+/// Pushes without a number waiting for one connection at most; past it the oldest goes.
 const PUSHES_WAITING: usize = 32;
 /// Answers waiting for one connection at most, bytes (its client asks faster than it
 /// reads).
@@ -194,10 +251,31 @@ pub(crate) struct Item {
     pub piece: usize,
 }
 
+impl Item {
+    /// The same message with its push's number in it.
+    fn numbered(&self, seq: u64) -> Item {
+        let rest = self.text.strip_prefix('{').unwrap_or_default();
+        Item {
+            text: format!("{{\"seq\":{seq},{rest}").into(),
+            piece: self.piece,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Answer,
+    /// To a client that doesn't acknowledge.
+    Push,
+    /// Kept in `pushes.rs` under this number, which bounds them.
+    Numbered(u64),
+}
+
 #[derive(Default)]
 struct Waiting {
-    /// In order; `true`: a push.
-    q: VecDeque<(Item, bool)>,
+    /// In order.
+    q: VecDeque<(Item, Kind)>,
+    /// Those without a number.
     pushes: usize,
     answers: usize,
 }
@@ -229,17 +307,41 @@ impl DataQueue {
         let mut w = self.w.lock_ok();
         let mut lost = 0;
         if w.pushes >= PUSHES_WAITING
-            && let Some(i) = w.q.iter().position(|(_, push)| *push)
+            && let Some(i) = w.q.iter().position(|(_, kind)| *kind == Kind::Push)
         {
             w.q.remove(i);
             w.pushes -= 1;
             lost = 1;
         }
-        w.q.push_back((item, true));
+        w.q.push_back((item, Kind::Push));
         w.pushes += 1;
         drop(w);
         self.wake();
         lost
+    }
+
+    /// Queues a push that is kept under number `seq`.
+    pub fn push_numbered(&self, seq: u64, item: Item) {
+        let mut w = self.w.lock_ok();
+        w.q.push_back((item, Kind::Numbered(seq)));
+        drop(w);
+        self.wake();
+    }
+
+    /// The pushes numbered `seqs` aren't kept any more: not sent if they still wait.
+    pub fn forget(&self, seqs: &[u64]) {
+        let gone = |k: &Kind| matches!(k, Kind::Numbered(n) if seqs.contains(n));
+        self.w.lock_ok().q.retain(|(_, kind)| !gone(kind));
+    }
+
+    /// Queues all that are kept once more, in place of those that wait.
+    pub fn resend(&self, kept: Vec<(u64, Item)>) {
+        let mut w = self.w.lock_ok();
+        w.q.retain(|(_, kind)| !matches!(kind, Kind::Numbered(_)));
+        let kept = kept.into_iter();
+        w.q.extend(kept.map(|(seq, item)| (item, Kind::Numbered(seq))));
+        drop(w);
+        self.wake();
     }
 
     /// Queues an answer; `false`: too much of them waits.
@@ -249,7 +351,7 @@ impl DataQueue {
             return false;
         }
         w.answers += item.text.len();
-        w.q.push_back((item, false));
+        w.q.push_back((item, Kind::Answer));
         drop(w);
         self.wake();
         true
@@ -262,11 +364,11 @@ impl DataQueue {
             return None;
         }
         let mut w = self.w.lock_ok();
-        let (item, push) = w.q.pop_front()?;
-        if push {
-            w.pushes -= 1;
-        } else {
-            w.answers -= item.text.len();
+        let (item, kind) = w.q.pop_front()?;
+        match kind {
+            Kind::Answer => w.answers -= item.text.len(),
+            Kind::Push => w.pushes -= 1,
+            Kind::Numbered(seq) => return Some(item.numbered(seq)),
         }
         Some(item)
     }
@@ -454,5 +556,40 @@ mod tests {
         assert_eq!(q.push(item("a")), 0);
         let big = item(&"x".repeat(ANSWERS_WAITING));
         assert!(q.answer(big.clone()) && !q.answer(big));
+    }
+
+    /// A kept push goes out with its number in it; one let go of meanwhile doesn't, and
+    /// sent again each is there once, in order, behind the answers.
+    #[test]
+    fn a_kept_push_goes_out_with_its_number() {
+        let q = DataQueue::default();
+        for seq in 1..=3 {
+            q.push_numbered(seq, item(r#"{"t":"data","topic":"x"}"#));
+        }
+        assert!(q.answer(item("answer")));
+        q.forget(&[1]);
+        let first = q.take(false).unwrap();
+        let v: Value = serde_json::from_str(&first.text).unwrap();
+        assert_eq!(v, json!({"t": "data", "topic": "x", "seq": 2}));
+        q.resend(vec![(2, item("{}")), (3, item("{\"a\":0}"))]);
+        let all: Vec<String> = std::iter::from_fn(|| q.take(false))
+            .map(|i| i.text.to_string())
+            .collect();
+        assert_eq!(all[0], "answer");
+        assert_eq!(all[2], r#"{"seq":3,"a":0}"#);
+        assert_eq!(all.len(), 3);
+    }
+
+    /// The words programs read, one way and the other.
+    #[test]
+    fn a_state_s_word_is_its_json() {
+        use PushState::{Delivered, NoAck, NotInTime, Waiting};
+        for s in [Waiting, Delivered, NotInTime, NoAck] {
+            assert_eq!(serde_json::to_value(s).unwrap(), s.word());
+            assert_eq!(
+                serde_json::from_value::<PushState>(json!(s.word())).unwrap(),
+                s
+            );
+        }
     }
 }

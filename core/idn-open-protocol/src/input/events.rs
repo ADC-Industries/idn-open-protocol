@@ -1,17 +1,23 @@
 //! What an input delivers: pictures, sound, compressed media, events, and its statistics.
 
 use super::*;
+use crate::picture::{Depth, PictureDesc};
+use idn_common::waiting::Age;
 
 /// A decoded picture: a whole frame, an interlaced source's too (its two fields woven,
 /// [`VideoHeader::interlaced`] true); one field of it with [`InputConfig::raw_fields`].
 #[derive(Debug, Clone)]
 pub struct VideoIn {
     /// The picture's colour description: colour space, range, bit depth. The defaults
-    /// (BT.709 SDR, limited range, 8 bits) apply where the source says nothing.
+    /// (BT.709 SDR, limited range, 8 bits) apply where the source says nothing. Of
+    /// compressed video whose source says nothing: what the video itself declares; and 10
+    /// bits at least where the picture came with more than 8.
     pub color: crate::ext::ColorInfo,
     /// Frame information: size, frame rate, timestamps, per-frame metadata.
     pub header: VideoHeader,
-    /// The decoded Y'CbCr planes (and alpha, for sources with alpha).
+    /// The decoded Y'CbCr planes (and alpha, for sources with alpha). With
+    /// [`InputConfig::precise_only`] a picture's 8-bit planes may have sizes and no samples:
+    /// those are in [`precise`](Picture::precise).
     pub picture: Picture,
     /// The picture as RGBA, `width * height * 4` bytes, if [`InputConfig::rgba`] asked
     /// for it. Give the buffer back with [`Input::recycle_rgba`] when done with it.
@@ -22,8 +28,11 @@ pub struct VideoIn {
     /// How the frame arrived: `squic` (encrypted QUIC), `quic`, `tcp`, `udp`,
     /// `multicast` or `control`.
     pub via: &'static str,
-    /// When the frame arrived here.
+    /// When the frame arrived here, whole and not yet decoded.
     pub received: Instant,
+    /// When it was handed over to the application, decoded (with [`InputConfig::sync`]: at
+    /// its moment): from here it waits for [`Input::recv`].
+    pub ready: Instant,
     /// The CPU time decoding this SpeedHQ picture took, on every thread that worked on it
     /// (to coefficients only, with [`InputConfig::coefficients`]); zero for pictures
     /// decoded otherwise. For choosing between decoders by what they cost.
@@ -34,7 +43,8 @@ pub struct VideoIn {
     /// GPU when [`gpu`](Self::gpu) holds it) and for a decoder that doesn't say.
     pub decoder: &'static str,
     /// The picture on the GPU (`gpu/1`, §E.27; [`InputConfig::gpu`]): then
-    /// [`picture`](Self::picture)'s planes have their sizes and no samples.
+    /// [`picture`](Self::picture)'s planes have their sizes and no samples. Its
+    /// [`desc`](crate::gpu::GpuPicture::desc) says its depth and colours.
     #[cfg(feature = "gpu")]
     pub gpu: Option<crate::gpu::GpuPicture>,
     /// With [`InputConfig::sync`] (`sync/1`, §E.14): the moment this picture should be on
@@ -47,6 +57,28 @@ pub struct VideoIn {
     /// clock is usable, else the system's. For lining up with other machines. `None` for
     /// unsynced inputs.
     pub present_site_us: Option<i64>,
+}
+
+impl VideoIn {
+    /// What the picture is: layout, size, depth and colours ([`rgb`](Self::rgb)): the one on
+    /// the GPU's when it is there, else 16 bits when it has
+    /// [`precise`](crate::shq::Picture::precise) planes or comes as coefficients to be made
+    /// so ([`CoefPicture::depth`](crate::shq::CoefPicture::depth)), and 8 otherwise.
+    pub fn desc(&self) -> PictureDesc {
+        #[cfg(feature = "gpu")]
+        if let Some(g) = &self.gpu {
+            return g.desc;
+        }
+        let p = &self.picture;
+        let (w, h) = (p.width as u32, p.height as u32);
+        let asked = p.coefficients.as_ref().map(|c| c.depth);
+        if p.precise.is_some() || asked == Some(Depth::Sixteen) {
+            PictureDesc::sixteen(p.fourcc, w, h, self.color.bits)
+        } else {
+            PictureDesc::eight(p.fourcc, w, h)
+        }
+        .with_color(self.rgb)
+    }
 }
 
 /// One H.264/HEVC access unit from an NDI|HX source, for your decoder. Delivered in
@@ -232,6 +264,15 @@ pub enum InputEvent {
     /// Something went wrong but the input carries on, e.g. a frame that failed to
     /// decode, or encrypted media falling back to the control connection.
     Error(String),
+    /// The source sends over two networks at once ([`crate::roads`]), and how many of them
+    /// this input runs on has changed: pictures and sound went on meanwhile. Each road's
+    /// figures are in [`InputStats::roads`].
+    Networks {
+        /// 2, or 1: running on one network, the next fault on it is heard and seen.
+        up: u8,
+        /// Which network went or came back and why, to show or log.
+        text: String,
+    },
     /// Diagnostics: what was offered, which transport was chosen, retries. Usually only
     /// logged.
     Log(String),
@@ -266,6 +307,54 @@ impl InputEvent {
         let us = u64::from(h.samples) * 1_000_000 / u64::from(h.sample_rate.max(1));
         Some(Duration::from_micros(us).max(LEAST_SOUND))
     }
+}
+
+impl VideoIn {
+    /// How long ago its source stamped it: the picture's age from the moment it was handed
+    /// to the source's output (or captured, where the source stamps that), every delay on
+    /// the way included. Known only while the source and this machine go by the same site
+    /// clock (idn-clock.md §C.3); `None` too for a stamp over a minute old, which is no such
+    /// moment.
+    pub fn age(&self) -> Option<Duration> {
+        crate::node::clock::stamped_ago(self.header.timestamp, self.header.metadata.as_deref())
+    }
+}
+
+/// An input's pictures, stage by stage: how old they were, over about the last second, and
+/// those waiting for the application ([`InputStats::pictures`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PictureFigures {
+    /// Their age as they arrived ([`VideoIn::age`]): the source's own part and the
+    /// network's. `None` where the source isn't on this machine's clock, or none came.
+    pub arrived: Option<Age>,
+    /// From their arrival until they were decoded and handed over (with sync: until their
+    /// moment).
+    pub ready: Option<Age>,
+    /// Their age as the application took them ([`Input::recv`]).
+    pub taken: Option<Age>,
+    /// Decoded pictures waiting for the application now, and how long the oldest has waited.
+    /// Those dropped are in [`InputStats::video_dropped`].
+    pub waiting: usize,
+    /// How long the oldest of those has waited.
+    pub oldest: Duration,
+}
+
+/// The pictures of a source on this machine, taken from its shared memory or its GPU
+/// ([`InputStats::ring`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RingFigures {
+    /// Never had: written over by the source before they were copied here or while they
+    /// were, or left only on its GPU where this input doesn't take them. Counted in
+    /// [`InputStats::dropped`] and [`InputStats::video_dropped`] too.
+    pub gone: usize,
+    /// Passed over for a newer one that was there already ([`InputStats::late`] too).
+    pub passed: usize,
+    /// How long it takes to copy one here, over about the last ten.
+    pub copy: Duration,
+    /// The longest that took since the input opened, those gone meanwhile with them.
+    pub copy_longest: Duration,
 }
 
 /// Counters and connection details, from [`Input::stats`]. Counters run for the life
@@ -303,10 +392,17 @@ pub struct InputStats {
     /// The same for blocks of sound.
     pub audio_lost: usize,
     /// Media events dropped because the application didn't read them in time (see
-    /// [`InputConfig::queue`] and [`InputConfig::sound_queue`]).
+    /// [`InputConfig::queue`] and [`InputConfig::sound_queue`]), or this input didn't take
+    /// them in time from a source on this machine ([`RingFigures::gone`], and blocks of sound)
+    /// or from an output of the same program (blocks of sound; its pictures are in
+    /// [`late`](Self::late)).
     pub dropped: usize,
     /// Of those, pictures (the rest is blocks of sound).
     pub video_dropped: usize,
+    /// How old the pictures are at each stage, and those waiting now.
+    pub pictures: PictureFigures,
+    /// Those of a source on this machine, through its shared memory or its GPU.
+    pub ring: RingFigures,
     /// Pictures not decoded because a newer one had already arrived: this machine (or
     /// this input's thread) couldn't keep up, so the input stays current instead of
     /// falling behind.
@@ -348,6 +444,11 @@ pub struct InputStats {
     pub site_trust: bool,
     /// The encryption is between computers linked to each other (`pair/1`, §E.28).
     pub linked: bool,
+    /// Where the source's name was last found: on the site's list, or on the local network
+    /// (mDNS; in a site, because its list doesn't have the name:
+    /// [`InputConfig::mdns_fallback`]). `None`: not found yet, or the source was given by
+    /// address.
+    pub found_by: Option<FoundBy>,
     /// The session's peer, authenticated: its key's fingerprint (site trust, a linked
     /// computer, or the IDN link's peer). For a viewer that must know whom it sends its
     /// keyboard to.
@@ -366,6 +467,11 @@ pub struct InputStats {
     /// Messages counted by kind and transport, e.g. `"video via quic"`, for
     /// diagnostics.
     pub via: BTreeMap<String, usize>,
+    /// With a source that sends over two networks at once ([`crate::roads`]), each road of
+    /// the session: whether it carries, what came first over it, what was lost on it. One
+    /// alone, or one that isn't [`up`](RoadStats::up): running on one network. Empty with a
+    /// source on one network as ever.
+    pub roads: Vec<RoadStats>,
 }
 
 #[cfg(test)]

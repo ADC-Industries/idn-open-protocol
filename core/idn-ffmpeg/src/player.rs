@@ -40,6 +40,7 @@ use crate::ffi::{
     Demuxer, Description, FileDecoder, Frame, FrameRef, ReadPacket, Resampler, Scaler, StreamInfo,
     address_wait,
 };
+use crate::places::Places;
 use crate::steps;
 pub use crate::steps::{Look, Playing, Watch};
 use ffmpeg_sys_next as ff;
@@ -72,6 +73,8 @@ use on_time::{Facts, HandingOver, OnTime};
 pub(crate) use passthrough::*;
 use pick::{Pick, fourcc_of};
 
+#[cfg(all(feature = "gpu", target_os = "linux"))]
+mod on_gpu;
 mod on_time;
 mod play_audio;
 mod play_control;
@@ -121,8 +124,7 @@ pub struct PlayerConfig {
     /// default): at it, reading waits for one to be shown, but for two pictures at least,
     /// and while a file with sound has hardly any of it left (one that stores its sound
     /// after its pictures). About 300 ms are read ahead below it; a 2160p picture of 10 bits
-    /// takes 37 MB, its 8-bit rounding included, one of 8 bits 12 MB. Pictures kept on the
-    /// GPU aren't counted.
+    /// takes 25 MB, one of 8 bits 12 MB. Pictures kept on the GPU aren't counted.
     pub read_ahead_mb: u32,
     /// Where in the file it starts (default: at its beginning): as sought there before its
     /// first picture, which isn't shown.
@@ -210,8 +212,8 @@ pub struct PlayerStatus {
     /// Times the decoder rested until a keyframe to keep up with the sound (a file with
     /// sound whose pictures came out over four frames late).
     pub caught_up: u64,
-    /// Failures to decode or convert a picture, also those not logged: a video nothing here
-    /// decodes is said once.
+    /// Failures to decode or convert a picture or to hand it over, also those not logged: a
+    /// video nothing here decodes is said once.
     pub video_errors: u64,
     /// What its clock runs at: `"site"` (the site clock's rate, while this machine's is
     /// usable) or `"own"` (this machine's).
@@ -489,10 +491,20 @@ impl FilePlayer {
 
     /// The application's GPU (its wgpu device): while only this process's inputs on it
     /// take the output's pictures ([`Output::gpu_only`]), pictures decoded on the GPU
-    /// (VA-API) stay there, never downloaded (§E.27). `None` stops it.
+    /// (VA-API) stay there, never downloaded (§E.27): in 16 bits a sample those that go out
+    /// in 10 ([`PlayerConfig::ten_bit`]), which the output then rounds on this GPU for inputs
+    /// that take 8 ([`Output::use_gpu`]: called by the player when the first one comes). A
+    /// picture to be turned, or in full range, is downloaded. `None` stops it.
     #[cfg(feature = "gpu")]
     pub fn use_gpu(&self, gpu: Option<idn_open_protocol::gpu::GpuHandIn>) {
-        *self.ctl.gpu.lock_ok() = gpu;
+        use idn_open_protocol::gpu::device_key;
+        let was = std::mem::replace(&mut *self.ctl.gpu.lock_ok(), gpu.clone());
+        // (The output may have the one given before, for pictures above 8 bits: it goes along.)
+        if let (Some(was), Some(has)) = (was, self.out.gpu())
+            && device_key(&was.device) == device_key(&has.device)
+        {
+            self.out.use_gpu(gpu);
+        }
     }
 
     pub fn pause(&self) {
@@ -540,9 +552,9 @@ pub(crate) struct PassThrough {
 /// Something to hand over at its time.
 enum Item {
     Video(Sent),
-    /// A picture kept on the GPU (§E.27): its sizes, and it there.
+    /// A picture kept on the GPU (§E.27).
     #[cfg(all(feature = "gpu", target_os = "linux"))]
-    VideoGpu(PlanarFrame, idn_open_protocol::gpu::GpuPicture),
+    VideoGpu(on_gpu::Kept),
     /// Decoded sound, with the file's own AAC frame when it has one (§E.19.2).
     Audio(AudioBlock, Option<CodedAudio>),
 }
@@ -592,10 +604,9 @@ struct Play {
     scaled: Option<Frame>,
     /// Download target for GPU frames converted on this thread.
     sw: Frame,
-    /// Pictures the GPU decodes converted there (made when first wanted; `Err`: this GPU or
-    /// file can't, not tried again).
+    /// Pictures the GPU decodes converted there (made when first wanted).
     #[cfg(all(feature = "gpu", target_os = "linux"))]
-    va: Option<Result<crate::va_gpu::VaToGpu, ()>>,
+    va: Option<on_gpu::ToGpu>,
     /// What was last said about keeping pictures on the GPU.
     #[cfg(all(feature = "gpu", target_os = "linux"))]
     va_said: Option<bool>,
@@ -608,6 +619,9 @@ struct Play {
     resampler: Option<Resampler>,
     /// What waits for its time, and the clock: handed over by a thread of its own.
     due: Arc<OnTime>,
+    /// Where the output's sound has got to on the sound clock's timeline: a list's items, one
+    /// after another on its output, have one between them.
+    places: Arc<Mutex<Places>>,
     coded: crate::coded::CodedByPts<CodedPicture>,
     /// Pictures above `PlayerConfig::picture_rate`, left out.
     thin: Option<Thin>,
@@ -819,6 +833,7 @@ impl Play {
             adec,
             pass,
             due: OnTime::new(out.timecode_now(), paused, start_us),
+            places: Arc::default(),
             out,
             ctl,
             cfg,
@@ -873,7 +888,13 @@ impl Play {
             sound: self.astream.is_some(),
             looped: self.cfg.looped,
         };
-        let out = HandingOver::start(self.due.clone(), self.out.clone(), self.ctl.clone(), file)?;
+        let out = HandingOver::start(
+            self.due.clone(),
+            self.out.clone(),
+            self.places.clone(),
+            self.ctl.clone(),
+            file,
+        )?;
         while !self.ctl.stop.load(Ordering::Relaxed) {
             if out.gone() && !self.ctl.stop.load(Ordering::Relaxed) {
                 return Err(io::Error::other("the thread that hands it over ended"));

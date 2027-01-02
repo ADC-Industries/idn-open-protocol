@@ -134,6 +134,46 @@ impl Service {
         Ok(json!({}))
     }
 
+    /// The memory delayed pictures may take, MiB, and who pays where it isn't enough: {"whole",
+    /// "held_mb", "delay_mb", "gpu_mb", "gpu_total_mb"}, one at least, a figure of 0 as the
+    /// switcher was started; kept for the next start.
+    pub(super) fn cmd_delay_memory(&self, c: &Call<'_>) -> Result<Value, String> {
+        let mb = |k: &str| match &c.v[k] {
+            Value::Null => Ok(None),
+            v => (v.as_u64().and_then(|n| u32::try_from(n).ok()).map(Some))
+                .ok_or_else(|| format!("{k}: a whole number of MiB")),
+        };
+        let change = crate::DelayMemory {
+            whole: c.v["whole"].as_bool(),
+            held_mb: mb("held_mb")?,
+            delay_mb: mb("delay_mb")?,
+            gpu_mb: mb("gpu_mb")?,
+            gpu_total_mb: mb("gpu_total_mb")?,
+        };
+        if change == Default::default() {
+            return Err(
+                "whole: true or false; held_mb, delay_mb, gpu_mb, gpu_total_mb: MiB".into(),
+            );
+        }
+        c.sw.set_delay_memory(change)?;
+        self.save_delay_memory();
+        Ok(json!({}))
+    }
+
+    /// Whether sources the site's list doesn't have are looked for on the local network:
+    /// {"on": true|false}, or null for what the switcher was started with; kept for the next
+    /// start.
+    pub(super) fn cmd_mdns_fallback(&self, c: &Call<'_>) -> Result<Value, String> {
+        let on = match c.v.get("on") {
+            Some(Value::Null) => None,
+            Some(Value::Bool(on)) => Some(*on),
+            _ => return Err("on: true, false or null".into()),
+        };
+        c.sw.mdns_fallback(on)?;
+        self.save_network();
+        Ok(json!({}))
+    }
+
     /// The compositor's chroma (§S.2a): {"setting": "auto"|"422"|"420", "graphics_422",
     /// "hold_s"}, each optional; kept for the next start.
     pub(super) fn cmd_compositor_chroma(&self, c: &Call<'_>) -> Result<Value, String> {
@@ -149,6 +189,24 @@ impl Service {
             v["hold_s"].as_f64().map(|h| h as f32),
         )?;
         self.save_chroma();
+        Ok(json!({}))
+    }
+
+    /// How the compositor mixes the program (§S.9): {"setting": "auto"|"linear"|"coded",
+    /// "knee", "peak_nits"}, each optional; kept for the next start.
+    pub(super) fn cmd_compositor_mixing(&self, c: &Call<'_>) -> Result<Value, String> {
+        let v = c.v;
+        let setting = match &v["setting"] {
+            Value::Null => None,
+            Value::String(s) => Some(crate::mixing::MixingSetting::parse(s)?),
+            _ => return Err("setting: auto, linear or coded".into()),
+        };
+        c.sw.set_compositor_mixing(
+            setting,
+            v["knee"].as_f64().map(|k| k as f32),
+            v["peak_nits"].as_f64().map(|n| n as f32),
+        )?;
+        self.save_mixing();
         Ok(json!({}))
     }
 

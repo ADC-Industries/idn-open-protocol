@@ -143,7 +143,8 @@ pub struct Cue {
     pub kind: String,
     /// Its planned length, seconds.
     pub length: Option<f64>,
-    /// Goes on to the next cue by itself this long after it fired, seconds.
+    /// Goes on to the next cue by itself this long after it fired, seconds (only then:
+    /// [`Runner::follow_due`]).
     pub follow: Option<f64>,
     pub actions: Vec<Action>,
 }
@@ -293,6 +294,9 @@ pub struct Runner {
     pub current: Option<(usize, Instant)>,
     /// The cue Go fires (`None`: the end).
     pub next: Option<usize>,
+    /// The current cue's follow time passed with nothing to go on to, or was past already as
+    /// it was set: it fires nothing more until the cue fires again.
+    follow_spent: bool,
     /// The show's version, once asked for.
     version: Option<u64>,
 }
@@ -305,6 +309,7 @@ impl Runner {
             show,
             current: None,
             next,
+            follow_spent: false,
             version: None,
         }
     }
@@ -335,6 +340,7 @@ impl Runner {
     /// Fires cue `k` (its actions are the caller's to run) and stands by on the one after.
     pub fn fire(&mut self, k: usize) {
         self.current = Some((k, Instant::now()));
+        self.follow_spent = false;
         self.next = Self::playable_from(&self.show, k + 1);
     }
 
@@ -346,11 +352,13 @@ impl Runner {
         Some(k)
     }
 
-    /// Stands by on cue `k` (nothing fires).
+    /// Stands by on cue `k` (nothing fires: a follow time that has passed is spent; one still
+    /// ahead goes on to this cue).
     pub fn standby(&mut self, k: usize) -> Result<(), String> {
         if k >= self.show.cues.len() {
             return Err(format!("cues are 1 to {}", self.show.cues.len()));
         }
+        self.follow_spent |= self.follow_passed();
         self.next = Self::playable_from(&self.show, k);
         Ok(())
     }
@@ -359,9 +367,11 @@ impl Runner {
     /// exist.
     pub fn replace(&mut self, show: Show) {
         let n = show.cues.len();
+        let (follow, spent) = self.follow_before_edit();
         self.show = show;
         self.version = None;
         self.current = self.current.filter(|(k, _)| *k < n);
+        self.follow_after_edit(follow, spent);
         self.next = match self.next {
             Some(k) if k < n => Self::playable_from(&self.show, k),
             _ if self.current.is_none() => Self::playable_from(&self.show, 0),
@@ -385,6 +395,7 @@ impl Runner {
                 .count()
         };
         let was = self.current;
+        let (follow, spent) = self.follow_before_edit();
         self.current = self.current.and_then(|(k, at)| new_of(k).map(|j| (j, at)));
         self.next = match (self.next, was) {
             (Some(k), _) => Self::playable_from(&show, new_of(k).unwrap_or_else(|| in_place_of(k))),
@@ -396,21 +407,44 @@ impl Runner {
         };
         self.show = show;
         self.version = None;
+        self.follow_after_edit(follow, spent);
     }
 
-    /// The current cue's follow time has passed: Go now.
+    /// The current cue's follow time has passed: Go now. Good for that one moment: with no
+    /// next cue as it passes it is spent, and a cue made the next one later (stood by on,
+    /// added) doesn't fire by itself.
     pub fn follow_due(&self) -> bool {
-        self.current.is_some_and(|(k, at)| {
-            self.next.is_some()
-                && self
-                    .show
-                    .cues
-                    .get(k)
-                    .and_then(|c| c.follow)
-                    .is_some_and(|f| {
-                        Duration::try_from_secs_f64(f).is_ok_and(|d| at.elapsed() >= d)
-                    })
+        self.next.is_some() && !self.follow_spent && self.follow_passed()
+    }
+
+    /// The current cue's follow time, if it has one.
+    fn follow(&self) -> Option<f64> {
+        let (k, _) = self.current?;
+        self.show.cues.get(k)?.follow
+    }
+
+    /// Whether the current cue has a follow time and it has passed.
+    fn follow_passed(&self) -> bool {
+        self.current.zip(self.follow()).is_some_and(|((_, at), f)| {
+            Duration::try_from_secs_f64(f).is_ok_and(|d| at.elapsed() >= d)
         })
+    }
+
+    /// Before an edit of the cues: the current cue's follow time, and whether it is spent
+    /// (one that has only just passed, its next cue not fired yet, isn't).
+    fn follow_before_edit(&self) -> (Option<f64>, bool) {
+        let passed = self.next.is_none() && self.follow_passed();
+        (self.follow(), self.follow_spent || passed)
+    }
+
+    /// After an edit of the cues, with what [`follow_before_edit`](Self::follow_before_edit)
+    /// gave: another follow time counts if it is still ahead, and is spent if past already.
+    fn follow_after_edit(&mut self, was: Option<f64>, spent: bool) {
+        self.follow_spent = if self.follow() == was {
+            spent
+        } else {
+            self.follow_passed()
+        };
     }
 
     /// For the state: the places, and how long the current cue has run.

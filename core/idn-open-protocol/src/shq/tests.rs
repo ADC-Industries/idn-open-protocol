@@ -105,6 +105,106 @@ fn coefficients_reconstruct_to_the_decoded_picture() {
     }
 }
 
+/// A picture above 8 bits, coded: flat stripes an eighth of a step apart on the left, a ramp
+/// with grain on the right. With `short_dc` its 8-bit rounding instead, coded so.
+pub(super) fn coded_deep(
+    fourcc: Fourcc,
+    w: usize,
+    h: usize,
+    short_dc: bool,
+) -> (VideoParams, Vec<u8>) {
+    use encode::{EncodeInput, EncodeOptions, encode};
+    let mut seed = 0x9e37_79b9u32 ^ (w * h) as u32;
+    let deep: Vec<Plane16> = fourcc
+        .plane_sizes(w, h)
+        .into_iter()
+        .map(|(pw, ph)| Plane16 {
+            width: pw,
+            height: ph,
+            data: (0..pw * ph)
+                .map(|i| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    let (x, y) = (i % pw, i / pw);
+                    let eighths = if x < pw / 2 {
+                        800 + (x / 16 + y / 16) % 16
+                    } else {
+                        400 + x % 512 + (y % 64) * 8 + (seed % 128) as usize
+                    };
+                    (eighths as u16) << 5
+                })
+                .collect(),
+        })
+        .collect();
+    let planes: Vec<Plane> = deep.iter().map(Plane16::to_8bit).collect();
+    let payload = encode(
+        &EncodeInput {
+            fourcc,
+            width: w,
+            height: h,
+            planes: &planes,
+            precise: (!short_dc).then_some(&deep[..]),
+        },
+        &EncodeOptions {
+            quality: 85,
+            short_dc,
+            ..Default::default()
+        },
+    );
+    let vp = VideoParams {
+        fourcc: fourcc.bytes(),
+        width: w as u32,
+        height: h as u32,
+        field_id: 0,
+    };
+    (vp, payload)
+}
+
+/// Coefficients keep what a sample has above 8 bits, in flat blocks too: asked for in 16
+/// bits they reconstruct to what `decode_precise` gives, in 8 to what `decode` gives. Every
+/// layout, odd sizes, both DC modes, and a picture made in bands.
+#[test]
+fn coefficients_reconstruct_in_16_bits_too() {
+    use crate::picture::Depth;
+    let layouts = [
+        Fourcc::Shq0,
+        Fourcc::Shq2,
+        Fourcc::Shq4,
+        Fourcc::Shq7,
+        Fourcc::Shq9,
+    ];
+    let mut cases = vec![(Fourcc::Shq2, 2064usize, 1040usize, false)];
+    for l in layouts {
+        cases.extend([(l, 64, 48, false), (l, 70, 37, true), (l, 35, 18, false)]);
+    }
+    for (fourcc, w, h, short_dc) in cases {
+        let what = format!("{fourcc:?} {w}x{h} short_dc {short_dc}");
+        let (vp, payload) = coded_deep(fourcc, w, h, short_dc);
+        let limits = Limits::default();
+        let mut c = decode_coefficients(&vp, &payload, &limits).unwrap();
+        assert_eq!(c.depth, Depth::Eight, "unless asked");
+        assert_eq!(c.bits, if short_dc { 8 } else { 16 }, "as the payload says");
+        let eight = reconstruct(&c);
+        assert!(eight.precise.is_none());
+        assert_eq!(eight.high_precision, !short_dc);
+        let plain = decode(&vp, &payload, &limits).unwrap();
+        assert!(eight.planes == plain.planes, "{what}: 8 bits");
+
+        c.depth = Depth::Sixteen;
+        let deep = reconstruct(&c);
+        let want = decode_precise(&vp, &payload, &limits).unwrap();
+        assert!(deep.planes == want.planes, "{what}: 8 bits beside 16");
+        assert!(deep.precise == want.precise, "{what}: 16 bits");
+        if !short_dc {
+            // The first stripe, and the next where it is whole blocks, exactly.
+            let y = &deep.precise.as_ref().unwrap()[0].data;
+            assert_eq!(y[..16], [800 << 5; 16], "{what}");
+            assert!(w < 64 || y[16..24] == [801 << 5; 8], "{what}");
+        }
+    }
+}
+
 /// A half-size decode is close to the full decode averaged over 2 × 2 squares, for
 /// every layout, odd sizes, and one or several threads.
 /// Canvases taken from the pool aren't zeroed: every sample must be written. Decoded

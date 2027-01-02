@@ -5,6 +5,7 @@
 //! that asked). Phones' sessions arrive on the same UDP port, every packet both ways
 //! tagged with a key the phone got over the desk's API ([`Hub::join`]).
 
+use super::endpoints::Goes;
 use super::*;
 use crate::iem::{FlowChannel, IemConfig};
 use idn_iem::wire::{self, Packet, Status};
@@ -30,8 +31,8 @@ use serve::serve;
 pub(super) struct Block {
     pub ids: Arc<Vec<usize>>,
     pub audio: Vec<Vec<f32>>,
-    /// The site time the block was due, 100 ns (as the desk's output is stamped).
-    pub stamp: i64,
+    /// (As the desk's own output goes out.)
+    pub goes: Goes,
 }
 
 /// The flow thread's ends of the clock thread's channels.

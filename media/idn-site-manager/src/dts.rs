@@ -136,6 +136,10 @@ fn app_data_is_the_engine_s() {
         schema_fields::<engine::SessionNotice>()
     );
     assert_eq!(
+        interface("VoiceDeliveredBody"),
+        schema_fields::<engine::DeliveryNotice>()
+    );
+    assert_eq!(
         interface("VoiceSession"),
         schema_fields::<crate::VoiceSession>()
     );

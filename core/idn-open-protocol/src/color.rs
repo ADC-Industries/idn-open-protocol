@@ -106,7 +106,7 @@ pub enum AlphaMode {
 ///
 /// The default (BT.709, limited range, straight alpha on the wire) matches NDI
 /// senders and receivers. Other values are for IDN-to-IDN set-ups that need them.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ColorConfig {
     /// The colour matrix.
     pub matrix: Matrix,
@@ -707,49 +707,8 @@ pub fn rematrix_422(
     if from == to || width == 0 {
         return;
     }
-    let cw = width.div_ceil(2);
-    let rows = (y.len() / width).min(cb.len() / cw).min(cr.len() / cw);
-    // Y'PbPr to R'G'B' by `from`, then back by `to`: the columns for Pb and Pr (luma
-    // stays luma: grey is grey in every matrix).
-    let to_rgb = |(kr, kb): (f64, f64), [y, pb, pr]: [f64; 3]| {
-        let r = y + 2.0 * (1.0 - kr) * pr;
-        let b = y + 2.0 * (1.0 - kb) * pb;
-        [r, (y - kr * r - kb * b) / (1.0 - kr - kb), b]
-    };
-    let from_rgb = |(kr, kb): (f64, f64), [r, g, b]: [f64; 3]| {
-        let y = kr * r + (1.0 - kr - kb) * g + kb * b;
-        [
-            y,
-            (b - y) / (2.0 * (1.0 - kb)),
-            (r - y) / (2.0 * (1.0 - kr)),
-        ]
-    };
-    let col = |unit: [f64; 3]| from_rgb(to.kr_kb(), to_rgb(from.kr_kb(), unit));
-    let (pb, pr) = (col([0.0, 1.0, 0.0]), col([0.0, 0.0, 1.0]));
-    // In 16.16 fixed point, for 8-bit codes: luma's 219 steps against chroma's 224.
-    let f = |x: f64| (x * 65536.0).round() as i64;
-    let m = [
-        f(pb[0] * 219.0 / 224.0),
-        f(pr[0] * 219.0 / 224.0),
-        f(pb[1]),
-        f(pr[1]),
-        f(pb[2]),
-        f(pr[2]),
-    ];
-    let round16 = |x: i64| (x + (1 << 15)) >> 16;
-    for r in 0..rows {
-        let yr = &mut y[r * width..][..width];
-        let (cbr, crr) = (&mut cb[r * cw..][..cw], &mut cr[r * cw..][..cw]);
-        for i in 0..cw {
-            let (u, v) = (cbr[i] as i64 - 128, crr[i] as i64 - 128);
-            let dy = round16(u * m[0] + v * m[1]);
-            for s in &mut yr[2 * i..(2 * i + 2).min(width)] {
-                *s = (*s as i64 + dy).clamp(16, 235) as u8;
-            }
-            cbr[i] = (round16(u * m[2] + v * m[3]) + 128).clamp(16, 240) as u8;
-            crr[i] = (round16(u * m[4] + v * m[5]) + 128).clamp(16, 240) as u8;
-        }
-    }
+    let t = recolor::terms_to(from, true, to);
+    recolor::planes(y, cb, cr, width, width.div_ceil(2), &t);
 }
 
 /// Whether pictures in `c` are BT.709 SDR, limited range: what the encoders and the virtual
@@ -771,23 +730,14 @@ pub fn to_bt709(
     layout: Fourcc,
     from: &ColorConfig,
 ) -> Vec<Plane> {
-    // Another matrix alone, 4:2:2: on the samples, with no trip through R'G'B'.
-    if from.limited
-        && from.transfer == Transfer::Sdr
-        && matches!(layout, Fourcc::Shq2 | Fourcc::Shq7)
-    {
+    // Another matrix or range alone: on the samples, with no trip through R'G'B'.
+    if from.transfer == Transfer::Sdr {
         let mut planes = planes.to_vec();
         let [y, cb, cr, ..] = &mut planes[..] else {
             return planes;
         };
-        rematrix_422(
-            &mut y.data,
-            &mut cb.data,
-            &mut cr.data,
-            width,
-            from.matrix,
-            Matrix::Bt709,
-        );
+        let t = recolor::terms(from.matrix, from.limited);
+        recolor::planes(&mut y.data, &mut cb.data, &mut cr.data, width, cb.width, &t);
         return planes;
     }
     let rgba = planes_to_rgba(planes, width, height, AlphaMode::Opaque, from);
@@ -1481,6 +1431,9 @@ fn planes_to_rgba_hdr(
     rgba_rows(planes, (width, height), out_alpha, cfg, out, colour);
 }
 
+pub mod linear;
+#[doc(hidden)]
+pub mod recolor;
 /// SDR pictures made HDR (BT.2408 mapping, PQ or HLG): an HDR switcher program (R.24).
 pub mod to_hdr;
 pub mod transfer;

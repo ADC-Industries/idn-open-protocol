@@ -2,6 +2,7 @@
 
 use super::*;
 use idn_common::sync::LockOk as _;
+use idn_open_protocol::color::{ColorConfig, Matrix, Primaries, Transfer};
 
 /// How an encoder takes pictures.
 pub enum Upload {
@@ -33,16 +34,43 @@ pub struct EncoderParams<'a> {
     /// Planar 4:2:0 (YUV420P) pictures instead of NV12 (software encoders that take
     /// nothing else: OpenH264).
     pub planar: bool,
-    /// 10 bits for an HDR picture (R.24): P010 pictures (planar: YUV420P10), HEVC's Main
-    /// 10 profile, BT.2020 tagged with this transfer (PQ or HLG).
-    pub ten_bit: Option<idn_open_protocol::color::Transfer>,
+    /// 10 bits: P010 pictures (planar: YUV420P10), HEVC's Main 10 profile.
+    pub ten_bit: bool,
+    /// The colours of the pictures, for the video's own description (`file` says others).
+    pub color: ColorConfig,
     /// For a file made at leisure, not a live stream.
     pub file: Option<FileEncode>,
+    /// For a recording's own encoder: made as the pictures come, waited for by nobody.
+    pub leisure: Option<Leisure>,
     /// A Direct3D 12 device (`HwDecode::d3d12_on`) whose textures the encoder takes:
     /// the application's own, its pictures copied in there.
     #[cfg(all(windows, feature = "gpu"))]
     pub d3d12: Option<&'a BufferRef>,
 }
+
+/// The rate of a recording's own encoder: around what is asked for, more where a picture
+/// needs it, less where it doesn't.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Leisure {
+    /// The most bits a second, and the buffer in bits they are counted over.
+    pub max_rate: u64,
+    pub buffer: u64,
+}
+
+impl Leisure {
+    /// For `bitrate` bit/s asked for: up to twice as much, over two seconds of it.
+    pub fn of(bitrate: u64) -> Leisure {
+        let max_rate = bitrate.saturating_mul(2);
+        Leisure {
+            max_rate,
+            buffer: max_rate.saturating_mul(2),
+        }
+    }
+}
+
+/// The most threads the CPU's H.264 encoder takes for a recording: each holds a picture, and
+/// the live work beside it needs the others.
+const LEISURE_THREADS: usize = 8;
 
 /// How a file is encoded that nobody watches as it is made: its rate may move within a
 /// buffer, and pictures may wait in the encoder.
@@ -89,6 +117,40 @@ impl Drop for Encoder {
         // SAFETY: the context allocated in `open`, freed once.
         unsafe { ff::avcodec_free_context(&mut self.ctx) };
     }
+}
+
+/// How a video says that its pictures are in the colours `c`: range, matrix, primaries,
+/// transfer.
+pub fn color_words(
+    c: &ColorConfig,
+) -> (
+    ff::AVColorRange,
+    ff::AVColorSpace,
+    ff::AVColorPrimaries,
+    ff::AVColorTransferCharacteristic,
+) {
+    (
+        if c.limited {
+            ff::AVColorRange::AVCOL_RANGE_MPEG
+        } else {
+            ff::AVColorRange::AVCOL_RANGE_JPEG
+        },
+        match c.matrix {
+            Matrix::Bt601 => ff::AVColorSpace::AVCOL_SPC_SMPTE170M,
+            Matrix::Bt709 => ff::AVColorSpace::AVCOL_SPC_BT709,
+            Matrix::Bt2020 => ff::AVColorSpace::AVCOL_SPC_BT2020_NCL,
+        },
+        match c.primaries {
+            Primaries::Bt709 => ff::AVColorPrimaries::AVCOL_PRI_BT709,
+            Primaries::Bt2020 => ff::AVColorPrimaries::AVCOL_PRI_BT2020,
+        },
+        match c.transfer {
+            // (BT.601's and BT.2020's SDR curves are the same one.)
+            Transfer::Sdr => ff::AVColorTransferCharacteristic::AVCOL_TRC_BT709,
+            Transfer::Pq => ff::AVColorTransferCharacteristic::AVCOL_TRC_SMPTE2084,
+            Transfer::Hlg => ff::AVColorTransferCharacteristic::AVCOL_TRC_ARIB_STD_B67,
+        },
+    )
 }
 
 pub(super) fn set_opt(obj: *mut std::ffi::c_void, k: &str, v: &str) -> io::Result<()> {
@@ -167,11 +229,8 @@ impl Encoder {
             if p.global_header {
                 c.flags |= ff::AV_CODEC_FLAG_GLOBAL_HEADER as c_int;
             }
-            // What the library's pictures are: BT.709, limited range (§3.10.3).
-            c.color_range = ff::AVColorRange::AVCOL_RANGE_MPEG;
-            c.colorspace = ff::AVColorSpace::AVCOL_SPC_BT709;
-            c.color_primaries = ff::AVColorPrimaries::AVCOL_PRI_BT709;
-            c.color_trc = ff::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
+            // What the pictures are: BT.709 in limited range unless said otherwise (§3.10.3).
+            (c.color_range, c.colorspace, c.color_primaries, c.color_trc) = color_words(&p.color);
             if let Some(f) = p.file {
                 c.rc_max_rate = f.max_rate as i64;
                 c.rc_buffer_size = f.buffer.min(c_int::MAX as u64) as c_int;
@@ -183,21 +242,19 @@ impl Encoder {
                     c.sample_aspect_ratio = ff::AVRational { num, den };
                 }
             }
-            // An HDR picture (R.24): BT.2100.
-            if let Some(t) = p.ten_bit {
-                c.colorspace = ff::AVColorSpace::AVCOL_SPC_BT2020_NCL;
-                c.color_primaries = ff::AVColorPrimaries::AVCOL_PRI_BT2020;
-                c.color_trc = match t {
-                    idn_open_protocol::color::Transfer::Hlg => {
-                        ff::AVColorTransferCharacteristic::AVCOL_TRC_ARIB_STD_B67
-                    }
-                    _ => ff::AVColorTransferCharacteristic::AVCOL_TRC_SMPTE2084,
-                };
-                if p.name.starts_with("hevc") {
-                    set_opt(c.priv_data, "profile", "main10")?;
+            if let Some(l) = p.leisure {
+                c.rc_max_rate = i64::try_from(l.max_rate).unwrap_or(i64::MAX);
+                c.rc_buffer_size = l.buffer.min(c_int::MAX as u64) as c_int;
+                c.flags &= !(ff::AV_CODEC_FLAG_LOW_DELAY as c_int);
+                if p.name == "libx264" {
+                    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+                    c.thread_count = cores.min(LEISURE_THREADS) as c_int;
                 }
             }
-            let sw = if p.ten_bit.is_some() {
+            if p.ten_bit && p.name.starts_with("hevc") {
+                set_opt(c.priv_data, "profile", "main10")?;
+            }
+            let sw = if p.ten_bit {
                 ff::AVPixelFormat::AV_PIX_FMT_P010LE
             } else {
                 ff::AVPixelFormat::AV_PIX_FMT_NV12
@@ -260,13 +317,8 @@ impl Encoder {
                     c.hw_frames_ctx = frames.new_ref();
                     enc.upload = Upload::D3d12(frames);
                 }
-                // 10 bits are handed in as P010 only (`FfEncoder::encode16`): a planar
-                // encoder would be given a two-plane picture.
-                None if p.planar && p.ten_bit.is_some() => {
-                    return Err(io::Error::other(format!(
-                        "{}: no 10-bit pictures for a planar encoder",
-                        p.name
-                    )));
+                None if p.planar && p.ten_bit => {
+                    c.pix_fmt = ff::AVPixelFormat::AV_PIX_FMT_YUV420P10LE;
                 }
                 None if p.planar => c.pix_fmt = ff::AVPixelFormat::AV_PIX_FMT_YUV420P,
                 None => c.pix_fmt = sw,
@@ -354,7 +406,8 @@ impl Encoder {
         self.n
     }
 
-    /// Encodes an NV12 picture, with closed captions (A/53 `cc_data`; empty: none);
+    /// Encodes a picture of the format it was opened for (NV12, P010, planar 4:2:0), with
+    /// closed captions (A/53 `cc_data`; empty: none);
     /// returns the access units out: (data, keyframe, the index of the picture it is of:
     /// [`next_index`](Self::next_index) when that went in; `AV_NOPTS_VALUE` if the
     /// encoder didn't say).
@@ -500,6 +553,18 @@ impl Params {
         unsafe { (*self.0).bit_rate.max(0) }
     }
 
+    /// The codec, if it is one of the library's.
+    pub fn codec(&self) -> Option<idn_open_protocol::codec::Codec> {
+        use idn_open_protocol::codec::Codec;
+        // SAFETY: parameters of ours.
+        match unsafe { (*self.0).codec_id } {
+            ff::AVCodecID::AV_CODEC_ID_H264 => Some(Codec::H264),
+            ff::AVCodecID::AV_CODEC_ID_HEVC => Some(Codec::Hevc),
+            ff::AVCodecID::AV_CODEC_ID_AV1 => Some(Codec::Av1),
+            _ => None,
+        }
+    }
+
     /// The codec's own header (H.264/HEVC parameter sets, as the encoder wrote them).
     pub fn extradata(&self) -> Vec<u8> {
         // SAFETY: parameters of ours; `extradata_size` bytes at `extradata` when it is set.
@@ -529,5 +594,43 @@ impl Drop for Params {
     fn drop(&mut self) {
         // SAFETY: parameters of ours (or null, which the free takes), freed once.
         unsafe { ff::avcodec_parameters_free(&mut self.0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without a word about colour a video says what it always said: BT.709, limited range.
+    /// HDR says BT.2100, and each part is said on its own.
+    #[test]
+    fn colours_are_said_in_the_videos_words() {
+        use ff::AVColorPrimaries::*;
+        use ff::AVColorRange::*;
+        use ff::AVColorSpace::*;
+        use ff::AVColorTransferCharacteristic::*;
+        let (range, space, primaries, trc) = color_words(&ColorConfig::default());
+        assert!(range == AVCOL_RANGE_MPEG && space == AVCOL_SPC_BT709);
+        assert!(primaries == AVCOL_PRI_BT709 && trc == AVCOL_TRC_BT709);
+        for (transfer, want) in [
+            (Transfer::Pq, AVCOL_TRC_SMPTE2084),
+            (Transfer::Hlg, AVCOL_TRC_ARIB_STD_B67),
+        ] {
+            let (range, space, primaries, trc) = color_words(&ColorConfig {
+                matrix: Matrix::Bt2020,
+                primaries: Primaries::Bt2020,
+                transfer,
+                ..Default::default()
+            });
+            assert!(range == AVCOL_RANGE_MPEG && space == AVCOL_SPC_BT2020_NCL);
+            assert!(primaries == AVCOL_PRI_BT2020 && trc == want);
+        }
+        let (range, space, primaries, trc) = color_words(&ColorConfig {
+            matrix: Matrix::Bt601,
+            limited: false,
+            ..Default::default()
+        });
+        assert!(range == AVCOL_RANGE_JPEG && space == AVCOL_SPC_SMPTE170M);
+        assert!(primaries == AVCOL_PRI_BT709 && trc == AVCOL_TRC_BT709);
     }
 }

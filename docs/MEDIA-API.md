@@ -237,7 +237,7 @@ what was changed meanwhile stays and the rest comes from the file:
   need a restart (the problem says so);
 - the switcher, once all of its files can be read: the saved inputs, scenes, mixes, timers and
   global layers come in beside those made meanwhile. A mix or timer of a name that is here, and
-  the show, the multiview, the screens, the monitor, the chroma, clock and recordings settings
+  the show, the multiview, the screens, the monitor, the chroma, mixing, clock and recordings settings
   and each part of the program (`transition`, `stingers`, `audio`, `captions`) stay as they are
   when they were changed. What is on air isn't touched. Of a file that didn't come in whole a
   copy is kept beside it as `NAME.bad-…`.
@@ -342,7 +342,7 @@ site's journal, which the Site Manager publishes on the broker's `idn/site/event
 | switcher | `other_site` | input, label, reason |
 | switcher | `reconnecting` | input, label, attempt, reason |
 | switcher | `recovered` | input, label |
-| switcher | `gone` | input, source: its source isn't listed on the network (its name in any case), and the input isn't connected, for 10 s (`over` when it is listed or connected again). An input that is connected is never `gone`, listed or not |
+| switcher | `gone` | input, source: its source isn't listed on the network (its name in any case), and the input isn't connected, for 10 s (`over` when it is listed or connected again). For a name the site's list never had while the switcher watched, the text says so, and whether it is looked for on the local network. An input that is connected is never `gone`, listed or not |
 | switcher | `renamed` | input, source, to |
 | switcher | `format_mismatch` | input, label, size, fps, program {size, fps}, rate; the size of an input received smaller (`inputs[].small`) is not looked at |
 | switcher | `camera_unreachable` | input, label, error (`over`) |
@@ -350,10 +350,11 @@ site's journal, which the Site Manager publishes on the broker's `idn/site/event
 | switcher | `source_clock_wrong` | source, label, input (where it is an input's own sound), off_ms, way (`ahead`, `behind`): a source says it is on this machine's clock, but its clock is that far ahead of it or behind it, so its numbers aren't believed: its sound, and its pictures with it, are placed by when its sound arrives. Where how long its way here takes isn't known, also allowed_ms: its clock is wrong, or its way takes longer than that. The figures are rounded, and stand until they have moved by a tenth or 5 ms. The problem's numbers follow. Once it looks right again the problem has `looks_right: true` and says so: it is watched for a while (10 s) before it is believed. (`over`: believed again) |
 | switcher | `clock_here_wrong` | off_ms, way (`ahead`, `behind`), sources (how many): all sources of sound that say they are on this machine's clock (two or more) are off by the same, so it is this machine's clock that is wrong, that far ahead or behind. No `source_clock_wrong` meanwhile. The problem's numbers follow. Once it looks right again to all of them the problem has `looks_right: true` and says so. (`over`) |
 | switcher | `clock_changed` | kind (`site`, `own`), step_ms (how much more the new clock's time is; null where the two count from other beginnings), times: this machine is on another clock (the site's clock has another master, or there is none any more), or its clock was set. The sound goes on; only the numbers its outputs give it take that step. An event only |
+| switcher | `mixing_changed` | from, to (`coded`, `linear`), why, on_air: the GPU mixes the program another way from now on, on its coded samples or in linear light, which changes how a transition looks. `on_air` true only where the GPU failed and the CPU took over: any other change waits until nothing is on the program. An event only |
 | switcher | `voices_left_out` | part (whose sound: `program`, or a side's name in `audio.lane.sides`), left_out (how many), most (32): more sources sound at once in one sound than it can be made of. Those that sound already stay; the rest are not heard (`over`) |
 | switcher | `overloaded` | part (`compositor`, `encoder`), frame_ms, late_frames (`over`) |
-| switcher | `thread_failed` | part (`problems`, `show`, `mixes`, `program`, `shots`, `restore`, `streams`, `monitor_card`, `unread` (the retry of the files that couldn't be read at the start), `library` (its holds on the library's files), `start_again` (the streams and recordings that ran before a crash), `on_air` (what is on air, kept for a start after a crash), or the input setting saved: `filters`, `camera`, `keep_active`, `on_air_snapshot`, `delay`): a thread of the service stopped on an error and is started again, 0.1 to 5 s apart (`over` once it did its work again) |
-| switcher | `delay_short` | input, label, by (`pictures`, `memory`: what cuts it), hold_ms, reached_ms, held, held_mb, held_mb_most: an input's picture delay is cut short by the most it may hold (`over`, with input and label alone) |
+| switcher | `thread_failed` | part (`problems`, `show`, `mixes`, `program`, `shots`, `restore`, `streams`, `monitor_card`, `unread` (the retry of the files that couldn't be read at the start), `library` (its holds on the library's files), `start_again` (the streams and recordings that ran before a crash), `on_air` (what is on air, kept for a start after a crash), or the input setting saved: `filters`, `camera`, `keep_active`, `on_air_snapshot`, `delay`, `fields`): a thread of the service stopped on an error and is started again, 0.1 to 5 s apart (`over` once it did its work again) |
+| switcher | `delay_short` | input, label, by (`pictures`, `memory`; a delay input's `delay_memory`: what cuts it), hold_ms, reached_ms, held, held_mb, held_mb_most, delay_mb_most: an input's picture delay is cut short by the most an input may hold, or a delay input's delay by the memory set for that (its pictures are held by the input it shows) (`over`, with input and label alone) |
 | switcher | `stream_input_lost` | input, label, state: a `stream` input that was received hasn't been for 5 s, `state` as its program says it (`over`, with input and label alone) |
 | switcher | `clip_player_failed` | input, label, path, error, deaths, bad: a file, or a list's item, ended the program that plays it (`error`: how), `deaths` times within the time given up after; once for each, `warning` while it is started again, `error` with `bad` true once the file isn't played any more, until it changes or is started by hand; `deaths` 0: the program can't run, was killed or stopped from outside, can't open the graphics device (and goes on without it), can't be ended, or waits for its file or the machine's Node (`over`, with input, label and path: it runs again) |
 | switcher | `picture_failed` | file (its name alone), error, deaths, bad: a picture file (a still, a slide, a title's picture, a filter's mask) ended the program that reads it, or was never decoded; once for each, `warning`, and `error` with `bad` true once it isn't read any more, until it changes or is asked for by hand; `deaths` 0: the program can't run, or the file's disk or server is too slow (`over`, with file alone: it can be read, or nobody has asked for it for a minute) |
@@ -377,6 +378,8 @@ site's journal, which the Site Manager publishes on the broker's `idn/site/event
 | display | `recovered` | screen, feed, after_s |
 | display | `decoder_trouble` | screen, feed, failed, failed_total, decode, reason (pictures failed to decode, or GPU → CPU decoding, while playing) |
 | display | `source_clock_wrong` | screen, source, label, off_ms, way (`ahead`, `behind`): on a wall, a source says it is on this machine's clock, but its clock as measured is that far ahead of it or behind it, so its marks aren't believed and it is shown by its clock as measured, in step with the wall's other screens. The problem's numbers follow. Once it looks right again the problem has `looks_right: true` and says so: it is watched for a while (10 s) before it is believed. (`over`, with source and label: believed again). The same from every source at once: this machine's clock is wrong |
+| display | `refresh_locked` | screen, feed, hz, phase_ms: the screen's refreshes are in step with the site clock (`stats.genlock`, §9) |
+| display | `refresh_unlocked` | screen, feed, state, reason, after_s: they no longer are, and why; after_s: for how long they were |
 | display | `playing`, `hidden`, `shown`, `format`, `routed`, `screens`, `stopped`, `restarted`, `tv`, `tv_asked` | as §9 |
 | desk | `lost` | source, label, inputs, reason, cause (`not_found`, `unreachable`) |
 | desk | `recovered` | source, label, inputs |
@@ -397,7 +400,7 @@ site's journal, which the Site Manager publishes on the broker's `idn/site/event
 | desk | `clock_held` | times (in the last minute), last_ms, last_cpu, worst_ms, worst_cpu, count, max_per_minute, timer (as the state's `clock_timer`): the thread of the desk's clock was woken more than a block late more than `clock_held_max` times in a minute, as something else had its CPU or the system's timer is coarse (`over`, with count: a minute without one, or nothing goes through the desk any more); not while nothing goes through the desk (§M.39) |
 | desk | `realtime_refused` | none (`text` says what to do): the system refused the thread of the desk's clock real-time priority. The desk goes live all the same, but its sound can break up while the computer is busy (`over` once it is given). Not said of a priority the desk gave up because it can't keep up (`clock_realtime` false alone) |
 | desk | `clock_restarted` | times (since the look a second before), recent (since the problem began), count (since the desk started): the thread of the desk's clock stopped on an error and was started again (`error`), at each time; a problem until `desk {"clock_restarted_keep_s": 600}` after the last one, 10 to 86400 s (`over`, with count) |
-| desk | `sound_missing` | source, counts (`samples`), new (since the problem began), count (since the source is here), missing_ms (of new): sound of a source that is sending was not there when it was to play. A problem from the first, its numbers following with no event, until `desk {"sound_missing_clear_s": 60}` without more, 5 to 3600 s (`over`). Where `desk {net_wait}` is set to less than the source's network needs, `text` says so and wait_set_ms (what is waited) and wait_needs_ms (what it needs) are there too. A source that stops is `lost`, not this. One of which nothing is heard is this too: `new` then grows by all it sends |
+| desk | `sound_missing` | source, counts (`samples`), new (since the problem began), count (since the source is here), missing_ms (of new): sound of a source that is sending was not there when it was to play. A problem from the first, its numbers following with no event, until `desk {"sound_missing_clear_s": 60}` without more, 5 to 3600 s (`over`). Where `desk {net_wait}` is set to less than the source's network needs, `text` says so and wait_set_ms (what is waited) and wait_needs_ms (what it needs) are there too; the same for a feed whose program fixed its room (`Console::feed_room`) too short. A source that stops is `lost`, not this. One of which nothing is heard is this too: `new` then grows by all it sends |
 | desk | `iem_phone_dropped` | mix, peer, client, user, reason (`timeout`, `token`), error (why the token no longer holds; null for `timeout`) |
 | desk | `feedback` | bus, strip, name, hz, level_db, notch_db (null in `detect` mode); `over` (a ring gone, or cleared): bus, strip, name, hz |
 | desk | `render_done` | id, recording, ok, folder, files, store, library, edit, edit_rev, missing: an export is done, as the state's `render.last` has it (`info`) |
@@ -480,7 +483,24 @@ starts after a crash. Read `plugins.errors` and `render.last` in the state, or `
 
 `problems` per engine: switcher `lost`, `format_mismatch`, `camera_unreachable`,
 `desk_link_lost`, `gone`, `renamed`, `overloaded`, `delay_short` (`{input, label, by, hold_ms,
-reached_ms, held, held_mb, held_mb_most}`), `stream_input_lost` (level `info` for a stream input
+reached_ms, held, held_mb, held_mb_most, delay_mb_most}`), `delay_needs_memory` (`{input, label,
+needs_mb, needs_short_mb, held_mb}`: an input's delays as set need more memory than this machine has
+free, by `needs_short_mb`; nothing is cut for it; a problem only), `delay_fills_gpu` (`{input, label,
+gpu_mb, gpu_mb_most, all_mb, all_mb_most, gpu_stuck}`: an input has kept more delayed pictures on the
+GPU than it may for 5 s or longer; a problem only, and not beside `delay_thinned`; for a scene with
+a picture delay that an independent mix shows, the mix's id too, `mix`, and its name in `label`, and
+so with the next), `delay_thinned` (`{input, label, one_in,
+left_out, gpu_mb, gpu_mb_most, gpu_stuck}`: an input's delayed pictures are shown less often, one in
+`one_in`, as all of them would take more of the GPU's memory than they may and reading them from
+there would hold up the program, or they can't be read from there (`gpu_stuck` 2); a problem only,
+until the last of those pictures has been shown),
+`delay_costs_program` (`{late_frames, gpu_mb_most, all_mb_most}`: delayed pictures are all kept,
+`delay_memory {whole}`, and the program's frames are late for it, `late_frames` so far; a problem
+only, until 30 s after the last one), `hdr_pictures_missing` (`{pictures, hdr_path}`: an HDR
+program's recordings and streams miss `pictures` so far, as the thread that sends its pictures
+can't keep up, mostly where they are made HDR on the CPU (`hdr_path` `cpu`); a problem only, until
+30 s after the last one),
+`stream_input_lost` (level `info` for a stream input
 never received yet, which is no event), `stream_auth_expired`,
 `stream_failed`, `stream_trouble` (`{destination, health, why}`: a stream or recording in trouble
 for more than 4 s, or at once when its rate was lowered: reconnecting, behind, nothing to send,
@@ -734,13 +754,14 @@ certificate their IDN Node holds. A machine not in a site keeps its LAN password
 ## 3. The switcher
 
 Library: `idn_switcher::service::Service::start(ServiceConfig { switcher, dir, inputs,
-node, no_node, rate, machine_rate, recordings, clips_in_process, bad_clip, pictures,
-open_wait })` (several may run in one process, each with a `dir`
+node, no_node, rate, machine_rate, recordings, clips_in_process, bad_clip, clip_node_away,
+pictures, open_wait })` (several may run in one process, each with a `dir`
 of its own; `recordings`, the program's `--recordings DIR`: the switcher's own folder for
 recordings, default `Videos/IDN Recordings`; see "Where recordings go" below; `no_node`, the
 program's `--no-node`: its stream inputs are sent plain and don't wait for the machine's Node; for
 the service's own outputs see "The Node at the start" below; `clips_in_process` and `bad_clip`, the
-program's `--clips-in-process`, `--bad-clip N` and `--bad-clip-within S`, and `pictures`, its
+program's `--clips-in-process`, `--bad-clip N` and `--bad-clip-within S`, `clip_node_away`, its
+`--clip-node-away unencrypted|wait`, and `pictures`, its
 `--picture-megapixels N`, `--picture-mb N` and `--picture-wait S`: see "Clips in a program of
 their own" below; `open_wait`, its `--open-wait S`: see "A new input's file" below), then `command(name, &json)`,
 `run(Command::…)` and its typed helpers, `state()`, `handle(request)` (the whole HTTP API
@@ -779,8 +800,25 @@ ended by a fault ends at once. Waiting for the file is no hanging: while a disk,
 keeps it waiting for a second or more, `clip_player_failed` with 0 deaths says so, for as long as it
 takes, and nothing is held against the file (but for one that computes all that time and comes to no new
 place in its file, on Linux and Windows: a damaged file whose reading never ends counts as hanging; a long
-jump in a large file without an index, which reads through to the place, doesn't). The same goes for the machine's Node, whose encryption
-it uses: the input's error says that too. A player that is still there 3 s after it was killed can't be
+jump in a large file without an index, which reads through to the place, doesn't, nor one in a local
+playlist, whose files' reads count). A local HLS playlist still being written (no `#EXT-X-ENDLIST`) is
+waited for as well; when it had nothing new 20 times one after the other (`IDN_MEDIA_PLAYLIST_LOOKS`; it
+is looked at about each half part's length) it has ended. The same goes for the machine's Node, whose encryption
+it uses: the input's error says that too. What a player does that starts while the Node is away (one
+that plays goes on without it) is a setting, `ServiceConfig::clip_node_away` (`--clip-node-away`), which the
+state's `clip_node_away` says:
+
+- `unencrypted` (`ClipNodeAway::Unencrypted`, the default): after 2 s it plays without the Node and sends
+  to its switcher unencrypted, on 127.0.0.1 only, until the Node is back. Then it encrypts for whoever
+  connects, without a break in what it plays, and the switcher connects that input once more: at once when
+  it is off the program, else when it leaves the program (or loses its connection), its last picture staying
+  meanwhile. So an input that stays on the program stays unencrypted for that long. The input's entry in
+  `media` has `unencrypted: true` for as long as its pictures come so.
+- `wait` (`ClipNodeAway::Wait`): it waits for the Node for as long as it takes, nothing is sent
+  unencrypted, and the input keeps its last picture.
+
+It says nothing of a switcher that was itself started without the Node (see "The Node at the start") or
+with `no_node`, nor of `clips_in_process`. A player that is still there 3 s after it was killed can't be
 ended by the system; its input's state says so. `media` with `play` or `restart` on a file that should
 play and has stayed at one place for 2.5 s (or twice as long as each of its pictures shows) starts
 another player in its place at once, unless its player says that it waits for the file.
@@ -827,7 +865,14 @@ doesn't answer holds up no other command for longer. One not open by then is add
 its place, and the answer says why it waits: `{"id", "waiting": "…"}`. Its `source` is then
 `{"waiting": "…"}`, the problem `input_not_restored` says it too, and it comes in by itself once its
 file opens (tried again every 30 s at most). `remove_input` gives it up. A file that is refused in
-that time (missing, not a media file) is still an error, and nothing is added.
+that time (missing, not a media file) is still an error, and nothing is added. The same goes for a
+title whose pictures aren't read by then.
+
+`title` and `list_items` wait as long for what they name. When it isn't read by then they answer
+`{"waiting": "…"}`: the input stays as it is and is changed by itself once its files are read (or the
+log says why not). The newest change counts: another `title` or `list_items` for the input takes its
+place, `title_fields` and `title_field_add` go into it, and `remove_input` and `setup_load` give it up.
+One that still waits as the switcher ends is lost.
 
 **Pictures.** A picture file (a `file` input that is a still, a slideshow's pictures, a title's, a
 filter's mask) is read by a program of its own too, `idn-codec picture`, once each time it is read,
@@ -837,13 +882,20 @@ against the file. Reading has as long of its own: one whose disk, share
 or server is slower isn't read, which is said (`picture_failed` with 0 deaths), but
 nothing is held against it. It is decoded from what was read, and its disk isn't asked again (but on Windows and macOS for
 one on the machine's own disk, which the system gives from its memory).
-(One at an address is read and decoded within the one time, and never held against it for being slow.)
+(One at an address is read and decoded within the one time. It isn't held against it that its server is
+slow; when all of it was here and its decoding didn't end, that counts like any other's. Only where the
+system doesn't tell how long a program computed is that put down to the server too.)
 One marked bad
 isn't read until it changes or is asked for by hand (`add_input`, `title`, `filters`, or `slideshow`
 with `play` or `goto`). A picture of more than `pictures.pixels` (`--picture-megapixels N`, 120
 million) or `pictures.bytes` (`--picture-mb N`, 512 MB) is refused, and nothing is held against it.
+One at an address is refused as soon as more bytes than that have come, or when it hasn't come within
+`IDN_MEDIA_OPEN_WAIT_S` (10 s) after it was opened.
 The problem and the event are `picture_failed`. `clips_in_process` reads pictures in the switcher
-too, within the same sizes.
+too, within the same sizes and `pictures.within` in all: one that takes longer is given up with an error
+(0 deaths), its decoding, which nothing can end there, goes on until it is done, and until then the
+same file isn't read again (nor any other while 8 are left so): whoever asks for it meanwhile waits
+for that, at most `pictures.within`, and it is read anew then.
 
 **The format in a program of your own.** `format` keeps the new one for the next start, and
 the service doesn't read it by itself: before `start`, `service::saved_format(dir)` gives the
@@ -944,22 +996,92 @@ What a UI no longer works out for itself:
   check, default, min, max, step, about}]}], max}`, the parser's own ranges and defaults.
 - `slide {action, n?}`: the slideshow or list on program (in its scene), else preview,
   else the first.
+- `input_fields {id, deinterlace?: auto|off|on, order?: auto|top|bottom}` (one not given
+  stays; kept for that input): an interlaced input deinterlaced before mixing, `auto` when
+  its source says it is. State `inputs[].fields {deinterlace, order, interlaced,
+  deinterlaced}`.
+- State `inputs[].colours {matrix, range, primaries, transfer, converted}`: the colours an
+  input's pictures come in; others than the program's (BT.601, full range, HDR in an SDR
+  program) are converted as they come. State `inputs[].rate {placed, repeated, dropped}`:
+  an input of another rate than the program's, its pictures repeated or passed over evenly
+  (the `clock` command's `frame_sync` off: as they come).
+- `mdns_fallback {on}` (`true`, `false`, or null: as the switcher was started): whether a
+  source whose name the site's Discovery Server doesn't have is looked for on the local network
+  (mDNS) as well. On by default (`SwitcherConfig::mdns_fallback`; `IDN_MDNS_FALLBACK=off`: off).
+  It counts from each input's next look-up; an input that receives is left alone. Kept over a
+  restart. State `mdns_fallback` (what holds now) and `inputs[].found_by`: `site` (the site's
+  list named the source) or `local_network` (in a site: its list doesn't have the name, and the
+  source gets none of the site's encryption); null until it was found, while the input isn't
+  receiving, and for an address or an input that is no source on the network. The source list,
+  state `network_sources[]` (`{name, found_by}`), has such sources too while this is on, marked
+  `local_network`; a name the site's list has is there once, as the site's.
 - `input_delay {id, picture_ms?, sound_ms?}` (lip sync; one not given stays): an input's
   pictures shown `picture_ms` later (0 to 2000) with its own sound, and its own sound
   `sound_ms` later than its picture (−500 to 2000; below zero its picture waits
   instead). The state's `inputs[].delay {picture_ms, sound_ms, held, held_mb,
-  held_mb_most, hold_ms, reached_ms, cut_short}` (the pictures held now and their
-  memory as allocated; the most an input may hold, `SwitcherConfig::held_mb`, else
+  held_mb_most, delay_mb_most, hold_ms, reached_ms, cut_short}` (the pictures held now and their
+  memory as allocated; the most an input may hold, `delay_memory`'s `held_mb`, else
+  `SwitcherConfig::held_mb`, else
   `IDN_SWITCHER_HELD_MB`, else 2048 MiB, each input's own; the hold asked for and the one reached; while the most held cuts the hold short,
-  `pictures` or `memory`, and a `delay_short` problem). Kept for that input (not by its
-  label: two inputs of one label each have their own); comes back at start and when undo
-  brings the input back. An input a host program adds with `Switcher::add_input` is known
-  by its label and keeps them over restarts. The sound that
-  comes without pictures (a desk's mix, a card) has `audio {delay_ms}` (0 to 2000),
-  the same whichever input shows; it holds no input's own sound.
+  `pictures` or `memory`, and a `delay_short` problem). A delay input's pictures are kept, and
+  counted, with the input it shows, as many as the longest delay needs: `delay_mb_most` is the
+  memory they may take (`SwitcherConfig::delay_mb`, else `IDN_SWITCHER_DELAY_MB`; null: no
+  limit). Its own `hold_ms` has the delay asked for and `reached_ms` the one there is, the nearest
+  whole number of the program's frames; its own `cut_short` is `delay_memory` while that memory
+  cuts it short. Also there, for the input whose pictures are kept: `needs_mb` (the memory its
+  delays as set need, by its pictures now), `needs_short_mb` (what of that this machine hasn't got
+  free; null: it has, or that isn't known; a `delay_needs_memory` problem), `gpu_mb` and
+  `gpu_mb_most` (what of `held_mb` is on the GPU, and the most that stays there:
+  `SwitcherConfig::kept_gpu_mb`, else `IDN_SWITCHER_KEPT_GPU_MB`, else 512 MiB; null without a
+  GPU's code), `brought_down` (pictures read into this machine's memory past that, since the
+  start), `gpu_stuck` (those past it that can't be read and stay), `gpu_over_s` (how long the
+  input has kept more there than it may, s; null: it doesn't; a `delay_fills_gpu` problem from 5 s
+  on), `one_in` (of so many of its delayed pictures it keeps one: 1, all of them; more while there
+  is neither room for them on the GPU nor time to read them from there beside the program's frames,
+  `SwitcherConfig::kept_gpu_read`, else `IDN_SWITCHER_KEPT_GPU_READ`, else 25 percent of each
+  frame at most; each is still shown its full delay after it came; a `delay_thinned` problem; 1
+  again once the last of them has been shown), `left_out` (those not kept for that, since the
+  start) and `shown_again` (of the input that shows them: the frames in which it showed the picture
+  before once more, as the next had been read from the GPU and there was no time in that frame for
+  it to go up again; since the start). The state's
+  `gpu_kept {mb, mb_most}` is what all inputs keep there together and the most of it
+  (`SwitcherConfig::kept_gpu_total_mb`, else `IDN_SWITCHER_KEPT_GPU_TOTAL_MB`, else a quarter of
+  the GPU's memory, 1024 MiB where that isn't known): past it the inputs that keep most there keep
+  less; its `mixes [{mix, scene, mb, mb_most, stuck, over_s, one_in, left_out}]` what of it the
+  independent mixes keep of scenes with a picture delay (the same problems, with `mix`).
+  The delays are kept for that input (not by its label: two inputs of one label each have their
+  own); they come back at start and when undo brings the input back. An input a host program adds with
+  `Switcher::add_input` is known by its label and keeps them over restarts. The sound that comes
+  without pictures (a desk's mix, a card) has `audio {delay_ms}` (0 to 2000), the same whichever
+  input shows; it holds no input's own sound.
+- `delay_memory {whole?, held_mb?, delay_mb?, gpu_mb?, gpu_total_mb?}` (one at least; one not given
+  stays): the memory delayed pictures may take, MiB, and who pays where it isn't enough, for all
+  inputs, in force at once and kept over restarts. `held_mb` (64 to this machine's memory): the most
+  each input's pictures held for its own picture delay (`input_delay`) take; 300 pictures are the
+  most whatever it is. `delay_mb` (64 to this machine's memory): the most each input's pictures kept
+  for its delay inputs take in all. `gpu_mb` and `gpu_total_mb` (64 to three quarters of the GPU's
+  memory; where that isn't known, to this machine's): the most of an input's delayed pictures that
+  stays on the GPU, and that of all inputs together. 0 is what the switcher was started with
+  (`SwitcherConfig::{held_mb, delay_mb, kept_gpu_mb, kept_gpu_total_mb}` or their switches). A
+  figure out of its range is refused with what may be, and nothing of the command is taken. With a
+  higher limit an input that showed fewer pictures keeps all again at once, and fewer only where
+  that is too much too; with a lower one what is too much is read from the GPU, or fewer are kept.
+  `whole` false (the default; `SwitcherConfig::delays_whole`, `IDN_SWITCHER_DELAYS_WHOLE`): the
+  program keeps its frames, and a delay shows fewer pictures (`one_in`). True: every delayed picture
+  is kept and shown, whatever the frames leave over, and the program's frames may be late for it,
+  the cameras' pictures come in slower; only an input whose pictures can't be read from the GPU
+  shows fewer all the same, so that the limit holds (`delay_thinned`). The state's
+  `delay_memory {whole, held_mb, delay_mb, gpu_mb, gpu_total_mb}` is what is in force
+  (`delay_mb` null: no limit; the GPU's null: a build without its code), `set` the
+  figures set with this command (null: as started), `lowest_mb`, `highest_mb` (`held_mb`, `delay_mb`)
+  and `gpu_highest_mb` what may be set, `late_frames` how many of the program's frames
+  were late for delayed pictures since the start and `late_ago_s` how long ago the last was
+  (null: none); with `whole` a `delay_costs_program` problem.
 - **An input's sound stays with the pictures the frame synchroniser holds.** An input on the site
   clock at the program's rate has its pictures shown up to a few frames after they came
-  (`inputs[].frame_sync_ms`; `clock {frame_sync}`, on unless set off). Its own sound is placed with
+  (`inputs[].frame_sync_ms`; `clock {frame_sync}`, on unless set off). Some that come later move it a
+  frame back at once; once all have been early enough for 10 s it is a frame forward again
+  (`SwitcherConfig::frame_sync_back`; twice as long after each relapse, 10 minutes at most). Its own sound is placed with
   them, by the source's own times, in the program, streams, recordings and the Preview output, beside
   the input's own delays. How much of the sound's wait is for that is `inputs[].frame_sync_sound_ms`,
   an estimate, never more than the pictures wait: it is beside the wait the sound has anyway (a frame
@@ -991,7 +1113,8 @@ What a UI no longer works out for itself:
     it arrives has it that much late. To have none left over, make `delay_ms` at least the desk's
     figure and delay the pictures as much (`input_delay`).
   - The state's `audio.desk_sound: [{to, late_ms, held_ms, short_ms}]`, one for each feed taken:
-    `to` is `"program"` or `{"mix": id}`, `late_ms` what the desk says, `held_ms` how long the
+    `to` is `"program"` or `{"mix": id}`, `late_ms` what the desk says (with its
+    last stage where the sound isn't `measured` in `audio.lane.sources`), `held_ms` how long the
     switcher holds the sound back. An input's: `inputs[].delay {desk_late_ms, desk_short_ms}`.
 - Setups (`setup_save`/`setup_load {name}`) also keep the inputs' sound offsets, the
   program's transition (a luma wipe's pattern by label), the 8 stingers, the global layers,
@@ -1010,7 +1133,44 @@ What a UI no longer works out for itself:
 - State: `transition.soft` and `mixes[].transition.soft` (a wipe's edge),
   `mixes[].transition.luma` (as the program's `transition.luma`). `mixes[].dropped_frames`: the
   mix's frames not sent since it was made, the one before still being sent (`late_frames`
-  counts the program's). A stall of the frame clock holds up the pictures only: the sound of every
+  counts the program's). `receivers_late [{name, received, late, gone}]`: the program's receivers
+  that had no time for some of its pictures, by their own reports, counted since each connected;
+  `gone`: of `late`, pictures in this machine's memory or on its GPU that were written over before
+  the receiver had copied them (growing while `received` stands still: it shows nothing).
+  `receivers_passed_over {connection, memory, gpu}`: the program's pictures left out for receivers
+  that were behind, by how these take them: over a connection, from this machine's shared memory,
+  GPU to GPU. `receivers_sound_lost`: the program's blocks of sound that receivers didn't get, counted
+  for each receiver (it was behind, or this machine can't send to all of them in time).
+  `sound_threads`: how many threads send the program's sound now, more than one while that has too
+  much to do. The desk's state has both too: `receivers_sound_lost` for its output and its endpoints
+  together, `sound_threads` for the one of them that has the most. `gpu_ms.read_apart`: how long a receiver's thread took to read the last program from
+  the GPU, in ms (null while none reads it there); it is no part of `frame_ms`,
+  and the program doesn't wait for it (`gpu_ms.read` is the frame clock's own reading: for a recording or stream
+  that takes samples, and for an HDR program whose samples something takes, or that the CPU makes HDR,
+  or that is mixed on its coded samples while nothing takes it on the GPU; not for one that nothing takes at all).
+  `hdr_left_out {pictures, recorded, recorded_ago_s}`: an HDR program's pictures left out for a
+  newer one since the start, as the thread that makes them HDR and sends them couldn't keep up (no
+  receiver got them); of those, the ones while the program was recorded or streamed, and how long
+  ago the last was, in s (null: none). Zeros for a program that isn't HDR.
+  `gpu_late_frames`: the program's frames left out because the GPU was
+  still busy with the one before (counted in `late_frames` too); the outputs keep the last
+  picture. `same_frame`: a frame composed on the GPU goes out in the turn it was composed in, not
+  with the next (`SwitcherConfig::same_frame`, for the whole run); `gpu_late_frames` then counts
+  those too that the GPU wasn't done with in their own turn. `same_frame_late`: with that, the
+  frames go out a turn late for now, until the GPU has been in time for a while
+  (`SwitcherConfig::same_frame_after`, 60 turns in a row; twice as many after each relapse, up to
+  `same_frame_after_most`, 10800). `picture_priority`: how the frame clock runs, `raised` (ahead of the machine's ordinary
+  work, behind its sound), `refused` (the system doesn't allow it), `normal` (the CPU
+  composes) or `off`. `scenes_on_clock`: the scenes in use are drawn on the GPU as part of the
+  frames that show them, from the same pictures; `scenes_left`: those (ids) the GPU doesn't take,
+  drawn ahead of the frames by a thread, as all are while it is false.
+  `program_delay {planned_ms, scene_ms}`: how late the program's pictures are by plan, from the
+  moment a frame is due (the stamp of its picture and its sound) until it is handed to the output
+  (a frame while the GPU composes, 0 with `same_frame`), and how much older a camera is in a scene
+  drawn ahead of the frame (0 where its picture was there before the drawing began, half a frame to
+  two before the frame; the last frame's figure); what sending takes is no part of it.
+  `inputs[].filters_slow_ms`: how long an input's filters take, while that is too long to run them
+  for every frame; null else. A stall of the frame clock holds up the pictures only: the sound of every
   output goes on meanwhile. `preview_dropped_frames`: the preview output's since the start. (The preview output is drawn and sent on the GPU, on a thread of its own; `IDN_SWITCHER_GPU_PREVIEW=0` keeps it on the CPU.)
 - **The last stage of the outputs with sound** (the program, the mixes, the Preview output, the
   monitor): `last_stage {on?, ceiling?, look_ahead_ms?, release?}` (one not given stays): on or off
@@ -1031,8 +1191,10 @@ What a UI no longer works out for itself:
   while), `way_or_clock_ms` (while its clock isn't believed for sound that comes late, and that may as
   well be a way here that takes long, or nearly as long as is allowed for: the lateness allowed for;
   either may be wrong),
-  `late_least_ms` and `clock_left_out` (blocks left out for their numbers, or for coming at a time
-  that cannot be). `not_heard`: its sound arrives and nothing of it is heard (the problem
+  `late_least_ms`, `clock_left_out` (blocks whose sound was left out for their numbers, which were far
+  from right: this was lost) and `clock_beside` (blocks whose sound was played, but not where their
+  numbers say: for some seconds after the source's clock was set, or as they came at a time that cannot
+  be. Nothing is lost by that). `not_heard`: its sound arrives and nothing of it is heard (the problem
   `sound_not_heard`). `dead_moments` and `longest_dead_ms`: how often its network brought nothing for
   more than 200 ms and then all of it at once, and the longest time it did; what that held up is missing,
   and nothing waits longer for it from then on.
@@ -1048,6 +1210,13 @@ What a UI no longer works out for itself:
   a source needs, that source has `wait_set_ms` (what is waited) and `wait_needs_ms` (what it needs)
   too: that is why its sound is missing. The switcher has no problem for missing sound. Null for
   either is the same as not given.
+  `safety_ms` is what is waited on top of all that a source needs, so that a single block later than
+  all before it is still heard: `net_safety_pct` percent of the delay this connection itself needs
+  (its way here and its wait to be taken up, not what the source says it added before), and never
+  less than 0.3 ms. `audio {"net_safety_pct": N}` (without
+  `source` too; in the state's `audio`; 0 to 50, 5 until set; 0: the 0.3 ms alone) sets it for every
+  source, at once, as `net_wait` does. With `"fixed"` it is 0.3 ms, and a `"ceiling"` holds for
+  `net_ms` and what is more than 0.3 ms of it together.
 - The state's `clock_in_use` and `clock_held_s` (null while none is held) say which clock is known from
   the IDN Node, as a display's `stats` do: `site`, `held`, `own` or `none`. Of a held clock the
   pictures' frame clock (`clock_source`) follows the first 30 s, the sound all of it.
@@ -1055,10 +1224,15 @@ What a UI no longer works out for itself:
   (site, own), changes, step_ms}` (how often it became another or was set, and by how much its time
   moved the last time). A change is not heard: what is there stays where it is, and the sources go on
   from it, also those that follow later (up to 30 s; one that stays on another clock is then crossfaded
-  over to being placed by when its sound arrives).
+  over to being placed by when its sound arrives). The same clock off by 1 to 5 ms is no change while it
+  may come back: it is taken up once it has been off for 3 s and doesn't come nearer. Until then the
+  sound goes on by the machine's steady clock. Another clock, or a larger step, is taken up after 20 ms.
 - `audio.lane.sent_late` counts the stretches of sound handed to an output (any
   of the switcher's) later than `IDN_SWITCHER_SEND_LATE_MS` (10; 0 to 1000) after they were due, and
-  `sent_late_worst_ms` is the most any was late. `audio.lane.voices_left_out` (and
+  `sent_late_worst_ms` is the most any was late. Where the pictures leave some time after they are
+  due, the sound waits as long less its last stage and half of one such stretch (10.7 ms), so that
+  the middle of each stretch leaves with its own picture; `IDN_SWITCHER_SOUND_AHEAD_PCT` (50; 0 to
+  100) is how much of the stretch is taken off. `audio.lane.voices_left_out` (and
   `audio.lane.sides[].voices_left_out`) is how many sources are not heard as more than `voices_most`
   (32) sound at once.
 - The program's noise suppression (`audio {"denoise": true}`) makes its sound 20 ms older, and its time stamps say
@@ -1117,6 +1291,17 @@ What a UI no longer works out for itself:
   first with a gap. The setting acts only on the recordings the switcher service makes (`iso_add`):
   those a program makes itself, from the engine's inputs (`Switcher::tap_input`) with a gateway of its
   own, never give way by it (it can have one take fewer pictures with `InputTap::set_level`).
+- **How recordings are encoded.** A recording shares the encode of the streams with the same settings
+  (`codec`, `size`, `video_mbps`): one encode, made for live viewers (a constant rate, no look ahead).
+  `POST /api/v1/recordings {"own_encoder": true}` gives each recording begun from then on, the inputs' own
+  too, an encoder of its own with settings made for a file: the rate follows the picture (by quality on
+  NVENC, x264, OpenH264 and SVT-AV1; elsewhere a variable rate around `video_mbps`), up to twice
+  `video_mbps` where a picture needs it, better modes, a look 20 pictures ahead on NVENC and x264, and
+  key frames 4 s apart (site option `gateway.recording_keyframe_s`). It costs a second encode for each
+  recording, and a crash loses up to 4 s of an `.mp4` instead of 2. Kept between runs, in the state as
+  `recordings.own_encoder`; `null` (never set here) is as the site's option
+  `gateway.recording_own_encoder` says, false without it. A stream recorded as it is sent
+  (`stream_add`'s `record`) stays that stream's encode.
 - **After a crash.** The switcher goes back by itself to how it was, when it starts again no
   longer than 10 minutes after it ended (`SwitcherConfig::crash_within`; zero: never): program,
   preview, fade to black, the mixes' buses and the layers shown, a transition half done as finished.
@@ -1183,12 +1368,15 @@ What a UI no longer works out for itself:
 - Cues: `cue_add {cue?, at?}` (answers `n`), `cue_update {n, cue}` (the keys given),
   `cue_delete {n}`, `cue_move {n, to}`; these and `show_set` take `if_version` (refused if
   the show changed) and answer the new `version`; all undoable. Headers can't be fired or
-  stood by. What failed of a cue's actions stays in the state's `show.error`, addresses without
+  stood by. A cue's `follow` (seconds) fires the next cue that long after it fired, at that
+  moment only: with no next cue then, nothing fires later either, also when one is added or
+  stood by on. A `follow` set or changed on the current cue counts if that time is still ahead;
+  if it is past, not until the cue fires again. What failed of a cue's actions stays in the state's `show.error`, addresses without
   their secrets, until the cue fires again, is changed or is removed.
 - State: `show.version`; `inputs[].summary` (a title's text, fields filled, 40
   characters); `inputs[].source.virtual.crop`/`to_crop` (`[x, y, w, h]`, the engine's);
   `streams[].kind` (`stream`|`recording`) and `streams[].sent_history` (`[{at, kbps}]`,
-  every 2 s, 2 minutes); `network_sources` without this switcher's outputs.
+  every 2 s, 2 minutes); `network_sources` (`[{name, found_by}]`) without this switcher's outputs.
 - State: `media[id].list.items[]` have an `id` (`list_items` takes them back, so a file
   listed twice stays the item it was), and `media[id].list.skipped` (`{id, path, error}`) is
   the last item that couldn't be played, until it plays or leaves the list. A list that doesn't
@@ -1256,7 +1444,8 @@ What a UI no longer works out for itself:
   told) and `downmix`. Only the
   stream's first sound track is taken. Over a site link, sound of more than two channels
   goes as the stream's own AAC or as 24-bit samples (about 1.2 Mbit/s a channel), also where
-  stereo goes as Opus. The same for a program: `idn_ffmpeg::ingest::IngestConfig::channels`,
+  stereo goes as Opus. The link carries the source's own times with both, so sound and pictures
+  are as far apart at the far end as at the source, however long the pictures took. The same for a program: `idn_ffmpeg::ingest::IngestConfig::channels`,
   and `idn-codec ingest --channels N`.
 - A `library:` file is fetched into the media folder the first time, and again when it has
   changed in the library: the copy has the item's time (`modified`), and one with another time
@@ -1383,7 +1572,8 @@ State, for drawing the desk without knowing its layout:
   long after they were taken as its path needs: `delay_ms` (the delay it is played at),
   `target_ms` (what its path needs, no less than the latency the site sets for the desk's
   receiver), `net_ms` (what is waited for its network now) and `net_learned_ms` (what
-  would be by itself, whatever `net_wait` says), `wait_set_ms` and `wait_needs_ms` (only while
+  would be by itself, whatever `net_wait` says), `safety_ms` (what of `target_ms` is on top of what
+  its path needs: `net_safety_pct`), `wait_set_ms` and `wait_needs_ms` (only while
   `net_wait` is set to less than the source needs: what is waited and what it needs, the reason
   its sound is missing), `blocks` (taken in), `missing_samples` (not there when they were to play, but for
   its first two seconds), `rises` (times the delay had to grow), `slow_rises` (those of them
@@ -1393,7 +1583,10 @@ State, for drawing the desk without knowing its layout:
   and then all of it at once, and the longest time it did: what that held up is missing, and the
   delay doesn't grow for it) and
   `learned_from_kept_ms` (below, "What a source's path needs"). `engine` and `by_time` are
-  always true.
+  always true. A feed also has `room`, how much room its program gives it for late blocks
+  (`Console::feed_room`, a library call only): `"desk"` (as `net_wait` says), `{"at_least_ms": N}`
+  (never less than N) or `{"fixed_ms": N}` (exactly N, whatever `net_wait` says; `wait_set_ms` and
+  `wait_needs_ms` are there too while that is less than the feed needs). `net_ms` is what it gives now.
 - How each source's time is known, there too: `clock` `measured` (on this machine's clock,
   taken as its numbers are; also for up to 30 s after one of the two clocks got another name, as when the
   site has another leader), `estimated` (another clock, or none: by when its sound arrives),
@@ -1403,10 +1596,11 @@ State, for drawing the desk without knowing its layout:
   machine's clock that is wrong. `clock_looks_right`: it isn't believed yet, but looks right
   again and is watched for a while. `late_least_ms`: the least its blocks were late by over the
   last 1 to 2 s, for a source on this machine's clock (less than 0: ahead): a large figure
-  that hardly moves is a clock, not a network. `clock_left_out`: blocks whose numbers were
-  left out while the source was still believed. That is so too for some seconds after its
-  numbers jumped, or went back by a millisecond or more: its sound is heard all the same,
-  where it goes on.
+  that hardly moves is a clock, not a network. `clock_left_out`: blocks whose sound was
+  left out for their numbers, which were far from right while the source was still believed:
+  this was lost. `clock_beside`: blocks whose sound was played, but not where their numbers
+  say. That is so for some seconds after its numbers jumped, or went back by a millisecond or
+  more: its sound is heard all the same, where it goes on, and nothing is lost.
 - The desk's own sound cards: `cards.input` `{device, channels, first_channel, error,
   device_rate, correction_ppm, errors, resyncs, engine: {missing_samples,
   blocks_not_waited_for, waits_ms}}` (`waits_ms`: how long a block waits for the card's
@@ -1461,6 +1655,16 @@ controller connected?":
 - **Event** `osc_client {what, …the client as listed}`: `joined`, `left` (forgotten),
   `subscribed`, `unsubscribed` (asked, or not renewed).
 
+- **State** `mdns_fallback`: whether a source whose name the site's Discovery Server doesn't
+  have is looked for on the local network (mDNS) as well, as it holds now. On by default
+  (`ConsoleConfig::mdns_fallback`; `IDN_MDNS_FALLBACK=off`: off). `desk {"mdns_fallback":
+  true | false}` changes it while the desk runs, from each source's next look-up (one that is
+  received is left alone); null: as the desk was started. Kept with the desk, not in snapshots.
+  `found_by` says where a source was found, in `lanes` (those with `tx`), `input_sources` and
+  `afv`: `site` (the site's list named it) or `local_network` (in a site: its list doesn't have
+  the name, and the source gets none of the site's encryption); null or left out until it was
+  found. The sources to choose from, `network[]` of `GET /api/v1/routing`, have it as well: those
+  on the local network only are listed while the setting is on.
 - **State** `waiting_for_node`: the desk started without the IDN Node whose encryption it
   uses, so its IDN outputs take no receiver until the Node answers (`--no-node`: without
   one, and unencrypted). They then take its encryption where they are, and the desk
@@ -2324,9 +2528,12 @@ dynamics and plugins, before its fader; a stereo bus's two sides each on their o
   it, and for a group or an FX return its part of the main mix, where it is heard late against
   a channel that also goes there directly. An export lines each bus up again by its own delay.
 - The desk tells its outputs' receivers how late each output is by its processing: the channels'
-  noise suppression, the plugins, the bus's own noise suppression (a matrix mix's: its latest
-  source's too) and the last stage's look-ahead (1 ms unless set), `latency.outputs_late_ms`, one
-  a desk output. A switcher takes it off the delay it
+  noise suppression, the plugins and the bus's own noise suppression (a matrix mix's: its latest
+  source's too). `latency.outputs_late_ms` has that, one a desk output, with the last stage's
+  look-ahead (1 ms unless set) in it; receivers are told that part by itself
+  (`<idn_late ms="0,20" last="1"/>`: each output's without it, then the last stage's, the same for
+  all), as the sound's own sample numbers have it: it counts only for a receiver that can't play by
+  them. A switcher takes what it is told off the delay it
   holds the desk's sound back by (`audio` `delay_ms`), so the sound stays with the picture: nothing to
   set by hand. Other receivers (sound cards, other desks, phones) play as before.
 - Switched on or off, or to the other kind, it crossfades over 10 ms with the sound as it came,
@@ -2373,7 +2580,8 @@ nothing is lost. Not after a dead moment, though: when nothing at all came for m
 all of it at once (the next block more than half of that time later, against its own time, than
 the last one), that is missing once, counted in the source's `dead_moments`, and the delay stays as
 it was. `desk {"net_wait": MODE, "net_wait_ms": N}` (either alone too) sets that wait by
-hand, for all the desk's network sources: `"auto"` (the default) waits as long as the arrivals
+hand, for all the desk's network sources (and a program's own feeds, where it doesn't give one a room
+of its own, `Console::feed_room`): `"auto"` (the default) waits as long as the arrivals
 have shown to be needed; `"ceiling"` does the same, but never longer than N ms; `"fixed"` waits
 exactly N ms from the first block on, and neither grows nor falls. N is 0 to 1000 (20 until set;
 `auto` doesn't use it). Sound that takes longer on its way is missing where it would have played
@@ -2389,6 +2597,18 @@ mode, so that is the figure to tune by. A change counts at once, with one short 
 shorter wait set again within 3 s of the last (then 6 s, and so on) is gone to gradually until that
 time is over. Kept with the desk, not in snapshots.
 
+On top of what a source needs the desk waits `desk {"net_safety_pct": N}` percent of the delay this
+connection itself needs (0 to 50, 5 until set), and never less than 0.3 ms: what is learned covers
+what comes late again and again, and this a single block that is later than all before it. What the
+source says it added before (its block, and all that came before it) is not counted, so along a chain
+of programs no margins add up. A source whose way takes 40 ms has 2 ms so, one with up to 6 ms the
+0.3 ms; 0 is the 0.3 ms for all. It is never more than 100 ms.
+What is set by hand is kept: with `net_wait` `fixed`, a feed's `{"fixed_ms": N}` or a latency the site
+sets it is the 0.3 ms alone, and a `ceiling` holds for the wait and what is more than 0.3 ms of this
+together. The source's `safety_ms` is what it has now. It changes only when what the source needs
+does, and a change of the setting counts at once, as one of `net_wait`. Kept with the desk, not in
+snapshots.
+
 What a source's path needs is remembered over a restart of the desk:
 a source heard again begins with the delay it needed, not from nothing (not with `net_wait` `fixed`). It is a starting value
 only: it counts for as long as it would have without the restart (a quarter of an hour from when
@@ -2402,6 +2622,30 @@ The desk writes them to `network-delays.json` in its state folder, at most once 
 stops, and only what the network was found to need: not a latency the site sets, and nothing of a
 source whose clock is wrong. A routable receiver (`idn audio recv --routable`, `mic`) does the
 same, in `audio/delays/NAME.json` in the state folder.
+
+**A desk's own sound has sample numbers**: every block of its output, of its endpoints and of
+the IEM flow's output for wired listeners says where its samples lie on the desk's timeline and what
+was added to them since (the block's length, the input card, the last stage). Another desk or a switcher
+on the same clock (the site's, or on one machine that machine's own) plays it by those numbers, with no
+converter and without the 10 ms of room that sound without numbers gets at the start: `clock`
+`measured` in its `lanes`. On another clock or at another rate it is `estimated`, as any source there, and where
+the desk's machine has no named clock the blocks go without numbers. Without a site clock, a desk
+whose input is a sound card goes by that card's own time, which no other program knows: its sound
+is `estimated` there too, also on the same machine. The numbers go on from block to block; switching
+the last stage on sets them back by its 1 ms once (that much is sent twice), switching it off leaves
+as much out once.
+
+**A clip's sound has sample numbers too**: that of a switcher's `file` and `list` inputs, of
+`idn-codec play`, and of `FilePlayer` and `ListPlayer` in a program of yours. Each block says where its
+samples lie on the timeline of the clock that the player's machine hears (the site's, or its own), and a
+receiver on the same clock plays it by that as it does a desk's: `measured`, no converter, no 10 ms of
+room at the start. The numbers are of the output's samples, 48,000 a second, not of the file's, and they
+only go on: over a loop's seam without a gap, over a pause or a slow seek by the time that passed. Where
+new sound would begin while the last block before still plays (a quick seek, a list's next item), that
+block is heard to its end, and the new sound comes in after it, at its own time: its first 21 ms at the
+most are left out, with AAC (one block of the file's). On a machine without a named clock the blocks go
+without numbers, and overlap there as they come. Receivers that take a file's own AAC get the numbers with
+it, but for a file whose sound isn't at 48 kHz: that AAC goes without, and is `estimated`.
 
 A source that does not number its samples is counted by the desk as
 its blocks arrive and then played as the others are, `clock` `estimated` in the state's `lanes`: a
@@ -3871,8 +4115,13 @@ application that carries IDN on each machine, and that application installs them
   `POST update` sends it only to the machines its product carries: the others each in
   `job.sent` with `ok: false` and why (`carried by other-app, not example-player: its
   releases only`, `no carrier registered: …`; every machine chosen refused: a 400 with the
-  reasons). The machine checks it again (the signature by its carrier's key, the
-  product), fetches its package, and hands it to its carrier.
+  reasons). So is a machine that reports the version installed, unless it is named alone
+  (`example-player 2.0.0 is the version installed here already`); it is never the first of
+  a staged one. A machine that only refused the version earlier as installed already is
+  asked again, and is the first of a staged one only when no other machine can be. When
+  all that could take it have it, the job's `state` is `nothing to do: the machines it is
+  for have it already`. The machine checks it again (the signature by its carrier's key,
+  the product), fetches its package, and hands it to its carrier.
 - `POST rollback`: the machine hands its carrier the package of the release it installed
   before (kept); none kept: refused with why.
 
@@ -4328,19 +4577,27 @@ like) and no keep-alive of IDN's own. Chat is `POST /api/machines/{fp}/chat {tex
 
 For an application that reads its endpoint's event stream over HTTP (`GET /api/stream`): a
 person's app asks it something (`voice.data`), and it answers, pushes and lists the sessions
-by these routes on the same port. They do what the Node.js binding's `answerData`, `sendData`
-and `voiceSessions` do, with the same limits and refusals. An administrator's: the API key, or
+by these routes on the same port. They do what the Node.js binding's `answerData`, `sendData`,
+`dataState` and `voiceSessions` do, with the same limits and refusals. An administrator's: the API key, or
 a named key or access token with that role. The stream itself takes no answers.
 
 | Route | Body | Answer |
 |---|---|---|
 | `POST /api/voice/data/{request}/answer` | `{status, payload?}` | 204: handed on, not that it arrived |
-| `POST /api/voice/data` | `{keys: [person keys], topic, payload}` | `{sessions}`: how many connected sessions it was handed to; 0 is no error |
+| `POST /api/voice/data` | `{keys: [person keys], topic, payload}` | `{sessions, push, kept}`: how many connected sessions it was handed to (0 is no error), its id, and for how many apps away now it is kept |
+| `GET /api/voice/push/{push}` | | `[{push, key, session, state}]`: what became of it, for each session it was for |
 | `GET /api/voice/sessions` | | `[{key, session, name, connected}]`: `connected` false while it may still resume |
 
-`sessions` counts sessions the push was handed to, not deliveries: a device that sleeps still
-counts as connected for up to 30 s, and a push in that time is lost. Pushes are hints; the app
-asks anew after it reconnects (`docs/VOICE-CLIENT.md` §4.5).
+`sessions` counts sessions the push was handed to, not deliveries. What became of it comes as
+a `voice.data_delivered` notice, once for each session it was for, and can be asked for by its
+`push` for `data_state_s` (300 s). `state`: `delivered` (the app acknowledged it);
+`not_in_time` (not within `data_keep_s`, 60 s, or dropped before: too many kept, signed off; it
+may have arrived all the same); `no_ack` (handed to a client that doesn't acknowledge: no more
+is known); asked for, `waiting` too. Both IDN client libraries acknowledge by themselves: a push
+to a device asleep or out of reach is kept for that time and comes once it is back. What is
+older is lost, so an app asks anew after a longer time away (`docs/VOICE-CLIENT.md` §4.5). With
+half the room for notices (`inbox.voice_notices`) unread, `voice.data_delivered` is left out:
+ask then.
 
 The stream's notice, its answer, a push, and the list:
 
@@ -4353,7 +4610,13 @@ POST /api/voice/data/7/answer   {"status": "ok", "payload": "[881, 882]"}
 → 204
 
 POST /api/voice/data   {"keys": ["person:U17"], "topic": "orders/changed", "payload": "{\"order\":881}"}
-→ {"sessions": 1}
+→ {"sessions": 1, "push": 1798722000123, "kept": 0}
+
+← {"msg": "voice", "type": "voice.data_delivered", "body": {"push": 1798722000123,
+     "key": "person:U17", "session": 3, "state": "delivered"}}
+
+GET /api/voice/push/1798722000123
+→ [{"push": 1798722000123, "key": "person:U17", "session": 3, "state": "delivered"}]
 
 GET /api/voice/sessions
 → [{"key": "person:U17", "session": 3, "name": "Ann", "connected": true}]
@@ -4365,16 +4628,16 @@ of UTF-8.
 
 | Refused | |
 |---|---|
-| 400 `bad_request` | the status word, the topic, or a `{request}` that is no number (a body with a field missing or of the wrong kind: 422) |
+| 400 `bad_request` | the status word, the topic, or a `{request}` or `{push}` that is no number (a body with a field missing or of the wrong kind: 422) |
 | 403 `turned_off` | a push while the site has app data off |
-| 404 `not_found` | the request isn't waiting: unknown, answered already, or later than `data_timeout_s` (10 s) |
+| 404 `not_found` | the request isn't waiting: unknown, answered already, or later than `data_timeout_s` (10 s); the push isn't known, or any more |
 | 409 `unsupported` | not an application's endpoint: a program that runs a whole Site Manager calls its `Handle` |
 | 413 `too_large` | the payload is over `data_max_bytes` |
 | 503 `not_running` | IDN Voice isn't running here |
 | 503 `not_reached` | it runs in a program of its own, which doesn't answer now |
 
 After 400, 413 and 422 the request still waits for its answer. Each endpoint has its own key,
-people and request numbers: one tenant's key reaches no other tenant's. None of the three is
+people and request numbers: one tenant's key reaches no other tenant's. None of these is
 audited, and no payload is logged.
 
 ## 6. The Node
@@ -4486,10 +4749,14 @@ Joining with a code from the Site Manager (idn-node.md §N.11.8):
   - `wrong_code`, with `code_left`;
   - `code_expired`;
   - `code_needed`: the site wants a code;
+  - `error`, with `error`: among others that the site takes no codes. It isn't asked for approval
+    instead, and not again by itself: "Try again" (`POST /api/v1/retry`) asks without a code;
   - `enrolled`: joined.
 - `join_mode` is the site's mode (empty when not known).
-- In the library: `Enrollment::join_with_code` and `site_join_mode`, and `TrustState`'s
-  `CodeNeeded`, `CodeAccepted`, `WrongCode { left }` and `CodeExpired`.
+- In the library: `Enrollment::join_with_code`, `start_with_code` and `site_join_mode`,
+  `trust::CODE_NOT_TAKEN` (the error of a site that takes no codes), and `TrustState`'s
+  `CodeNeeded`, `CodeAccepted`, `WrongCode { left }` and `CodeExpired`. A membership begun with
+  `start_with_code` joins without a code only after `retry_now`.
 
 Leaving the site, or cancelling a join still waiting (idn-node.md §N.42):
 - `POST /api/v1/site/leave` (the Node's API; not with a session from a program's
@@ -5056,7 +5323,10 @@ files, `library` makes a media library's facts, thumbnails and preview copies; a
 inside a decoder ends the process that calls any of this, and `media::worker` is the way to do
 those last two apart: docs/HOSTING.md, section 6): `probe` (*added 2026-11-26:*
 `VideoInfo::avg_frame_rate`, `base_frame_rate`, `variable_frame_rate`, `field_order`,
-`interlaced`, `bit_rate`; `MediaInfo::bit_rate`), `thumbnail`, `VideoReader`,
+`interlaced`, `bit_rate`; `MediaInfo::bit_rate`), `thumbnail`, `VideoReader` (in a file whose
+pictures start after its sound, `frame_at` and `frame_at_wait` give the first picture for every
+time before it, in each play; that picture's `VideoFrame::time` is its own and so later than
+the time asked for: a picture is not to be thrown away for that),
 `AudioReader`, and *new* `convert(input, output, &ConvertConfig, &ffmpeg, progress,
 &cancel)`: an MP4 of H.264 (or HEVC) 8-bit 4:2:0 at a constant rate (the source's as a
 common rate, or `frame_rate`), deinterlaced where interlaced, turned upright, fitted in
@@ -5249,7 +5519,7 @@ if let Some(endpoint) = host::running_node() {
   itself while this connection lasts; `release_site()`, or it ends when the product
   disconnects), and `notices_since(after)` for the notices.
 - **Local pictures and sound** don't need the Node: a receiver on the same machine reads
-  an output's shared-memory rings by itself (`machine/1`, `InputConfig::machine`, on by
+  an output's shared-memory rings by itself (`machine/2`, `InputConfig::machine`, on by
   default), and in the same process takes it without any copy over a connection
   (`InputConfig::local`). The product's service user and the desktop user both in the
   `idn` group: rings both ways between them, read-write, on Linux and Windows
@@ -5376,10 +5646,10 @@ membership of the test's own. Several sites run side by side in one process.
   be switched off, for the site too while it runs (`voice_on`, `messaging_on` there;
   `Handle::set_voice_features`, the Node.js binding's `setFeatures`). App data (`data_on`,
   the same calls) goes between a person's app and the program that embeds the Site Manager:
-  its notices (`voice.data`, `voice.session`) come on the event stream of an endpoint, or of
-  a whole Site Manager's link component, and the program uses `answerData`, `sendData` and
-  `voiceSessions`, or an endpoint's three HTTP routes (§5, "App data on Voice's connection").
-  At most once, nothing stored ([HOSTING.md](HOSTING.md), "App data on Voice's connection").
+  its notices (`voice.data`, `voice.session`, `voice.data_delivered`) come on the event stream
+  of an endpoint, or of a whole Site Manager's link component, and the program uses
+  `answerData`, `sendData`, `dataState` and `voiceSessions`, or an endpoint's HTTP routes (§5,
+  "App data on Voice's connection"). At most once, nothing stored ([HOSTING.md](HOSTING.md), "App data on Voice's connection").
 
 ## 8. MQTT
 
@@ -5518,7 +5788,10 @@ an `idn-display` full screen on that screen; screens with no feed keep the deskt
   - `stats`: `bitrate_kbps`, `received`, `shown`, `dropped`, `late`, `fps`, `decode`
     (`gpu`|`cpu`), `source_size` and `screen_size` (`[w, h]`), `frame_rate`,
     `transport` (`squic`, `quic`, `tcp`, `udp`, `multicast`, `machine`, …),
-    `encrypted`, `site_trust`, `reconnects`, `decode_errors` (pictures that failed to
+    `encrypted`, `site_trust`, `found_by` (`site`: the site's list named the feed;
+    `local_network`: found by mDNS, in a site because its list doesn't have the name, and then
+    without the site's encryption; left out until it was found and for an address),
+    `reconnects`, `decode_errors` (pictures that failed to
     decode since the feed was set), `sync` (`{group, mode, delay_ms, need_ms?, late,
     hold_pictures, sound_adds_ms?, source_clock_off_ms?, source_clock_looks_right?}` on a wall: `need_ms` is what
     this screen needs of the wall's delay by itself, where that is found automatically (a `delay_ms`
@@ -5556,16 +5829,18 @@ an `idn-display` full screen on that screen; screens with no feed keep the deskt
     5 s, on a wall as elsewhere; `audio.hold_pictures` makes the wall wait for it. Where it is more
     than 40 ms for 10 s and nothing in those 10 s was that late, it goes back at once. What came late
     in the first minute after the program's start is let go of once nothing has been late for 7 s. Sound that
-    comes without sample numbers (a file's) counts as taken one block before it arrives, so its
+    comes without sample numbers (a stream's taken in) counts as taken one block before it arrives, so its
     `latency_ms` is that much more, 21 ms for AAC, than from its stamp to its being heard), `sound_card` (`{device, state,
     error?}` when one is set: `state` `open`, `lost` (it stopped taking sound) or `missing`
     (it couldn't be opened: an HDMI output or a USB card not there yet); one that isn't open
     is tried again after 3 s, then less and less often, up to every minute), `pictures`
-    (`{by_time, refresh_ms, early, on_time, late, skipped, mean_ms, worst_ms}` on a wall,
+    (`{by_time, refresh_ms, early, on_time, late, skipped, repeated, mean_ms, worst_ms}` on a wall,
     and for any feed on a screen driven directly: whether each picture is shown at the
     refresh nearest its moment (only on a screen driven directly; `IDN_DISPLAY_BY_TIME=0`
     turns it off), the refresh period measured, and how far each picture's refresh was from
-    its moment, against half a refresh), `waits` (`{asked_ms, possible_ms, early,
+    its moment, against half a refresh and a sixteenth; `repeated` counts the refreshes that
+    showed the picture before again, `skipped` the pictures never shown: 59.94 on 60 repeats
+    one every 16.7 s, 60 on 59.94 passes one over as often), `waits` (`{asked_ms, possible_ms, early,
     dead_moments?, longest_dead_ms?}` (the last two as in `sound`, by the pictures) off a
     wall: how long pictures are to wait so that they are seen with their sound, how long
     they can, and how many were shown before their moment because there was no room to wait
@@ -5575,11 +5850,25 @@ an `idn-display` full screen on that screen; screens with no feed keep the deskt
     long for 3 s, it goes back at once, with one short cross-fade of the sound (that again only
     20 s later, then 40 s and so on). The room is the smaller of
     `IDN_DISPLAY_WAIT_MS` (2000, at most 10000) and what `IDN_DISPLAY_WAIT_MB` (512, 16 to
-    65536) of pictures last. `clock_in_use`: which clock picture and sound go by now: `site`
+    65536) of pictures last. `age` (`{total_ms?, total_worst_ms?, here_ms, here_worst_ms}` while
+    pictures are shown): how old they are as they are shown, the mean and the oldest of about the
+    last second: `total_ms` since the source stamped them, the whole way (left out where the source
+    doesn't stamp by the clock this machine goes by), `here_ms` since they came to this machine
+    (decoding, and the wait for their moment). Up to the refresh the picture is drawn for on a
+    screen driven directly, else up to its being drawn: the screen adds up to a refresh or two.
+    An Android display doesn't say it. `clock_in_use`: which clock picture and sound go by now: `site`
     (the site's, as the machine's IDN Node says it), `held` (the site's as the Node last said
     it, run on by the machine's steady clock while the Node looks for its clock or hasn't been
     heard for 30 s; `clock_held_s`: for how many seconds), `own` (the machine's own, as the
-    Node gives it) or `none` (no clock from a Node: the machine's steady clock).
+    Node gives it) or `none` (no clock from a Node: the machine's steady clock). `genlock`
+    (`{state, locked, reason?, hz, rate_ppm?, phase_ms?, for_s}`): whether the screen's
+    refreshes are in step with the site clock (see `genlock` below). `state` is `locked`,
+    `pulling` (on the way there), `holding` (the site clock is gone or stepped: run on at the
+    last rate), `waiting` (for a feed or a site clock), `unable` or `off`; `reason` says why it
+    isn't locked; `hz` the rate it is held at, or its mode's; `rate_ppm` how much faster than
+    that by the site clock it refreshes, and `phase_ms` how long after the site's moments, both
+    also on a screen driven directly that can't be steered; `for_s` for how long it has been
+    locked, or not. A desktop's screen says `unable`: the desktop times it.
 - **Commands** (`POST /api/v1/<command>`, the push channel, `GET /api/v1/schema`):
   - `feed {screen, source}`: `screen` a number or an `id`; `source` `HOST (name)`, a
     routing source (the screen follows wherever it is switched; the state's
@@ -5587,8 +5876,25 @@ an `idn-display` full screen on that screen; screens with no feed keep the deskt
     nothing (the screen goes back to the desktop). The picture on the screen
     stays until the new feed's first picture: no black between, and the screen's window and process stay.
   - `settings {screen, rotation?, overscan?, fit?, audio?, fallback?, wall?, mode?,
-    idle?, cec?, decode_limit?}`: the fields given (each of `audio`, `fallback`, `wall` as
-    a whole):
+    idle?, cec?, decode_limit?, genlock?}`: the fields given (each of `audio`, `fallback`,
+    `wall`, `genlock` as a whole):
+    - `genlock {lock, offset_ms, most_ppm, min_hz}`: the screen's refreshes in step with the
+      site clock, so that every such screen of the site refreshes at the same moments and a
+      wall shows no line between two screens. `lock`: `auto` (the default: where the screen
+      can and there is a site clock) or `off`. Only on a screen driven directly (Linux with no
+      desktop) with **variable refresh** (display, cable and driver); it is switched on while
+      a feed is shown, and each refresh is then timed. Such a screen can wait longer than its
+      mode's period, never less, so the refresh rate is a multiple of the feed's that lies
+      **under** the mode's: 59.94 pictures a second on a 60 Hz mode, 50 or 25 on 60 Hz, 60 on
+      120 Hz. 60 in 60.00 or 59.94 in 59.94 can't be held: `unable`, set a faster `mode`.
+      `offset_ms` (0, −50 to 50): this screen refreshes so much later than the site's moments,
+      for one quicker to show a picture than its neighbours. `most_ppm` (2000, 100 to 5000):
+      the most a period may differ from the site's on the way there; at 2000 it takes up to
+      about 8 s. `min_hz` (48, 24 to 240): the lower end of the screen's variable refresh
+      range. A site clock that steps by more than 0.5 ms is not followed before it has gone on
+      evenly for 5 s; without one the screen runs on at its last rate. It is locked again by
+      itself. A screen whose refreshes don't follow within about 40 s is left alone, and tried
+      again after 5 min.
     - `decode_limit` (Android displays; desktop displays ignore it): the most the
       device's decoder is asked to take: `auto` (no more than the screen's size, then
       stepped down while the device can't keep up), `none`, or a limit (`2160p30`,
@@ -5639,7 +5945,7 @@ an `idn-display` full screen on that screen; screens with no feed keep the deskt
       part; `bezel_mm` (needs `screen_mm`, the picture area of one screen) leaves out
       the part behind the bezels so lines run straight across. The wall's screens
       present each picture together (`sync/1`, group `wall:FEED` unless `group` is
-      given; up to a refresh apart without genlock).
+      given; up to a refresh apart where the screens aren't in step, see `genlock`).
   - `identify {screen | "all", seconds?}`: the screen's number, name and feed, large,
     for `seconds` (default 5, 0.5 to 600).
   - `forget {screen}`: drops a screen's saved feed and settings.
@@ -5682,6 +5988,8 @@ an `idn-display` full screen on that screen; screens with no feed keep the deskt
     feed's size or frame rate changed, each `{size, frame_rate}`); `routed {feed, to}`;
   - `screens {added, removed}`; `stopped {error}` (the screen's process ended; started
     again after 3 s, then after longer waits, up to a minute, while it keeps ending).
+  - `refresh_locked {feed, hz, phase_ms}`: the screen's refreshes are in step with the site
+    clock; `refresh_unlocked {feed, state, reason, after_s}`: no longer, and why;
   - `restarted {was_running}` after a `restart`; `other_site {feed, reason}`; `decoder_trouble`
     (§2);
   - `tv {power?, was?, volume?, muted?}`: the TV's power, volume or mute changed from

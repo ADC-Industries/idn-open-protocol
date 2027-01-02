@@ -77,15 +77,82 @@ pub fn dmabuf_modifiers(hand: &GpuHandIn, format: wgpu::TextureFormat) -> Vec<u6
     }
 }
 
+/// A buffer of [`exportable_buffer`]'s: `STORAGE`, `COPY_SRC`, `COPY_DST`. Its memory is
+/// freed when the buffer is dropped.
+#[cfg(target_os = "linux")]
+pub struct ExportedBuffer {
+    /// The buffer, on the device it was made on.
+    pub buffer: wgpu::Buffer,
+    /// The same buffer as Vulkan knows it: live while `buffer` is.
+    raw: ash::vk::Buffer,
+}
+
+/// The memory of an [`ExportedBuffer`], as an importer is told of it.
+#[cfg(target_os = "linux")]
+pub struct ExportedMemory {
+    /// The descriptor: the importer takes it.
+    pub fd: std::os::fd::OwnedFd,
+    /// The allocation's size.
+    pub size: u64,
+    /// Vulkan's memory type: another Vulkan device must import it as this one.
+    pub memory_type: u32,
+}
+
+#[cfg(target_os = "linux")]
+impl ExportedBuffer {
+    /// What hands the buffer over to the device that imported its memory, once a compute
+    /// shader of `hand`'s device (the one it was made on) has written it: submit it after that
+    /// work, and wait for it before the other device takes the buffer (as Vulkan has it, from
+    /// `QUEUE_FAMILY_EXTERNAL`). Keep this buffer until then: wgpu doesn't see that the
+    /// commands use it. Written whole, it needn't be handed back for the next picture.
+    pub fn hand_over(&self, hand: &GpuHandIn) -> std::io::Result<wgpu::CommandBuffer> {
+        use ash::vk;
+        use wgpu::hal::api::Vulkan;
+        let not_vulkan = || unsupported("handing a buffer over: not a Vulkan device");
+        // SAFETY: the device's calls and its queue's family are read; the calls are used below
+        // while `hand` holds the device.
+        let (dev, family) = unsafe { hand.device.as_hal::<Vulkan>() }
+            .map(|h| (h.raw_device().clone(), h.queue_family_index()))
+            .ok_or_else(not_vulkan)?;
+        let release = vk::BufferMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::empty())
+            .src_queue_family_index(family)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+            .buffer(self.raw)
+            .offset(0)
+            .size(vk::WHOLE_SIZE);
+        // (An encoder of its own: wgpu's commands and raw ones don't go into one together.)
+        let mut enc = hand.device.create_command_encoder(&Default::default());
+        // SAFETY: one barrier into a command buffer that wgpu has begun and ends, for a live
+        // buffer of this device.
+        unsafe {
+            enc.as_hal_mut::<Vulkan, _, _>(|e| {
+                e.map(|e| {
+                    dev.cmd_pipeline_barrier(
+                        e.raw_handle(),
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[release],
+                        &[],
+                    )
+                })
+            })
+        }
+        .ok_or_else(not_vulkan)?;
+        Ok(enc.finish())
+    }
+}
+
 /// A buffer on `hand`'s Vulkan device whose memory another API may import (Linux:
-/// `VK_KHR_external_memory_fd`, an opaque descriptor): the buffer (`STORAGE`,
-/// `COPY_SRC`, `COPY_DST`), the descriptor (the importer takes it), and the allocation's
-/// size (what the importer is told). The memory is freed when the buffer is dropped.
+/// `VK_KHR_external_memory_fd`, an opaque descriptor), and that memory.
 #[cfg(target_os = "linux")]
 pub fn exportable_buffer(
     hand: &GpuHandIn,
     size: u64,
-) -> std::io::Result<(wgpu::Buffer, std::os::fd::OwnedFd, u64)> {
+) -> std::io::Result<(ExportedBuffer, ExportedMemory)> {
     use wgpu::hal::api::Vulkan;
     let e = |m: &str| std::io::Error::other(format!("an exportable buffer: {m}"));
     // The device must have the export's extension enabled: without it its calls aren't
@@ -109,10 +176,15 @@ pub fn exportable_buffer(
             )?
             .ok_or_else(|| e("no device memory for it"))?;
             let fd = vk_share::export_fd(instance, dev, made.mem)?;
-            Ok((made.keep(), fd, dev.clone()))
+            let memory = ExportedMemory {
+                fd,
+                size: made.size,
+                memory_type: made.kind,
+            };
+            Ok((made.keep(), memory, dev.clone()))
         }
     });
-    let ((buf, mem, alloc), fd, dev) = made.ok_or_else(|| e("not a Vulkan device"))??;
+    let ((buf, mem, _), memory, dev) = made.ok_or_else(|| e("not a Vulkan device"))??;
     let free = move || {
         // SAFETY: the buffer and memory made above, this closure's alone, destroyed once:
         // when the wgpu buffer goes.
@@ -125,7 +197,7 @@ pub fn exportable_buffer(
     // frees both when it goes (the callback), and nothing else holds them.
     unsafe {
         let raw = wgpu::hal::vulkan::Buffer::from_raw_externally_owned(buf, Box::new(free));
-        let b = hand.device.create_buffer_from_hal::<Vulkan>(
+        let buffer = hand.device.create_buffer_from_hal::<Vulkan>(
             raw,
             &wgpu::BufferDescriptor {
                 label: Some("exported"),
@@ -136,6 +208,6 @@ pub fn exportable_buffer(
                 mapped_at_creation: false,
             },
         );
-        Ok((b, fd, alloc))
+        Ok((ExportedBuffer { buffer, raw: buf }, memory))
     }
 }

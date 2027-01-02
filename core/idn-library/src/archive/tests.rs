@@ -301,6 +301,10 @@ fn settings() -> ArchiveSettings {
     }
 }
 
+/// When something went into the trash, for it to be past its days there: not before 2024, which
+/// is taken as a clock with no date yet, and dated now.
+const TRASHED_AT: u64 = 1_704_067_200;
+
 /// A library with one item of `n` bytes at `Sunday/clip.mp4` (its time `mtime` when
 /// given), served with the bucket `mem`: the server, the item's id and its bytes.
 fn library(
@@ -967,7 +971,7 @@ fn an_item_archived_from_anothers_old_place_never_takes_its_object() {
     s.archive_one(&third, &go).unwrap();
     assert_eq!(mem.objects.lock_ok().len(), 3);
     // The second leaves the trash for good, with its own object alone.
-    s.index.lock_ok().trash.get_mut(&second).unwrap().at = 1;
+    s.index.lock_ok().trash.get_mut(&second).unwrap().at = TRASHED_AT;
     s.delete_due();
     assert!(!mem.has(&second_key));
     assert_eq!(mem.objects.lock_ok().len(), 2);
@@ -986,6 +990,7 @@ fn an_item_archived_from_anothers_old_place_never_takes_its_object() {
 fn a_deleted_archived_item_goes_from_the_bucket_after_the_trash_days() {
     let mem = Arc::new(Mem::default());
     let (base, s, id, _) = library("lib-archive-delete", &mem, 3000, None);
+    no_tidying(&s);
     s.archive_one(&id, &AtomicBool::new(false)).unwrap();
     let key = key_of(&s, &id);
     s.delete(&id, "test", None).unwrap();
@@ -996,7 +1001,7 @@ fn a_deleted_archived_item_goes_from_the_bucket_after_the_trash_days() {
     let e = s.restore(&id).unwrap();
     assert!(e.archived.is_some());
     s.delete(&id, "test", None).unwrap();
-    s.index.lock_ok().trash.get_mut(&id).unwrap().at = 1;
+    s.index.lock_ok().trash.get_mut(&id).unwrap().at = TRASHED_AT;
     s.delete_due();
     assert!(!mem.has(&key));
     assert!(s.index.lock_ok().trash.is_empty());
@@ -1006,7 +1011,7 @@ fn a_deleted_archived_item_goes_from_the_bucket_after_the_trash_days() {
     s.archive_one(&other, &AtomicBool::new(false)).unwrap();
     let other_key = key_of(&s, &other);
     s.delete(&other, "test", None).unwrap();
-    s.index.lock_ok().trash.get_mut(&other).unwrap().at = 1;
+    s.index.lock_ok().trash.get_mut(&other).unwrap().at = TRASHED_AT;
     mem.refuse_deletes.store(true, Ordering::Relaxed);
     for _ in 0..3 {
         s.delete_due();
@@ -1024,12 +1029,13 @@ fn a_deleted_archived_item_goes_from_the_bucket_after_the_trash_days() {
 fn a_restore_from_the_trash_comes_before_the_delete_or_is_refused() {
     let mem = Arc::new(Mem::default());
     let (base, s, id, _) = library("lib-archive-restore-race", &mem, 3000, None);
+    no_tidying(&s);
     let go = AtomicBool::new(false);
     let trashed = |id: &str| -> String {
         s.archive_one(id, &go).unwrap();
         let key = key_of(&s, id);
         s.delete(id, "test", None).unwrap();
-        s.index.lock_ok().trash.get_mut(id).unwrap().at = 1;
+        s.index.lock_ok().trash.get_mut(id).unwrap().at = TRASHED_AT;
         key
     };
     let key = trashed(&id);
@@ -1855,7 +1861,7 @@ fn a_deleted_archived_recording_goes_from_the_bucket_after_the_trash_days() {
         "its folder back"
     );
     s.delete(&id, "test", None).unwrap();
-    s.index.lock_ok().trash.get_mut(&id).unwrap().at = 1;
+    s.index.lock_ok().trash.get_mut(&id).unwrap().at = TRASHED_AT;
     s.delete_due();
     assert!(mem.objects.lock_ok().is_empty());
     assert!(s.index.lock_ok().trash.is_empty());
@@ -1914,7 +1920,7 @@ fn the_object_of_an_item_taken_from_a_copy_is_never_deleted() {
     let (_d, third) = new_machine("lib-archive-copy-third", &mem);
     assert_eq!(third.expect_back(&again, &[]).unwrap().archived, 1);
     third.delete(&id, "test", None).unwrap();
-    third.index.lock_ok().trash.get_mut(&id).unwrap().at = 1;
+    third.index.lock_ok().trash.get_mut(&id).unwrap().at = TRASHED_AT;
     third.delete_due();
     assert!(third.index.lock_ok().trash.is_empty());
     assert!(mem.has(&key), "the first library's still");
@@ -2186,7 +2192,7 @@ fn an_object_another_item_is_archived_under_is_kept() {
         let mut e = ix.trash[&id].entry.clone();
         e.id = "0123456789abcdef".into();
         ix.put(e);
-        ix.trash.get_mut(&id).unwrap().at = 1;
+        ix.trash.get_mut(&id).unwrap().at = TRASHED_AT;
     }
     s.delete_due();
     assert!(s.index.lock_ok().trash.is_empty());
@@ -2623,7 +2629,7 @@ fn a_restored_librarys_items_are_where_their_bytes_are() {
     s.set_archive_bucket(settings(), mem.clone()).unwrap();
     let key = key_of(&s, &late);
     s.delete(&late, "test", None).unwrap();
-    s.index.lock_ok().trash.get_mut(&late).unwrap().at = 1;
+    s.index.lock_ok().trash.get_mut(&late).unwrap().at = TRASHED_AT;
     until_deleted(&s);
     assert!(!mem.has(&key));
 }
@@ -2880,10 +2886,25 @@ fn where_deletes_wait_is_said_as_it_is() {
     assert_eq!(Owing::of(&refused), Owing::Refuses);
 }
 
+/// The archive's own thread of `s`, just opened, past its first tidying and with no other to
+/// come: only the test deletes what is due. (On a busy machine the first came late, and
+/// deleted it between two steps of a test.)
+fn no_tidying(s: &LibraryServer) {
+    idn_common::testing::wait_for("the first tidying", Duration::from_secs(60), || {
+        let mut j = s.archive.jobs.lock_ok();
+        // (Set once the deletes of that round are over.)
+        let over = j.cleared_at.is_some();
+        if over {
+            j.tidy_at = Some(Instant::now() + Duration::from_secs(3600));
+        }
+        over
+    });
+}
+
 /// The index of `s` made one that can't be written (a folder in its journal's place), until
 /// what this gives is called.
-fn unwritable(s: &LibraryServer) -> impl FnOnce() + use<> {
-    // (No write under way while it is swapped.)
+fn unwritable(s: &Arc<LibraryServer>) -> impl FnOnce() + use<> {
+    // (No write under way while it is swapped, here and back.)
     let _ix = s.index.lock_ok();
     let log = s.dir().join(META_DIR).join(index::JOURNAL_FILE);
     let aside = log.with_extension("log.aside");
@@ -2892,7 +2913,9 @@ fn unwritable(s: &LibraryServer) -> impl FnOnce() + use<> {
         std::fs::rename(&log, &aside).unwrap();
     }
     std::fs::create_dir(&log).unwrap();
+    let s = s.clone();
     move || {
+        let _ix = s.index.lock_ok();
         std::fs::remove_dir(&log).unwrap();
         if was {
             std::fs::rename(&aside, &log).unwrap();
@@ -2963,6 +2986,55 @@ fn a_restores_object_stays_until_the_index_is_written() {
     assert!(s.saved_whether(&s.index.lock_ok()));
     s.delete_due();
     assert!(!mem.has(&key));
+}
+
+/// A write of the index that fails just after the deletes' thread looked whether it is
+/// written: what was noted in it isn't deleted.
+#[test]
+fn nothing_is_deleted_by_an_index_not_written_since_it_was_looked_at() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, _) = library("lib-archive-unsaved-between", &mem, 3000, None);
+    s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    let key = key_of(&s, &id);
+    let writable = unwritable(&s);
+    // (The object noted as needed no more, in memory only.)
+    s.restore_one(&id, &AtomicBool::new(false)).unwrap();
+    assert_eq!(s.archive_status()["delete_waiting"], 1);
+    // (What `delete_due` does once it has looked.)
+    assert!(!s.delete_unneeded(&settings(), &settings().place(), mem.as_ref()));
+    assert!(mem.has(&key));
+    writable();
+    assert!(s.saved_whether(&s.index.lock_ok()));
+    until_deleted(&s);
+    assert!(!mem.has(&key));
+}
+
+/// The index not to be written any more from the first of several deletes on: the others wait
+/// until it is.
+#[test]
+fn deletes_stop_where_the_index_cant_be_written_any_more() {
+    let mem = Arc::new(Mem::default());
+    let (base, s, id, _) = library("lib-archive-unsaved-midway", &mem, 3000, None);
+    no_tidying(&s);
+    let other = add(&base, &s, "other.mp4", 3000, None);
+    for i in [&id, &other] {
+        s.archive_one(i, &AtomicBool::new(false)).unwrap();
+        s.delete(i, "test", None).unwrap();
+        s.index.lock_ok().trash.get_mut(i).unwrap().at = TRASHED_AT;
+    }
+    let writable = Arc::new(Mutex::new(None));
+    let (lib, w) = (Arc::downgrade(&s), writable.clone());
+    *mem.on_remove.lock_ok() = Some(Box::new(move || {
+        let undo: Box<dyn FnOnce() + Send> = Box::new(unwritable(&lib.upgrade().unwrap()));
+        *w.lock_ok() = Some(undo);
+    }));
+    s.delete_due();
+    assert_eq!(mem.objects.lock_ok().len(), 1, "the second left");
+    let writable = writable.lock_ok().take().unwrap();
+    writable();
+    assert!(s.saved_whether(&s.index.lock_ok()));
+    until_deleted(&s);
+    assert!(mem.objects.lock_ok().is_empty());
 }
 
 /// A program that ends with an item's object sent and the item not marked yet: the object is

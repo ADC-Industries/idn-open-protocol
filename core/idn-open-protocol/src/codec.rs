@@ -17,7 +17,9 @@
 //! cfg.codec = Some(CodecOutput::new(adapter())); // offers H.264/HEVC/AV1 to inputs that prefer it
 //! ```
 
-use crate::shq::Plane;
+use crate::color::{ColorConfig, Primaries, Transfer};
+use crate::picture::Depth;
+use crate::shq::{Plane, Plane16};
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,6 +36,10 @@ pub enum Codec {
 }
 
 impl Codec {
+    /// All of them, the one that gives the best picture for its bits first: the order to
+    /// choose in among those that both ends can do.
+    pub const BEST_FIRST: [Codec; 3] = [Codec::Av1, Codec::Hevc, Codec::H264];
+
     /// The video FourCC on the wire (§7.1, §E.18.2).
     pub fn fourcc(self) -> [u8; 4] {
         match self {
@@ -91,8 +97,9 @@ pub fn parse_names(s: &str) -> Vec<Codec> {
         .collect()
 }
 
-/// What an encoder is opened for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What an encoder is opened for. Fields may be added: build one with
+/// `..Default::default()`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct EncoderConfig {
     /// The codec to encode.
     pub codec: Codec,
@@ -106,6 +113,30 @@ pub struct EncoderConfig {
     pub bitrate: u64,
     /// The longest gap between keyframes, in frames.
     pub keyframe_interval: u32,
+    /// The colours of the pictures it will be given, for the video's own description. They
+    /// are not converted: say what the pictures are.
+    pub color: ColorConfig,
+    /// What it will be given: [`Depth::Eight`] with [`encode`](VideoEncoder::encode),
+    /// [`Depth::Sixteen`] with [`encode16`](VideoEncoder::encode16). An encoder that can't
+    /// take 16 bits fails to open for them.
+    pub depth: Depth,
+}
+
+/// H.264 of 0 × 0 at 30 pictures a second, a keyframe every two seconds, 8 bits in BT.709 (a
+/// starting point for `..Default::default()`: give it the size and the bit rate).
+impl Default for EncoderConfig {
+    fn default() -> Self {
+        EncoderConfig {
+            codec: Codec::H264,
+            width: 0,
+            height: 0,
+            frame_rate: (30, 1),
+            bitrate: 0,
+            keyframe_interval: 60,
+            color: ColorConfig::default(),
+            depth: Depth::Eight,
+        }
+    }
 }
 
 /// One encoded access unit (H.264/HEVC: Annex B with start codes; AV1: a temporal unit
@@ -153,6 +184,12 @@ pub trait VideoEncoder: Send {
         Err(io::Error::other("this encoder takes 8-bit pictures"))
     }
 
+    /// The end: the pictures the encoder still holds, encoded (one that looks ahead holds
+    /// some); it takes no more after this. Those that hold none give none.
+    fn finish(&mut self) -> io::Result<Vec<Encoded>> {
+        Ok(Vec::new())
+    }
+
     /// Closed captions for the next picture encoded: A/53 `cc_data`
     /// ([`crate::cea608`]), put in the video by encoders that can (H.264 and HEVC SEI);
     /// others leave them out.
@@ -187,6 +224,21 @@ pub trait EncoderFactory: Send + Sync {
         Vec::new()
     }
 
+    /// Whether the encoder [`open`](Self::open) gives for `codec` takes pictures of 16 bits
+    /// a sample ([`EncoderConfig::depth`]) and makes 10-bit video of them. Asked for each
+    /// picture: answer from what is known, without trying. `false` by default.
+    fn encodes_ten_bits(&self, codec: Codec) -> bool {
+        let _ = codec;
+        false
+    }
+
+    /// As [`encodes_ten_bits`](Self::encodes_ten_bits), of the encoder
+    /// [`open_cpu`](Self::open_cpu) gives.
+    fn cpu_encodes_ten_bits(&self, codec: Codec) -> bool {
+        let _ = codec;
+        false
+    }
+
     /// Opens a CPU encoder ([`cpu_codecs`](Self::cpu_codecs)).
     fn open_cpu(&self, cfg: &EncoderConfig) -> io::Result<Box<dyn VideoEncoder>> {
         let _ = cfg;
@@ -195,8 +247,9 @@ pub trait EncoderFactory: Send + Sync {
 }
 
 /// A decoded picture: 4:2:0 Y'CbCr planes (Y, Cb, Cr), 8 bits, limited range; a picture
-/// kept on the GPU ([`VideoDecoder::take_gpu`]) may be 4:2:2 (Cb and Cr every row).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// kept on the GPU ([`VideoDecoder::take_gpu`]) may be 4:2:2 (Cb and Cr every row). Fields
+/// may be added: build one with `..Default::default()`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Decoded {
     /// Width in pixels.
     pub width: usize,
@@ -210,6 +263,17 @@ pub struct Decoded {
     pub full_range: Option<bool>,
     /// Y'CbCr matrix the stream declares, when it does: `bt_601`, `bt_709` or `bt_2020`.
     pub matrix: Option<&'static str>,
+    /// The transfer function the stream declares, when it does. An input takes it where the
+    /// source has no words of its own about colour (§3.10.4).
+    pub transfer: Option<Transfer>,
+    /// The colour primaries the stream declares, when it does; as
+    /// [`transfer`](Self::transfer).
+    pub primaries: Option<Primaries>,
+    /// The planes in 16 bits a sample (as [`Plane16`] has them), of video above 8 bits from a
+    /// decoder asked for them ([`VideoDecoder::keep_depth`]): then [`planes`](Self::planes)
+    /// have their sizes and no samples, and the chroma may be 4:2:2 as the video's is. `None`:
+    /// an 8-bit picture, or one on the GPU, whose description says its depth.
+    pub precise: Option<Vec<Plane16>>,
     /// The `pts` of the access unit this picture came from, for a decoder that hands
     /// pictures over later than their access unit (a pipelined one); `None`: the access
     /// unit just decoded.
@@ -223,10 +287,30 @@ pub trait VideoDecoder: Send {
     fn decode(&mut self, data: &[u8], keyframe: bool, pts: i64) -> io::Result<Option<Decoded>>;
 
     /// A picture that became ready since the last call, without new input (a pipelined
-    /// decoder finishing earlier access units). The input asks every few milliseconds
-    /// while it has a decoder.
+    /// decoder finishing earlier access units). The input asks as [`wake_by`](Self::wake_by)'s
+    /// `wake` is called, or every few milliseconds of a decoder that doesn't call it.
     fn poll(&mut self) -> io::Result<Option<Decoded>> {
         Ok(None)
+    }
+
+    /// Told once, before the first access unit: `wake` is to be called, from any thread,
+    /// each time a picture becomes ready for [`poll`](Self::poll), so that it is shown at
+    /// once rather than at the input's next look. Returns whether the decoder does; `false`
+    /// by default: it is asked every few milliseconds then. `wake` doesn't wait.
+    fn wake_by(&mut self, wake: Arc<dyn Fn() + Send + Sync>) -> bool {
+        let _ = wake;
+        false
+    }
+
+    /// Whether pictures of video above 8 bits are to be handed over with their depth from the
+    /// next access unit on (`wanted`), rather than rounded to 8 bits: in memory as
+    /// [`Decoded::precise`], on the GPU ([`take_gpu`](Self::take_gpu)) in 16 bits a sample.
+    /// Not asked, a decoder gives 8 bits; 8-bit video is handed over the same either way. May
+    /// change at any time; a pipelined decoder's pictures on their way keep what was asked
+    /// for them. Returns whether this decoder can; `false` by default.
+    fn keep_depth(&mut self, wanted: bool) -> bool {
+        let _ = wanted;
+        false
     }
 
     /// What decodes its pictures now, for a status ([`VideoIn::decoder`](crate::input::VideoIn::decoder)):
@@ -247,7 +331,8 @@ pub trait VideoDecoder: Send {
     /// The picture just returned by [`decode`](Self::decode) or [`poll`](Self::poll), on
     /// the GPU, from a decoder opened with [`DecoderFactory::open_gpu`] that kept it there
     /// (§E.27): then that [`Decoded`]'s planes have their sizes and no samples. `None`: the
-    /// planes have them.
+    /// planes have them. Of 16 bits a sample only where [`keep_depth`](Self::keep_depth) asked
+    /// for it.
     #[cfg(feature = "gpu")]
     fn take_gpu(&mut self) -> Option<crate::gpu::GpuPicture> {
         None
@@ -256,7 +341,9 @@ pub trait VideoDecoder: Send {
 
 /// Opens decoders (hardware or software).
 pub trait DecoderFactory: Send + Sync {
-    /// The codecs this machine decodes.
+    /// The codecs this machine decodes, the one to ask a source for first in front
+    /// ([`Codec::BEST_FIRST`] unless there is a reason against it): an input without a
+    /// preference of its own ([`CodecInput::prefer`]) asks in this order.
     fn codecs(&self) -> Vec<Codec>;
     /// Opens a decoder for `codec`.
     fn open(&self, codec: Codec) -> io::Result<Box<dyn VideoDecoder>>;
@@ -279,6 +366,15 @@ pub trait DecoderFactory: Send + Sync {
     /// [`open`](Self::open).
     fn open_software(&self, codec: Codec) -> io::Result<Box<dyn VideoDecoder>> {
         self.open(codec)
+    }
+
+    /// Whether video of 10 bits in `codec` is decoded here, on the GPU or in software,
+    /// whatever depth its pictures are handed over in. An input whose decoder does so for
+    /// each of HEVC and AV1 it asks for tells IDN sources (`x_idn_codec_bits`); H.264 isn't
+    /// asked about. `false` by default: such an input is sent 8 bits.
+    fn decodes_ten_bits(&self, codec: Codec) -> bool {
+        let _ = codec;
+        false
     }
 
     /// Whether [`open_aac`](Self::open_aac) works: then the input takes AAC sound from
@@ -703,7 +799,8 @@ pub struct CodecInput {
     pub decoder: Arc<dyn DecoderFactory>,
     /// Whether to ask for compressed video.
     pub use_: CodecUse,
-    /// Codecs in order of preference; empty = the decoder's, H.264 first.
+    /// Codecs in order of preference; empty = the decoder's, in its order
+    /// ([`DecoderFactory::codecs`]): the best the two ends can do.
     pub prefer: Vec<Codec>,
     /// Compressed video handed over as it comes ([`crate::input::InputEvent::Compressed`]),
     /// not decoded: for a receiver that sends it on (browser viewing passes H.264
@@ -726,12 +823,11 @@ impl CodecInput {
     #[doc(hidden)]
     pub fn wanted(&self) -> Vec<Codec> {
         let have = self.decoder.codecs();
-        let order = if self.prefer.is_empty() {
-            vec![Codec::H264, Codec::Hevc, Codec::Av1]
-        } else {
-            self.prefer.clone()
-        };
-        order.into_iter().filter(|c| have.contains(c)).collect()
+        if self.prefer.is_empty() {
+            return have;
+        }
+        let order = self.prefer.iter().copied();
+        order.filter(|c| have.contains(c)).collect()
     }
 }
 
@@ -963,6 +1059,44 @@ mod tests {
         for n in [NdiVideo::SpeedHq, NdiVideo::H264, NdiVideo::Hevc] {
             assert_eq!(NdiVideo::from_name(n.name()), Some(n));
         }
+    }
+
+    struct Decodes(Vec<Codec>);
+    impl DecoderFactory for Decodes {
+        fn codecs(&self) -> Vec<Codec> {
+            self.0.clone()
+        }
+        fn open(&self, _: Codec) -> io::Result<Box<dyn VideoDecoder>> {
+            Err(io::Error::other("test"))
+        }
+    }
+
+    /// Without a preference an input asks in its decoder's order, so the best codec both
+    /// ends can do is sent; a preference of its own goes before that.
+    #[test]
+    fn the_best_codec_both_ends_can_do_by_default() {
+        let input = |codecs: &[Codec]| {
+            CodecInput::new(Arc::new(Decodes(codecs.to_vec())), CodecUse::Prefer)
+        };
+        let out = CodecOutput::new(Arc::new(NoEncoder));
+        let sent = |offered: &[Codec], i: &CodecInput| {
+            choose(&out, offered, &i.wanted(), i.use_.name(), 1920 * 1080)
+        };
+        let mut all = input(&Codec::BEST_FIRST);
+        assert_eq!(all.wanted(), [Codec::Av1, Codec::Hevc, Codec::H264]);
+        for (offered, want) in [
+            (&[Codec::H264, Codec::Hevc, Codec::Av1][..], Codec::Av1),
+            (&[Codec::H264, Codec::Hevc][..], Codec::Hevc),
+            (&[Codec::H264][..], Codec::H264),
+        ] {
+            assert_eq!(sent(offered, &all), Some(want));
+        }
+        // A decoder that doesn't put AV1 first is asked in its own order.
+        let late = input(&[Codec::Hevc, Codec::H264, Codec::Av1]);
+        assert_eq!(sent(&Codec::BEST_FIRST, &late), Some(Codec::Hevc));
+        all.prefer = vec![Codec::H264, Codec::Hevc];
+        assert_eq!(all.wanted(), [Codec::H264, Codec::Hevc]);
+        assert_eq!(sent(&Codec::BEST_FIRST, &all), Some(Codec::H264));
     }
 
     #[test]

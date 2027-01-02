@@ -160,14 +160,7 @@ fn program_recording_with_sound_tracks() {
         .unwrap();
     let g = gw.clone();
     let sound = sw.tap_sound_tracks(&[a, b], move |f| g.send(f)).unwrap();
-    let g = gw.clone();
-    let pictures = sw.program_output().tap(move |f| {
-        if !f.planes.is_empty() {
-            let mut p = f.clone();
-            p.audio.clear();
-            g.send(&p);
-        }
-    });
+    let pictures = gw.attach_pictures(sw.program_output());
     wait_until(Duration::from_secs(10), || {
         !gw.status()
             .iter()

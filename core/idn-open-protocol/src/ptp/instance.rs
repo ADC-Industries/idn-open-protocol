@@ -1,8 +1,8 @@
 //! The site clock's PTP instance and its ports (one, or a v1 and a v2 port as a bridge),
 //! driven over one socket pair; and its state for the status.
 
-use super::sockets::{Io, Packet, Timers};
-use super::{ClockConfig, Mono, Protocol, Site, State, Status, is_v1, mono_ns};
+use super::sockets::{Io, Packet, Timers, site_at};
+use super::{ClockConfig, Mono, Protocol, STEP_RANGE_NS, Site, State, Status, is_v1, mono_ns};
 use idn_common::sync::LockOk as _;
 use rand_08::SeedableRng;
 use statime::config::{
@@ -43,6 +43,18 @@ pub(super) fn versions(protocol: Protocol) -> &'static [ProtocolVersion] {
         Protocol::V2 | Protocol::Auto => &[ProtocolVersion::PTPv2],
         Protocol::V1 => &[ProtocolVersion::PTPv1],
         Protocol::Both => &[ProtocolVersion::PTPv1, ProtocolVersion::PTPv2],
+    }
+}
+
+/// The servo's settings: its own, but for how far off a measurement must be to step the clock
+/// ([`ClockConfig::step_ns`]).
+fn servo(cfg: &ClockConfig) -> KalmanConfiguration {
+    let step = cfg
+        .step_ns
+        .clamp(*STEP_RANGE_NS.start(), *STEP_RANGE_NS.end());
+    KalmanConfiguration {
+        step_threshold: PtpDuration::from_nanos(step),
+        ..KalmanConfiguration::default()
     }
 }
 
@@ -121,7 +133,7 @@ pub(super) fn run(
             };
             instance.add_port(
                 port_config,
-                KalmanConfiguration::default(),
+                servo(&cfg),
                 SharedClock(clock.clone()),
                 Rng::seed_from_u64(seed.wrapping_add(k as u64)),
             )
@@ -133,6 +145,7 @@ pub(super) fn run(
         statime::TWO_TIME_DOMAINS.load(std::sync::atomic::Ordering::Relaxed),
         None,
     );
+    let mut pause = idn_common::pause::Pause::new();
     while !stop.load(Ordering::Relaxed) {
         {
             let mut refs: Vec<&mut BmcaPort> = bmca.iter_mut().collect();
@@ -141,15 +154,17 @@ pub(super) fn run(
         let mut ports: Vec<RunningPort> = Vec::with_capacity(bmca.len());
         for (k, b) in bmca.drain(..).enumerate() {
             let (port, actions) = b.end_bmca();
-            io.handle(k, actions, &clock);
+            io.handle(k, actions);
             ports.push(port);
         }
         let bmca_at = Instant::now() + instance.bmca_interval();
         loop {
+            // (Packets without a break would keep this thread from ever waiting.)
+            pause.turn();
             for (k, port) in ports.iter_mut().enumerate() {
-                while let Some((context, at)) = io.ports[k].sent.take() {
-                    let a = port.handle_send_timestamp(context, at);
-                    io.handle(k, a, &clock);
+                while let Some((context, mono)) = io.ports[k].sent.take() {
+                    let a = port.handle_send_timestamp(context, site_at(&clock, mono));
+                    io.handle(k, a);
                 }
             }
             let now = Instant::now();
@@ -180,7 +195,7 @@ pub(super) fn run(
                 } else {
                     continue;
                 };
-                io.handle(k, actions, &clock);
+                io.handle(k, actions);
                 fired = true;
                 break;
             }
@@ -216,11 +231,11 @@ pub(super) fn run(
                 if let Some(k) = vers.iter().position(|&v| v == want) {
                     let port = &mut ports[k];
                     let a = if p.is_event {
-                        port.handle_event_receive(&p.data, p.at)
+                        port.handle_event_receive(&p.data, site_at(&clock, p.mono))
                     } else {
                         port.handle_general_receive(&p.data)
                     };
-                    io.handle(k, a, &clock);
+                    io.handle(k, a);
                 }
             }
         }
@@ -306,22 +321,55 @@ const V1_FOLLOWS: u8 = 128;
 /// Once locked, held while within this (well inside any audio latency; a leader whose
 /// time comes from a Windows PC strays this far now and then).
 const HOLD_NS: f64 = 1_000_000.0;
-/// Beyond [`HOLD_NS`] this long, the lock is lost.
+/// Beyond [`HOLD_NS`] this long, the lock is lost, unless the offset is coming nearer: looked
+/// at again each time this long has passed.
 const HOLD_FOR: Duration = Duration::from_secs(2);
+/// How fast the servo turns an offset under its step away: its steering limit, 200 millionths,
+/// as seen in the log of a follower. An offset comes nearer where it shrinks at least half as
+/// fast: 0.2 ms in 2 s, far more than a follower's noise.
+const PACE: f64 = 200e-6;
+/// Beyond [`HOLD_NS`] this long the lock is lost however the offset shrinks: at [`PACE`] one
+/// of [`STEP_NS`] is gone in 25 s, and some more.
+const HOLD_MOST: Duration = Duration::from_secs(30);
 /// Beyond this at once (the leader's time stepped): lost at once.
-const STEP_NS: f64 = 5_000_000.0;
+const STEP_NS: f64 = super::STEP_NS as f64;
 /// Within the lock limit this long, locked (idn-clock.md §C.2).
 const LOCK_AFTER: Duration = Duration::from_secs(10);
 
 /// A follower's lock (idn-clock.md §C.2): won by being within the limit (50 µs) for 10 s,
 /// then held while within 1 ms; lost after 2 s beyond that, or at once beyond 5 ms (seen
 /// with a Dante Via leader: one reading past 50 µs lost it, and every one after reset
-/// the 10 s: both ways silent for 50 s).
+/// the 10 s: both ways silent for 50 s). An offset between the two that the servo is turning
+/// away keeps the lock until it is gone, 30 s at most: one bad measurement may take that long.
 #[derive(Debug, Default)]
 struct Lock {
     good_since: Option<Instant>,
     locked: bool,
-    bad_since: Option<Instant>,
+    bad: Option<Bad>,
+}
+
+/// A locked clock's offset beyond [`HOLD_NS`].
+#[derive(Debug, Clone, Copy)]
+struct Bad {
+    /// Since when.
+    since: Instant,
+    /// When it was last looked at whether it comes nearer, and the offset then.
+    looked: Instant,
+    was: f64,
+}
+
+impl Bad {
+    /// Whether the lock is lost by it, the offset being `o` now.
+    fn loses(&mut self, o: f64, now: Instant) -> bool {
+        let passed = now.duration_since(self.looked);
+        if passed >= HOLD_FOR {
+            if self.was - o < passed.as_nanos() as f64 * PACE / 2.0 {
+                return true;
+            }
+            (self.looked, self.was) = (now, o);
+        }
+        now.duration_since(self.since) >= HOLD_MOST
+    }
 }
 
 impl Lock {
@@ -335,12 +383,16 @@ impl Lock {
             if o >= STEP_NS {
                 *self = Lock::default();
             } else if o >= HOLD_NS {
-                let since = *self.bad_since.get_or_insert(now);
-                if now.duration_since(since) >= HOLD_FOR {
+                let bad = self.bad.get_or_insert(Bad {
+                    since: now,
+                    looked: now,
+                    was: o,
+                });
+                if bad.loses(o, now) {
                     *self = Lock::default();
                 }
             } else {
-                self.bad_since = None;
+                self.bad = None;
             }
             // A lost lock starts again from here.
             if !self.locked && o < lock_ns {
@@ -355,6 +407,35 @@ impl Lock {
             self.good_since = None;
         }
         self.locked
+    }
+}
+
+#[cfg(test)]
+mod servo_tests {
+    use super::*;
+
+    /// The step set reaches the servo, one out of range as the nearest in it, and nothing else
+    /// of the servo's is changed by it.
+    #[test]
+    fn the_servo_steps_where_the_clock_is_told_to() {
+        let step_ns = |step_ns| {
+            let cfg = ClockConfig {
+                step_ns,
+                ..ClockConfig::standard([1; 8], 248)
+            };
+            servo(&cfg).step_threshold.nanos_lossy()
+        };
+        assert_eq!(step_ns(super::super::STEP_NS), STEP_NS);
+        assert_eq!(step_ns(20_000_000), 20e6);
+        assert_eq!((step_ns(0), step_ns(i64::MAX)), (1e6, 1e9));
+        let usual = KalmanConfiguration::default();
+        let ours = servo(&ClockConfig::standard([1; 8], 248));
+        assert_eq!(
+            (ours.max_steer, ours.deadzone),
+            (usual.max_steer, usual.deadzone)
+        );
+        // (In millionths: what the lock takes for the servo's pace.)
+        assert!((ours.max_steer - PACE * 1e6).abs() < 1e-6);
     }
 }
 
@@ -389,5 +470,45 @@ mod lock_tests {
         assert!(!l.next(Some(80_000_000.0), lim, at(34.0)));
         // No estimate: not locked.
         assert!(!l.next(None, lim, at(35.0)));
+    }
+
+    /// An offset under the step that the servo turns away keeps the lock until it is gone; one
+    /// that stays, that shrinks too slowly or for too long, or is a step, loses it.
+    #[test]
+    fn an_offset_being_turned_away_keeps_the_lock() {
+        /// What it is, the offset in ms by the seconds since it was first seen, and after how
+        /// many of them the lock is lost.
+        type Case = (&'static str, fn(f64) -> f64, Option<u32>);
+        let cases: [Case; 9] = [
+            ("1.3 ms at the pace", |s| 1.3 - 0.2 * s, None),
+            ("4 ms at the pace", |s| 4.0 - 0.2 * s, None),
+            ("4 ms, a little slower", |s| 4.0 - 0.11 * s, None),
+            ("4.9 ms, not gone in time", |s| 4.9 - 0.11 * s, Some(30)),
+            ("4 ms, stuck at 2", |s| (4.0 - 0.2 * s).max(2.0), Some(12)),
+            ("2 ms that stays", |_| 2.0, Some(2)),
+            (
+                "2 ms that stays, with noise",
+                |s| 2.0 + [0.06, 0.0, -0.06][s as usize % 3],
+                Some(2),
+            ),
+            ("2 ms, too slowly", |s| 2.0 - 0.05 * s, Some(2)),
+            ("a step", |_| 6.0, Some(0)),
+        ];
+        let lim = 50_000.0;
+        for (what, offset_ms, lost) in cases {
+            for side in [1.0, -1.0] {
+                let t0 = Instant::now();
+                let at = |s: u32| t0 + Duration::from_secs(s.into());
+                let mut l = Lock::default();
+                l.next(Some(0.0), lim, at(0));
+                assert!(l.next(Some(0.0), lim, at(10)));
+                // (Looked at once a second, as the clock's loop does.)
+                let first = (0..40).find(|&s| {
+                    let ms = offset_ms(f64::from(s)).max(0.0);
+                    !l.next(Some(side * ms * 1e6), lim, at(11 + s))
+                });
+                assert_eq!(first, lost, "{what}, side {side}");
+            }
+        }
     }
 }

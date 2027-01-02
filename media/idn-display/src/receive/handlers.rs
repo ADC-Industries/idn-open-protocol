@@ -7,32 +7,33 @@ use super::*;
 /// What is kept from picture to picture by the thread that makes them ready to draw
 /// ([`super::aside`]): the GPU's tone map and SpeedHQ reconstruction, and what it said once.
 pub(super) struct Pictures {
-    pub(super) recon: idn_shq_gpu::OrCpu,
+    pub(super) shq: idn_shq_gpu::Decode,
     pub(super) tone: ToneOnGpu,
     /// Read-back buffers, for HDR pictures the GPU can't tone-map.
     pub(super) down: idn_open_protocol::gpu::ReadBuffers,
     pub(super) on_gpu_said: bool,
     pub(super) unshown_said: bool,
-    /// The GPU failed: the input is to decode by itself from now on.
-    pub(super) gpu_gone: bool,
+    /// What the input is to be asked for from now on, until it is told: SpeedHQ's
+    /// coefficients, or pictures it decodes by itself.
+    pub(super) coefficients: Option<bool>,
 }
 
 impl Pictures {
     pub(super) fn new(making: &Making) -> Pictures {
-        // A picture too large for the GPU's buffers on the CPU alone; every one once the
-        // GPU fails (one 8K picture kept a display on the CPU for good).
-        let recon = making.gpu.as_ref().map(|h| {
+        // A picture too large for the GPU's buffers on the CPU alone; every one while the GPU
+        // fails, or where the CPU's decoder measures better on this machine.
+        let recon = making.gpu.as_ref().filter(|_| shq_on_gpu()).map(|h| {
             let gpu = idn_shq_gpu::Gpu::adopt(h.device.clone(), h.queue.clone())
                 .with_errors(making.gpu_errors.clone());
             idn_shq_gpu::Reconstructor::new(Arc::new(gpu))
         });
         Pictures {
-            recon: idn_shq_gpu::OrCpu::new(recon),
+            shq: idn_shq_gpu::Decode::new(recon),
             tone: ToneOnGpu::new(making.gpu_software, making.gpu_errors.clone()),
             down: Default::default(),
             on_gpu_said: false,
             unshown_said: false,
-            gpu_gone: false,
+            coefficients: None,
         }
     }
 }
@@ -60,8 +61,8 @@ pub(super) struct Ready {
 pub(super) struct Made {
     /// `None`: it can't be shown.
     pub(super) ready: Option<Ready>,
-    /// [`Pictures::gpu_gone`].
-    pub(super) gpu_gone: bool,
+    /// [`Pictures::coefficients`], said once.
+    pub(super) coefficients: Option<bool>,
 }
 
 /// A picture that is made ready no later than this after it came is not late, in milliseconds
@@ -93,11 +94,16 @@ pub(super) fn pictures_aside(
             let ready = make_ready(v, &making, &mut pics);
             Made {
                 ready,
-                gpu_gone: pics.gpu_gone,
+                coefficients: pics.coefficients.take(),
             }
         }
     };
     Aside::new(most, keep, make, woken)
+}
+
+/// Whether SpeedHQ's inverse DCT may run on the GPU (`IDN_DISPLAY_GPU_DECODE=0`: never).
+pub(super) fn shq_on_gpu() -> bool {
+    idn_common::switches::on("IDN_DISPLAY_GPU_DECODE")
 }
 
 /// The input's settings for `cfg`'s source, asking for the channels `asked`.
@@ -106,6 +112,7 @@ pub(super) fn input_config(cfg: &Config, asked: &Option<Vec<u16>>) -> InputConfi
         receiver_name: cfg.receiver_name.clone(),
         secure: cfg.secure.clone(),
         discovery_server: cfg.discovery_server.clone(),
+        mdns_fallback: cfg.mdns_fallback.clone(),
         // The newest picture only: a late one is dropped, not shown late.
         skip_late: true,
         // For games: none waiting behind the one being shown.
@@ -118,7 +125,10 @@ pub(super) fn input_config(cfg: &Config, asked: &Option<Vec<u16>>) -> InputConfi
         // SpeedHQ's inverse DCT on the GPU, its pictures left there (§E.27):
         // the CPU only reads the bitstream. `IDN_DISPLAY_GPU_DECODE=0`: decoded
         // on the CPU (to compare).
-        coefficients: cfg.gpu.is_some() && idn_common::switches::on("IDN_DISPLAY_GPU_DECODE"),
+        coefficients: cfg.gpu.is_some() && shq_on_gpu(),
+        // A source above 8 bits or in HDR in 16 bits a sample, from either decoder.
+        precise: deep::asked(cfg),
+        precise_coefficients: deep::asked(cfg),
         // Sound handed over at once: it waits for its moment in the engine's ring.
         // Pictures by time a refresh and a little early.
         sync: cfg.sync.clone().map(|s| {
@@ -150,7 +160,7 @@ fn make_ready(
     let mut on_gpu = v.gpu.take();
     // SpeedHQ as coefficients: reconstructed there, as a picture
     // handed over there; on the CPU what the GPU can't take.
-    rebuild(&mut v.picture, &mut on_gpu, pics, &making.source);
+    rebuild(&mut v, &mut on_gpu, pics, &making.source);
     if v.picture.planes.len() < 3 || w == 0 || h == 0 {
         return None;
     }
@@ -160,8 +170,9 @@ fn make_ready(
     // than its RGBA, none of the work here), else on the CPU.
     let (toned, toned_from_memory) =
         tone_hdr(&mut v, &mut on_gpu, (w, h), &making.gpu, pics, link)?;
-    let kind = if let Some(rgba) = toned {
-        Kind::GpuRgba(rgba)
+    let kind = if let Some(kind) = toned {
+        v.picture.recycle();
+        kind
     } else if let Some(picture) = on_gpu {
         let cb = &v.picture.planes[1];
         Kind::Gpu {
@@ -203,13 +214,24 @@ fn make_ready(
             .then(|| v.header.frame_rate_n as f64 / v.header.frame_rate_d as f64);
         // (Decoded or handed over there: not a CPU's picture put
         // there to be tone-mapped.)
-        s.on_gpu = matches!(kind, Kind::Gpu { .. } | Kind::GpuRgba(_)) && !toned_from_memory;
+        s.on_gpu = matches!(
+            kind,
+            Kind::Gpu { .. } | Kind::GpuRgba(_) | Kind::GpuRgb10(_)
+        ) && !toned_from_memory;
         s.via = v.via;
     }
     let picture = Picture {
         width: w as u32,
         height: h as u32,
         kind,
+        came: Some(crate::timing::Came::new(
+            v.received,
+            idn_open_protocol::node::clock::stamped_ago(
+                v.header.timestamp,
+                v.header.metadata.as_deref(),
+            ),
+            Instant::now(),
+        )),
     };
     Some(Ready {
         picture,
@@ -247,34 +269,33 @@ pub(super) fn on_ready(
 }
 
 /// A picture's SpeedHQ coefficients, if it came as them, reconstructed: on the GPU into
-/// `on_gpu` (the planes kept for their sizes), else on the CPU into `picture`.
+/// `on_gpu` (the planes kept for their sizes), else on the CPU into the picture. Whether
+/// the next ones are to come as coefficients or decoded by the input is left in
+/// [`Pictures::coefficients`].
 #[inline]
 fn rebuild(
-    picture: &mut idn_open_protocol::shq::Picture,
+    v: &mut idn_open_protocol::input::VideoIn,
     on_gpu: &mut Option<idn_open_protocol::gpu::GpuPicture>,
     pics: &mut Pictures,
     source: &str,
 ) {
     let Pictures {
-        recon,
+        shq,
         on_gpu_said,
-        gpu_gone,
+        coefficients,
         ..
     } = pics;
-    if let Some(c) = picture.coefficients.take() {
-        let rebuilt = recon.reconstruct_gpu_or_cpu(&c);
-        if let Some(n) = recon.take_note() {
-            idn_common::err_line!("idn-display: {}: {}", source, n.line());
-            // The input's own decoder from now on (all the cores).
-            *gpu_gone |= n.gpu_gone();
-        }
-        match rebuilt {
-            idn_shq_gpu::Rebuilt::Gpu(g) => {
+    let Some(came) = idn_shq_gpu::Came::of(v) else {
+        return;
+    };
+    if let Some(c) = v.picture.coefficients.take() {
+        match shq.make(&c) {
+            Some(g) => {
                 if !*on_gpu_said {
                     idn_common::err_line!("idn-display: SpeedHQ reconstructed on the GPU");
                     *on_gpu_said = true;
                 }
-                picture.planes = c
+                v.picture.planes = c
                     .planes
                     .iter()
                     .map(|p| idn_open_protocol::shq::Plane {
@@ -285,14 +306,21 @@ fn rebuild(
                     .collect();
                 *on_gpu = Some(g);
             }
-            idn_shq_gpu::Rebuilt::Cpu(p) => *picture = p,
+            None => v.picture = idn_open_protocol::shq::reconstruct(&c),
         }
+    }
+    let told = shq.after(&came);
+    for line in &told.lines {
+        idn_common::err_line!("idn-display: {source}: {line}");
+    }
+    if told.coefficients.is_some() {
+        *coefficients = told.coefficients;
     }
 }
 
-/// An HDR picture tone-mapped on the GPU where it can be (one there read back for the
-/// CPU where not): what was tone-mapped, and whether from a picture in memory. `None`:
-/// it can't be shown.
+/// An HDR picture tone-mapped on the GPU where it can be, and one of 16 bits a sample made
+/// ready to draw there (one there read back for the CPU where not): what was made, and
+/// whether from a picture in memory. `None`: it can't be shown.
 #[inline]
 fn tone_hdr(
     v: &mut idn_open_protocol::input::VideoIn,
@@ -301,7 +329,7 @@ fn tone_hdr(
     gpu: &Option<idn_open_protocol::gpu::GpuHandIn>,
     pics: &mut Pictures,
     link: &Link,
-) -> Option<(Option<idn_open_protocol::gpu::GpuPicture>, bool)> {
+) -> Option<(Option<Kind>, bool)> {
     let Pictures {
         tone,
         down,
@@ -310,11 +338,12 @@ fn tone_hdr(
     } = pics;
     let mut toned = None;
     let mut toned_from_memory = false;
+    let hdr = v.rgb.transfer != Transfer::Sdr;
     if let Some(g) = &*on_gpu
-        && v.rgb.transfer != Transfer::Sdr
+        && (hdr || g.desc.depth == idn_open_protocol::picture::Depth::Sixteen)
     {
         let Some(hand) = gpu else { return None };
-        toned = tone.map(hand, g, (w as u32, h as u32), &v.rgb);
+        toned = tone.screen(hand, g, (w as u32, h as u32), &v.rgb);
         if toned.is_none() {
             match g.read_planes_kept(hand, down) {
                 Ok(data) => {
@@ -328,7 +357,7 @@ fn tone_hdr(
                 Err(e) => {
                     if !*unshown_said {
                         idn_common::err_line!(
-                            "idn-display: HDR pictures on the GPU can't be tone-mapped there nor read back ({e}): not shown"
+                            "idn-display: pictures on the GPU can be neither tone-mapped there nor read back ({e}): not shown"
                         );
                         *unshown_said = true;
                     }
@@ -337,10 +366,11 @@ fn tone_hdr(
                 }
             }
         }
-    } else if v.rgb.transfer != Transfer::Sdr
+    } else if on_gpu.is_none()
+        && (hdr || deep::planes(v).is_some())
         && let Some(hand) = gpu
     {
-        toned = tone.map_planes(hand, &v.picture.planes, (w as u32, h as u32), &v.rgb);
+        toned = tone.screen_from_memory(hand, v, (w as u32, h as u32));
         toned_from_memory = toned.is_some();
     }
     Some((toned, toned_from_memory))

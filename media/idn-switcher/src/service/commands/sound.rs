@@ -4,17 +4,23 @@
 use super::*;
 use crate::service::kept_program::Part;
 use idn_sound::delay::NetWait;
+use idn_sound::safety::Safety;
 
 impl Service {
-    /// The program's sound. Without `source` (§S.26): `take_feed`, `denoise` (true or false)
-    /// and `net_wait` with `net_wait_ms`, each when given (anything else refused; null for
-    /// the last two is not given), the
-    /// source, gain and delay as they are. With it: the source, and the gain, delay and
-    /// these as given.
+    /// The program's sound. Without `source` (§S.26): `take_feed`, `denoise` (true or false),
+    /// `net_wait` with `net_wait_ms`, and `net_safety_pct`, each when given (anything else
+    /// refused; null for the last three is not given), the source, gain and delay as they
+    /// are. With it: the source, and the gain, delay and these as given.
     pub(super) fn cmd_audio(&self, c: &Call<'_>) -> Result<Value, String> {
         let v = c.v;
         let given = |k: &str| v.get(k).is_some();
-        let alone = ["take_feed", "denoise", "net_wait", "net_wait_ms"];
+        let alone = [
+            "take_feed",
+            "denoise",
+            "net_wait",
+            "net_wait_ms",
+            "net_safety_pct",
+        ];
         if !given("source") && alone.iter().any(|&k| given(k)) {
             self.audio_flags(c)
         } else {
@@ -22,7 +28,8 @@ impl Service {
         }
     }
 
-    /// `take_feed`, `denoise`, `net_wait` and `net_wait_ms` alone (no `source`).
+    /// `take_feed`, `denoise`, `net_wait`, `net_wait_ms` and `net_safety_pct` alone (no
+    /// `source`).
     fn audio_flags(&self, c: &Call<'_>) -> Result<Value, String> {
         let (sw, v) = (c.sw, c.v);
         let flag = |k: &str| match v.get(k) {
@@ -31,7 +38,7 @@ impl Service {
             Some(_) => Err(format!("{k}: true or false")),
         };
         let (take, denoise) = (flag("take_feed")?, flag("denoise")?);
-        let wait = net_wait(sw, v)?;
+        let (wait, safety) = (net_wait(sw, v)?, net_safety(v)?);
         if v.get("gain_db").is_some() || v.get("delay_ms").is_some() {
             return Err("gain_db and delay_ms need \"source\" in the same call (the present one is in the state)".into());
         }
@@ -44,11 +51,14 @@ impl Service {
         if let Some((mode, ms)) = wait {
             sw.audio_net_wait(mode, ms)?;
         }
+        if let Some(pct) = safety {
+            sw.audio_net_safety(pct)?;
+        }
         Ok(json!({}))
     }
 
-    /// The source, with its gain, delay, `denoise`, `take_feed`, `net_wait` and
-    /// `net_wait_ms`.
+    /// The source, with its gain, delay, `denoise`, `take_feed`, `net_wait`, `net_wait_ms`
+    /// and `net_safety_pct`.
     fn audio_source(&self, c: &Call<'_>) -> Result<Value, String> {
         let (sw, v) = (c.sw, c.v);
         let source = match &v["source"] {
@@ -67,7 +77,7 @@ impl Service {
                 None => return Err("source: \"none\", \"program\", \"routed\", {\"input\": id} or {\"card\": device}".into()),
             },
         };
-        let wait = net_wait(sw, v)?;
+        let (wait, safety) = (net_wait(sw, v)?, net_safety(v)?);
         // A value not given stays as it is (cue actions send only the
         // source: the stream's trim and lip-sync delay were reset).
         let (gain_now, delay_now) = sw.audio_trim();
@@ -89,7 +99,8 @@ impl Service {
                 Some(on) => sw.take_feed(on),
                 None => Ok(()),
             })
-            .and_then(|()| wait.map_or(Ok(()), |(mode, ms)| sw.audio_net_wait(mode, ms))),
+            .and_then(|()| wait.map_or(Ok(()), |(mode, ms)| sw.audio_net_wait(mode, ms)))
+            .and_then(|()| safety.map_or(Ok(()), |pct| sw.audio_net_safety(pct))),
         )
     }
 
@@ -160,4 +171,17 @@ fn net_wait(sw: &Switcher, v: &Value) -> Result<Option<(&'static str, u32)>, Str
         whole.unwrap_or(u32::MAX)
     });
     Ok(Some((NetWait::of(mode, ms)?.name(), ms)))
+}
+
+/// `net_safety_pct`, when it is given and not null. Refused here where it is no possible one,
+/// before anything is changed.
+fn net_safety(v: &Value) -> Result<Option<u32>, String> {
+    let Some(given) = v.get("net_safety_pct").filter(|x| !x.is_null()) else {
+        return Ok(None);
+    };
+    let pct = given.as_u64().and_then(|pct| u32::try_from(pct).ok());
+    match pct.filter(|pct| *pct <= Safety::MOST_PCT) {
+        Some(pct) => Ok(Some(pct)),
+        None => Err(format!("net_safety_pct: 0 to {}", Safety::MOST_PCT)),
+    }
 }

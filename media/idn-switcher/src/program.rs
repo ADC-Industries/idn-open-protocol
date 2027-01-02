@@ -10,12 +10,13 @@
 //!                [--lan-password - | --lan-password-env VAR] [--lan-port N] [--no-lan]
 //!                [--local-feeds] [--local-cue-web] [--recordings DIR]
 //!                [--clips-in-process] [--bad-clip N] [--bad-clip-within S]
-//!                [--bad-clip-together S] [--clip-silent S]
+//!                [--bad-clip-together S] [--clip-silent S] [--clip-node-away unencrypted|wait]
 //!                [--picture-megapixels N] [--picture-mb N] [--picture-wait S] [--open-wait S]
+//!                [--mixing auto|linear|coded]
 //!   idn-switcher prepare
 
 use crate::SwitcherConfig;
-use crate::service::{BadClip, PictureBounds, Service, ServiceConfig, parse_format};
+use crate::service::{BadClip, ClipNodeAway, PictureBounds, Service, ServiceConfig, parse_format};
 use idn_web::{self as web, Handler, Request, Response, guard::SWITCHER as SW, serve};
 use std::net::TcpListener;
 use std::process::ExitCode;
@@ -119,8 +120,9 @@ usage: idn-switcher [--rate 44100|48000|96000] [--name NAME] [--format 1080p30|1
                     [--lan-password - | --lan-password-env VAR] [--lan-port N] [--no-lan]
                     [--local-feeds] [--local-cue-web] [--recordings DIR]
                     [--clips-in-process] [--bad-clip N] [--bad-clip-within S]
-                    [--bad-clip-together S] [--clip-silent S]
+                    [--bad-clip-together S] [--clip-silent S] [--clip-node-away unencrypted|wait]
                     [--picture-megapixels N] [--picture-mb N] [--picture-wait S] [--open-wait S]
+                    [--mixing auto|linear|coded]
        idn-switcher prepare
 
   A video switcher for livestreaming: IDN and NDI-Compatible inputs (no fixed limit; each
@@ -147,6 +149,9 @@ usage: idn-switcher [--rate 44100|48000|96000] [--name NAME] [--format 1080p30|1
   the Node answers, as they would be unencrypted. --no-node: no Node is asked, and they are.
   The program is composited on the GPU where there is one (2160p60), else, or with
   --cpu, on the CPU (1080p60, 2160p30).
+  --mixing: how the GPU mixes the program: in linear light, on its coded samples, or auto
+  (the default): linear where a trial at the start shows that the GPU keeps up with it. The
+  CPU mixes coded samples only. Without it, as last set with the compositor_mixing command.
   --rate: its sound's sample rate (default: the machine's, from its IDN Node, else 48000),
   taken at start (a change of the machine's applies at its next start).
   A title's own data source (not an IDN Data feed) is an http(s) address, or a file in
@@ -167,7 +172,10 @@ usage: idn-switcher [--rate 44100|48000|96000] [--name NAME] [--format 1080p30|1
   isn't played until it changes or is started by hand; players of several inputs ended
   within --bad-clip-together seconds (2) count once, and the last try is decoded in
   software. A player silent for --clip-silent seconds (5; 0: never) hangs, and is ended and
-  counted. --clips-in-process: files are
+  counted. One that starts while this machine's IDN Node is away plays after 2 s and sends to
+  this switcher unencrypted, on 127.0.0.1 only, until the Node is back;
+  --clip-node-away wait: it waits for the Node, and its input stands still.
+  --clips-in-process: files are
   decoded in the switcher itself: one copy less of each picture, and those decoded on the
   GPU stay there; a file whose decoding crashes then ends the switcher.
   Picture files (stills, slides, titles' pictures, masks) are each read by idn-codec too,
@@ -354,7 +362,9 @@ fn run(args: Vec<String>) {
     let (mut lan_password, mut lan_port) = (None::<String>, idn_common::ports::SWITCHER_LAN);
     let mut no_lan = false;
     let mut recordings = None::<std::path::PathBuf>;
+    let mut mixing = None;
     let (mut clips_in_process, mut bad_clip) = (false, BadClip::default());
+    let mut clip_node_away = ClipNodeAway::default();
     let mut pictures = PictureBounds::default();
     let mut open_wait = None;
     // Its sound's rate (§N.40): its own (`--rate`), else the machine's (`--machine-rate`
@@ -387,6 +397,16 @@ fn run(args: Vec<String>) {
                     }
                 }
             }
+            "--mixing" => {
+                let v = it.value::<String>(&a).to_ascii_lowercase();
+                match crate::mixing::MixingSetting::parse(&v) {
+                    Ok(s) => mixing = Some(s),
+                    Err(e) => {
+                        idn_common::err_line!("idn-switcher: --mixing: {e}");
+                        idn_common::log::exit(2)
+                    }
+                }
+            }
             "--port" => port = it.value(&a),
             "--preview" => cfg.preview_output = true,
             "--multiview" => cfg.multiview_output = true,
@@ -413,6 +433,7 @@ fn run(args: Vec<String>) {
             }
             "--bad-clip-together" => bad_clip.together = Duration::from_secs(it.value(&a)),
             "--clip-silent" => bad_clip.silent = Duration::from_secs(it.value(&a)),
+            "--clip-node-away" => clip_node_away = it.value(&a),
             "--picture-megapixels" => {
                 pictures.pixels = it.value::<u64>(&a).max(1).saturating_mul(1_000_000);
             }
@@ -511,8 +532,10 @@ fn run(args: Vec<String>) {
         recordings,
         clips_in_process,
         bad_clip,
+        clip_node_away,
         pictures,
         open_wait,
+        mixing,
     })
     .unwrap_or_else(|e| {
         idn_common::err_line!("idn-switcher: {e}");
@@ -615,6 +638,19 @@ mod tests {
         assert_eq!(it.value::<u16>("--port"), 29300);
         assert_eq!(it.next().as_deref(), Some("--cpu"));
         assert_eq!(it.next(), None);
+    }
+
+    /// What a clip's player does without the Node: one of two words, the default the first.
+    #[test]
+    fn what_clips_do_without_the_node() {
+        let mut it = Args::new(vec!["wait".into(), "unencrypted".into()]);
+        let mut next = || it.value::<ClipNodeAway>("--clip-node-away");
+        assert_eq!(next(), ClipNodeAway::Wait);
+        assert_eq!(next(), ClipNodeAway::Unencrypted);
+        assert_eq!(ClipNodeAway::default(), ClipNodeAway::Unencrypted);
+        for no in ["", "Wait", "encrypted"] {
+            assert!(no.parse::<ClipNodeAway>().is_err(), "{no}");
+        }
     }
 
     /// `prepare`: its line with status 0, why not with status 1, and the usage for an

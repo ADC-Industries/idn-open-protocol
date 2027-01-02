@@ -412,6 +412,7 @@ fn host_tokens_without_the_lan_api() {
     );
     let off = [
         site.send_data(&["person:ann".into()], "t", "p").err(),
+        site.data_state(1).err(),
         site.answer_data(1, "ok", None).err(),
         site.voice_sessions().err(),
     ];

@@ -2,6 +2,7 @@
 //! and how often its thread is woken late.
 
 use super::*;
+use crate::engine::endpoints::Goes;
 use crate::engine::keep_up::KeepUp;
 use crate::said::say;
 use std::sync::mpsc::TrySendError;
@@ -386,9 +387,10 @@ impl Held {
 }
 
 /// The desk run for one block, `planar` in and the buses into `out`, and the IEM flow's
-/// part handed to its thread (`iem_kept`: the buffer for its next block), stamped
-/// `stamp` as the outputs are; the block after is due at `next_due`. `player`: told, before the desk is let go, which channels its next block
-/// goes on. Takes the desk's lock, twice: let go while it waits for the plugin host.
+/// part handed to its thread (`iem_kept`: the buffer for its next block), with the times
+/// `untouched`: the outputs', but for the last stage, which that sound doesn't go through.
+/// The block after is due at `next_due`. `player`: told, before the desk is let go, which
+/// channels its next block goes on. Takes the desk's lock, twice: let go while it waits for the plugin host.
 ///
 /// Says how much later the outputs' last stage has made them, in samples, and how long
 /// it waited for what.
@@ -398,7 +400,7 @@ fn desk_block(
     out: &mut [Vec<f32>],
     iem_kept: &mut Option<Vec<Vec<f32>>>,
     player: &mut player::ClockFeed,
-    stamp: i64,
+    untouched: Goes,
     next_due: Instant,
 ) -> (usize, Waits) {
     // The plugin host's results for the last block waited for with the desk let go
@@ -440,7 +442,7 @@ fn desk_block(
         let block = iem_link::Block {
             ids,
             audio: buf,
-            stamp,
+            goes: untouched,
         };
         *iem_kept = match sh.iem.to_flow.try_send(block) {
             // (The next block's buffer looked for now, and again then if there was none, or
@@ -459,6 +461,20 @@ fn desk_block(
     (last, waits)
 }
 
+/// The times the block `timed`, of `bs` samples at `hz`, goes to the network with: its
+/// `stamp`, and its numbers, the desk's last stage holding it back by `late` samples.
+fn goes_with(
+    timed: &idn_audio::timed_desk::Due,
+    stamp: i64,
+    (hz, bs): (u32, usize),
+    late: usize,
+) -> Goes {
+    Goes {
+        stamp,
+        account: timed.account(hz, bs, late),
+    }
+}
+
 /// A buffer the IEM flow's thread handed back, if one is there now: tried, never waited for.
 fn iem_spare(sh: &Shared) -> Option<Vec<Vec<f32>>> {
     sh.iem.spare.try_lock_ok()?.try_recv().ok()
@@ -472,8 +488,8 @@ fn iem_spare(sh: &Shared) -> Option<Vec<Vec<f32>>> {
 /// buffers; a block was allocated anew and copied for each endpoint).
 /// Nothing is allocated here per block (67 allocations a block, on this thread).
 struct Outputs {
-    /// Each block with its stamp: the site time it was due, 100 ns.
-    to_out: std::sync::mpsc::SyncSender<(Vec<Vec<f32>>, i64)>,
+    /// Each block with its times.
+    to_out: std::sync::mpsc::SyncSender<(Vec<Vec<f32>>, Goes)>,
     /// Buffers for a block, handed back by the output thread.
     spare: std::sync::mpsc::Receiver<Vec<Vec<f32>>>,
     /// Joined when the clock stops, so the desk's output (in `Shared`) goes before the
@@ -488,8 +504,8 @@ impl Outputs {
         // Blocks in hand: as many as the clock makes at once when it catches up, whatever the
         // block and the rate.
         let depth = sh.cfg.keep_up.blocks_held(hz, bs);
-        // (Each block with its stamp: the site time it was due, 100 ns.)
-        let (to_out, from_clock) = std::sync::mpsc::sync_channel::<(Vec<Vec<f32>>, i64)>(depth);
+        // (Each block with its times.)
+        let (to_out, from_clock) = std::sync::mpsc::sync_channel::<(Vec<Vec<f32>>, Goes)>(depth);
         let (to_clock, spare) = std::sync::mpsc::sync_channel::<Vec<Vec<f32>>>(depth);
         // (As many as its queue holds: none is made once it runs.)
         for _ in 0..depth {
@@ -508,30 +524,21 @@ impl Outputs {
                     // the clock's priority isn't passed on).
                     idn_common::rt::audio_this_thread();
                     idn_common::rt::flush_denormals();
-                    while let Ok((block, stamp)) = from_clock.recv() {
+                    while let Ok((block, goes)) = from_clock.recv() {
                         let _ = to_clock
                             .try_send((0..block.len()).map(|_| pool.take_silent(bs)).collect());
                         let block: Vec<_> = block.into_iter().map(|c| pool.share(c)).collect();
                         // Cut by the site clock: the clock marks say so (§C.3).
                         let paced_by_site = sh.paced_by_site.load(Ordering::Relaxed);
-                        sh.endpoints.send(&block, hz, paced_by_site, stamp);
+                        sh.endpoints.send(&block, hz, paced_by_site, goes);
                         // An offline desk has no output of its own on the network: the
                         // endpoints it was given only, beside its card (§M.33).
                         if sh.cfg.offline {
                             continue;
                         }
-                        let _ = sh.out.send_audio(
-                            AudioBlock::shared(hz, block),
-                            AudioOptions {
-                                paced_by_site,
-                                // The moment the block was due, not the moment this thread
-                                // got to send it: receivers playing by time measure against
-                                // it (stamped at the send, the clock
-                                // thread's and this thread's late starts read as drift).
-                                timestamp: Some(stamp),
-                                ..AudioOptions::default()
-                            },
-                        );
+                        let _ = sh
+                            .out
+                            .send_audio(AudioBlock::shared(hz, block), goes.options(paced_by_site));
                     }
                 })
                 .ok()
@@ -543,15 +550,15 @@ impl Outputs {
         }
     }
 
-    /// The block in `out` to the output thread, due at site time `stamp`, a spare one in its
+    /// The block in `out` to the output thread, with its times `goes`, a spare one in its
     /// place. `false` when that thread is too far behind: the block isn't sent, and `out`,
     /// silent again, is the next one's. (A new one was made for each block then, and freed,
     /// on the clock thread.)
-    fn send(&self, out: &mut Vec<Vec<f32>>, stamp: i64) -> bool {
+    fn send(&self, out: &mut Vec<Vec<f32>>, goes: Goes) -> bool {
         let sent = match self.spare.try_recv() {
             Ok(next) => {
                 let block = std::mem::replace(out, next);
-                match self.to_out.try_send((block, stamp)) {
+                match self.to_out.try_send((block, goes)) {
                     Ok(()) => true,
                     Err(TrySendError::Full((b, _)) | TrySendError::Disconnected((b, _))) => {
                         *out = b;
@@ -568,9 +575,9 @@ impl Outputs {
     }
 
     /// Silence in place of a block (a spare block is silent; none spare: none sent).
-    fn send_silence(&self, stamp: i64) {
+    fn send_silence(&self, goes: Goes) {
         if let Ok(silent) = self.spare.try_recv() {
-            let _ = self.to_out.try_send((silent, stamp));
+            let _ = self.to_out.try_send((silent, goes));
         }
     }
 
@@ -651,6 +658,8 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>) {
     let mut out = vec![vec![0f32; bs]; outputs];
     // The buffer for the IEM flow's next block.
     let mut iem_kept: Option<Vec<Vec<f32>>> = None;
+    // By how many samples the desk's last stage held the block before back.
+    let mut last_late = sh.said.last_delay();
     let outputs_to = Outputs::start(sh, bs, outputs);
     // What the other threads ask of the desk is taken here from now on, between two
     // blocks ([`crate::engine::asks`]); an answer that could not be handed back at once
@@ -771,7 +780,9 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>) {
             // Silence goes out meanwhile, block by block: the card stays fed, and a
             // receiver of one of its endpoints doesn't count the source lost for the
             // length of the pass. (A spare block is silent; none spare: none sent.)
-            outputs_to.send_silence(idn_open_protocol::api::timestamp_at(due_mono));
+            // Numbered as the last block was, so that a receiver's count goes on.
+            let stamp = idn_open_protocol::api::timestamp_at(due_mono);
+            outputs_to.send_silence(goes_with(&timed, stamp, (hz, bs), last_late));
             sh.behind.ran(bs as u64);
             k += 1;
             continue;
@@ -856,6 +867,7 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>) {
         cards.read_net(&timed, &mut planar);
         // (Sent stamped with the block's due moment, below.)
         let stamp = idn_open_protocol::api::timestamp_at(due_mono);
+        let goes = |late| goes_with(&timed, stamp, (hz, bs), late);
         // The network's block from the device's rings, onto its channels (and where this
         // block's outputs go, below).
         let net_tick = net.as_mut().and_then(|na| {
@@ -887,14 +899,15 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>) {
             &mut out,
             &mut iem_kept,
             &mut player_feed,
-            stamp,
+            goes(0),
             due + period,
         );
         if let (Some(n), Some(t)) = (&mut net, &net_tick) {
             n.write(t, &out, idn_open_protocol::node::clock::site_now());
         }
+        last_late = last;
         cards.play(&timed, &out, last);
-        if !outputs_to.send(&mut out, stamp) {
+        if !outputs_to.send(&mut out, goes(last)) {
             sh.out_dropped.fetch_add(1, Ordering::Relaxed);
         }
         let took = t0.elapsed();

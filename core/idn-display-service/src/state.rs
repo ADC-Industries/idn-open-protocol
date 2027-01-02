@@ -177,6 +177,14 @@ pub(super) fn event_words(event: &str, screen: &str, f: &Value) -> (&'static str
             )
         }
         "source_clock_wrong" => ("warning", clock_words(screen, f)),
+        "refresh_locked" => (
+            "ok",
+            format!("{screen}: its refreshes are in step with the site clock"),
+        ),
+        "refresh_unlocked" => (
+            "warning",
+            format!("{screen}: its refreshes are no longer in step with the site clock: {reason}"),
+        ),
         "decoder_trouble" => (
             "warning",
             format!(
@@ -385,7 +393,8 @@ pub fn size_and_drop_problems(s: &Value) -> Vec<Value> {
 /// again), `format` (the feed's size or frame rate changed), `routed`, `decoder_trouble`
 /// (pictures failed to decode, or decoding fell back from the GPU to the CPU, while it
 /// plays), `source_clock_wrong` (a wall's source names this machine's site clock and isn't
-/// believed for it; `over` once it is).
+/// believed for it; `over` once it is), `refresh_locked` and `refresh_unlocked` (the screen's
+/// refreshes came in step with the site clock, or fell out of it).
 pub fn transitions(before: &Status, now: &Status, feed: &str) -> Vec<(&'static str, Value)> {
     let mut out = Vec::new();
     let was = before.state;
@@ -474,6 +483,22 @@ pub fn transitions(before: &Status, now: &Status, feed: &str) -> Vec<(&'static s
             ));
         }
         _ => {}
+    }
+    let lock = |s: &Status| s.stats.genlock.clone().unwrap_or_default();
+    let (before_lock, lock) = (lock(before), lock(now));
+    // (With no feed there is nothing to be in step for.)
+    if lock.locked != before_lock.locked && !feed.is_empty() {
+        out.push(match lock.locked {
+            true => (
+                "refresh_locked",
+                json!({"feed": feed, "hz": lock.hz, "phase_ms": lock.phase_ms}),
+            ),
+            false => (
+                "refresh_unlocked",
+                json!({"feed": feed, "state": lock.state, "reason": lock.reason,
+                       "after_s": before_lock.for_s}),
+            ),
+        });
     }
     if now.routed_to.is_some() && now.routed_to != before.routed_to {
         out.push(("routed", json!({"feed": feed, "to": now.routed_to})));

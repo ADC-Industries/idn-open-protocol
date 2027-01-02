@@ -89,22 +89,26 @@ pub(super) fn gpu_pictures() -> bool {
     idn_common::switches::on("IDN_SWITCHER_COEFS")
 }
 
-/// `f` through `slot`'s filters `c`: on its switcher's GPU when they all run there, else
-/// here.
-pub(super) fn filtered(slot: &Slot, c: &crate::filter::Chain, f: &Frame) -> Frame {
+/// `f` through the filters `c` as they are at `at` (one that moves), on `slot`'s switcher's
+/// GPU where that is better for such a picture, else here. The picture alone: nothing of the
+/// slot is changed, and what becomes of it (stored as the input's, shown) is the caller's, so
+/// it may be asked for whenever the picture is wanted.
+pub(super) fn filtered(slot: &Slot, c: &crate::filter::Chain, f: &Frame, at: Instant) -> Frame {
+    let t = filter_time(at);
     #[cfg(feature = "gpu")]
-    if let Some(out) = slot.pics.gpu_filters.apply(c, f) {
+    if let Some(out) = slot.pics.gpu_filters.apply(c, f, t) {
         return out;
     }
     #[cfg(not(feature = "gpu"))]
     let _ = slot;
-    c.apply(f, filter_time())
+    c.apply(f, t)
 }
 
-/// Seconds on one clock for every input's moving filters (a scroll).
-pub(super) fn filter_time() -> f64 {
+/// `at` in seconds on one clock for every input's moving filters (a scroll).
+fn filter_time(at: Instant) -> f64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_secs_f64()
+    let start = *START.get_or_init(Instant::now);
+    at.saturating_duration_since(start).as_secs_f64()
 }
 
 /// The row a title's data shows now, with its place (`{row}`, from 1) and count.
@@ -158,9 +162,11 @@ pub(super) fn run_event(sh: &Arc<Shared>, ev: &TriggerEvent) {
     }
 }
 
-/// An input's newest picture.
-pub(super) fn shown(slot: &Slot) -> Option<Arc<Frame>> {
-    slot.pics.latest.lock_ok().clone()
+/// An input's newest picture now, for what is no part of a frame (a frame has its own,
+/// [`Pictures`]). The one the last frame showed, or one that came since and waits for nothing.
+/// Asked by a scene's JPEG ([`Shows`]), an input's JPEG and its size in the state.
+pub(super) fn newest_now(slot: &Slot) -> Option<Newest> {
+    slot.pics.store.lock_ok().newest()
 }
 
 /// Heard from in the last 5 s (a desk says its feeds every 2 s).
@@ -225,9 +231,13 @@ pub(super) fn to_planes(f: Frame, pool: &mut Vec<Arc<Vec<Plane>>>) -> Arc<Vec<Pl
     planes
 }
 
-/// The scenes as drawn now (§S.12): their layers with the fades under way applied (a layer
-/// fading is shown, its opacity by the fade's level); fades that have finished dropped.
-pub(super) fn effective_scenes(sh: &Shared) -> Arc<BTreeMap<u32, Vec<crate::scene::Item>>> {
+/// The scenes as drawn at `at` (§S.12; a frame's: when it is due): their layers with the fades
+/// under way applied (a layer fading is shown, its opacity by the fade's level); fades that
+/// have finished dropped.
+pub(super) fn effective_scenes(
+    sh: &Shared,
+    at: Instant,
+) -> Arc<BTreeMap<u32, Vec<crate::scene::Item>>> {
     let kept = sh.layers.scenes.lock_ok().clone();
     let mut fades = sh.layers.layer_fades.lock_ok();
     if fades.is_empty() {
@@ -237,7 +247,7 @@ pub(super) fn effective_scenes(sh: &Shared) -> Arc<BTreeMap<u32, Vec<crate::scen
     let mut defs = (*kept).clone();
     let now = Instant::now();
     fades.retain(|(scene, layer), f| {
-        let (level, moving) = f.level(now);
+        let (level, moving) = f.level(at);
         if moving
             && let Some(it) = defs
                 .get_mut(scene)
@@ -246,7 +256,8 @@ pub(super) fn effective_scenes(sh: &Shared) -> Arc<BTreeMap<u32, Vec<crate::scen
             it.visible = true;
             it.opacity *= level.clamp(0.0, 1.0);
         }
-        moving
+        // (Drawn ahead, the end of a fade may be a frame or two away still for the others.)
+        moving || f.level(now).1
     });
     Arc::new(defs)
 }

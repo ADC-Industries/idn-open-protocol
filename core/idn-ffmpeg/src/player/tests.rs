@@ -50,8 +50,10 @@ fn pictures_turn_as_their_display_matrix_says() {
         ]),
         timestamp: None,
         timecode: None,
+        own_clock: false,
         audio: None,
         coded: None,
+        color: None,
     };
     let r = rotated(pf, 270);
     assert_eq!((r.width, r.height), (20, 37));
@@ -74,8 +76,10 @@ fn pictures_turn_as_their_display_matrix_says() {
         planes: Arc::new(vec![plane(37, 21), plane(19, 11), plane(19, 11)]),
         timestamp: None,
         timecode: None,
+        own_clock: false,
         audio: None,
         coded: None,
+        color: None,
     };
     let r = rotated(pf, 90);
     assert_eq!((r.layout, r.width, r.height), (Fourcc::Shq0, 21, 37));
@@ -96,8 +100,10 @@ fn pictures_turn_as_their_display_matrix_says() {
         ]),
         timestamp: None,
         timecode: None,
+        own_clock: false,
         audio: None,
         coded: None,
+        color: None,
     };
     let r = rotated(pf, 90);
     assert_eq!((r.layout, r.width, r.height), (Fourcc::Shq7, 20, 37));
@@ -113,8 +119,10 @@ fn pictures_turn_as_their_display_matrix_says() {
             planes: Arc::new((0..n).map(|_| plane(37, 20)).collect()),
             timestamp: None,
             timecode: None,
+            own_clock: false,
             audio: None,
             coded: None,
+            color: None,
         };
         let r = rotated(pf, 90);
         assert_eq!(r.planes.len(), layout.plane_sizes(20, 37).len());
@@ -239,8 +247,10 @@ fn turn_speed() {
         planes: Arc::new(vec![pl(w), pl(w / 2), pl(w / 2)]),
         timestamp: None,
         timecode: None,
+        own_clock: false,
         audio: None,
         coded: None,
+        color: None,
     };
     for q in [90u16, 180] {
         let t = Instant::now();
@@ -630,9 +640,9 @@ fn deep_pictures_go_out_in_10_bits() {
         assert_eq!((p.len(), f.planes.len()), (3, 3), "{what}");
         for (((p, q), size), v) in p.iter().zip(&*f.planes).zip(&sizes).zip(low10) {
             assert_eq!((p.width, p.height), *size, "{what}");
-            assert_eq!((q.width, q.height), *size, "{what}: 8 bits");
+            assert_eq!((q.width, q.height), *size, "{what}: the frame's");
             assert_eq!(p.data.len(), size.0 * size.1, "{what}");
-            assert_eq!(q.data.len(), size.0 * size.1, "{what}: 8 bits");
+            assert!(q.data.is_empty(), "{what}: 8 bits made for nobody");
             let step = if exact { 0 } else { 64 };
             assert!(
                 p.data.iter().all(|&x| x.abs_diff(v << 6) <= step),
@@ -640,7 +650,6 @@ fn deep_pictures_go_out_in_10_bits() {
                 p.data[0],
                 v << 6
             );
-            assert_eq!(*q, p.to_8bit(), "{what}: the rounding");
         }
         // The setting off: in 8 bits, the layout the same.
         let off = Make {
@@ -663,6 +672,88 @@ fn deep_pictures_go_out_in_10_bits() {
         .unwrap();
     assert_eq!((s.frame.layout, s.frame.planes.len()), (Fourcc::Shq7, 4));
     assert!(s.precise.is_none(), "a picture with alpha");
+}
+
+/// An 8-bit picture of a stream or a camera is made as it always was, 10 bits wanted or not:
+/// the same layout and samples, at each layout sent.
+#[test]
+fn an_8_bit_picture_is_made_as_before() {
+    use ff::AVPixelFormat::*;
+    for (w, h, format) in [
+        (64usize, 32usize, AV_PIX_FMT_NV12),
+        (64, 32, AV_PIX_FMT_YUV420P),
+        (64, 32, AV_PIX_FMT_YUV422P),
+        (2562, 1442, AV_PIX_FMT_YUV420P),
+    ] {
+        let what = format!("{format:?} {w}x{h}");
+        let src = Frame::alloc(w, h, format).unwrap();
+        let ch = if format == AV_PIX_FMT_YUV422P {
+            h
+        } else {
+            h / 2
+        };
+        let planes = match format {
+            AV_PIX_FMT_NV12 => vec![(w, h), (w, ch)],
+            _ => vec![(w, h), (w / 2, ch), (w / 2, ch)],
+        };
+        for (i, (pw, ph)) in planes.into_iter().enumerate() {
+            let (p, stride) = src.plane(i);
+            for r in 0..ph {
+                for x in 0..pw {
+                    // SAFETY: inside plane i: `pw` bytes in each of `ph` rows, as allocated.
+                    unsafe { *p.add(r * stride + x) = (16 + (r * 3 + x + i * 50) % 200) as u8 };
+                }
+            }
+        }
+        let was = to_planar(src.as_ref(), &mut None, &mut None, None).unwrap();
+        for ten_bit in [true, false] {
+            let make = Make {
+                rotation: 0,
+                ten_bit,
+            };
+            let s = make
+                .sent(src.as_ref(), &mut None, &mut None, None, false)
+                .unwrap();
+            assert!(s.precise.is_none(), "{what}");
+            let now = s.frame;
+            assert_eq!(
+                (now.layout, now.width, now.height),
+                (was.layout, was.width, was.height),
+                "{what}"
+            );
+            assert!(now.planes == was.planes, "{what}: other samples");
+        }
+    }
+}
+
+/// What a live source's output says of its bits: 10 of a 10-bit picture and 8 again of an
+/// 8-bit one after it, 8 of both with the setting off, and what the application said where
+/// it described the output itself.
+#[test]
+fn a_live_source_says_its_pictures_bits() {
+    use idn_open_protocol::api::PublisherConfig;
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        link: Some(idn_open_protocol::link::LinkConfig::ephemeral()),
+        ..Default::default()
+    })
+    .unwrap();
+    let ten = deep_picture(64, 32, ff::AVPixelFormat::AV_PIX_FMT_P010LE, &[514 << 6; 3]);
+    let eight = Frame::alloc(64, 32, ff::AVPixelFormat::AV_PIX_FMT_NV12).unwrap();
+    for (ten_bit, want) in [
+        (Some(true), [10, 8, 10]),
+        (Some(false), [8, 8, 8]),
+        (None, [12, 12, 12]),
+    ] {
+        let out = Output::new(&publisher, OutputConfig::new("Live")).unwrap();
+        out.set_bits(12);
+        let mut said = Said::new(ten_bit);
+        let got = [&ten, &eight, &ten].map(|f| {
+            said.say(&out, &f.as_ref(), &f.description());
+            out.color_info().bits
+        });
+        assert_eq!(got, want, "{ten_bit:?}");
+    }
 }
 
 /// A full-range 10-bit picture goes out in limited range: 0 to 64, 1023 to 940 (chroma to
@@ -695,10 +786,9 @@ fn a_full_range_10_bit_picture_is_made_limited() {
     }
 }
 
-/// A turned 10-bit picture: both its depths turned, the sizes and layout those of an 8-bit
-/// one.
+/// A turned 10-bit picture: the sizes and layout are those of an 8-bit one turned.
 #[test]
-fn a_10_bit_picture_turns_at_both_depths() {
+fn a_10_bit_picture_turns() {
     let (w, h) = (36usize, 20usize);
     let src = Frame::alloc(w, h, ff::AVPixelFormat::AV_PIX_FMT_YUV422P10LE).unwrap();
     for (i, pw) in [(0, w), (1, w / 2), (2, w / 2)] {
@@ -728,7 +818,8 @@ fn a_10_bit_picture_turns_at_both_depths() {
             (p.width, p.height, p.data.len()),
             (size.0, size.1, size.0 * size.1)
         );
-        assert_eq!(*q, p.to_8bit());
+        assert_eq!((q.width, q.height), size);
+        assert!(q.data.is_empty());
     }
     // Counter-clockwise: the top left is what was the top right.
     assert_eq!(p[0].data[0], flat[0].data[w - 1]);
@@ -818,6 +909,7 @@ fn a_list_tells_each_items_bits() {
         }
     });
     let ffmpeg = Arc::new(Ffmpeg::probe());
+    let onto = list::Onto::new(out.clone());
     for (item, ten_bit, bits) in [
         (&eight, true, 8),
         (&ten, true, 10),
@@ -826,7 +918,7 @@ fn a_list_tells_each_items_bits() {
     ] {
         seen.lock_ok().clear();
         let stop = Arc::new(AtomicBool::new(false));
-        let playing = list::start(item, &out, &ffmpeg, false, true, ten_bit, stop).unwrap();
+        let playing = list::start(item, &onto, &ffmpeg, false, true, ten_bit, stop).unwrap();
         assert_eq!(out.color_info().bits, bits, "told as it starts");
         let end = Instant::now() + Duration::from_secs(10);
         while seen.lock_ok().is_empty() && Instant::now() < end {
@@ -841,8 +933,8 @@ fn a_list_tells_each_items_bits() {
     }
 }
 
-/// A 10-bit picture counts at both its depths, three times an 8-bit one's memory; pictures
-/// are read ahead while another fits the player's memory, two of them whatever their size.
+/// A 10-bit picture takes twice an 8-bit one's memory (no 8-bit copy of it waits beside it);
+/// pictures are read ahead while another fits the player's memory, two of them whatever their size.
 #[test]
 fn pictures_read_ahead_are_held_to_their_memory() {
     let (w, h) = (2562, 1442);
@@ -857,17 +949,17 @@ fn pictures_read_ahead_are_held_to_their_memory() {
             .bytes()
     };
     let samples = w * h * 3 / 2;
-    assert_eq!((sent(false), sent(true)), (samples, 3 * samples));
+    assert_eq!((sent(false), sent(true)), (samples, 2 * samples));
 
     use super::play_video::room;
     let of = |n: usize, bytes: usize, mb| room(std::iter::repeat_n(bytes, n), mb);
-    // 2160p in 10 bits: six are 224 MB, a seventh would be past 256.
-    let ten = 3 * 3840 * 2160 * 3 / 2;
+    // 2160p in 10 bits: ten are 249 MB, an eleventh would be past 256.
+    let ten = 2 * 3840 * 2160 * 3 / 2;
     let mb = PlayerConfig::default().read_ahead_mb;
-    assert!(of(5, ten, mb));
-    assert!(!of(6, ten, mb));
+    assert!(of(9, ten, mb));
+    assert!(!of(10, ten, mb));
     // In 8 bits: the 18 of 300 ms at 60 pictures a second.
-    assert!(of(17, ten / 3, mb));
+    assert!(of(17, ten / 2, mb));
     // Never fewer than two.
     assert!(of(0, ten, 1) && of(1, ten, 1) && of(1, ten, 0));
     assert!(!of(2, ten, 1));

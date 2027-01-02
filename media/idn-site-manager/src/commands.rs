@@ -531,6 +531,7 @@ pub(crate) const MESSAGES: &[Op] = &[
     // (The site's program speaking: an administrator's, as its API key is.)
     no_command("voice_sessions").on_link(&[LinkDoor("GET", "/api/voice/sessions", Role::Admin)]),
     no_command("voice_data").on_link(&[LinkDoor("POST", "/api/voice/data", Role::Admin)]),
+    no_command("voice_push").on_link(&[LinkDoor("GET", "/api/voice/push/{push}", Role::Admin)]),
     no_command("voice_data_answer").on_link(&[LinkDoor(
         "POST",
         "/api/voice/data/{request}/answer",

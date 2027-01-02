@@ -48,8 +48,9 @@ sound card (`card_in`). The buses go back into the matrix and out as the IDN sou
 your app holds *into* the desk in-process (program sound as a channel, say), call
 `feed(name, first, sample_rate, &channels)`: the samples land on desk inputs from `first`
 (1-based), and a channel whose `source` points there plays them. `feed_stop(name)` frees
-it. (You can still bring audio in by publishing an IDN output and routing it, or a sound
-card, instead.)
+it. `feed_room(name, room)` says how much room the feed has for blocks that come late (at least
+or exactly so many ms; by default as the desk's `net_wait` says). (You can still bring audio in
+by publishing an IDN output and routing it, or a sound card, instead.)
 
 **Plugins** run in the `idn-plugin-host` helper (`ConsoleConfig::plugin_host`, else the one
 `IDN_PLUGIN_HOST` names, else the helper beside your program); `plugin_list`, `insert`, `plugin_params`,
@@ -139,6 +140,11 @@ clock and the site's tokens, without a restart. The machine's sound rate, the si
 the place of recordings and the interface of the IEM flow's multicast copy come with the next
 start. A host does the same with `Console::take_node` while `Console::waits_for_node()` is true.
 On a machine without a Node, `--no-node` (or `IDN_NODE=off`) sends unencrypted.
+
+A source whose name the site's list doesn't have is looked for on the local network (mDNS) too,
+and received without the site's encryption; the state's `found_by` says so. For only what the
+site's list has: `desk {"mdns_fallback": false}` (kept with the desk), or start it with
+`IDN_MDNS_FALLBACK=off`.
 
 The API is on `http://127.0.0.1:29214/api/v1/` (the push channel `GET /api/v1/events`:
 the desk pings it every 15 s, so a client that only listens need send nothing but the
@@ -445,14 +451,17 @@ gives the routing matrix as the desk sees it:
                                "playout": null}]}]
   },
   "desk": {"receiver": "Mixer", "transmitter": "Mixer"},
-  "network": [{"name": "STAGE (Box)", "channels": 8}]
+  "network": [{"name": "STAGE (Box)", "channels": 8, "found_by": "site"}]
 }
 ```
 
 `audio` holds this machine's transmitters and receivers (names without the machine's
 name; `machine` beside them). `desk` names the desk's own receiver and transmitter among
 them. `network` lists the network's sources by their full names, `HOST (name)`;
-`channels` is null outside a site, or for a source that isn't on a site machine. A desk
+`channels` is null outside a site, or for a source that isn't on a site machine, and
+`found_by` says where each was found: `site` (the site's list has it) or `local_network`
+(mDNS; in a site these are the sources its list doesn't have, listed while `mdns_fallback`
+is on and received without the site's encryption). A desk
 input is free when the desk's receiver has no route on that channel. Once sound comes, a
 route says how (`via` `machine` or `network`, `cast`, `transport`), and how
 it is played while it plays (`playout`, docs/MEDIA-API.md).

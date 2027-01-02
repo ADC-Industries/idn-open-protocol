@@ -278,6 +278,72 @@ fn hls_is_paced_by_its_own_times() {
     assert!(most <= 12, "{most} pictures in a quarter second");
 }
 
+/// A 10-bit stream reaches a receiver that asks for more than 8 bits with a level between
+/// two 8-bit ones, and says 10 bits; with the setting off, 8 bits.
+#[test]
+fn a_10_bit_stream_comes_in_10_bits() {
+    let dir = idn_common::testing::TempDir::new("hls-10-bit");
+    // 402 of 1023: halfway between the 8-bit levels 100 and 101.
+    let ok = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg(
+            "color=black:s=320x176:r=25:d=8,format=yuv420p10le,\
+             geq=lum=402:cb=512:cr=512",
+        )
+        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p10le", "-crf", "1"])
+        .args(["-g", "25", "-bf", "0", "-hls_time", "2"])
+        .args(["-hls_list_size", "0"])
+        .arg(dir.join("index.m3u8"))
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        idn_common::testing::skip("ffmpeg", "no ffmpeg with a 10-bit libx264 here");
+        return;
+    }
+    let port = serve_files(&dir);
+    let ff = Arc::new(Ffmpeg::probe());
+    let p = publisher();
+    for ten_bit in [true, false] {
+        let ingest = Ingest::start(
+            &p,
+            OutputConfig {
+                port: free_port(),
+                ..OutputConfig::new("10 bits")
+            },
+            &format!("http://127.0.0.1:{port}/index.m3u8"),
+            ff.clone(),
+            IngestConfig {
+                ten_bit,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rx = Input::open(InputConfig {
+            machine: false,
+            link: Some(LinkConfig::ephemeral()),
+            precise: true,
+            ..InputConfig::new(&format!("127.0.0.1:{}", ingest.output().port()))
+        })
+        .unwrap();
+        let end = Instant::now() + Duration::from_secs(15);
+        let mut got = None;
+        while got.is_none() && Instant::now() < end {
+            if let Some(InputEvent::Video(v)) = rx.recv(Duration::from_millis(50)) {
+                got = Some(v);
+            }
+        }
+        let v = got.unwrap_or_else(|| panic!("a picture; {:?}", ingest.status()));
+        let bits = if ten_bit { 10 } else { 8 };
+        assert_eq!(ingest.output().color_info().bits, bits);
+        assert_eq!(v.picture.high_precision, ten_bit);
+        if ten_bit {
+            let y = &v.picture.precise.as_ref().expect("precise planes")[0];
+            let middle = y.data[88 * y.width + 160];
+            assert!(middle.abs_diff(402 << 6) <= 64, "{middle}");
+        }
+    }
+}
+
 /// The program as the switcher runs it (§S.22): `idn-codec ingest … --status
 /// --parent-pipe` takes a push in as a source on its port, says how it is doing on
 /// standard error, and stops when its standard input closes.

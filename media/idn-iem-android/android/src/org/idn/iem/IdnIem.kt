@@ -66,6 +66,12 @@ data class IdnIemConfig(
     val netWaitMs: Int? = null,
     /** How long a connect may take in all (ms); null: 5 s. */
     val connectTimeoutMs: Long? = null,
+    /**
+     * How much of the wait for the network is waited on top, percent (0 to 50), never less
+     * than 0.3 ms: a
+     * packet a little later than was learned is still heard. Null: the library's (5).
+     */
+    val netSafetyPct: Int? = null,
 ) {
     // (The keys are the native library's `Config` fields: a Rust test reads them here.)
     internal fun toJson(): String {
@@ -80,6 +86,7 @@ data class IdnIemConfig(
         bufferMs?.let { j.put("buffer_ms", it) }
         netWait?.let { j.put("net_wait", it) }
         netWaitMs?.let { j.put("net_wait_ms", it) }
+        netSafetyPct?.let { j.put("net_safety_pct", it) }
         connectTimeoutMs?.let { j.put("connect_timeout_ms", it) }
         return j.toString()
     }

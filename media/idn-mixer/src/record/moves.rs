@@ -35,11 +35,13 @@ pub const ANSWER_MAX: usize = 5000;
 pub const PLUGIN_STATE: &str = "plugin_state";
 /// The settings that are not part of a mix: kept with the desk, the IEM mixes, the
 /// headphones and how solo is heard.
-pub const NOT_MIX: [&str; 37] = [
+pub const NOT_MIX: [&str; 39] = [
     "x32",
     "last_stage",
     "net_wait",
     "net_wait_ms",
+    "net_safety_pct",
+    "mdns_fallback",
     "net_kept_days",
     "endpoints",
     "block",
@@ -600,8 +602,8 @@ pub fn change(before: &Settings, after: &Settings) -> Option<Value> {
         endpoints iem_mixes iem_control iem_meter_hz iem_frame_ms includes_iem feedback
         player_patch
         record_format recordings_place edit_history_max edit_cut_fade_ms osc_client_keep_s
-        behind_ms level_ramp_ms net_wait net_wait_ms net_kept_days clock_held_max clock_restarted_keep_s
-        sound_missing_clear_s
+        behind_ms level_ramp_ms net_wait net_wait_ms net_safety_pct mdns_fallback net_kept_days
+        clock_held_max clock_restarted_keep_s sound_missing_clear_s
         record_gap_max_s record_buffer_s record_buffer_mb record_late_s record_late_clear_s
         plugins_run_without_failed
         plugins_sleep plugins_sleep_after_s plugins_over_share

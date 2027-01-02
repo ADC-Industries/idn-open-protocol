@@ -64,13 +64,22 @@ impl Decoding {
     }
 }
 
+/// A decoded picture waiting for its time.
+#[derive(Clone)]
+struct Queued {
+    /// The timeline time it shows from: its own, but for the file's first picture, which shows
+    /// from the place sought (or its play's start) where it starts after it.
+    from: Duration,
+    frame: Arc<VideoFrame>,
+}
+
 struct State {
     /// The time last asked for.
     want: Duration,
     /// A seek to this time, for the thread.
     seek: Option<Duration>,
     /// Decoded pictures in time order, from the one showing at `want` on.
-    queue: VecDeque<Arc<VideoFrame>>,
+    queue: VecDeque<Queued>,
     /// The timeline is decoded to its end.
     ended: bool,
     error: Option<String>,
@@ -196,6 +205,7 @@ impl VideoReader {
             play: 0,
             held: None,
             seek_to: None,
+            first_from: None,
             eof: false,
             last_end: None,
             told_software: false,
@@ -234,27 +244,30 @@ impl VideoReader {
     }
 
     /// The picture showing at `t` on the timeline, if it is decoded: the last one starting
-    /// at or before `t` (past the end, the last picture). Never waits; asking moves the
-    /// decoding on (or seeks, for a time before the pictures held or well past them).
+    /// at or before `t` (past the end, the last picture; before the file's first picture, in
+    /// a file whose pictures start after its sound, that first one, in each play). Never
+    /// waits; asking moves the decoding on (or seeks, for a time before the pictures held or
+    /// well past them).
     pub fn frame_at(&self, t: Duration) -> Option<Arc<VideoFrame>> {
         let mut st = self.shared.st.lock_ok();
-        let f = take_at(&mut st, t);
+        let q = take_at(&mut st, t);
         self.shared.cv.notify_all();
-        f
+        q.map(|q| q.frame)
     }
 
     /// As [`frame_at`](Self::frame_at), waiting up to `timeout` for the picture showing at
-    /// `t` (an exact seek's first picture): `None` if it isn't decoded by then.
+    /// `t` (an exact seek's first picture; before the file's first picture, that one):
+    /// `None` if it isn't decoded by then.
     pub fn frame_at_wait(&self, t: Duration, timeout: Duration) -> Option<Arc<VideoFrame>> {
         let end = Instant::now() + timeout;
         let mut st = self.shared.st.lock_ok();
         let t = clamped(&st, t);
         loop {
-            if let Some(f) = take_at(&mut st, t)
-                && (covers(&f, t) || st.ended || st.queue.len() > 1)
+            if let Some(q) = take_at(&mut st, t)
+                && (covers(&q, t) || st.ended || st.queue.len() > 1)
             {
                 self.shared.cv.notify_all();
-                return Some(f);
+                return Some(q.frame);
             }
             self.shared.cv.notify_all();
             let now = Instant::now();
@@ -291,9 +304,10 @@ impl Drop for VideoReader {
     }
 }
 
-/// Whether `f` shows at `t`.
-fn covers(f: &VideoFrame, t: Duration) -> bool {
-    f.time <= t && t < f.time + f.duration.max(Duration::from_millis(1))
+/// Whether `q` shows at `t`.
+fn covers(q: &Queued, t: Duration) -> bool {
+    let f = &q.frame;
+    q.from <= t && t < f.time + f.duration.max(Duration::from_millis(1))
 }
 
 /// A time past the timeline's end: its end (its last picture, not a seek further on).
@@ -305,11 +319,11 @@ fn clamped(st: &State, t: Duration) -> Duration {
 
 /// The picture at `t` from the queue (those before it let go), `want` set; a seek asked
 /// for when `t` is before the queue or well past it.
-fn take_at(st: &mut State, t: Duration) -> Option<Arc<VideoFrame>> {
+fn take_at(st: &mut State, t: Duration) -> Option<Queued> {
     let t = clamped(st, t);
     st.want = t;
-    let front = st.queue.front().map(|f| f.time);
-    let back = st.queue.back().map(|f| f.time + f.duration);
+    let front = st.queue.front().map(|q| q.from);
+    let back = st.queue.back().map(|q| q.frame.time + q.frame.duration);
     let behind = front.is_some_and(|f| t < f);
     let far = back.is_some_and(|b| t > b + Duration::from_secs(2));
     if (behind || far) && st.seek.is_none() {
@@ -318,7 +332,7 @@ fn take_at(st: &mut State, t: Duration) -> Option<Arc<VideoFrame>> {
         st.seek = Some(t);
         return None;
     }
-    let i = st.queue.iter().rposition(|f| f.time <= t)?;
+    let i = st.queue.iter().rposition(|q| q.from <= t)?;
     st.queue.drain(..i);
     st.queue.front().cloned()
 }
@@ -341,6 +355,9 @@ struct Worker {
     held: Option<(Frame, Duration)>,
     /// The file time a seek is decoding up to.
     seek_to: Option<Duration>,
+    /// The file time a seek or a play begins at, until its first picture is queued: that one
+    /// shows from there.
+    first_from: Option<Duration>,
     eof: bool,
     /// The end of the last picture of the file seen (its length, when the file doesn't
     /// say).
@@ -354,7 +371,7 @@ impl Worker {
         while !self.shared.stop.load(Ordering::Relaxed) {
             let seek = {
                 let mut st = self.shared.st.lock_ok();
-                let ahead = st.queue.iter().filter(|f| f.time > st.want).count();
+                let ahead = st.queue.iter().filter(|q| q.frame.time > st.want).count();
                 if st.seek.is_none() && (st.ended || ahead >= self.ahead) {
                     let _ = self
                         .shared
@@ -401,6 +418,7 @@ impl Worker {
         self.eof = false;
         self.held = None;
         self.seek_to = Some(at);
+        self.first_from = Some(at);
         Ok(())
     }
 
@@ -474,12 +492,21 @@ impl Worker {
     fn push(&mut self, f: FrameRef, ft: Duration) -> io::Result<()> {
         let ft = ft.max(self.span.start);
         let time = self.span.time_of(self.play, ft);
+        // (The one showing at the place sought starts at or before it; later: there is none
+        // before it.)
+        let from = self
+            .first_from
+            .take()
+            .map_or(time, |at| time.min(self.span.time_of(self.play, at)));
         let v = self
             .picture
             .convert(f, &mut self.scaler, time, self.frame_dur, ft, self.play)?;
         let mut st = self.shared.st.lock_ok();
         if st.seek.is_none() {
-            st.queue.push_back(Arc::new(v));
+            st.queue.push_back(Queued {
+                from,
+                frame: Arc::new(v),
+            });
         }
         self.shared.cv.notify_all();
         Ok(())
@@ -502,6 +529,7 @@ impl Worker {
             self.eof = false;
             self.held = None;
             self.seek_to = (!self.span.start.is_zero()).then_some(self.span.start);
+            self.first_from = Some(self.span.start);
         } else {
             self.shared.st.lock_ok().stopped(None);
             self.shared.cv.notify_all();
@@ -514,28 +542,37 @@ impl Worker {
 mod tests {
     use super::*;
 
-    /// A reader's state at the end of a two-second file, its last picture showing.
-    fn near_the_end() -> State {
+    /// A 40 ms picture at `time` ms, showing from `from` ms.
+    fn queued(from: u64, time: u64) -> Queued {
         let ms = Duration::from_millis;
-        State {
-            want: ms(1960),
-            seek: None,
-            queue: VecDeque::from([Arc::new(VideoFrame {
+        Queued {
+            from: ms(from),
+            frame: Arc::new(VideoFrame {
                 width: 0,
                 height: 0,
                 format: PixelFormat::I420,
                 bit_depth: 8,
                 planes: Vec::new(),
-                time: ms(1960),
+                time: ms(time),
                 duration: ms(40),
-                file_time: ms(1960),
+                file_time: ms(time),
                 play: 0,
                 matrix: None,
                 transfer: None,
                 primaries: None,
                 full_range: false,
                 rotation: 0,
-            })]),
+            }),
+        }
+    }
+
+    /// A reader's state at the end of a two-second file, its last picture showing.
+    fn near_the_end() -> State {
+        let ms = Duration::from_millis;
+        State {
+            want: ms(1960),
+            seek: None,
+            queue: VecDeque::from([queued(1960, 1960)]),
             ended: false,
             error: None,
             total: Some(ms(2000)),
@@ -566,6 +603,33 @@ mod tests {
         st.stopped(None);
         assert_eq!(st.take_seek(), None);
         assert!(st.ended);
+    }
+
+    /// A first picture that starts after the place sought shows from there, with no seek; a
+    /// time before that place is still sought, and from its own time on nothing differs.
+    #[test]
+    fn a_late_first_picture_shows_from_the_place_sought() {
+        let ms = Duration::from_millis;
+        let late = || State {
+            want: ms(20),
+            queue: VecDeque::from([queued(20, 100), queued(140, 140), queued(180, 180)]),
+            ..near_the_end()
+        };
+        let mut st = late();
+        for (t, shown) in [(20, 100), (60, 100), (99, 100), (100, 100), (139, 100)] {
+            let q = take_at(&mut st, ms(t)).expect("the first picture");
+            assert_eq!(q.frame.time, ms(shown), "{t} ms");
+            assert!(covers(&q, ms(t)), "{t} ms: not waited for");
+            assert!(st.seek.is_none() && st.queue.len() == 3, "{t} ms");
+        }
+        assert_eq!(take_at(&mut st, ms(140)).unwrap().frame.time, ms(140));
+        assert_eq!(st.queue.len(), 2);
+        // Gone on past it, or before the place sought: a seek, as ever.
+        assert!(take_at(&mut st, ms(60)).is_none());
+        assert_eq!(st.seek, Some(ms(60)));
+        let mut st = late();
+        assert!(take_at(&mut st, ms(10)).is_none());
+        assert_eq!(st.seek, Some(ms(10)));
     }
 
     /// A failure at the place left is not one at the place sought; one with no seek

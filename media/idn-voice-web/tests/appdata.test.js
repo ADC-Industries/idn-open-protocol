@@ -1,7 +1,7 @@
 // App data: requests and answers, refusals, pushes, and long messages in pieces.
 import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
-import { PieceJoiner, cutPieces, utf8Length } from '../src/appdata.js';
+import { PieceJoiner, PushesHad, cutPieces, utf8Length } from '../src/appdata.js';
 import { VoiceClient } from '../src/client.js';
 import { hello, makeServer, tick, until } from './fake.js';
 
@@ -137,6 +137,79 @@ test('a push comes to onData and as the data event', async () => {
   ws.recv({ t: 'data', topic: 'n', payload: 'q' });
   assert.deepEqual(seen, [['n', 'p']]);
   assert.deepEqual(events, [{ topic: 'n', payload: 'p' }, { topic: 'n', payload: 'q' }]);
+});
+
+test('a numbered push is told once and acknowledged each time it comes', async () => {
+  const { voice, ws, server } = await online(hello({ data_from: 'stream-1' }));
+  const seen = [];
+  voice.onData((topic, payload) => seen.push(payload));
+  const acks = (of) => of.sent.filter((m) => m.t === 'data_ack').map((m) => m.seq);
+  const push = (to, seq, payload) => to.recv({ t: 'data', seq, topic: 't', payload });
+  push(ws, 1, 'a');
+  push(ws, 2, 'b');
+  push(ws, 1, 'a');
+  ws.recv({ t: 'data', topic: 't', payload: 'plain' });
+  await until(() => acks(ws).length > 0);
+  assert.deepEqual(acks(ws), [[1, 2, 1]], 'together, and none for the one without a number');
+  assert.deepEqual(seen, ['a', 'b', 'plain']);
+  assert.throws(() => voice.send({ t: 'data_ack', seq: [9] }), TypeError);
+
+  // The link lost: the next connection names the stream, and what comes again is no news.
+  const next = server.next();
+  ws.drop();
+  const ws2 = await next;
+  assert.equal(new URL(ws2.url).searchParams.get('data_ack'), '1');
+  assert.equal(new URL(ws2.url).searchParams.get('data_from'), 'stream-1');
+  ws2.open();
+  ws2.recv(hello({ data_from: 'stream-1' }));
+  push(ws2, 2, 'b');
+  push(ws2, 3, 'c');
+  await until(() => acks(ws2).length > 0);
+  assert.deepEqual(acks(ws2), [[2, 3]]);
+  assert.deepEqual(seen, ['a', 'b', 'plain', 'c']);
+
+  // A server that has forgotten the stream: another, from its start.
+  const last = server.next();
+  ws2.drop();
+  const ws3 = await last;
+  ws3.open();
+  ws3.recv(hello({ data_from: 'stream-2' }));
+  push(ws3, 1, 'new');
+  assert.equal(seen.at(-1), 'new');
+});
+
+test('with a credential the first message tells of app data', async () => {
+  const server = makeServer();
+  const voice = new VoiceClient({ url: 'wss://voice.example.com/voice/ws', signIn: { credential: 'c' }, WebSocket: server.WebSocket, audio: null, reconnectDelay: () => 5 });
+  made.push(voice);
+  const p = voice.connect();
+  server.last.open();
+  await until(() => server.last.sent.length > 0);
+  assert.deepEqual(server.last.sent[0], { t: 'auth', credential: 'c', data_ack: 1 });
+  server.last.recv(hello({ data_from: 's' }));
+  await p;
+  const next = server.next();
+  server.last.drop();
+  const ws = await next;
+  assert.equal(new URL(ws.url).searchParams.get('data_from'), null, 'never in the address');
+  ws.open();
+  await until(() => ws.sent.length > 0);
+  assert.deepEqual(ws.sent[0], { t: 'auth', credential: 'c', data_ack: 1, data_from: 's' });
+});
+
+test('pushes had are known by their numbers, a window back', () => {
+  const had = new PushesHad();
+  had.stream('a', true);
+  assert.deepEqual([1, 3, 2, 1, 3].map((n) => had.fresh(n)), [true, true, true, false, false]);
+  had.stream(undefined, false);
+  assert.equal(had.from, 'a', 'a later hello may leave it out');
+  assert.equal(had.fresh(2), false);
+  assert.equal(had.fresh(5000), true);
+  assert.equal(had.fresh(3976), false, 'too old: had');
+  assert.equal(had.fresh(3977), true);
+  had.stream(undefined, true);
+  assert.equal(had.from, null);
+  assert.equal(had.fresh(1), true);
 });
 
 test('pieces are cut between characters, within their size in UTF-8 bytes', () => {

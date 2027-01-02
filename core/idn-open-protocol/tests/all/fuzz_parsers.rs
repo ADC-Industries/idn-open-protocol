@@ -323,10 +323,15 @@ fn udp_and_tcp_reassembly_of_mutated_packets_never_panics() {
         .collect();
     // UDP: the stream's packets, mutated, reordered, repeated, with others' ids.
     let mut seq = 0u16;
-    let packets: Vec<Vec<u8>> = msgs
+    let mut packets: Vec<Vec<u8>> = msgs
         .iter()
         .flat_map(|m| udp::packetize(m, 42, &mut seq))
         .collect();
+    // The same in the short form, behind them.
+    packets.extend(
+        msgs.iter()
+            .flat_map(|m| udp::packetize_short(m, 42, &mut seq, udp::NDI_DATA_PACKET)),
+    );
     let mut out = Vec::new();
     for round in 0..iters() / 10 + 1 {
         let mut ra = udp::UdpReassembler::new(42, limits);

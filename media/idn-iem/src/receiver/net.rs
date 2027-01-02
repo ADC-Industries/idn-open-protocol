@@ -430,6 +430,21 @@ impl Core {
                 });
             }
         }
+        // Asked for multicast only: a group nothing comes from is joined again (a network card
+        // that went away and came back is in none).
+        if n.asked == Transport::Multicast
+            && n.transport == Transport::Multicast
+            && n.session == Session::Ok
+            && n.mcast_audio_at
+                .or(n.subscribed_at)
+                .is_some_and(|t| now.duration_since(t) > GROUP_SILENT)
+            && let Some((stop, _)) = &n.mcast
+        {
+            // (Its thread ends, and the packets' thread starts another.)
+            stop.store(true, Ordering::Relaxed);
+            n.mcast_audio_at = None;
+            n.subscribed_at = Some(now);
+        }
         // The group: joined while multicast, left otherwise.
         let want_group = (n.transport == Transport::Multicast)
             .then_some(n.group)
@@ -776,6 +791,8 @@ impl Retry {
     }
 }
 
+/// How long a group may be silent, with the desk answering, before it is joined again.
+const GROUP_SILENT: Duration = Duration::from_secs(5);
 /// How often an untagged "no such session" is followed at most.
 const UNTAGGED_EVERY: Duration = Duration::from_secs(2);
 /// How far a frame's number may be behind the newest known (2 s: as far as the buffer

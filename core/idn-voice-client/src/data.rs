@@ -3,13 +3,15 @@
 //! (`data_part`), so sound and every other message go between them. No payload is ever in
 //! a log, an error or `Debug`.
 
+use crate::LockOk as _;
 use crate::framing::MAX_FROM_SERVER;
 use idn_voice_audio::data::{Joined, cut};
 pub(crate) use idn_voice_audio::data::{Joiner, id_ok, topic_ok};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
-use tokio::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use tokio::sync::{Notify, mpsc};
 
 /// Messages waiting for the connection at most.
 pub(crate) const QUEUE: usize = 32;
@@ -53,10 +55,98 @@ pub struct DataAnswer {
     pub payload: Option<Payload>,
 }
 
+/// Pushes acknowledged in one message at most.
+const ACKS_EACH: usize = 256;
+
+/// The pushes the app has had and the server isn't told of yet, on one connection: those
+/// that come together go in one `data_ack`.
+#[derive(Default)]
+pub(crate) struct Acks {
+    seqs: Mutex<Vec<u64>>,
+    ready: Notify,
+}
+
+impl Acks {
+    pub fn add(&self, seq: u64) {
+        self.seqs.lock_ok().push(seq);
+        self.ready.notify_one();
+    }
+
+    /// The next `data_ack` to send.
+    pub fn take(&self) -> Option<String> {
+        let mut all = self.seqs.lock_ok();
+        if all.is_empty() {
+            return None;
+        }
+        let n = all.len().min(ACKS_EACH);
+        let seqs: Vec<u64> = all.drain(..n).collect();
+        Some(json!({"t": "data_ack", "seq": seqs}).to_string())
+    }
+}
+
+/// The next message of app data to send, acknowledgements first; `None` once there is
+/// nothing more. Dropped while it waits, it loses nothing.
+pub(crate) async fn next_of(rx: &mut mpsc::Receiver<ToSend>, acks: &Acks) -> Option<ToSend> {
+    loop {
+        if let Some(m) = acks.take() {
+            return Some((m, usize::MAX));
+        }
+        tokio::select! {
+            m = rx.recv() => return m,
+            () = acks.ready.notified() => {}
+        }
+    }
+}
+
+/// How far back pushes are told apart by their numbers; the server keeps fewer, so an older
+/// one was had.
+const HAD: u64 = 1024;
+
+/// The pushes the app has had of the stream it is on (`hello`'s `data_from`).
+#[derive(Default)]
+pub(crate) struct Had {
+    /// The stream's name, for the next connection.
+    token: Option<String>,
+    top: u64,
+    /// Those within [`HAD`] of the highest. (Each by its number, not the highest alone: on
+    /// QUIC two streams carry pushes as app data's own opens or ends.)
+    seqs: BTreeSet<u64>,
+}
+
+impl Had {
+    /// A `hello` names the stream `token`; one that isn't the connection's `first` may leave
+    /// it out, which changes nothing.
+    pub fn stream(&mut self, token: Option<&str>, first: bool) {
+        if (first || token.is_some()) && self.token.as_deref() != token {
+            *self = Had {
+                token: token.map(str::to_owned),
+                ..Had::default()
+            };
+        }
+    }
+
+    pub fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
+    /// Whether push `seq` is new to the app; it is had from now on.
+    pub fn fresh(&mut self, seq: u64) -> bool {
+        if self.top >= HAD && seq <= self.top - HAD || !self.seqs.insert(seq) {
+            return false;
+        }
+        self.top = self.top.max(seq);
+        while self.top >= HAD && self.seqs.first().is_some_and(|s| *s <= self.top - HAD) {
+            self.seqs.pop_first();
+        }
+        true
+    }
+}
+
 /// The app-data messages a WebSocket's writer still has to send, one at a time, a long one
 /// in pieces.
 pub(crate) struct Outgoing {
     rx: mpsc::Receiver<ToSend>,
+    acks: Arc<Acks>,
     /// The next pieced message's number on this connection.
     n: u32,
     /// What is left of the message being sent.
@@ -64,9 +154,10 @@ pub(crate) struct Outgoing {
 }
 
 impl Outgoing {
-    pub fn new(rx: mpsc::Receiver<ToSend>) -> Outgoing {
+    pub fn new(rx: mpsc::Receiver<ToSend>, acks: Arc<Acks>) -> Outgoing {
         Outgoing {
             rx,
+            acks,
             n: 0,
             left: VecDeque::new(),
         }
@@ -79,7 +170,7 @@ impl Outgoing {
             if let Some(p) = self.left.pop_front() {
                 return p;
             }
-            match self.rx.recv().await {
+            match next_of(&mut self.rx, &self.acks).await {
                 Some((message, size)) => self.put(message, size),
                 None => std::future::pending().await,
             }
@@ -127,7 +218,7 @@ mod tests {
     #[tokio::test]
     async fn a_long_message_goes_in_pieces_and_a_short_one_whole() {
         let (tx, rx) = mpsc::channel(QUEUE);
-        let mut out = Outgoing::new(rx);
+        let mut out = Outgoing::new(rx, Arc::default());
         let short = json!({"t": "data", "id": 1, "payload": "x"}).to_string();
         let exact = "e".repeat(1024);
         let long = json!({"t": "data", "payload": "€\"\\\n".repeat(700)}).to_string();
@@ -153,6 +244,53 @@ mod tests {
                 assert!(whole.is_none());
             }
         }
+    }
+
+    /// Acknowledgements that wait together go in one message, before a request; those made
+    /// while the writer waits wake it.
+    #[tokio::test]
+    async fn acknowledgements_go_together() {
+        let told = |m: &str| -> Vec<u64> {
+            let v: Value = serde_json::from_str(m).unwrap();
+            assert_eq!(v["t"], "data_ack");
+            let seqs = v["seq"].as_array().unwrap();
+            seqs.iter().map(|n| n.as_u64().unwrap()).collect()
+        };
+        let (tx, rx) = mpsc::channel(QUEUE);
+        let acks = Arc::new(Acks::default());
+        let mut out = Outgoing::new(rx, acks.clone());
+        tx.send(("request".into(), 1024)).await.unwrap();
+        (1..=3).for_each(|n| acks.add(n));
+        assert_eq!(told(&out.next().await), [1, 2, 3]);
+        assert_eq!(out.next().await, "request");
+        let later = acks.clone();
+        let (next, ()) = tokio::join!(out.next(), async move { later.add(4) });
+        assert_eq!(told(&next), [4]);
+        (0..ACKS_EACH as u64 + 1).for_each(|n| acks.add(n));
+        assert_eq!(told(&acks.take().unwrap()).len(), ACKS_EACH);
+        assert_eq!(told(&acks.take().unwrap()), [256]);
+        assert!(acks.take().is_none());
+    }
+
+    /// Each number once, whatever the order; another stream counts from its start.
+    #[test]
+    fn a_push_had_is_known_by_its_number() {
+        let mut had = Had::default();
+        had.stream(Some("a"), true);
+        assert!(had.fresh(1) && had.fresh(3) && had.fresh(2));
+        assert!(!had.fresh(1) && !had.fresh(3));
+        had.stream(None, false);
+        had.stream(Some("a"), true);
+        assert!(!had.fresh(2), "the same stream on the next connection");
+        assert!(had.fresh(5000));
+        assert!(!had.fresh(5000 - HAD), "too old: had");
+        assert!(had.fresh(5001 - HAD));
+        assert_eq!(had.seqs.len(), 2);
+        had.stream(Some("b"), true);
+        assert!(had.fresh(1));
+        assert_eq!(had.token(), Some("b"));
+        had.stream(None, true);
+        assert_eq!(had.token(), None);
     }
 
     /// The cases the browser library's tests read too: what may be a topic and an id, how a

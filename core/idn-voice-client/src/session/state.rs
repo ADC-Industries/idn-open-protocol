@@ -8,7 +8,7 @@ use crate::LockOk as _;
 use crate::config::{
     Latency, ResumeState, TransportChoice, parse_fingerprint, parse_url, split_host_port,
 };
-use crate::conn::{Conn, Endpoints, LinkTarget, LinkTimes};
+use crate::conn::{Back, Conn, Endpoints, LinkTarget, LinkTimes};
 use crate::event::{Event, Transport};
 use crate::framing::datagram_message;
 use crate::mic::Mic;
@@ -404,6 +404,16 @@ impl Shared {
             .and_then(crate::config::server_name);
     }
 
+    /// What a new connection goes on with, and the link's settings.
+    pub(super) fn back(&self) -> (Back, Link) {
+        let (resume, link) = {
+            let st = self.state.lock_ok();
+            (st.resume(), st.link)
+        };
+        let data_from = self.data_from();
+        (Back { resume, data_from }, link)
+    }
+
     pub(super) fn connected_on(&self, conn: &Conn) {
         let mut st = self.state.lock_ok();
         st.transport = Some(conn.transport);
@@ -415,7 +425,8 @@ impl Shared {
         drop(p);
         self.connected.store(true, Ordering::SeqCst);
         let quic = conn.transport == Transport::Quic;
-        self.data_link(Some(DataLink::new(conn.data.clone(), quic)));
+        let data = DataLink::new(conn.data.clone(), conn.acks.clone(), quic);
+        self.data_link(Some(data));
     }
 
     pub(super) fn disconnected(&self) {

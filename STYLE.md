@@ -125,6 +125,11 @@ Use these; don't write another. Below the library, in `idn_common`:
 - **Work that may wait on a disk, asked for by a thread that must go on**:
   `line::Line::new(name, most)`, `give(job)`: done in the order given on a thread that
   lives only while there is work; `busy()`, `end()`.
+- **Pictures waiting between two threads**: `waiting::Pictures` (or `waiting::make_room` on a
+  queue of your own) with a `waiting::Limit`, which is a time and a number: the oldest go when a
+  newer comes, and are counted; `waited()` for the state. Never a queue limited by a number alone,
+  nor one that refuses the newest. Only for pictures that stand alone (not H.264 or HEVC). How old
+  pictures are at a place: `waiting::Ages`.
 - **The machine**: `machine::memory()`, `machine::CpuUse` (`percent()` since the last
   call); never `/proc/stat` or `/proc/meminfo` read again.
 - **Helper programs**: `supervisor::spawn_owned(&mut cmd)` for every child (IDN's secrets

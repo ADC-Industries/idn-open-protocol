@@ -10,8 +10,12 @@ pub struct MediaFrame {
     pub fourcc: Fourcc,
     pub width: usize,
     pub height: usize,
-    /// Shared, so a repeated picture costs no copy.
-    pub planes: Arc<Vec<Plane>>,
+    /// In 8 bits. Shared, so a repeated picture costs no copy; those of a picture above 8
+    /// bits ([`precise`](Self::precise)) are made when somebody first takes them.
+    pub planes: crate::picture::Planes8,
+    /// The picture's colours; `None`: the sender's own. Set as it is sent: from then on what
+    /// receivers are told of it (the range and alpha are always the sender's).
+    pub color: Option<crate::color::ColorConfig>,
     pub frame_rate: (u32, u32),
     /// Planar float audio for this frame (may be empty).
     /// Shared: a block handed on (a tap, a receiver's queue) costs no copy.
@@ -43,13 +47,16 @@ pub struct MediaFrame {
     /// then `planes` have their sizes and no samples, and receivers elsewhere get no picture.
     #[cfg(feature = "gpu")]
     pub gpu: Option<crate::gpu::GpuPicture>,
+    /// When the sender was handed it: how long it has waited in a receiver's queue goes by
+    /// this. Set as it is sent; `None` until then.
+    pub handed: Option<Instant>,
 }
 
 impl MediaFrame {
     /// A picture whose planes have their sizes and no samples: on the GPU only (§E.27).
     /// It goes to receivers that take it there, and nowhere else.
     pub fn samples_missing(&self) -> bool {
-        self.hx_video.is_none() && self.planes.first().is_some_and(|p| p.data.is_empty())
+        self.hx_video.is_none() && !self.planes.is_empty() && !self.planes.has_samples()
     }
 }
 
@@ -61,7 +68,8 @@ impl Default for MediaFrame {
             fourcc: Fourcc::Shq2,
             width: 0,
             height: 0,
-            planes: Arc::new(Vec::new()),
+            planes: Default::default(),
+            color: None,
             frame_rate: (30, 1),
             audio: Vec::new(),
             sample_rate: 48_000,
@@ -76,6 +84,7 @@ impl Default for MediaFrame {
             precise: None,
             #[cfg(feature = "gpu")]
             gpu: None,
+            handed: None,
         }
     }
 }
@@ -123,6 +132,9 @@ pub struct SenderConfig {
     /// Announce `identify/1` (§E.29): the program handles receivers' requests. Off: not
     /// announced, never active, requests ignored.
     pub identify: bool,
+    /// The networks to send over at once (`roads/1`), on links: receivers that take part
+    /// are told this machine's addresses on them.
+    pub networks: crate::roads::Networks,
 }
 
 /// Everything a sender has sent, to all receivers together, since it started
@@ -137,6 +149,8 @@ pub struct SendTotals {
     pub audio_frames: std::sync::atomic::AtomicU64,
     /// Audio bytes sent.
     pub audio_bytes: std::sync::atomic::AtomicU64,
+    /// Blocks of sound a receiver didn't get, counted once for each such receiver.
+    pub audio_dropped: std::sync::atomic::AtomicU64,
     /// Metadata messages sent (kind 3, counted once per receiver).
     pub metadata_frames: std::sync::atomic::AtomicU64,
     /// Metadata bytes sent.
@@ -144,6 +158,21 @@ pub struct SendTotals {
     /// Frames skipped for receivers that have left since (those still here count their
     /// own, [`ClientShared::skipped`](super::ClientShared::skipped)).
     pub skipped_for_gone: std::sync::atomic::AtomicU64,
+    /// Of those, while the receiver took its pictures from this machine's shared memory.
+    pub skipped_for_gone_memory: std::sync::atomic::AtomicU64,
+    /// Of those, while it took them on the GPU.
+    pub skipped_for_gone_gpu: std::sync::atomic::AtomicU64,
+}
+
+/// Pictures skipped for receivers that were behind, by how they took their pictures then.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SkippedBy {
+    /// Over a connection (or not taking pictures any way yet).
+    pub connection: u64,
+    /// From this machine's shared memory (§E.26).
+    pub memory: u64,
+    /// GPU to GPU on this machine (§E.27).
+    pub gpu: u64,
 }
 
 /// A sender's state for monitoring (§E.5.1), from [`Sender::status`].
@@ -156,6 +185,11 @@ pub struct SenderStatus {
     /// Frames skipped for receivers that were behind, summed, since the sender started
     /// (receivers that have left included: it never falls when one goes).
     pub skipped: u64,
+    /// [`skipped`](Self::skipped) by how the receivers took their pictures.
+    pub skipped_by: SkippedBy,
+    /// The pictures waiting for all receivers now, and how long since the oldest was handed
+    /// to the sender; `dropped` is [`skipped`](Self::skipped).
+    pub waited: idn_common::waiting::Waited,
     /// Some receiver has this source on program / on preview.
     pub on_program: bool,
     /// See `on_program`.
@@ -167,6 +201,20 @@ pub struct SenderStatus {
     /// Each receiver: name, current encode quality (its own: rate control and `adapt/1`),
     /// frames skipped and audio messages dropped for it.
     pub per_receiver: Vec<(String, u8, u64, u64)>,
+    /// Blocks of sound that receivers didn't get since the sender started, counted for each
+    /// receiver: left out because it was behind, or because this machine can't send them all in
+    /// time, or not sent by an error. (Receivers that have left included.)
+    pub sound_dropped: u64,
+    /// How many threads send the sound now: one, and more while that has too much to do.
+    pub sound_threads: usize,
+    /// Turns of the sound's threads that took longer than the block they carried plays, since
+    /// the sender started. A turn is from taking a block until every receiver's way has it
+    /// (time a thread didn't get to run included; however many threads were late with a block,
+    /// it counts once). One now and then is caught up; a number that keeps growing means the
+    /// sound can't keep up here.
+    pub sound_late_turns: u64,
+    /// The longest turn of the sound's threads since the sender started.
+    pub sound_worst_turn: Duration,
     /// For each receiver in [`per_receiver`](Self::per_receiver), in the same order: the
     /// quality the multicast stream it takes is encoded at (§6.4), which is what it gets;
     /// `None` when it isn't on the multicast stream.
@@ -175,6 +223,9 @@ pub struct SenderStatus {
     pub machine_readers: usize,
     /// Of those, the ones taking them GPU to GPU (§E.27).
     pub gpu_readers: usize,
+    /// Of [`machine_readers`](Self::machine_readers), the ones taking a smaller picture,
+    /// from that size's rings.
+    pub small_readers: usize,
     /// SpeedHQ pictures encoded since the start (still while only receivers on this
     /// machine watch).
     pub shq_encodes: u64,

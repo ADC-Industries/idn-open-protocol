@@ -37,6 +37,32 @@ pub(super) struct Endpoints {
     refused: Mutex<std::collections::BTreeSet<String>>,
 }
 
+/// The times a block of the desk's goes to the network with.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Goes {
+    /// The site time the block was due, 100 ns.
+    pub stamp: i64,
+    /// Where its first sample lies on the desk's timeline, and what has been added to the
+    /// sound since. `None`: the desk's clock has no name.
+    pub account: Option<idn_sound::time::Account>,
+}
+
+impl Goes {
+    /// The options the block is sent with; `paced_by_site`: the desk's clock follows site
+    /// time ([`AudioOptions::paced_by_site`]).
+    pub fn options(self, paced_by_site: bool) -> AudioOptions {
+        AudioOptions {
+            paced_by_site,
+            // The moment the block was due, not the moment its thread got to send it:
+            // receivers playing by time measure against it (stamped at the send, the clock
+            // thread's and the sending thread's late starts read as drift).
+            timestamp: Some(self.stamp),
+            account: self.account,
+            ..AudioOptions::default()
+        }
+    }
+}
+
 impl Endpoints {
     pub(super) fn new(publisher: Publisher) -> Endpoints {
         Endpoints {
@@ -186,14 +212,13 @@ impl Endpoints {
 
     /// One block of the desk's outputs to each endpoint (its outputs' channels, shared
     /// with the block: not copied); `paced_by_site`: the desk's clock follows site time
-    /// ([`AudioOptions::paced_by_site`]); `stamp`: the site time the block was due
-    /// (100 ns), its timestamp.
+    /// ([`AudioOptions::paced_by_site`]); `goes`: its times.
     pub(super) fn send(
         &self,
         block: &[idn_open_protocol::api::Samples],
         rate: u32,
         paced_by_site: bool,
-        stamp: i64,
+        goes: Goes,
     ) {
         let live = self.live.lock_ok();
         for l in live.iter() {
@@ -204,11 +229,7 @@ impl Endpoints {
                 .collect();
             let _ = l.out.send_audio(
                 AudioBlock::shared(rate, channels),
-                AudioOptions {
-                    paced_by_site,
-                    timestamp: Some(stamp),
-                    ..AudioOptions::default()
-                },
+                goes.options(paced_by_site),
             );
         }
     }
@@ -221,8 +242,8 @@ impl Endpoints {
     }
 
     /// Tells each endpoint's receivers how late the desk's processing has its channels, of
-    /// the desk outputs' figures `late` (ms).
-    pub(super) fn send_late(&self, late: &[f64]) {
+    /// the desk outputs' figures `late`, and its last stage `last` (ms).
+    pub(super) fn send_late(&self, late: &[f64], last: f64) {
         let outs: Vec<(Arc<Output>, Vec<usize>)> = self
             .live
             .lock_ok()
@@ -231,7 +252,7 @@ impl Endpoints {
             .collect();
         for (out, outputs) in outs {
             let ms = outputs.iter().map(|&o| late.get(o).copied().unwrap_or(0.0));
-            let _ = out.send_metadata(&crate::switchers::late_xml(ms));
+            let _ = out.send_metadata(&crate::switchers::late_xml(ms, last));
         }
     }
 
@@ -262,6 +283,18 @@ impl Endpoints {
         outs.into_iter()
             .map(|(id, out)| (id, out.listeners()))
             .collect()
+    }
+
+    /// The blocks of the endpoints' sound that receivers didn't get, counted for each receiver,
+    /// and the most threads that send the sound of one of them.
+    pub(super) fn sound_sent(&self) -> (u64, usize) {
+        let outs: Vec<Arc<Output>> = (self.live.lock_ok().iter())
+            .map(|l| l.out.clone())
+            .collect();
+        outs.iter().fold((0, 0), |(lost, threads), out| {
+            let st = out.stats();
+            (lost + st.sound_dropped, threads.max(st.sound_threads))
+        })
     }
 
     /// Endpoint `id`'s receivers asked to identify themselves (`identify/1`): the one named

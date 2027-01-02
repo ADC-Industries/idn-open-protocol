@@ -493,6 +493,7 @@ mod tests {
         ),
         ("voice_sessions", "GET /api/voice/sessions", Role::Admin),
         ("voice_data", "POST /api/voice/data", Role::Admin),
+        ("voice_push", "GET /api/voice/push/{push}", Role::Admin),
         (
             "voice_data_answer",
             "POST /api/voice/data/{request}/answer",

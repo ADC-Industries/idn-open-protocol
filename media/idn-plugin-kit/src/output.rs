@@ -319,8 +319,10 @@ impl OutputSide {
             planes: Arc::new(vec![y, cb, cr]),
             timestamp: Some(t),
             timecode: Some(t),
+            own_clock: false,
             audio: None,
             coded: None,
+            color: None,
         });
         match r {
             Ok(()) => {

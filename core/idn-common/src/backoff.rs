@@ -1,7 +1,7 @@
 //! Waits that grow while something keeps failing: one copy of the "double it, up to a
 //! most" loops a reconnect, a retry or a query pace had each written out.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The waits before each next try: `initial` first, then each `factor` times the one
 /// before, up to `max`; [`Backoff::reset`] after a success starts again at `initial`.
@@ -86,6 +86,95 @@ impl Backoff {
     }
 }
 
+/// Something with a stand-in for while it fails (a step on the GPU, the CPU in its place):
+/// left alone for a wait that doubles with each failure, then tried again on the real work;
+/// once it has worked for as long as the longest wait, its next failure starts the waits
+/// afresh. The time is given, so that a test needs no clock.
+#[derive(Debug, Clone)]
+pub struct Retry {
+    first: Duration,
+    most: Duration,
+    waits: Backoff,
+    /// It failed and isn't in use; tried again at this moment (`None`: never).
+    off: bool,
+    next: Option<Instant>,
+    /// In use again since, after a failure.
+    since: Option<Instant>,
+}
+
+impl Retry {
+    /// The `first` wait (zero: a failure is for good) and the longest.
+    pub fn new(first: Duration, most: Duration) -> Retry {
+        let most = most.max(first);
+        Retry {
+            first,
+            most,
+            waits: Backoff::new(first, most),
+            off: false,
+            next: None,
+            since: None,
+        }
+    }
+
+    /// For a program's work on the GPU: `IDN_GPU_RETRY_S`, the first wait and the longest
+    /// in seconds (`10,600`; the default), or the first alone.
+    pub fn of_gpu() -> Retry {
+        let (first, most) =
+            gpu_waits(crate::switches::value("IDN_GPU_RETRY_S").as_deref()).unwrap_or(GPU_WAITS);
+        Retry::new(first, most)
+    }
+
+    /// It failed: the wait until it is tried again (`None`: it isn't).
+    pub fn failed(&mut self, now: Instant) -> Option<Duration> {
+        if self
+            .since
+            .take()
+            .is_some_and(|t| now.saturating_duration_since(t) >= self.most)
+        {
+            self.waits.reset();
+        }
+        self.off = true;
+        self.next = None;
+        if self.first.is_zero() {
+            return None;
+        }
+        let wait = self.waits.next();
+        self.next = now.checked_add(wait);
+        self.next.map(|_| wait)
+    }
+
+    /// It failed, and its wait isn't over (or it is never tried again).
+    pub fn off(&self) -> bool {
+        self.off
+    }
+
+    /// Whether its wait is over: once, and it is in use again from then on.
+    pub fn due(&mut self, now: Instant) -> bool {
+        if !self.off || self.next.is_none_or(|t| now < t) {
+            return false;
+        }
+        (self.off, self.next, self.since) = (false, None, Some(now));
+        true
+    }
+}
+
+/// [`Retry::of_gpu`]'s waits without a setting.
+const GPU_WAITS: (Duration, Duration) = (Duration::from_secs(10), Duration::from_secs(600));
+
+/// The first and the longest wait from the setting's text, if it is one.
+fn gpu_waits(v: Option<&str>) -> Option<(Duration, Duration)> {
+    let v = v?;
+    let (first, most) = v.split_once(',').unwrap_or((v, ""));
+    // (A day at most: a longer one is a slip.)
+    let secs = |t: &str| t.trim().parse::<u64>().ok().filter(|s| *s <= 86_400);
+    let first = Duration::from_secs(secs(first)?);
+    let most = match most.trim() {
+        "" => GPU_WAITS.1,
+        m => Duration::from_secs(secs(m)?),
+    };
+    Some((first, most.max(first)))
+}
+
 /// The wait after `tries` tries in a row that failed (from 1; 0 as 1), for what keeps the
 /// count itself, in a file or for each of many things: `first`, doubled with each, at most
 /// `most`.
@@ -126,6 +215,43 @@ mod tests {
     use super::*;
 
     const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    /// Tried again after waits that double up to the longest; one that then worked for as
+    /// long as that starts them afresh, one that failed sooner doesn't.
+    #[test]
+    fn what_failed_is_tried_again_later_each_time() {
+        let s = Duration::from_secs;
+        let mut now = Instant::now();
+        let mut r = Retry::new(s(10), s(40));
+        assert!(!r.off() && !r.due(now), "it works");
+        for wait in [10, 20, 40, 40] {
+            assert_eq!(r.failed(now), Some(s(wait)));
+            assert!(r.off() && !r.due(now + s(wait - 1)));
+            now += s(wait);
+            assert!(r.due(now) && !r.off());
+            assert!(!r.due(now), "said once");
+        }
+        assert_eq!(r.failed(now + s(39)), Some(s(40)));
+        now += s(100);
+        assert!(r.due(now));
+        assert_eq!(r.failed(now + s(40)), Some(s(10)));
+        // With no first wait a failure is for good.
+        let mut never = Retry::new(s(0), s(40));
+        assert_eq!(never.failed(now), None);
+        assert!(never.off() && !never.due(now + s(100_000)));
+    }
+
+    #[test]
+    fn the_gpus_waits_are_the_setting_or_the_defaults() {
+        let s = Duration::from_secs;
+        assert_eq!(gpu_waits(Some("5, 60")), Some((s(5), s(60))));
+        assert_eq!(gpu_waits(Some("30")), Some((s(30), s(600))));
+        assert_eq!(gpu_waits(Some("900")), Some((s(900), s(900))));
+        assert_eq!(gpu_waits(Some("0")), Some((s(0), s(600))));
+        for bad in [None, Some(""), Some("soon"), Some("5,x"), Some("9999999")] {
+            assert_eq!(gpu_waits(bad), None, "{bad:?}");
+        }
+    }
 
     #[test]
     fn timeouts_retry_at_once_lasting_errors_wait() {

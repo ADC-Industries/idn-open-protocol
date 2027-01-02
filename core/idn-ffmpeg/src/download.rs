@@ -43,7 +43,12 @@ pub(crate) struct Downloads<J, T> {
     since: Instant,
     /// The last picture's, for the decoder's measured choice.
     last: Timing,
+    /// Called by the helpers after each job ([`wake_by`](Self::wake_by)).
+    wake: Arc<std::sync::OnceLock<Wake>>,
 }
+
+/// Tells whoever waits for the pictures that one is there.
+pub(crate) type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// One job for a helper: its sequence number, key, the GPU frame and the caller's extra.
 type Job<J> = (u64, i64, ffi::Frame, J);
@@ -142,12 +147,18 @@ impl<J: Send + 'static, T: Send + 'static> Downloads<J, T> {
         let (jobs, rx) = mpsc::channel::<Job<J>>();
         let (tx, done) = mpsc::channel();
         let rx = Arc::new(std::sync::Mutex::new(rx));
+        let wake: Arc<std::sync::OnceLock<Wake>> = Arc::default();
         for i in 0..depth {
             let mut work = helper()?;
-            let (rx, tx) = (rx.clone(), tx.clone());
+            let (rx, tx, wake) = (rx.clone(), tx.clone(), wake.clone());
             std::thread::Builder::new()
                 .name(format!("{name}-download-{i}"))
                 .spawn(move || {
+                    let ready = || {
+                        if let Some(wake) = wake.get() {
+                            wake();
+                        }
+                    };
                     loop {
                         let job = rx.lock_ok().recv();
                         let Ok((seq, key, frame, extra)) = job else {
@@ -161,11 +172,13 @@ impl<J: Send + 'static, T: Send + 'static> Downloads<J, T> {
                         let Ok((r, t)) = w else {
                             let e = io::Error::other("a GPU download thread stopped");
                             let _ = tx.send((seq, Err(e), Timing::default()));
+                            ready();
                             return;
                         };
                         if tx.send((seq, r, t)).is_err() {
                             return;
                         }
+                        ready();
                     }
                 })?;
         }
@@ -184,7 +197,14 @@ impl<J: Send + 'static, T: Send + 'static> Downloads<J, T> {
             n: 0,
             since: Instant::now(),
             last: Timing::default(),
+            wake,
         })
+    }
+
+    /// `wake` is called from the helpers' threads as each picture is done (one that waits
+    /// for an earlier one too), so that nobody has to look for it. Once; the first stays.
+    pub(crate) fn wake_by(&self, wake: Wake) {
+        let _ = self.wake.set(wake);
     }
 
     /// Hands `frame` to the helpers, with its key and the caller's extra.
@@ -460,6 +480,27 @@ mod tests {
         });
         let got = rx.recv_timeout(Duration::from_secs(10)).expect("hung");
         assert_eq!(got, [(0, false), (1, true), (2, true)]);
+    }
+
+    /// Whoever waits is woken for each picture done, after it can be taken: nobody has to
+    /// look for it.
+    #[test]
+    fn each_picture_done_wakes_who_waits() {
+        let mut d = pool(2, |_| 0);
+        let (tx, woken) = mpsc::channel();
+        d.wake_by(Arc::new(move || {
+            let _ = tx.send(());
+        }));
+        for k in 0..3 {
+            d.submit(k, frame(), 0).unwrap();
+        }
+        for _ in 0..3 {
+            woken.recv_timeout(Duration::from_secs(10)).expect("woken");
+        }
+        let got: Vec<i64> = std::iter::from_fn(|| d.next(false))
+            .map(|x| x.key)
+            .collect();
+        assert_eq!(got, [0, 1, 2]);
     }
 
     /// The running average of the time between access units.

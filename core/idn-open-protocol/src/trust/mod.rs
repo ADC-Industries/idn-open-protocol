@@ -22,7 +22,7 @@ pub use join_code::{IssuedCode, JOIN_MODE_KEY, JoinCodeInfo, JoinMode};
 mod device;
 pub mod pair;
 pub use device::{
-    DeviceRole, DirEntry, Enrollment, EnrollmentConfig, NodeMachine, PairLease, TrustState,
-    install_issued, site_answers_at,
+    CODE_NOT_TAKEN, DeviceRole, DirEntry, Enrollment, EnrollmentConfig, NodeMachine, PairLease,
+    TrustState, install_issued, site_answers_at,
 };
 pub use options::{OptionScope, OptionsFile, OptionsStore, Resolved, SiteOptions};

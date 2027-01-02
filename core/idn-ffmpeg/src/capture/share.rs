@@ -124,14 +124,16 @@ impl Capture {
 /// there, SpeedHQ and the GPU's encoder from there), else made planar from memory. The
 /// device the pictures may stay on, and the sink. A picture is stamped with the moment
 /// the desktop captured it (the stream's `taken`), a repeat of the last one (a still
-/// screen) with the moment it is sent; never before the picture before.
+/// screen) with the moment it is sent; never before the picture before. The sink says
+/// whether it still takes what it was given: `false` for a picture on a GPU that was given
+/// up (it isn't sent), the next ones then to come in memory.
 #[allow(clippy::type_complexity)]
 fn share_sink(
     output: &Arc<Output>,
     sent: &Arc<AtomicU64>,
 ) -> (
     Option<crate::wayland::ShareDevice>,
-    Box<dyn FnMut(usize, usize, crate::wayland::Shot, Option<i64>) + Send>,
+    Box<dyn FnMut(usize, usize, crate::wayland::Shot, Option<i64>) -> bool + Send>,
 ) {
     use crate::wayland;
     let (o, n) = (output.clone(), sent.clone());
@@ -156,11 +158,22 @@ fn share_sink(
             wayland::Shot::Memory { data, stride, bgr } => (data, stride, bgr),
             #[cfg(feature = "gpu")]
             wayland::Shot::Gpu(pic) => {
-                if let Some(g) = gpu.as_ref() {
-                    g.send_picture(&o, w, h, &pic, taken);
+                let went = gpu.as_ref().map(|g| g.send_picture(&o, w, h, &pic, taken));
+                match went {
+                    Some(Ok(went)) => {
+                        n.fetch_add(u64::from(went), Ordering::Relaxed);
+                        return true;
+                    }
+                    Some(Err(e)) => {
+                        idn_open_protocol::log::log(&format!(
+                            "capture: pictures through memory from now ({e})"
+                        ));
+                        o.use_gpu(None);
+                        gpu = None;
+                    }
+                    None => {}
                 }
-                n.fetch_add(1, Ordering::Relaxed);
-                return;
+                return false;
             }
         };
         #[cfg(feature = "gpu")]
@@ -184,7 +197,7 @@ fn share_sink(
             match g.send(&o, &data, w, h, stride, bgr, taken, cpu) {
                 Ok(true) => {
                     n.fetch_add(1, Ordering::Relaxed);
-                    return;
+                    return true;
                 }
                 Ok(false) => {}
                 Err(e) => {
@@ -207,6 +220,62 @@ fn share_sink(
             ..idn_open_protocol::api::VideoFrame::new(w, h, pixels)
         });
         n.fetch_add(1, Ordering::Relaxed);
+        true
     };
     (share_dev, Box::new(sink))
+}
+
+#[cfg(all(test, feature = "gpu"))]
+mod tests {
+    use super::*;
+    use crate::wayland::Shot;
+    use idn_open_protocol::api::PublisherConfig;
+    use idn_open_protocol::gpu::{GpuPicture, slot_layout};
+    use idn_open_protocol::picture::Depth;
+
+    /// An error on the capture's GPU, whoever made it, ends nothing: the pictures go through
+    /// memory from then on, and those that still come on that GPU aren't taken or counted.
+    #[test]
+    fn a_gpu_with_an_error_is_given_up() {
+        let publisher = Publisher::new(PublisherConfig {
+            mdns: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+        let output = Output::new(&publisher, OutputConfig::new("Share")).unwrap();
+        let (output, sent) = (Arc::new(output), Arc::new(AtomicU64::new(0)));
+        let (dev, mut sink) = share_sink(&output, &sent);
+        let Some(dev) = dev else {
+            idn_common::testing::skip("gpu", "no GPU here");
+            return;
+        };
+        let (w, h) = (64, 32);
+        let buffer = |size, usage| {
+            Arc::new(dev.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("test"),
+                size,
+                usage,
+                mapped_at_creation: false,
+            }))
+        };
+        let (planes, bytes) = slot_layout(&[(64, 32), (32, 32), (32, 32)], Depth::Eight);
+        let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+        let pic = GpuPicture::eight(buffer(bytes, usage), planes);
+        let sent = || sent.load(Ordering::Relaxed);
+        assert!(sink(w, h, Shot::Gpu(pic.clone()), None));
+        assert_eq!(sent(), 1);
+        // A buffer for nothing is refused.
+        buffer(256, wgpu::BufferUsages::empty());
+        assert!(!sink(w, h, Shot::Gpu(pic.clone()), None));
+        assert!(output.gpu().is_none());
+        assert!(!sink(w, h, Shot::Gpu(pic), None));
+        assert_eq!(sent(), 1);
+        let memory = Shot::Memory {
+            data: vec![0u8; w * h * 4].into(),
+            stride: w * 4,
+            bgr: true,
+        };
+        assert!(sink(w, h, memory, None));
+        assert_eq!(sent(), 2);
+    }
 }

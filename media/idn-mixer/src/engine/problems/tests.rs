@@ -1529,6 +1529,8 @@ fn by_time(source: &str, off_ms: Option<f64>) -> NetState {
         needs_ms: 5.0,
         net_ms: 0.0,
         net_learned_ms: 0.0,
+        safety_ms: 0.0,
+        room: FeedRoom::Desk,
         missing_samples: 0,
         rises: 0,
         slow_rises: 0,
@@ -1542,6 +1544,7 @@ fn by_time(source: &str, off_ms: Option<f64>) -> NetState {
         way_or_clock_ms: None,
         late_least_ms: off_ms,
         clock_left_out: 0,
+        clock_beside: 0,
         learned_from_kept_ms: None,
         dead_moments: 0,
         longest_dead_ms: 0.0,
@@ -1800,6 +1803,7 @@ fn missing(count: u64, away: bool) -> Look {
         away,
         rate: 48_000,
         wait_too_short: None,
+        own_room: false,
     };
     Look {
         missing: [("STAGE (Mics)".to_owned(), m)].into(),
@@ -1854,6 +1858,18 @@ fn sound_missing_for_a_wait_set_too_short_says_so() {
     assert_eq!(short(5.0, NetWait::Ceiling(5_000_000)), Some((5.0, 18.0)));
     assert_eq!(short(18.0, NetWait::Ceiling(30_000_000)), None);
     assert_eq!(short(5.0, NetWait::Auto), None);
+    // A feed whose program fixed its room: that figure, whatever the desk's setting is.
+    let feed = NetState {
+        room: FeedRoom::Fixed(5),
+        ..source(5.0)
+    };
+    let look = missing_in(&[feed], 48_000, NetWait::Auto)["STAGE (Mics)"].clone();
+    assert_eq!(look.wait_too_short, Some((5.0, 18.0)));
+    let (text, _) = missing_words("feed clip", &look, 480, false);
+    assert!(
+        text.contains("The room its program gives this feed is set to 5 ms"),
+        "{text}"
+    );
     let t0 = Instant::now();
     let at = |s: u64| t0 + Duration::from_secs(s);
     let look = |count: u64| {
@@ -1948,6 +1964,7 @@ fn the_missing_sound_is_looked_at_by_source() {
         away,
         rate: 96_000,
         wait_too_short: None,
+        own_room: false,
     };
     assert_eq!(of.len(), 2);
     assert_eq!(of["STAGE (Mics)"], look(480, false));

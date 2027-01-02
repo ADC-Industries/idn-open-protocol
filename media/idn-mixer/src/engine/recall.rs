@@ -29,6 +29,10 @@ pub(super) fn keep_parking(s: &mut Settings, desk: &Settings) {
     s.level_ramp_ms = desk.level_ramp_ms;
     // How long a network source's sound is waited for.
     (s.net_wait, s.net_wait_ms) = (desk.net_wait.clone(), desk.net_wait_ms);
+    // How much of its own way's delay it is waited for on top.
+    s.net_safety_pct = desk.net_safety_pct;
+    // Whether sources the site's list doesn't have are looked for on the local network.
+    s.mdns_fallback = desk.mdns_fallback;
     // For how long a network source's delay is remembered.
     s.net_kept_days = desk.net_kept_days;
     // How often its clock may be woken late before that is a problem.

@@ -34,12 +34,21 @@ impl Enrollment {
     /// Asks the authority again now instead of at the next retry (a "Try again" button).
     /// Useful when denied or revoked and the operator has cleared this device, or when
     /// waiting for the pairing window. Devices retry by themselves anyway: every minute
-    /// when denied or revoked, every few seconds while waiting for pairing.
+    /// when denied or revoked, every few seconds while waiting for pairing; but not one
+    /// started with a join code ([`start_with_code`](Self::start_with_code)), which joins
+    /// without a code only once this is called.
     pub fn retry_now(&self) {
+        // (Before the wait ends: what runs after it reads this.)
+        self.only_with_code.store(false, Ordering::Relaxed);
         if let Some(h) = &self.node {
             h.send(Element::new("retry"));
         }
-        self.kick.store(true, Ordering::Relaxed);
+        self.end_wait();
+    }
+
+    /// The wait between two tries ends now.
+    pub(super) fn end_wait(&self) {
+        self.kick.store(true, Ordering::Release);
     }
 
     /// This device's key fingerprint, as the authority lists it.

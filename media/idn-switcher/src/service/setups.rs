@@ -117,15 +117,16 @@ fn without(field: &str) -> Value {
         "filters" => json!([]),
         "delay" => json!(0),
         "keep_active" => json!(false),
+        "fields" => json!({}),
         _ => Value::Null,
     }
 }
 
 /// Whether an input has the setting `field`, `v` in its state (kept as `pick` has it):
-/// not null, an empty list, a zero delay or false.
+/// not null, an empty list, a zero delay, a setting as every input has it, or false.
 fn has_setting(field: &str, pick: fn(&Value) -> Value, v: &Value) -> bool {
     !v.is_null()
-        && !(field == "delay" && pick(v).is_null())
+        && !(matches!(field, "delay" | "fields") && pick(v).is_null())
         && v.as_array().is_none_or(|a| !a.is_empty())
         && v.as_u64() != Some(0)
         && v.as_bool() != Some(false)
@@ -137,6 +138,7 @@ pub(super) fn setting_name(field: &str) -> &str {
         "camera" => "camera control",
         "keep_active" => "keep-active setting",
         "on_air_snapshot" => "desk snapshot",
+        "fields" => "setting for interlaced pictures",
         f => f,
     }
 }
@@ -171,6 +173,8 @@ impl Service {
         let target = list(SOURCES_FILE);
         // (One setup at a time, and no saved input tried again meanwhile.)
         let _restoring = self.restoring.lock_ok();
+        // (Nor does a change of an input from before, waiting for its files, come after.)
+        self.changes.forget_all();
         // The inputs' sound offsets: the setup's; without them they stay as they are
         // (taken before its inputs go).
         let offsets = match files[AUDIO_OFFSETS_FILE].as_object() {
@@ -1505,6 +1509,25 @@ pub(super) fn delays_from(v: &Value) -> (u32, i32) {
         picture.clamp(0, 2000) as u32,
         sound.clamp(-500, 2000) as i32,
     )
+}
+
+/// An input's setting for interlaced pictures from a saved value or the state's `fields`
+/// (`{deinterlace, order}`); what it doesn't say: `auto`.
+pub(super) fn fields_from(v: &Value) -> crate::Fields {
+    let name = |k: &str| v[k].as_str().unwrap_or("auto");
+    crate::Fields {
+        deinterlace: crate::Deinterlace::from_name(name("deinterlace")).unwrap_or_default(),
+        order: crate::FieldOrder::from_name(name("order")).unwrap_or_default(),
+    }
+}
+
+/// That setting as kept: `{deinterlace, order}`, null when both are `auto`.
+pub(super) fn saved_fields(v: &Value) -> Value {
+    let f = fields_from(v);
+    if f == crate::Fields::default() {
+        return Value::Null;
+    }
+    json!({"deinterlace": f.deinterlace.name(), "order": f.order.name()})
 }
 
 /// An input's delays as kept: `{picture_ms, sound_ms}`, null when both are 0.

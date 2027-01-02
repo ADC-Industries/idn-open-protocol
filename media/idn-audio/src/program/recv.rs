@@ -227,6 +227,7 @@ pub(super) fn recv_routable(
             RouterConfig {
                 lossless,
                 identify: true,
+                ..Default::default()
             },
             move |ev| match ev {
                 RouterEvent::Block(b) => {

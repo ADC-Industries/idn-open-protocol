@@ -268,6 +268,27 @@ fn a_delay_set_by_hand_stays_when_the_path_needs_more() {
     assert!(!lowest.too_short());
 }
 
+/// On top of what a path needs comes a share of it where the delay follows that, and the fixed
+/// room alone where the delay is set by hand.
+#[test]
+fn a_delay_set_by_hand_has_no_share_on_top() {
+    for (mode, want) in [
+        (DelayMode::Lowest, 1_500_000),
+        (DelayMode::Set(60), 300_000),
+    ] {
+        let mut rig = Rig::new(0);
+        let mut feed = Feed::new("A", mode);
+        // (Learned the second time: 30 ms. The block of 5 ms is not counted.)
+        (feed.late, feed.late_ns) = (vec![600, 1_000], 30 * MS);
+        for _ in 0..1_400 {
+            rig.step(&mut [&mut feed]);
+        }
+        let needs = rig.receiver.0.sources.lock_ok()[0].needs.now();
+        assert_eq!(needs.part(Part::Network), 30 * MS, "{mode:?}");
+        assert_eq!(needs.part(Part::Safety), want, "{mode:?}");
+    }
+}
+
 /// How a source is played whose blocks come 60 ms late now and then, where the network is
 /// waited for as `net_wait` says: the state at first and at last, and what is allowed for
 /// the network and what it asks for, in ms.
@@ -602,8 +623,9 @@ fn a_source_heard_before_begins_at_the_delay_it_needed() {
         }
         needs.push(rig.playout("A").needs_ms);
     }
-    // (2 ms are allowed a path nothing is known of.)
-    assert!((needs[0] - needs[1] - 18.0).abs() < 0.5, "{needs:?}");
+    // (2 ms are allowed a path nothing is known of. On top of the 20 ms comes a
+    // twentieth, on top of the 2 ms the least, 0.3 ms.)
+    assert!((needs[0] - needs[1] - 18.7).abs() < 0.3, "{needs:?}");
 }
 
 /// The transmitter's channels in the blocks and those of them that are routed, from the

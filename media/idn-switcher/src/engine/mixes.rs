@@ -1,7 +1,7 @@
 //! The independent mixes each frame (§S.15), each at its own size; a mix's pictures sent on
 //! a thread of its own: one drawn on the GPU is read back there, when something wants its
-//! samples, so the frame clock never waits for the GPU; and a frame of a mix that follows
-//! the program, when made on the CPU, is scaled there.
+//! samples, so the frame clock never waits for the GPU; and a frame made on the CPU (a
+//! wipe's, one of a mix that follows the program) is made there.
 //! (On the frame clock a 2160p30 service's vertical mix waited 9–16 ms a frame for the
 //! GPU's queue, most of the frame's time.)
 
@@ -18,6 +18,8 @@ pub(super) struct Mixes {
     pub(super) gpu: std::collections::BTreeSet<u32>,
     /// Each mix's sending thread, for its output as it is now.
     send: BTreeMap<u32, MixSender>,
+    /// The scenes with filters or a picture delay of their own, at the mixes' sizes.
+    scenes: MixScenes,
     /// `IDN_SWITCHER_GPU_MIXES`: mixes' pictures kept on the GPU (read once, at the clock's
     /// start: a lookup in the environment each frame otherwise).
     #[cfg(feature = "gpu")]
@@ -39,7 +41,7 @@ impl Mixes {
         &mut self,
         sh: &Shared,
         s: &State,
-        inputs: &BTreeMap<u32, Arc<Slot>>,
+        pics: &Pictures,
         scene_defs: &BTreeMap<u32, Vec<crate::scene::Item>>,
         drawer: &mut SceneDrawer,
         tick: (Instant, (i64, i64)),
@@ -57,6 +59,7 @@ impl Mixes {
             self.gpu.retain(|id| outs.contains_key(id));
             self.send
                 .retain(|id, t| outs.get(id).is_some_and(|o| Arc::ptr_eq(o, &t.out)));
+            self.scenes.begin(sh);
             for (id, m) in &s.mixes {
                 let Some(o) = outs.get(id) else { continue };
                 let tx = self
@@ -68,34 +71,42 @@ impl Mixes {
                 // something wants the samples: nothing waits for the GPU here).
                 #[cfg(feature = "gpu")]
                 if drawer.on_gpu() {
+                    // (After a failure the outputs stay in memory.)
                     if !self.gpu.contains(id)
+                        && !sh.comp.gpu_lost.load(Ordering::Relaxed)
                         && let Some(hand) = sh.comp.gpu_hand.lock_ok().clone()
                     {
                         o.use_gpu(Some(hand));
                         self.gpu.insert(*id);
                     }
-                    // (Only for an output that has the GPU: after a failure it has none, and
-                    // what takes its pictures there would get none.)
-                    drawer.keep_mix = self.keep_on_gpu && self.gpu.contains(id);
+                    drawer.keep_mix = self.keep_on_gpu;
                 }
-                let composed = if m.follow {
-                    match compose_following(m, inputs, scene_defs, drawer, &views, at) {
-                        Following::Made(c) => c,
-                        // Its pictures as they are now: scaled on the mix's thread.
-                        Following::ToMake(f) => {
-                            drawer.keep_mix = false;
-                            tx.send(MixJob::Following(f, stamps), &m.dropped);
-                            continue;
-                        }
-                    }
+                let frame = if m.follow {
+                    compose_following(m, pics, scene_defs, drawer, &views, at)
                 } else {
-                    compose_mix(m, inputs, scene_defs, drawer, &views, at)
+                    let shows = (self.scenes).of((*id, m), pics, scene_defs, drawer, at.1);
+                    compose_mix(m, shows, scene_defs, drawer, &views, at)
                 };
                 drawer.keep_mix = false;
+                let composed = match frame {
+                    MixFrame::Made(c) => c,
+                    // Its pictures of this frame: made on the mix's thread.
+                    MixFrame::ToMake(f) => {
+                        tx.send(MixJob::Make(f, stamps), &m.dropped);
+                        continue;
+                    }
+                };
                 let planes = match composed {
                     #[cfg(feature = "gpu")]
                     Composed::Owned(f) if f.gpu.is_some() => {
-                        tx.send(MixJob::Gpu(f, (m.width, m.height), stamps), &m.dropped);
+                        // (An output without the GPU, as after a failure, always takes it
+                        // from memory: what took its pictures there would get none.)
+                        let job = if self.gpu.contains(id) {
+                            MixJob::Gpu(f, (m.width, m.height), stamps)
+                        } else {
+                            MixJob::Read(f, (m.width, m.height), stamps)
+                        };
+                        tx.send(job, &m.dropped);
                         continue;
                     }
                     // (In 4:2:2 always: a mix goes to receivers, §S.2a.)
@@ -111,7 +122,14 @@ impl Mixes {
             }
         } else {
             self.send.clear();
+            self.scenes.none();
         }
+    }
+
+    /// The frame's mixes are made: the pictures they were done with, to be dropped on another
+    /// thread.
+    pub(super) fn over(&mut self) -> Gone {
+        self.scenes.over()
     }
 }
 
@@ -124,14 +142,16 @@ pub(super) type MixReads = Arc<crate::frame::ReadBack>;
 pub(super) struct MixReads(());
 
 pub(super) enum MixJob {
-    /// A frame of a mix that follows the program, still to be made on the CPU, with the
-    /// frame's stamps (timecode, timestamp).
-    Following(FollowingFrame, (i64, i64)),
+    /// A frame still to be made on the CPU, with its stamps (timecode, timestamp).
+    Make(FrameToMake, (i64, i64)),
     /// Composed on the CPU, ready to send.
     Planes(PlanarFrame),
     /// Kept on the GPU, at its size, with the frame's stamps (timecode, timestamp).
     #[cfg(feature = "gpu")]
     Gpu(Frame, (usize, usize), (i64, i64)),
+    /// The same, for an output without the GPU: always read back.
+    #[cfg(feature = "gpu")]
+    Read(Frame, (usize, usize), (i64, i64)),
 }
 
 /// The thread sending one mix's output; ends when this is dropped.
@@ -154,7 +174,7 @@ impl MixSender {
                 let work = || {
                     for job in &rx {
                         match job {
-                            MixJob::Following(f, stamps) => {
+                            MixJob::Make(f, stamps) => {
                                 let (w, h) = f.size();
                                 let made = f.make(&reads);
                                 // (In 4:2:2 always: a mix goes to receivers, §S.2a.)
@@ -171,6 +191,14 @@ impl MixSender {
                             MixJob::Gpu(f, (w, h), stamps) => {
                                 send_gpu(&o, f, (w, h), stamps, &reads);
                                 // (Nobody wants its samples for now: no buffers kept for it.)
+                                reads.let_go_unused();
+                            }
+                            #[cfg(feature = "gpu")]
+                            MixJob::Read(f, (w, h), stamps) => {
+                                let planes = read_kept(&f, &reads).into_shared_planes();
+                                let mut pf = planar(planes, w, h);
+                                (pf.timecode, pf.timestamp) = (Some(stamps.0), Some(stamps.1));
+                                let _ = o.send_planes(pf);
                                 reads.let_go_unused();
                             }
                         }

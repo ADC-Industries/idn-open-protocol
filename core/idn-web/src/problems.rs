@@ -1245,6 +1245,8 @@ mod tests {
                     "tv",
                     "tv_asked",
                     "source_clock_wrong",
+                    "refresh_locked",
+                    "refresh_unlocked",
                 ],
                 &screen,
             ),
@@ -1390,6 +1392,11 @@ mod tests {
                 "switcher",
                 &["clock_changed"],
                 &json!({"kind": "site", "step_ms": 3, "times": 1}),
+            ),
+            by_engine(
+                "switcher",
+                &["mixing_changed"],
+                &json!({"from": "coded", "to": "linear", "why": "x", "on_air": false}),
             ),
             by_engine(
                 "desk",

@@ -121,6 +121,7 @@ pub fn run(cfg: receive::Config, cam: Camera) -> Result<(), String> {
             receiver_name: cfg.receiver_name.clone(),
             secure: cfg.secure.clone(),
             discovery_server: cfg.discovery_server.clone(),
+            mdns_fallback: cfg.mdns_fallback.clone(),
             skip_late: true,
             audio_channels: Some(Vec::new()),
             // The source's requests are shown on the machine's screens (below).
@@ -355,6 +356,7 @@ mod mf {
                 receiver_name: cfg.receiver_name.clone(),
                 secure: cfg.secure.clone(),
                 discovery_server: cfg.discovery_server.clone(),
+                mdns_fallback: cfg.mdns_fallback.clone(),
                 skip_late: true,
                 audio_channels: Some(Vec::new()),
                 // The source's requests are shown on the machine's screens (below).

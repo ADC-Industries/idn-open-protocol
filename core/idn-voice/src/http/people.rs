@@ -10,6 +10,7 @@ use super::{
 use crate::Voice;
 use crate::hub::Who;
 use crate::model::Driver;
+use crate::pushes::DataAcks;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -114,11 +115,13 @@ async fn list(State(v): State<Voice>) -> Response {
     answer_of(v, move |v| Json(json!(v.hub.people_list())).into_response()).await
 }
 
-/// Who an `auth` message signed in, and a handset's way back to its session.
+/// Who an `auth` message signed in, a handset's way back to its session, and what the
+/// client says of app data.
 pub(crate) struct SignIn {
     pub who: Who,
     pub resume: Option<String>,
     pub have: Option<String>,
+    pub acks: DataAcks,
 }
 
 /// A connection's first message, if it is an `auth` (§12): the one way in for a
@@ -156,7 +159,16 @@ pub(crate) async fn sign_in(v: &Voice, auth: &Value, https: bool) -> Result<Sign
         .as_str()
         .map(str::to_owned)
         .filter(|_| resume.is_some());
-    Ok(SignIn { who, resume, have })
+    let acks = DataAcks::of(
+        auth["data_ack"].as_u64(),
+        auth["data_from"].as_str().map(str::to_owned),
+    );
+    Ok(SignIn {
+        who,
+        resume,
+        have,
+        acks,
+    })
 }
 
 /// `GET /ws?auth=first`: the WebSocket upgraded without a sign-in, which comes as its

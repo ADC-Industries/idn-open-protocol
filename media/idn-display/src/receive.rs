@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 mod aside;
 mod card;
+mod deep;
 mod engine;
 mod handlers;
 use handlers::*;
@@ -22,6 +23,8 @@ pub struct Picture {
     pub width: u32,
     pub height: u32,
     pub kind: Kind,
+    /// When it came (a feed's; not a logo or a slide), for its age as it is shown.
+    pub came: Option<crate::timing::Came>,
 }
 
 impl Picture {
@@ -32,7 +35,7 @@ impl Picture {
             Kind::Planes { y, cb, cr, .. } => y.len() + cb.len() + cr.len(),
             Kind::Rgba(v) => v.len(),
             Kind::Gpu { chroma, .. } => w * h + 2 * chroma.0 as usize * chroma.1 as usize,
-            Kind::GpuRgba(_) => w * h * 4,
+            Kind::GpuRgba(_) | Kind::GpuRgb10(_) => w * h * 4,
         }
     }
 }
@@ -52,7 +55,7 @@ impl Drop for Picture {
         match &mut self.kind {
             Kind::Rgba(v) => recycle(v),
             Kind::Planes { y, cb, cr, .. } => [y, cb, cr].into_iter().for_each(recycle),
-            Kind::Gpu { .. } | Kind::GpuRgba(_) => {}
+            Kind::Gpu { .. } | Kind::GpuRgba(_) | Kind::GpuRgb10(_) => {}
         }
     }
 }
@@ -80,12 +83,16 @@ pub enum Kind {
     /// ([`idn_open_protocol::gpu::GpuToneMap`]: one plane, `width * 4` bytes a row, rows
     /// on 256 bytes).
     GpuRgba(idn_open_protocol::gpu::GpuPicture),
+    /// The same in 10 bits a colour, a word a pixel as an `Rgb10a2Unorm` texture has it: a
+    /// picture of 16 bits a sample, HDR or not (`deep.rs`).
+    GpuRgb10(idn_open_protocol::gpu::GpuPicture),
 }
 
 /// HDR pictures tone-mapped on the display's GPU ([`GpuToneMap`]): those that come on the
 /// GPU, and those decoded on the CPU (their planes uploaded), with the rule every
 /// receiver's GPU work falls back by (as `idn_shq_gpu::OrCpu`): a picture too large for the
-/// GPU's buffers tone-mapped on the CPU alone; any other failure, and every later one is.
+/// GPU's buffers tone-mapped on the CPU alone; any other failure, and every one is until
+/// the GPU is tried again ([`idn_common::backoff::Retry`]).
 /// Made at the first HDR picture. Never on a software GPU (llvmpipe, WARP): its shader runs
 /// on the CPU's cores anyway, computing per pixel what the CPU's tone map looks up in
 /// tables. `IDN_DISPLAY_GPU_TONEMAP=0`: on the CPU (to compare).
@@ -93,12 +100,19 @@ pub enum Kind {
 /// [`GpuToneMap`]: idn_open_protocol::gpu::GpuToneMap
 struct ToneOnGpu {
     map: Option<idn_open_protocol::gpu::GpuToneMap>,
+    /// Never on the GPU here.
     off: bool,
+    /// Failures there, and when it is tried again.
+    retry: idn_common::backoff::Retry,
+    /// Tried again, and no picture made there since.
+    trying: bool,
     /// Why it is off from the start, said at the first HDR picture.
     off_why: Option<&'static str>,
     too_large_said: bool,
     /// The device's errors not returned by the call they came of.
     errors: idn_open_protocol::gpu::ErrorSlot,
+    /// What it makes now, for the log.
+    about: deep::About,
 }
 
 impl ToneOnGpu {
@@ -107,9 +121,12 @@ impl ToneOnGpu {
         ToneOnGpu {
             map: None,
             off: software,
+            retry: idn_common::backoff::Retry::of_gpu(),
+            trying: false,
             off_why: software.then_some("a software GPU: the CPU's tables are quicker"),
             too_large_said: false,
             errors,
+            about: deep::About::default(),
         }
     }
 
@@ -145,11 +162,19 @@ impl ToneOnGpu {
             &mut idn_open_protocol::gpu::GpuToneMap,
         ) -> std::io::Result<idn_open_protocol::gpu::GpuPicture>,
     ) -> Option<idn_open_protocol::gpu::GpuPicture> {
+        let what = self.about.what;
         if self.off {
             if let Some(why) = self.off_why.take() {
                 idn_common::err_line!("idn-display: HDR tone-mapped on the CPU ({why})");
             }
             return None;
+        }
+        let now = Instant::now();
+        if self.retry.off() {
+            if !self.retry.due(now) {
+                return None;
+            }
+            self.trying = true;
         }
         if self.map.is_none() {
             if !idn_common::switches::on("IDN_DISPLAY_GPU_TONEMAP") {
@@ -160,15 +185,15 @@ impl ToneOnGpu {
                 return None;
             }
             match idn_open_protocol::gpu::GpuToneMap::new(hand) {
-                Ok(t) => {
-                    idn_common::err_line!("idn-display: HDR tone-mapped on the GPU");
+                Ok(mut t) => {
+                    t.set_shoulder(deep::shoulder());
+                    if !self.trying {
+                        idn_common::err_line!("idn-display: {what} on the GPU");
+                    }
                     self.map = Some(t);
                 }
                 Err(e) => {
-                    idn_common::err_line!(
-                        "idn-display: HDR tone-mapped on the CPU (the GPU's shader: {e})"
-                    );
-                    self.off = true;
+                    self.failed(&format!("the GPU's shader: {e}"), now);
                     return None;
                 }
             }
@@ -178,12 +203,17 @@ impl ToneOnGpu {
             Some(e) => Err(std::io::Error::other(format!("GPU: {e}"))),
         });
         match run {
-            Ok(p) => Some(p),
+            Ok(p) => {
+                if std::mem::take(&mut self.trying) {
+                    idn_common::err_line!("idn-display: {what} on the GPU again");
+                }
+                Some(p)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
                 if !self.too_large_said {
                     self.too_large_said = true;
                     idn_common::err_line!(
-                        "idn-display: HDR pictures too large for the GPU tone-mapped on the CPU ({e})"
+                        "idn-display: {what} on the CPU: pictures too large for the GPU ({e})"
                     );
                 }
                 None
@@ -191,12 +221,22 @@ impl ToneOnGpu {
             // (A picture its planes don't describe: the CPU's checks have the last word.)
             Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => None,
             Err(e) => {
-                idn_common::err_line!("idn-display: HDR tone-mapped on the CPU from now ({e})");
-                self.off = true;
+                self.failed(&e.to_string(), now);
                 self.map = None;
                 None
             }
         }
+    }
+
+    /// The GPU failed at `now`: on the CPU until it is tried again.
+    fn failed(&mut self, why: &str, now: Instant) {
+        self.trying = false;
+        let next = match self.retry.failed(now) {
+            Some(w) => format!(", the GPU tried again in {} s", w.as_secs_f64().round()),
+            None => " from now".to_owned(),
+        };
+        let what = self.about.what;
+        idn_common::err_line!("idn-display: {what} on the CPU{next} ({why})");
     }
 }
 
@@ -208,6 +248,8 @@ pub struct Latest {
     slot: Mutex<Option<Picture>>,
     ready: Condvar,
     timed: Mutex<crate::timing::Queue<Picture>>,
+    /// Their places between the refreshes of a screen in step with the site clock.
+    even: Mutex<crate::genlock::Even>,
 }
 
 impl Latest {
@@ -223,13 +265,20 @@ impl Latest {
 
     /// A picture to be shown at about `at` (handed over early, by time).
     pub fn put_timed(&self, at: Instant, p: Picture) {
+        let at = self.even.lock_ok().moment(at);
         self.timed.lock_ok().push(at, p);
     }
 
+    /// The refresh the screen is steered to and its period; `None`: it isn't steered.
+    pub fn on_grid(&self, grid: Option<(Instant, Duration)>) {
+        self.even.lock_ok().on(grid);
+        self.timed.lock_ok().evened(grid.is_some());
+    }
+
     /// The picture to draw now: the newest one put without a moment, as [`Latest::take`];
-    /// else, with `due` (a refresh and the period), the one the queue's
-    /// [`choose`](crate::timing::choose) gives for that refresh, with its moment. `None`:
-    /// nothing new (what is on the screen stays).
+    /// else, with `due` (a refresh and the period), the one the queue gives for that refresh
+    /// ([`Queue::take`](crate::timing::Queue::take)), with its moment. `None`: nothing new
+    /// (what is on the screen stays).
     pub fn take_due(&self, due: Option<(Instant, Duration)>) -> Option<(Picture, Option<Instant>)> {
         if let Some(p) = self.take() {
             return Some((p, None));
@@ -244,10 +293,11 @@ impl Latest {
         self.timed.lock_ok().first()
     }
 
-    /// Pictures waiting by time never shown (a newer one was due by the same refresh, or
-    /// three more were waiting).
-    pub fn skipped(&self) -> u64 {
-        self.timed.lock_ok().skipped
+    /// Of the pictures shown by time: refreshes that showed one again, and those never shown
+    /// (a newer one was due by the same refresh, or three more were waiting).
+    pub fn repeated_and_skipped(&self) -> (u64, u64) {
+        let timed = self.timed.lock_ok();
+        (timed.repeated, timed.skipped)
     }
 
     /// Waits up to `timeout` for a picture.
@@ -339,6 +389,9 @@ pub struct Config {
     pub audio: Option<String>,
     pub secure: Option<idn_open_protocol::secure::SecureConfig>,
     pub discovery_server: Option<String>,
+    /// Look for a source the Discovery Server doesn't have on the local network
+    /// ([`InputConfig::mdns_fallback`](idn_open_protocol::input::InputConfig::mdns_fallback)).
+    pub mdns_fallback: idn_open_protocol::input::MdnsFallback,
     /// The display's GPU, for pictures handed over GPU to GPU (§E.27).
     pub gpu: Option<idn_open_protocol::gpu::GpuHandIn>,
     /// That GPU is a software one (llvmpipe, WARP): HDR pictures tone-mapped on the CPU.
@@ -419,7 +472,7 @@ fn receive(
     };
     let waker = input.clone();
     let mut pics = pictures_aside(making, move || waker.wake()).expect("a thread");
-    let (mut decodes_alone, mut left_out) = (false, 0);
+    let mut left_out = 0;
     let mut engine = engine::Engine::new(cfg);
     while !stop.load(Ordering::Relaxed) {
         if let Some(i) = input.take_identify() {
@@ -446,10 +499,9 @@ fn receive(
         }
         // The pictures that are ready by now.
         while let Some(made) = pics.ready(std::time::Instant::now()) {
-            if made.gpu_gone && !decodes_alone {
-                // The input's own decoder from now on (all the cores).
-                input.set_coefficients(false);
-                decodes_alone = true;
+            // SpeedHQ made on the GPU from now on, or by the input's own decoder.
+            if let Some(on) = made.coefficients {
+                input.set_coefficients(on);
             }
             if let Some(ready) = made.ready {
                 on_ready(ready, cfg, &mut engine, latest, woken);

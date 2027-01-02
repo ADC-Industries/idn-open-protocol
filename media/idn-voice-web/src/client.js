@@ -6,8 +6,10 @@
 // server said that voice is on; without one the control side works alone.
 
 import {
+  DATA_ACKS_EACH,
   DATA_TIMEOUT_MS,
   PieceJoiner,
+  PushesHad,
   cutPieces,
   nextTask,
   utf8Length,
@@ -158,6 +160,8 @@ export class VoiceClient extends Emitter {
     /** App data not yet sent, in order: {id, text, waiting}; and whether one is going in pieces. */
     this._dataQueue = [];
     this._dataSending = false;
+    /** The pushes had, so one that comes again (its acknowledgement lost) is told once. */
+    this._pushes = new PushesHad();
     this._stopWake = null;
     this._conn = null; // the current try: {id, ws, hello, openedAt, helloAt}
     this._connSeq = 0;
@@ -262,12 +266,14 @@ export class VoiceClient extends Emitter {
     // App data's pieces are counted and joined per connection.
     conn.dataN = 0;
     conn.parts = new PieceJoiner();
+    // The pushes had and not yet acknowledged.
+    conn.acks = [];
     // The numbers of the talk starts sent and not yet answered, oldest first.
     conn.talkStarts = [];
     this._conn = conn;
     let ws;
     try {
-      ws = new this._WS(this._url);
+      ws = new this._WS(this._address());
     } catch (e) {
       this._dropped(conn, `cannot connect: ${e.message}`);
       return;
@@ -281,6 +287,20 @@ export class VoiceClient extends Emitter {
     ws.onmessage = (e) => this._received(conn, e.data);
     ws.onerror = () => {};
     ws.onclose = (e) => this._dropped(conn, e && e.reason ? e.reason : 'the connection closed');
+  }
+
+  /** What is told of app data at a connection: that pushes are acknowledged, and the stream had. */
+  _dataTold() {
+    const from = this._pushes.from;
+    return from === null ? { data_ack: 1 } : { data_ack: 1, data_from: from };
+  }
+
+  /** The address to dial. (With a credential the first message tells of app data; a guest has none.) */
+  _address() {
+    if (this._mode !== 'cookie') return this._url;
+    const u = new URL(this._url);
+    for (const [k, v] of Object.entries(this._dataTold())) u.searchParams.set(k, v);
+    return u.toString();
   }
 
   async _opened(conn) {
@@ -302,7 +322,7 @@ export class VoiceClient extends Emitter {
       this._noCredential(conn, 'no credential');
       return;
     }
-    this._sendText(conn, { t: 'auth', credential });
+    this._sendText(conn, { t: 'auth', credential, ...this._dataTold() });
   }
 
   /**
@@ -540,6 +560,7 @@ export class VoiceClient extends Emitter {
   _hello(conn, m) {
     const fresh = !conn.hello;
     conn.hello = true;
+    this._pushes.stream(m.data_from, fresh);
     this._clear(conn.timer);
     this.me = m.me ?? null;
     this.sid = m.sid ?? null;
@@ -810,7 +831,7 @@ export class VoiceClient extends Emitter {
         if (this.audio && this.audio.replayEnded) this.audio.replayEnded();
         break;
       case 'data':
-        this._dataPushed(m);
+        this._dataPushed(conn, m);
         return;
       case 'data_answer':
         this._dataAnswered(m);
@@ -949,7 +970,7 @@ export class VoiceClient extends Emitter {
   send(msg) {
     if (!msg || typeof msg.t !== 'string') throw new TypeError('a command is an object with a t');
     if (msg.t === 'talk') throw new TypeError('use startTalk() and stopTalk()');
-    if (msg.t === 'data' || msg.t === 'data_part') throw new TypeError('use requestData()');
+    if (msg.t === 'data' || msg.t === 'data_part' || msg.t === 'data_ack') throw new TypeError('use requestData()');
     if (msg.t === 'auth' || msg.t === 'ping' || msg.t === 'bye') throw new TypeError(`${msg.t} is the client's own`);
     if (msg.t === 'join') return this.join(msg.channel, { password: msg.password });
     return this._command(msg);
@@ -1151,10 +1172,24 @@ export class VoiceClient extends Emitter {
     if (w) w.resolve({ status: m.status, payload: typeof m.payload === 'string' ? m.payload : null });
   }
 
-  _dataPushed(m) {
+  _dataPushed(conn, m) {
     // (A push has no id.)
     if ((m.id !== undefined && m.id !== null) || typeof m.topic !== 'string' || typeof m.payload !== 'string') return;
-    this.emit('data', { topic: m.topic, payload: m.payload });
+    const numbered = Number.isSafeInteger(m.seq);
+    if (!numbered || this._pushes.fresh(m.seq)) this.emit('data', { topic: m.topic, payload: m.payload });
+    if (numbered) this._acknowledge(conn, m.seq);
+  }
+
+  /** Push `seq` was had: told to the server with the others that came together. */
+  _acknowledge(conn, seq) {
+    conn.acks.push(seq);
+    if (conn.acks.length > 1) return;
+    nextTask(() => {
+      const all = conn.acks.splice(0);
+      for (let i = 0; i < all.length; i += DATA_ACKS_EACH) {
+        this._sendText(conn, { t: 'data_ack', seq: all.slice(i, i + DATA_ACKS_EACH) });
+      }
+    });
   }
 
   // ------------------------------------------------------------------ sound out

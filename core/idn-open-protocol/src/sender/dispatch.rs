@@ -1,7 +1,6 @@
 //! The application's calls on a running sender: frames and metadata out to its receivers,
 //! departures, and its end.
 
-use super::hub::CODED_KEPT;
 use super::*;
 
 /// How long the metadata thread waits, in all, for writers busy with a frame.
@@ -155,8 +154,6 @@ impl Sender {
             .collect()
     }
 
-    /// Receivers in an accepted session. Connections still negotiating, or being held
-    /// after a refusal (§E.8.5), are not counted.
     /// Group key changes of the encrypted multicast stream so far (§E.17.5), and the
     /// receivers on it now; `None` when it isn't encrypted.
     pub fn mc_keys(&self) -> Option<(u64, usize)> {
@@ -174,16 +171,13 @@ impl Sender {
     /// itself sent some other way: on the GPU).
     pub(crate) fn note_coded(&self, f: &MediaFrame, coded: crate::codec::CodedPicture) {
         if let (Some(h), Some(id)) = (&self.codec_hub, f.content_id) {
-            let mut c = h.coded.lock_ok();
-            c.push_back((id, Arc::new(coded)));
-            while c.len() > CODED_KEPT {
-                c.pop_front();
-            }
+            h.keep_coded(id, coded);
         }
     }
 
     /// As [`send`](Self::send) for sound that also came as AAC (`coded`): inputs that
-    /// take AAC get it as it is (§E.19.2). Needs a `content_id`.
+    /// take AAC get it as it is (§E.19.2). Needs a `content_id`, no other block's (that of
+    /// the picture it comes with will do).
     pub fn send_coded_audio(&self, f: MediaFrame, coded: crate::codec::CodedAudio) {
         if let Some(id) = f.content_id {
             self.cache.sound.keep_coded(id, coded);
@@ -191,9 +185,65 @@ impl Sender {
         self.send(f);
     }
 
+    /// Sends `f` to every receiver. Sound and a picture in one frame part here: the sound
+    /// goes out first, by itself, and waits for nothing the picture needs (encoding,
+    /// shared memory, a receiver that is behind).
     pub fn send(&self, f: MediaFrame) {
-        let f = self.numbered(f);
-        self.dispatch(f);
+        if let Some(f) = self.sound_apart(f) {
+            let f = self.numbered(f);
+            self.dispatch(f);
+        }
+    }
+
+    /// Sends `f`'s sound, if it has any, and gives what is left: its picture, if it has one,
+    /// or `f` as it is without sound. From here on no queue holds a frame with both.
+    pub(super) fn sound_apart(&self, mut f: MediaFrame) -> Option<MediaFrame> {
+        f.handed.get_or_insert_with(Instant::now);
+        if !has_sound(&f) {
+            return Some(f);
+        }
+        if !has_picture(&f) {
+            self.send_sound(f);
+            return None;
+        }
+        self.send_sound(MediaFrame {
+            fourcc: f.fourcc,
+            frame_rate: f.frame_rate,
+            audio: std::mem::take(&mut f.audio),
+            hx_audio: f.hx_audio.take(),
+            sample_rate: f.sample_rate,
+            timecode: f.timecode,
+            timestamp: f.timestamp,
+            account: f.account.take(),
+            handed: f.handed,
+            // What the frame's metadata says of its times holds for both; the rest is the
+            // picture's.
+            metadata: crate::ext::parse_clock_mark(f.metadata.as_deref()).map(|(gm, paced)| {
+                let mark = crate::ext::clock_metadata(&gm);
+                if paced {
+                    crate::ext::with_paced(mark)
+                } else {
+                    mark
+                }
+            }),
+            // (Only for its AAC to be found by: a block with an id isn't joined to others.)
+            content_id: f
+                .content_id
+                .filter(|&id| self.cache.sound.coded_for(Some(id)).is_some()),
+            ..Default::default()
+        });
+        Some(f)
+    }
+
+    /// A block of sound to the taps, on the caller's thread, and to the thread that sends
+    /// the output's sound.
+    fn send_sound(&self, f: MediaFrame) {
+        let f = Arc::new(f);
+        // (HX's AAC as it came is for receivers only.)
+        if !f.audio.is_empty() {
+            self.tell_taps(&f);
+        }
+        self.sound.push(f);
     }
 
     /// As [`send`](Self::send), `f`'s planes having their sizes only: `fill` writes the
@@ -204,6 +254,9 @@ impl Sender {
     /// ([`samples_wanted_off_ring`](Self::samples_wanted_off_ring) false). Nothing else
     /// gets the picture.
     pub fn send_filled(&self, f: MediaFrame, fill: &mut crate::machine::PlaneFill) {
+        let Some(f) = self.sound_apart(f) else {
+            return;
+        };
         let f = self.numbered(f);
         self.ring_filled(&f, fill);
         self.dispatch(f);
@@ -253,52 +306,56 @@ impl Sender {
             });
     }
 
-    /// `f` as sent: its colour description added, numbered for the rings.
+    /// `f`, a picture, as sent: its colour description added, numbered for the rings.
     pub(super) fn numbered(&self, mut f: MediaFrame) -> Arc<MediaFrame> {
-        if f.width > 0
-            && let Some(ci) = self.color_info.lock_ok().as_deref()
-        {
-            f.metadata = Some(crate::ext::with_color_info(f.metadata.as_deref(), ci));
+        if f.width > 0 {
+            self.say_color(&mut f);
         }
         let f = Arc::new(f);
         self.cache.machine.number(&f);
         f
     }
 
-    /// `f` to the taps, multicast, the encoders and every receiver.
+    /// `f`'s colours, its own or else the sender's, put in its metadata for receivers
+    /// (unless they are named there already), and in `f` as receivers then have them.
+    fn say_color(&self, f: &mut MediaFrame) {
+        let said = match &f.color {
+            Some(c) => crate::ext::ColorInfo::from_config(c).ndi_color_info(),
+            None => self.color_info.lock_ok().clone(),
+        };
+        if let Some(ci) = said {
+            f.metadata = Some(crate::ext::with_color_info(f.metadata.as_deref(), &ci));
+        }
+        // (The range and alpha are said once, for the whole output.)
+        let mut info = self.color.lock_ok().clone();
+        info.apply_frame_metadata(f.metadata.as_deref());
+        let mut color = info.to_config();
+        if let Some(c) = &f.color {
+            color.sdr_white_nits = c.sdr_white_nits;
+        }
+        f.color = Some(color);
+        #[cfg(feature = "gpu")]
+        if let Some(p) = &mut f.gpu {
+            p.desc.color = color;
+            // (Of 16 bits: how many count, where the output says more than 8.)
+            if p.desc.depth == crate::picture::Depth::Sixteen && info.bits > 8 {
+                p.desc.bits = info.bits.min(16);
+            }
+        }
+    }
+
+    /// `f`, a picture (or a message on its own), to the taps, multicast, the encoders and
+    /// every receiver.
     pub(super) fn dispatch(&self, f: Arc<MediaFrame>) {
         // The GPU's encoder warmed for this size ahead of a receiver (once a size).
         #[cfg(feature = "gpu")]
-        if f.width > 0 && self.cache.gpu.hand.lock_ok().is_some() {
+        if f.width > 0 && self.cache.gpu.hand.lock_ok().hand.is_some() {
             self.cache.gpu.warm_size(&f);
         }
         // A picture on the GPU only: to the taps there and the receivers taking it there.
         let missing = f.samples_missing();
-        if !f.planes.is_empty() || !f.audio.is_empty() {
-            // Called outside the lock (a tap that taps or untaps deadlocked the sending
-            // thread), each on its own: one that panics poisons nothing and stops no other.
-            #[cfg(feature = "gpu")]
-            let gpu = self.gpu_taps.lock_ok().clone();
-            let taps: Vec<FrameTap> = self
-                .taps
-                .lock_ok()
-                .iter()
-                .filter(|t| {
-                    // (A tap on the GPU takes a picture without samples from its copy
-                    // there; without one, as while no recorder wants pictures, it has
-                    // nothing to take.)
-                    #[cfg(feature = "gpu")]
-                    if gpu.contains(&t.0) && f.gpu.is_some() {
-                        return true;
-                    }
-                    let _ = t;
-                    !missing
-                })
-                .map(|t| t.1.clone())
-                .collect();
-            for t in taps {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t(&f)));
-            }
+        if !f.planes.is_empty() {
+            self.tell_taps(&f);
         }
         if let Some(m) = self.multicast.as_ref().filter(|_| !missing) {
             m.push(f.clone());
@@ -306,11 +363,6 @@ impl Sender {
         if let Some(h) = &self.codec_hub {
             h.push(&f);
         }
-        // The sound of a picture a receiver's queue drops is numbered as its frame, for the
-        // rings (§E.26).
-        let kept = |frame: &Arc<MediaFrame>, sound: &Arc<MediaFrame>| {
-            self.cache.machine.number_like(frame, sound)
-        };
         self.clients
             .lock_ok()
             // Receivers of a shared encoder get its frames instead (§E.18.3); a session
@@ -322,20 +374,53 @@ impl Sender {
                     return false;
                 }
                 c.shared.coded.load(Ordering::Relaxed)
-                    || match c.tx.push_keeping(f.clone(), &kept) {
+                    || match c.tx.push(f.clone()) {
                         None => {
                             c.gone();
                             false
                         }
                         Some(dropped) => {
-                            let sh = &c.shared;
-                            sh.skipped.fetch_add(dropped.pictures, Ordering::Relaxed);
-                            sh.audio_dropped
-                                .fetch_add(dropped.sounds, Ordering::Relaxed);
+                            c.shared.passed_over(dropped);
                             true
                         }
                     }
             });
+    }
+
+    /// `f` to the taps that take it: a picture on the GPU only, to those there.
+    fn tell_taps(&self, f: &Arc<MediaFrame>) {
+        // (Nor is one whose samples are still to be read from the GPU's memory for a tap that
+        // reads samples: they may be taken back for a newer picture, and a recording leaves
+        // none out. The application gives such taps theirs in memory. One that said it reads
+        // them itself, and may pass pictures over, gets it.)
+        let missing = f.samples_missing() || f.planes.is_later();
+        let read_later = match f.planes.is_later() {
+            true => self.taps_later.lock_ok().clone(),
+            false => std::collections::HashSet::new(),
+        };
+        // Called outside the lock (a tap that taps or untaps deadlocked the sending
+        // thread), each on its own: one that panics poisons nothing and stops no other.
+        #[cfg(feature = "gpu")]
+        let gpu = self.gpu_taps.lock_ok().clone();
+        let taps: Vec<FrameTap> = self
+            .taps
+            .lock_ok()
+            .iter()
+            .filter(|t| {
+                // (A tap on the GPU takes a picture without samples from its copy
+                // there; without one, as while no recorder wants pictures, it has
+                // nothing to take.)
+                #[cfg(feature = "gpu")]
+                if gpu.contains(&t.0) && f.gpu.is_some() {
+                    return true;
+                }
+                !missing || read_later.contains(&t.0)
+            })
+            .map(|t| t.1.clone())
+            .collect();
+        for t in taps {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t(f)));
+        }
     }
 
     /// Announces a planned departure to receivers with `resume/1` active (§E.4), then
@@ -396,6 +481,7 @@ pub(super) fn depart_all(
 impl Drop for Sender {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.sound.stop();
         // (It looks at `stop` every 20 ms at most; never from itself.)
         idn_common::worker::join_taken(&self.accepting);
     }

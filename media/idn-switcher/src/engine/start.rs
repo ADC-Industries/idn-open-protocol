@@ -58,7 +58,7 @@ impl Switcher {
             clock: Some(clock),
             triggers: Some(triggers),
             desks,
-            filters: Some(filters),
+            filters,
             titles: Some(titles),
             data: Some(data),
             title_files: Some(title_files),
@@ -186,7 +186,9 @@ fn new_shared(
         multiview_out,
         monitor_net,
     } = outputs;
+    let limits = Arc::new(KeptLimits::of(&cfg));
     Arc::new(Shared {
+        mdns_fallback: cfg.mdns_fallback.into(),
         state: Mutex::new(State {
             version: 1,
             program: None,
@@ -202,7 +204,9 @@ fn new_shared(
             delay_ms: 0,
             audio_denoise: false,
             last_stage: LastStage::default(),
+            mdns_fallback: None,
             net_wait: NET_WAIT,
+            net_safety_pct: NET_SAFETY_PCT,
             take_feed: false,
             triggers: Vec::new(),
             stingers: vec![None; STINGERS],
@@ -210,6 +214,7 @@ fn new_shared(
             mixes: BTreeMap::new(),
             monitor: Monitor::default(),
             chroma: crate::chroma::ChromaPrefs::default(),
+            mixing: cfg.mixing,
         }),
         changed: Condvar::new(),
         inputs: Mutex::new(BTreeMap::new()),
@@ -276,11 +281,17 @@ fn new_shared(
             gpu_lost: AtomicBool::new(false),
             #[cfg(feature = "gpu")]
             gpu_filters: Arc::default(),
+            #[cfg(feature = "gpu")]
+            kept_on_gpu: Arc::new(AllKept::new(limits.clone(), LeftOver::of(&cfg))),
+            limits,
             views_on_gpu: AtomicBool::new(false),
+            too_large: AtomicBool::new(false),
             mixes_on_gpu: AtomicBool::new(false),
             hdr_path: std::sync::atomic::AtomicU8::new(0),
             compositor: Mutex::new("CPU".into()),
             chroma: Mutex::new(ChromaRun::default()),
+            mixing: Mutex::default(),
+            linear: AtomicBool::new(false),
         },
         sound: SoundParts {
             heard: Mutex::new(Vec::new()),
@@ -301,11 +312,13 @@ fn new_shared(
             desks: Mutex::new(BTreeMap::new()),
             node: Mutex::new(None),
             late: Mutex::new(None),
+            unencrypted: Mutex::default(),
         },
         sources: SourceLists {
             text_sources: Mutex::new(Vec::new()),
             other_sources: Mutex::new(Vec::new()),
             listed: Mutex::new(None),
+            site_answered: AtomicBool::new(false),
         },
         monitor: MonitorParts {
             monitor_net,
@@ -323,10 +336,18 @@ fn new_shared(
             clock_runs: std::sync::atomic::AtomicU64::new(0),
             frame_beat: idn_common::heartbeat::Heartbeat::new(),
             usage: Mutex::new(Arc::default()),
+            scenes_left: Mutex::default(),
+            same_frame: same_frame_set(&cfg),
+            own_turn_late: AtomicBool::new(false),
+            scenes_drawn: Mutex::default(),
+            planned: Mutex::default(),
             frame_us: AtomicU64::new(0),
             late: AtomicU64::new(0),
+            gpu_late: AtomicU64::new(0),
+            priority: std::sync::atomic::AtomicU8::new(Priority::Normal as u8),
             parts: Default::default(),
             gpu_parts: Default::default(),
+            read_apart: Default::default(),
             scene_parts: Default::default(),
             worst: Mutex::new(Worst::default()),
         },
@@ -340,7 +361,8 @@ struct Threads {
     clock: std::thread::JoinHandle<()>,
     triggers: std::thread::JoinHandle<()>,
     desks: Option<std::thread::JoinHandle<()>>,
-    filters: std::thread::JoinHandle<()>,
+    /// (With the one that reads kept pictures back from the GPU.)
+    filters: Vec<std::thread::JoinHandle<()>>,
     titles: std::thread::JoinHandle<()>,
     data: std::thread::JoinHandle<()>,
     title_files: std::thread::JoinHandle<()>,
@@ -416,12 +438,28 @@ fn spawn_threads(shared: &Arc<Shared>) -> io::Result<Threads> {
         "the switcher's list of sources and desks",
         watch_desks,
     )?);
-    let filters = kept_running(
+    #[allow(unused_mut)]
+    let mut filters = vec![
+        kept_running(
+            shared,
+            "idn-switcher-filters",
+            "the switcher's filters run ahead of the frames",
+            filters_ahead,
+        )?,
+        kept_running(
+            shared,
+            "idn-switcher-slow",
+            "the switcher's slow filters run ahead of the frames",
+            slow_filters_ahead,
+        )?,
+    ];
+    #[cfg(feature = "gpu")]
+    filters.push(kept_running(
         shared,
-        "idn-switcher-filters",
-        "the switcher's moving filters",
-        filters_tick,
-    )?;
+        "idn-switcher-down",
+        "the switcher's reading of kept pictures from the GPU",
+        read_down,
+    )?);
     let titles = kept_running(
         shared,
         "idn-switcher-titles",
@@ -588,7 +626,10 @@ fn start_routing(
     let r = Router::start(
         node.clone(),
         rx,
-        RouterConfig::default(),
+        RouterConfig {
+            mdns_fallback: shared.mdns_fallback.clone(),
+            ..Default::default()
+        },
         move |ev| match ev {
             RouterEvent::Block(b) => timed.routed(&b),
             RouterEvent::Connected(tx) => timed.routed_connected(tx),
@@ -598,8 +639,8 @@ fn start_routing(
             }
             // A desk says how late its own processing has each of its channels.
             RouterEvent::Metadata { tx, xml } => {
-                if let Some(ms) = parse_late(xml) {
-                    late.lock_ok().insert(tx.to_owned(), ms);
+                if let Some(said) = parse_late(xml) {
+                    late.lock_ok().insert(tx.to_owned(), said);
                 }
             }
             // Identify (not announced: this router leaves `identify` off) and later events.

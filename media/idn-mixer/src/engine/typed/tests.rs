@@ -905,11 +905,14 @@ fn the_typed_routing_reads_the_matrix() {
     let v: views::RoutingView = serde_json::from_value(json!({
         "audio": matrix_json(&status, "FOH"),
         "desk": {"receiver": "Desk", "transmitter": "Desk out"},
-        "network": [{"name": "STAGE (Stage box)", "channels": 16},
-                    {"name": "ELSEWHERE (x)", "channels": null}],
+        "network": [{"name": "STAGE (Stage box)", "channels": 16, "found_by": "site"},
+                    {"name": "ELSEWHERE (x)", "channels": null,
+                     "found_by": "local_network"}],
     }))
     .unwrap();
     assert_eq!(v.desk.receiver, "Desk");
+    let by: Vec<&str> = v.network.iter().map(|s| s.found_by.as_str()).collect();
+    assert_eq!(by, ["site", "local_network"]);
     let tx = &v.audio.transmitters[0];
     assert_eq!(
         (tx.name.as_str(), tx.channels, tx.machine.as_str()),

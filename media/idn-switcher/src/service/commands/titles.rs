@@ -2,6 +2,7 @@
 //! and the timers they show.
 
 use super::*;
+use crate::service::read_later::Change;
 
 impl Service {
     /// A title's layers, as a whole (§S.16).
@@ -9,25 +10,37 @@ impl Service {
         let (sw, id) = (c.sw, c.id("id")?);
         // (Sent back as the state shows it: its data's address whole again.)
         let mut v = c.v.clone();
-        whole_addresses(&mut v, &sw.title_to_keep(id))?;
+        let was = sw.title_to_keep(id);
+        if was.is_null() {
+            return Err(format!("input {id} is not a title"));
+        }
+        whole_addresses(&mut v, &was)?;
         let set = || {
             let t = crate::title::Title::from_json(&v)?;
             // Its data source only from the allowed folders (§S.20).
             if let Some(d) = &t.data {
                 sw.title_data_allowed(d)?;
             }
-            self.media.files.ask_again(t.pictures());
-            sw.set_title(id, t)
+            // (No disk is waited for past the limit: the title changes once it answers.)
+            let Some(pictures) = self.read_for_title(&t) else {
+                return Ok(self.change_later(id, Change::Title(Box::new(t))));
+            };
+            let pictures = pictures?;
+            self.changes
+                .now(id, || sw.set_title_with(id, t, pictures))
+                .map(|()| json!({}))
         };
-        set().map_err(|e| hide_in_text(&e, &v))?;
+        let answer = set().map_err(|e: String| hide_in_text(&e, &v))?;
         self.save_sources();
-        Ok(json!({}))
+        Ok(answer)
     }
 
     /// Some of a title's fields, live (§S.19): {"id", "fields": {"name": value}}.
     pub(super) fn cmd_title_fields(&self, c: &Call<'_>) -> Result<Value, String> {
         let f = crate::title::fields_from_json(&c.v["fields"])?;
-        c.sw.set_title_fields(c.id("id")?, f)?;
+        let id = c.id("id")?;
+        c.sw.set_title_fields(id, f.clone())?;
+        self.changes.fields(id, &f);
         self.save_sources();
         Ok(json!({}))
     }
@@ -52,8 +65,11 @@ impl Service {
     pub(super) fn cmd_title_field_add(&self, c: &Call<'_>) -> Result<Value, String> {
         let v = c.v;
         let name = v["name"].as_str().ok_or("name: a field")?;
+        let id = c.id("id")?;
         let value =
-            c.sw.add_title_field(c.id("id")?, name, v["by"].as_f64().unwrap_or(1.0))?;
+            c.sw.add_title_field(id, name, v["by"].as_f64().unwrap_or(1.0))?;
+        self.changes
+            .fields(id, &[(name.to_owned(), value.clone())].into());
         self.save_sources();
         Ok(json!({ "value": value }))
     }

@@ -9,7 +9,7 @@ use super::after_crash::{
 };
 use super::*;
 use crate::LastStage;
-use crate::engine::NET_WAIT;
+use crate::engine::{NET_SAFETY_PCT, NET_WAIT};
 use std::collections::BTreeMap;
 
 /// The program's transition, stingers, sound and captions' settings.
@@ -153,6 +153,10 @@ impl Service {
         if (mode, ms) != NET_WAIT {
             live["audio"]["net_wait"] = json!(mode);
             live["audio"]["net_wait_ms"] = json!(ms);
+        }
+        let pct = self.sw.net_safety();
+        if pct != NET_SAFETY_PCT {
+            live["audio"]["net_safety_pct"] = json!(pct);
         }
         live["captions"] = json!({
             "on": captions["on"], "clear_after": captions["clear_after"], "from": captions["from"],
@@ -391,6 +395,12 @@ impl Service {
                 .map_or(NET_WAIT.1, |ms| u32::try_from(ms).unwrap_or(u32::MAX));
             if let Err(e) = self.sw.audio_net_wait(mode, ms) {
                 notes.push(format!("the wait for the network: {e}"));
+            }
+            let pct = audio["net_safety_pct"]
+                .as_u64()
+                .map_or(NET_SAFETY_PCT, |pct| u32::try_from(pct).unwrap_or(u32::MAX));
+            if let Err(e) = self.sw.audio_net_safety(pct) {
+                notes.push(format!("the room on top of the sound's delay: {e}"));
             }
         }
         let captions = &doc["captions"];

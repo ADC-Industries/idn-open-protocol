@@ -45,8 +45,22 @@ pub struct InputConfig {
     /// Look names up with this Discovery Server (`host` or `host:port`) instead of mDNS.
     /// `None` (the default): the IDN Node's when `secure` has its membership, asked for at
     /// each look (it may change, come or go while the input runs), else mDNS. While the server
-    /// doesn't answer, a source is tried where this process last reached it.
+    /// doesn't answer, a source is tried where this process last reached it. A name it answers
+    /// it doesn't have: see [`mdns_fallback`](Self::mdns_fallback).
     pub discovery_server: Option<String>,
+    /// Look for a name the Discovery Server doesn't have on the local network (mDNS), e.g. a
+    /// camera that only announces itself there. The server is always asked first: a name it has,
+    /// or had since the program started, is never taken from the network, nor is one while the
+    /// server doesn't answer (unless this input found it on the network before). A source found
+    /// so is a stranger to the site: it is offered no site certificate, passphrase or linked
+    /// computer's key, and no IDN link with [`secure`](Self::secure) set, so it comes
+    /// unencrypted, and what `secure` refuses it still refuses ("require encryption", a name
+    /// that was encrypted before, an IDN source that isn't the site's). A source the server
+    /// names later is taken from it at the next look-up; a connection that runs isn't moved.
+    /// [`InputStats::found_by`] says where the source was found. Keep a clone to change it
+    /// while the input runs ([`MdnsFallback::set`]). Default: on (`IDN_MDNS_FALLBACK=off`:
+    /// off, for every program that doesn't say).
+    pub mdns_fallback: MdnsFallback,
     /// The IPv4 address of the network interface to use for discovery and multicast.
     /// `None`: all interfaces.
     pub interface: Option<Ipv4Addr>,
@@ -68,6 +82,13 @@ pub struct InputConfig {
     /// never dropped. Sound has a bound of its own ([`sound_queue`](Self::sound_queue)).
     /// Default: 8.
     pub queue: usize,
+    /// How long a decoded picture may wait unread: when another comes, those that have
+    /// waited this long are dropped, oldest first, few as they may be, so that an
+    /// application that is behind goes on with current pictures ([`InputStats::dropped`]).
+    /// The newest always stays. Compressed frames, which later ones need, are bounded by
+    /// [`queue`](Self::queue) alone, and so is everything with
+    /// [`keep_media`](Self::keep_media). Zero: no limit by time. Default: 250 ms.
+    pub queue_wait: Duration,
     /// How much sound may wait unread, by the time it plays: a burst after a hold-up (on
     /// the network, or of the application's thread) comes whole, and the application's
     /// own buffer judges what of it is too old. Past this the oldest blocks are dropped
@@ -83,7 +104,9 @@ pub struct InputConfig {
     /// Skip decoding a picture when a newer one has already arrived, so that on an
     /// overloaded machine the input shows current pictures at a lower rate instead of
     /// falling behind ([`InputStats::late`]). Turn it off to decode every frame, e.g. for
-    /// recording. Default: on.
+    /// recording. (Those of a source on this machine that reach this input through shared
+    /// memory are passed over all the same once one was written over before it was copied.)
+    /// Default: on.
     pub skip_late: bool,
     /// The most pictures a second this input hands over, (numerator, denominator): of a
     /// source at twice that or more, every second picture (or third, …) is left out, which
@@ -107,12 +130,25 @@ pub struct InputConfig {
     /// Also reconstruct pictures with 3 extra fraction bits ([`Picture::precise`]), for
     /// 10-bit or HDR output. Costs some decode time. IDN sources are told
     /// (`x_idn_precise`): one on this machine puts its 16-bit planes in shared memory only
-    /// for receivers that ask for them, the others take the 8-bit ones. Default: off.
+    /// for receivers that ask for them, the others take the 8-bit ones. Compressed video of
+    /// more than 8 bits keeps its depth where the decoder can
+    /// ([`VideoDecoder::keep_depth`](crate::codec::VideoDecoder::keep_depth)): in
+    /// [`Picture::precise`] too, or, with an application's GPU given, in a picture there of 16
+    /// bits a sample (look at its description's depth). Default: off.
     pub precise: bool,
     /// [`precise`](Self::precise) only for a source in this HDR transfer (an HDR
     /// program's inputs: its other sources are lifted from 8 bits anyway, and stay as
-    /// coefficients for the GPU, decoded at half size where asked). Default: `None`.
+    /// coefficients for the GPU, decoded at half size where asked). The transfer is the one
+    /// the source says, or, where it says nothing of colour, its compressed video: known from
+    /// the first picture on, which comes in 8 bits. Default: `None`.
     pub precise_hdr: Option<crate::color::Transfer>,
+    /// The application needs no 8-bit samples of a picture it gets in
+    /// [`Picture::precise`]: one from compressed video then comes with its
+    /// [`planes`](Picture::planes) saying their sizes and no samples, which saves rounding
+    /// them. (With [`rgba`](Self::rgba) they are made for it, and are there.) SpeedHQ and
+    /// pictures from this machine's memory have both either way. Off (the default): both,
+    /// always.
+    pub precise_only: bool,
     /// Deliver SpeedHQ 4:2:2 and 4:2:0 pictures (with or without alpha, progressive,
     /// full size) as dequantised coefficients ([`Picture::coefficients`], `planes` empty)
     /// instead of samples, for an application that reconstructs them on the GPU (the
@@ -121,8 +157,17 @@ pub struct InputConfig {
     /// Pictures that can't (other layouts, fields, half size, [`precise`] from a source
     /// above 8 bits or HDR, regions, RGBA output) come as samples. Default: off.
     ///
+    /// With [`precise_coefficients`](Self::precise_coefficients) those above 8 bits too.
+    ///
     /// [`precise`]: InputConfig::precise
     pub coefficients: bool,
+    /// With [`coefficients`](Self::coefficients): the pictures wanted above 8 bits
+    /// ([`precise`](Self::precise) from a source above 8 bits or HDR,
+    /// [`precise_hdr`](Self::precise_hdr)) come as coefficients too, their
+    /// [`depth`](crate::shq::CoefPicture::depth) 16 bits, for an application that takes
+    /// 16-bit pictures on its GPU: `idn-shq-gpu` then makes them so. Off (the default): as
+    /// samples, [`Picture::precise`].
+    pub precise_coefficients: bool,
     /// With a Discovery Server ([`discovery_server`](InputConfig::discovery_server)): report
     /// this input's live status there (source, frames per second, drops, encryption) for site-wide
     /// monitoring with [`Monitor`](crate::discovery::Monitor). It can't be switched to
@@ -201,7 +246,7 @@ pub struct InputConfig {
     /// Ask for video. Off: sound and metadata only, for an input that only plays sound
     /// (the source sends no pictures). Default: on.
     pub receive_video: bool,
-    /// Take a source on this machine's pictures through its shared memory (`machine/1`,
+    /// Take a source on this machine's pictures through its shared memory (`machine/2`,
     /// §E.26) when it offers it. Off: over the connection, as from another machine (to
     /// measure a transport here). Default: on (`IDN_MACHINE=off` turns it off for the
     /// whole program).
@@ -238,6 +283,14 @@ pub struct InputConfig {
     /// source that sends 4:2:0. Off: only for an application that can't take a 4:2:0
     /// layout. Default: on.
     pub accept_420: bool,
+    /// Take an IDN source that sends over two networks at once ([`crate::roads`]) over
+    /// both: whichever copy of a picture or a block of sound is there first is used, and one
+    /// network going is neither seen nor heard. The source's side asks for it
+    /// ([`OutputConfig::networks`](crate::api::OutputConfig::networks)); it takes the IDN
+    /// link ([`Transport::Link`]). Not for one picture in N
+    /// ([`picture_every`](Self::picture_every)) or on multicast. Off: always over one.
+    /// Default: on.
+    pub two_networks: bool,
 }
 
 impl InputConfig {
@@ -256,6 +309,26 @@ impl InputConfig {
     /// (`x_idn_precise`, §E.7).
     pub(crate) fn wants_precise(&self) -> bool {
         self.precise || self.precise_hdr.is_some()
+    }
+
+    /// The deepest compressed video this input decodes, for what it tells an IDN source
+    /// (`x_idn_codec_bits`): [`Depth::Sixteen`] for 10 bits, in every codec it asks for that
+    /// has them (HEVC, AV1). One that hands compressed video on undecoded can't say for
+    /// whoever decodes it: 8 bits.
+    ///
+    /// [`Depth::Sixteen`]: crate::picture::Depth::Sixteen
+    pub(crate) fn codec_depth(&self) -> crate::picture::Depth {
+        use crate::codec::Codec;
+        let Some(c) = self.codec.as_ref().filter(|c| !c.pass_through) else {
+            return crate::picture::Depth::Eight;
+        };
+        let mut deep = c.wanted();
+        deep.retain(|&k| k != Codec::H264);
+        if !deep.is_empty() && deep.iter().all(|&k| c.decoder.decodes_ten_bits(k)) {
+            crate::picture::Depth::Sixteen
+        } else {
+            crate::picture::Depth::Eight
+        }
     }
 
     /// Whether to ask for lossless sound (`audio-f32`): as
@@ -343,7 +416,8 @@ impl InputConfig {
     }
 
     /// Defaults for receiving `source`: QUIC, full quality, reconnect on, planes only
-    /// (no RGBA), a queue of 8 pictures and 500 ms of sound, no encryption.
+    /// (no RGBA), a queue of 8 pictures (none older than 250 ms) and 500 ms of sound, no
+    /// encryption.
     pub fn new(source: &str) -> Self {
         InputConfig {
             source: source.into(),
@@ -353,11 +427,13 @@ impl InputConfig {
             low_bandwidth: false,
             legacy: false,
             discovery_server: None,
+            mdns_fallback: MdnsFallback::default(),
             interface: None,
             reconnect: true,
             rgba: None,
             color: ColorConfig::default(),
             queue: 8,
+            queue_wait: Duration::from_millis(250),
             sound_queue: Duration::from_millis(500),
             keep_media: false,
             skip_late: true,
@@ -373,7 +449,9 @@ impl InputConfig {
             secure: None,
             precise: false,
             precise_hdr: None,
+            precise_only: false,
             coefficients: false,
+            precise_coefficients: false,
             monitoring: true,
             local: false,
             max_picture: shq::Limits::INPUT,
@@ -387,6 +465,7 @@ impl InputConfig {
             raw_fields: false,
             identify: false,
             accept_420: true,
+            two_networks: true,
         }
     }
 }

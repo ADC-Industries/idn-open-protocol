@@ -9,6 +9,21 @@ impl std::ops::Deref for Receiver {
     }
 }
 
+/// What a receiver says it needs, worked out at this moment.
+impl Receiver {
+    fn need_ms(&self) -> Option<f64> {
+        self.need().all
+    }
+
+    fn delay_ms(&self) -> f64 {
+        self.delay_by(self.need_ms())
+    }
+
+    fn stats(&self) -> SyncStats {
+        self.stats_by(self.need())
+    }
+}
+
 fn video() -> InputEvent {
     InputEvent::Log("frame".into())
 }
@@ -629,17 +644,17 @@ fn a_need_taken_back_is_not_held() {
 fn a_need_that_was_none_is_taken_back_at_once() {
     let mut r = Receiver::new(SyncConfig::new("g", SyncDelay::Auto));
     r.set_peer(true);
-    assert!(r.report().is_none(), "not due");
+    assert!(r.report(Instant::now()).is_none(), "not due");
     r.forget_lateness();
-    assert!(r.report().is_none(), "nothing to take back");
+    assert!(r.report(Instant::now()).is_none(), "nothing to take back");
     for _ in 0..5 {
         r.peer.lateness.push_back((Instant::now(), 296.0));
     }
     assert!(r.need_ms().is_some_and(|ms| ms > 296.0));
     r.forget_lateness();
-    let said = r.report().expect("at once");
+    let said = r.report(Instant::now()).expect("at once");
     assert!(!said.contains("need_ms"), "{said}");
-    assert!(r.report().is_none(), "once");
+    assert!(r.report(Instant::now()).is_none(), "once");
 }
 
 /// A group whose receivers have said no need yet is told its floor.
@@ -1385,6 +1400,122 @@ fn one_late_second_of_sound_raises_nothing() {
     assert_eq!(p.needs().0, Some(102.0));
 }
 
+/// A second of sound in 1500 blocks, each with a look at the figures and at whether a report
+/// is due, while no delay is announced: what is needed is worked out a few times, not at each.
+#[test]
+fn the_need_is_not_worked_out_at_each_block() {
+    let mut p = Playing::new();
+    p.card(27, true, 60);
+    p.play(3000, Some(45));
+    let from = p.start + Duration::from_secs(3);
+    let (before, mut told) = (p.r.worked_out.get(), 0);
+    for n in 0..1500i64 {
+        let us = n * 667;
+        let now = from + Duration::from_micros(us as u64);
+        let now_wall = 1_700_000_003_000_000 + us;
+        let t = Timed {
+            timestamp: (now_wall - 45_000) * 10,
+            metadata: None,
+            frame_rate: None,
+            field_id: 0,
+            received: now,
+            lateness: None,
+            length_us: 667,
+        };
+        p.r.moment(&t, now, now_wall);
+        // (On this machine's site clock.)
+        p.r.peer.site = true;
+        p.r.note_sound(t.timestamp, now, now_wall);
+        p.r.report(now);
+        p.r.peer.site = false;
+        told += usize::from(p.r.stats_due(now).is_some());
+    }
+    assert!(p.r.peer.sound.len() > 1500, "every block counts");
+    let worked_out = p.r.worked_out.get() - before;
+    assert!((1..=5).contains(&worked_out), "{worked_out} times");
+    assert!((1..=5).contains(&told), "told {told} times");
+}
+
+/// What is needed is the same kept for a while as worked out at once: no older than the time
+/// it is kept for, and anew as soon as it is taken back or the sound is played another way.
+#[test]
+fn a_need_kept_is_the_one_worked_out() {
+    let mut p = Playing::new();
+    p.card(27, true, 60);
+    let mut worked_out = VecDeque::new();
+    for n in 0..200 {
+        // (Later and later, and in time again.)
+        p.play(40, Some(45 + n % 90));
+        let now = p.start + Duration::from_millis(p.ms);
+        worked_out.push_back((now, p.r.need()));
+        while now.duration_since(worked_out[0].0) >= NEED_EVERY {
+            worked_out.pop_front();
+        }
+        let kept = p.r.need_at(now);
+        assert!(worked_out.iter().any(|w| w.1 == kept), "{n}: {kept:?}");
+    }
+    let now = p.start + Duration::from_millis(p.ms) + NEED_EVERY;
+    assert_eq!(p.r.need_at(now), p.r.need());
+    assert!(p.r.need().all.is_some_and(|ms| ms > 50.0));
+    assert!(p.r.stats_due(now).is_some() && p.r.stats_due(now).is_none());
+    p.card(27, false, 60);
+    assert_eq!(p.r.need_at(now).all, Some(50.0));
+    assert!(p.r.stats_due(now).is_some(), "at once");
+    p.r.forget_lateness();
+    assert_eq!(p.r.need_at(now), Need::default());
+    let said = p.r.report(now).expect("at once");
+    assert!(!said.contains("need_ms"), "{said}");
+    assert!(p.r.stats_due(now).is_some_and(|s| s.need_ms.is_none()));
+    p.r.announced("g", 80.0);
+    assert!(p.r.stats_due(now).is_some_and(|s| s.delay_ms == 80.0));
+}
+
+/// The lateness that counts, by putting all of it in order.
+fn reached_in_order(late: &VecDeque<(Instant, f64)>, rise: usize) -> f64 {
+    let mut v: Vec<f64> = late.iter().map(|(_, l)| *l).collect();
+    v.sort_by(f64::total_cmp);
+    let p99 = v[((v.len() - 1) as f64 * 0.99).round() as usize];
+    let seconds = |level: f64| {
+        let (mut n, mut from) = (0, None::<Instant>);
+        for (at, _) in late.iter().filter(|(_, l)| *l >= level) {
+            if from.is_none_or(|f| at.duration_since(f) >= Duration::from_secs(1)) {
+                from = Some(*at);
+                n += 1;
+            }
+        }
+        n
+    };
+    let often = v.iter().rev().copied().find(|l| seconds(*l) >= rise);
+    let seen = often.unwrap_or(v[v.len() / 2]);
+    p99.min(seen).max(0.0)
+}
+
+/// The lateness that counts is the same with nothing put in order where that isn't needed:
+/// over short and long stretches, one stall or several, spread out or not.
+#[test]
+fn the_lateness_that_counts_is_the_one_by_order() {
+    let start = Instant::now();
+    for blocks in [5u64, 60, 700] {
+        for apart in [3u64, 14] {
+            for stalls in [0u64, 1, 2, 5] {
+                let late: VecDeque<(Instant, f64)> = (0..blocks)
+                    .map(|n| {
+                        let stalled = stalls > 0 && n % (blocks / stalls) < blocks / 40 + 1;
+                        let ms = (n * 7919 % 101) as f64 / 10.0 - 2.0;
+                        let more = if stalled { 50.0 + (n % 13) as f64 } else { 0.0 };
+                        (start + Duration::from_millis(n * apart), ms + more)
+                    })
+                    .collect();
+                for rise in [1, 2, 3] {
+                    let what = format!("{blocks} {apart} ms apart, {stalls} stalls, {rise}");
+                    let want = Some(reached_in_order(&late, rise));
+                    assert_eq!(reached(&late, rise), want, "{what}");
+                }
+            }
+        }
+    }
+}
+
 /// The delay made from the sound's need doesn't raise that need: with one card it is there
 /// in one step and stays. Off again, the group comes down as from any need.
 #[test]
@@ -2122,6 +2253,94 @@ fn what_waits_from_its_arrival_goes_to_its_moment_once_the_clock_is_known() {
     assert_eq!(due(&r, PICTURES), [100, 140, 180]);
     assert_eq!(due(&r, SOUND), [100, 110]);
     assert_eq!(r.sound_out, Some(on(110)));
+}
+
+/// The group's delay falls from 500 to 60 ms while pictures and sound are held: those move with
+/// it. No picture comes after a newer one, of those whose moment is past only the newest is
+/// shown, and the sound comes in order, all of it. So it is where the sender's clock no longer
+/// moves what is held.
+#[test]
+fn what_is_held_moves_with_a_shorter_delay() {
+    for (lead_ms, fixed) in [(0, false), (30, false), (0, true)] {
+        let what = format!("lead {lead_ms} ms, fixed: {fixed}");
+        let mut r = system_clocked(SyncDelay::Auto, Duration::from_millis(lead_ms));
+        r.announced("g", 500.0);
+        let start = Instant::now();
+        let mut given = [Vec::new(), Vec::new()];
+        for ms in 0..600_i64 {
+            let now = start + Duration::from_millis(ms as u64);
+            if ms == 130 {
+                assert!(given.iter().all(Vec::is_empty), "{what}: all held");
+                r.announced("g", 60.0);
+                r.change_held(|h| h.fixed = fixed);
+            }
+            let mut out = r.due_at(now);
+            // (Each comes 5 ms after it was taken.)
+            let taken = ms - 5;
+            for (stream, every) in [(PICTURES, 40), (SOUND, 10)] {
+                if !(0..400).contains(&taken) || taken % every != 0 {
+                    continue;
+                }
+                let stamped = Stamped {
+                    timestamp: (WALL_US + taken * 1000) * 10,
+                    frame_rate: (stream == PICTURES).then_some((25, 1)),
+                    field_id: 0,
+                    received: now,
+                };
+                let mut event = media();
+                if let InputEvent::Audio(a) = &mut event {
+                    a.header.timecode = taken * 2 + stream as i64;
+                }
+                let wall = WALL_US + ms * 1000;
+                let one = r.schedule_at(event, stream == PICTURES, &stamped, now, wall);
+                out.extend(r.take_flushed());
+                out.extend(one);
+            }
+            for e in &out {
+                if let InputEvent::Audio(a) = e {
+                    let id = a.header.timecode;
+                    given[(id % 2) as usize].push((id / 2, a.present_at));
+                }
+            }
+        }
+        let [pictures, sound] = given;
+        // (The first two were due 60 and 100 ms after the start, and the delay fell at 130.)
+        let shown = pictures.iter().map(|p| p.0);
+        assert!(shown.eq((1..10).map(|k| k * 40)), "{what}: {pictures:?}");
+        assert!(pictures.is_sorted_by_key(|p| p.1), "{what}: {pictures:?}");
+        assert_eq!(r.late, 1, "{what}");
+        let heard = sound.iter().map(|s| s.0);
+        assert!(heard.eq((0..40).map(|k| k * 10)), "{what}: {sound:?}");
+    }
+}
+
+/// A picture handed over ahead of its moment may still wait for its refresh as the delay falls:
+/// the next one is shown no earlier than it.
+#[test]
+fn a_picture_is_shown_no_earlier_than_the_one_handed_over_before_it() {
+    let mut r = system_clocked(SyncDelay::Auto, Duration::from_millis(60));
+    let start = Instant::now();
+    let on = |ms: i64| start + Duration::from_millis(ms as u64);
+    let come = |r: &mut Receiver, taken: i64| {
+        let now = taken + 5;
+        let stamped = Stamped {
+            timestamp: (WALL_US + taken * 1000) * 10,
+            frame_rate: Some((25, 1)),
+            field_id: 0,
+            received: on(now),
+        };
+        r.schedule_at(media(), true, &stamped, on(now), WALL_US + now * 1000)
+    };
+    let moment = Some((Some(on(100)), Some(WALL_US + 100_000)));
+    r.announced("g", 100.0);
+    assert!(come(&mut r, 0).is_none(), "held");
+    assert_eq!(r.due_at(on(40)).first().map(presented), moment);
+    // By itself it would be shown 80 ms after the start.
+    r.announced("g", 40.0);
+    assert_eq!(come(&mut r, 40).as_ref().map(presented), moment);
+    // The ones after it are at their own moments again.
+    let next = come(&mut r, 80).expect("handed over at once");
+    assert_eq!(presented(&next).0, Some(on(120)));
 }
 
 /// [`Stream::came`] for a picture that comes `ms` after `start`, `age` ms old, 33 ms before

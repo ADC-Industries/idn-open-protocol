@@ -63,6 +63,16 @@ fn the_8_bit_read_is_skipped_only_for_hdr_frames_when_asked() {
     }
 }
 
+/// An HDR program's 16-bit picture stays on the GPU only where it is one there and nothing wants
+/// its samples; else it is read, so that there is always something to send.
+#[test]
+fn an_hdr_program_is_read_unless_it_goes_out_from_the_gpu() {
+    assert!(!reads_sixteen(true, true));
+    assert!(reads_sixteen(true, false));
+    assert!(reads_sixteen(false, true));
+    assert!(reads_sixteen(false, false));
+}
+
 /// `gpu_ms`: the HDR program's copy counts as reading, not waiting, beside the 8-bit
 /// program's own (an HDR program, or one read only for this machine's shared memory,
 /// said `read` 0, lab); never a negative wait.
@@ -517,15 +527,138 @@ fn pipelined_frames_come_one_behind() {
     assert_eq!(f, *pics[0]);
 }
 
+/// A program left to its receivers comes out with its sizes and no samples; each is read later,
+/// from where the GPU wrote it, as it was composed, while the compositor goes on: also the
+/// oldest, once more were made than there are buffers to compose into. The GPU has it meanwhile.
+#[test]
+fn a_program_read_later_is_the_one_composed() {
+    use idn_open_protocol::picture::SamplesLater as _;
+    let _one = crate::GPU_TESTS.lock_ok();
+    let (w, h) = (640, 360);
+    let Some(mut g) = gpu(w, h) else { return };
+    let pics: Vec<Arc<Frame>> = (0..4)
+        .map(|k| Arc::new(Frame::solid(w, h, Ycc(40 + 40 * k, 128, 128))))
+        .collect();
+    g.read_later = true;
+    g.share_program = true;
+    let mut f = Frame::black(1, 1);
+    let mut left = Vec::new();
+    for (k, p) in pics.iter().enumerate() {
+        let scene = Scene {
+            width: w,
+            height: h,
+            program: Layer::fitted(p.clone(), w, h),
+            transition: None,
+            ftb: 0.0,
+            pattern: None,
+            stinger: None,
+        };
+        if g.compose_next(&scene, &mut f).unwrap() {
+            assert!(f.y().is_empty(), "frame {k}: not read here");
+            assert!(g.program_on_gpu().is_some());
+            left.push(g.take_read_later().expect("left to be read"));
+            assert!(g.take_read_later().is_none(), "once");
+        }
+    }
+    assert_eq!((left.len(), g.read_backs()), (3, 0));
+    for (from, p) in left.iter().zip(&pics) {
+        let mut planes = [p.y(), p.cb(), p.cr()].map(|s| vec![0u8; s.len()]);
+        let mut places: Vec<&mut [u8]> = planes.iter_mut().map(|p| &mut p[..]).collect();
+        assert!(from.there() && from.read(&mut places));
+        assert_eq!(
+            [&planes[0][..], &planes[1], &planes[2]],
+            [p.y(), p.cb(), p.cr()]
+        );
+    }
+    assert_eq!(g.read_backs(), 3);
+}
+
+/// Without the extra frame each comes out of the turn it went in. One the GPU isn't done with is
+/// read in the turn after, and so are those after it until the GPU has been quick for as many
+/// turns as set (here three); and what is read out after a change to the pipeline and back is
+/// never an old one.
+#[test]
+fn a_frame_composed_in_its_own_turn_is_that_frame() {
+    let _one = crate::GPU_TESTS.lock_ok();
+    let (w, h) = (640, 360);
+    let Some(mut g) = gpu(w, h) else { return };
+    let pics: Vec<Arc<Frame>> = (0..5)
+        .map(|k| Arc::new(Frame::solid(w, h, Ycc(40 + 40 * k, 128, 128))))
+        .collect();
+    let scene = |p: &Arc<Frame>| Scene {
+        width: w,
+        height: h,
+        program: Layer::fitted(p.clone(), w, h),
+        transition: None,
+        ftb: 0.0,
+        pattern: None,
+        stinger: None,
+    };
+    let long = Duration::from_secs(1);
+    let mut own = OwnTurn::new(3, 3600);
+    let mut f = Frame::black(1, 1);
+    for (k, p) in pics.iter().enumerate() {
+        let came = g.compose_now(&scene(p), &mut f, long, &mut own, false);
+        assert_eq!(came, Ok(Came::This));
+        assert_eq!(f, **p, "frame {k}");
+    }
+    // One left there (as one the GPU wasn't done with is), overtaken by the next.
+    assert_eq!(g.compose_next(&scene(&pics[0]), &mut f), Ok(false));
+    assert_eq!(
+        g.compose_now(&scene(&pics[1]), &mut f, long, &mut own, false),
+        Ok(Came::This)
+    );
+    assert_eq!(f, *pics[1]);
+    // No time to look: whatever is read out is said as what it is.
+    let mut left = None;
+    for (k, p) in pics.iter().enumerate() {
+        let came = g.compose_now(&scene(p), &mut f, Duration::ZERO, &mut own, false);
+        match came.unwrap() {
+            Came::This => {
+                assert_eq!(f, **p, "frame {k}");
+                left = None;
+            }
+            Came::Before => {
+                let before = left.replace(k).expect("one was left there");
+                assert_eq!(f, *pics[before], "frame {k}");
+            }
+            Came::Nothing => assert_eq!(left.replace(k), None, "frame {k}"),
+        }
+    }
+    assert_eq!(g.take_last(&mut f), Ok(left.is_some()));
+    // One left there by a busy GPU, quick from then on: two come a turn late, the third itself.
+    assert_eq!(g.compose_next(&scene(&pics[0]), &mut f), Ok(false));
+    own.busy();
+    for (k, out) in [(1, 0), (2, 1), (3, 3), (4, 4)] {
+        let came = g.compose_now(&scene(&pics[k]), &mut f, long, &mut own, false);
+        assert_eq!(came == Ok(Came::This), out == k, "frame {k}");
+        assert_eq!(f, *pics[out], "frame {k}");
+    }
+}
+
 /// `want` (4:2:2) kept on `hand`'s device, as an input keeps its pictures.
 fn kept_on(hand: &idn_open_protocol::gpu::GpuHandIn, want: &Frame) -> Frame {
-    let (w, h) = (want.width, want.height);
-    let cw = Frame::chroma_width(w);
-    let (planes, size) = idn_open_protocol::gpu::slot_layout(&[
-        (w as u32, h as u32),
-        (cw as u32, h as u32),
-        (cw as u32, h as u32),
-    ]);
+    kept_as(hand, want, idn_open_protocol::picture::Depth::Eight)
+}
+
+/// `want` (4:2:2, with its alpha if it has one) kept on `hand`'s device in samples of `depth`,
+/// the 16-bit ones a little under a half off its levels.
+fn kept_as(
+    hand: &idn_open_protocol::gpu::GpuHandIn,
+    want: &Frame,
+    depth: idn_open_protocol::picture::Depth,
+) -> Frame {
+    use idn_open_protocol::shq::Fourcc;
+    let layout = match want.a {
+        Some(_) => Fourcc::Shq7,
+        None => Fourcc::Shq2,
+    };
+    let desc = PictureDesc {
+        depth,
+        bits: 8 * depth.bytes() as u8,
+        ..PictureDesc::eight(layout, want.width as u32, want.height as u32)
+    };
+    let (planes, size) = idn_open_protocol::gpu::slot_layout(&desc.plane_sizes(), depth);
     let buffer = hand.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("an input's picture"),
         size,
@@ -533,11 +666,15 @@ fn kept_on(hand: &idn_open_protocol::gpu::GpuHandIn, want: &Frame) -> Frame {
         mapped_at_creation: true,
     });
     let mut bytes = vec![0u8; size as usize];
-    for (p, src) in planes.iter().zip([want.y(), want.cb(), want.cr()]) {
+    let alpha = want.a.as_deref().unwrap_or_default();
+    let sample = depth.bytes() as usize;
+    for (p, src) in planes.iter().zip([want.y(), want.cb(), want.cr(), alpha]) {
         let pw = p.width as usize;
-        for r in 0..p.height as usize {
-            let at = p.offset as usize + r * p.row_bytes as usize;
-            bytes[at..at + pw].copy_from_slice(&src[r * pw..(r + 1) * pw]);
+        for (k, v) in src.iter().enumerate() {
+            let at = p.offset as usize + k / pw * p.row_bytes as usize + k % pw * sample;
+            // (Little-endian: the level in the upper byte.)
+            let wide = [if *v < 255 { 100 } else { 0 }, *v];
+            bytes[at..at + sample].copy_from_slice(&wide[2 - sample..]);
         }
     }
     buffer
@@ -546,11 +683,65 @@ fn kept_on(hand: &idn_open_protocol::gpu::GpuHandIn, want: &Frame) -> Frame {
         .unwrap()
         .copy_from_slice(&bytes);
     buffer.unmap();
-    let picture = idn_open_protocol::gpu::GpuPicture {
-        buffer: Arc::new(buffer),
-        planes,
-    };
+    let picture = GpuPicture::new(Arc::new(buffer), planes, desc);
     Frame::on_gpu(picture, hand.clone(), Arc::default())
+}
+
+/// A picture with alpha kept on the GPU, of 8 or 16 bits a sample, is taken from there, its
+/// alpha too: a scene keyed by it, and a stinger's clip over the program, are those of the
+/// same picture in memory.
+#[test]
+fn a_keyed_picture_on_the_gpu_is_taken_there() {
+    use crate::scene::{Item, ItemSource};
+    use idn_open_protocol::picture::Depth;
+    let _one = crate::GPU_TESTS.lock_ok();
+    let (w, h) = (640, 360);
+    let Some(mut g) = gpu(w, h) else { return };
+    let hand = g.hand_in();
+    let mut here = pattern(w, h, 3);
+    here.a = Some((0..w * h).map(|k| (k % w * 255 / (w - 1)) as u8).collect());
+    let here = Arc::new(here);
+    let under = Arc::new(pattern(w, h, 6));
+    let items = [0, 1].map(|id| Item {
+        source: ItemSource::Input(id),
+        ..Item::default()
+    });
+    let mut scenes = g.scene_drawer();
+    let mut both = |keyed: &Arc<Frame>| {
+        let pic = |id: u32| {
+            Some(if id == 0 {
+                under.clone()
+            } else {
+                keyed.clone()
+            })
+        };
+        let scene = scenes.render(w, h, &items, &pic, true, false).unwrap();
+        let bus = |p: &Arc<Frame>| Layer::fitted(p.clone(), w, h);
+        let program = g
+            .compose(&Scene {
+                width: w,
+                height: h,
+                program: bus(&under),
+                transition: Some((bus(&under), Kind::Stinger(0), 0.25)),
+                ftb: 0.0,
+                pattern: None,
+                stinger: Some(bus(keyed)),
+            })
+            .unwrap();
+        ((*scene).clone(), program)
+    };
+    let (scene, program) = both(&here);
+    assert!(max_diff(&scene, &under) > 0 && max_diff(&program, &under) > 0);
+    for depth in [Depth::Eight, Depth::Sixteen] {
+        let there = Arc::new(kept_as(&hand, &here, depth));
+        assert!(there.a.as_ref().is_some_and(Vec::is_empty));
+        let place = layout_of(&there, false);
+        let mut ways = PictureUpload::new(hand.clone(), crate::idct::Precision::F32);
+        assert!(matches!(ways.add(&there, 0, place, false), Way::OnGpu));
+        let (s, p) = both(&there);
+        assert_eq!(max_diff(&s, &scene), 0, "{depth:?}: a scene");
+        assert_eq!(max_diff(&p, &program), 0, "{depth:?}: a stinger");
+    }
 }
 
 /// A compositor made again on the first one's device (the frame clock started again after
@@ -1007,6 +1198,44 @@ fn the_hdr_program_in_420_is_p216_averaged_down() {
         }
         g.out_chroma = OutChroma::S422;
     }
+}
+
+/// A frame that is done is taken; one that isn't leaves the turn out, until the GPU has
+/// had its time and counts as failed.
+#[test]
+fn a_turn_goes_by_until_the_gpu_is_given_up() {
+    let ms = Duration::from_millis;
+    assert_eq!(turn(true, ms(1), WAIT), Turn::Go);
+    // (Done late is done.)
+    assert_eq!(turn(true, ms(5000), WAIT), Turn::Go);
+    assert_eq!(turn(false, ms(16), WAIT), Turn::Late);
+    assert_eq!(turn(false, ms(1999), WAIT), Turn::Late);
+    assert_eq!(turn(false, ms(2000), WAIT), Turn::Stuck);
+}
+
+/// With nothing in flight, or once the frame in flight is done, a turn goes on; the frame
+/// is still there to be read.
+#[test]
+fn a_frame_done_is_not_behind() {
+    let _one = crate::GPU_TESTS.lock_ok();
+    let (w, h) = (640, 360);
+    let Some(mut g) = gpu(w, h) else { return };
+    assert_eq!(g.behind(Duration::ZERO), Ok(false));
+    let pic = Arc::new(Frame::solid(w, h, Ycc(90, 128, 128)));
+    let scene = Scene {
+        width: w,
+        height: h,
+        program: Layer::fitted(pic.clone(), w, h),
+        transition: None,
+        ftb: 0.0,
+        pattern: None,
+        stinger: None,
+    };
+    let mut f = Frame::black(1, 1);
+    assert!(!g.compose_next(&scene, &mut f).unwrap());
+    assert_eq!(g.behind(WAIT), Ok(false));
+    assert!(g.take_last(&mut f).unwrap());
+    assert_eq!(f, *pic);
 }
 
 #[test]

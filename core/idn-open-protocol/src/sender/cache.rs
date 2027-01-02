@@ -2,7 +2,9 @@
 //! where the picture is there), scaled pictures, sound, and this machine's rings (§E.26,
 //! §E.27). The parts and their lock order: [`EncodeCache`].
 
+use super::queue::next_generation;
 use super::*;
+use crate::picture::Depth;
 
 impl ShqCache {
     const MAX: usize = 16;
@@ -93,14 +95,15 @@ impl ScaledPictures {
             .get_or_init(f, (w, h), || Arc::new(scaled(f, w, h)))
     }
 
-    /// `f`'s picture on the GPU (`gpu`'s) shrunk there to `w` × `h` (its planes sized as
-    /// [`scaled`](super::frames::scaled) sizes them, by whole factors), once per frame and
-    /// size however many receivers take it; `None` where it can't be (another factor, no
-    /// GPU): the CPU scales it, from its samples.
+    /// `f`'s picture on the GPU (`gpu`'s, which is `hand`) shrunk there to `w` × `h` (its
+    /// planes sized as [`scaled`](super::frames::scaled) sizes them, by whole factors), once
+    /// per frame and size however many receivers take it; `None` where it can't be (another
+    /// factor, no GPU): the CPU scales it, from its samples.
     #[cfg(feature = "gpu")]
     pub(super) fn gpu_for(
         &self,
         gpu: &GpuShq,
+        hand: &crate::gpu::GpuHandIn,
         f: &Arc<MediaFrame>,
         w: usize,
         h: usize,
@@ -112,7 +115,6 @@ impl ScaledPictures {
             return None;
         }
         self.gpu.get_or_init(f, (w, h), || {
-            let hand = gpu.hand()?;
             let shrink = {
                 let mut s = self.shrink.lock_ok();
                 let key = crate::gpu::device_key(&hand.device);
@@ -121,7 +123,7 @@ impl ScaledPictures {
                 }
                 s.as_ref().expect("made above").1.clone()
             };
-            let out = shrink.run(&hand, pic, &sizes[..n]);
+            let out = shrink.run(hand, pic, &sizes[..n]);
             if out.is_none() {
                 // Pictures with their samples again for a while (the CPU scales them).
                 gpu.missed_now();
@@ -138,8 +140,8 @@ impl SoundCache {
         &self,
         f: &Arc<MediaFrame>,
         key: AudioKey,
-        enc: impl FnOnce() -> Option<Vec<u8>>,
-    ) -> Option<Vec<u8>> {
+        enc: impl FnOnce() -> Option<Bytes>,
+    ) -> Option<Bytes> {
         self.sent.get_or_init(f, key, enc)
     }
 
@@ -165,14 +167,17 @@ impl SoundCache {
 
 /// Frames' numbers kept for this machine's rings by default (`IDN_MACHINE_NUMBERS`): a
 /// receiver's thread further behind than this many frames finds its frame unnumbered and
-/// leaves it out of the rings (stale). More than the blocks that may wait for it
-/// ([`FrameQueue::SOUND`]: 1500 of 32 samples at 96 kHz). Only this process's memory: not
-/// part of the rings' shared layout.
+/// leaves it out of the rings (stale). (Pictures: the sound is put in by one thread, and
+/// needs none.) Only this process's memory: not part of the rings' shared layout.
 const RING_NUMBERS: usize = 2048;
 
 /// The fewest and the most `IDN_MACHINE_NUMBERS` may set (each look-up walks the table).
 const RING_NUMBERS_MIN: usize = 64;
 const RING_NUMBERS_MAX: usize = 16384;
+
+/// The longest a receiver's thread waits for the GPU to copy a picture into its ring.
+#[cfg(feature = "gpu")]
+const GPU_COPY_LIMIT: Duration = Duration::from_secs(2);
 
 /// Frames' numbers kept: `IDN_MACHINE_NUMBERS` (64-16384), else [`RING_NUMBERS`]; read
 /// once per process.
@@ -212,28 +217,9 @@ impl MachineRings {
         n.1.push_back((Arc::downgrade(f), Arc::as_ptr(f) as usize, number));
     }
 
-    /// `sound`, the sound of `f` kept when a receiver's queue dropped its picture, numbered
-    /// as `f` was: unnumbered, it counted as written by another receiver's thread, and was
-    /// neither put in the sound ring nor sent. The rings then write it
-    /// once, or find it written already.
-    pub(super) fn number_like(&self, f: &Arc<MediaFrame>, sound: &Arc<MediaFrame>) {
-        if !self.is_live() {
-            return;
-        }
-        let Some(number) = self.number_of(f) else {
-            return;
-        };
-        let mut n = self.numbers.lock_ok();
-        let most = ring_numbers();
-        while n.1.len() >= most {
-            n.1.pop_front();
-        }
-        n.1.push_back((Arc::downgrade(sound), Arc::as_ptr(sound) as usize, number));
-    }
-
     /// `f`'s number as sent; `None` if it came before the rings were wanted, or is far
     /// behind.
-    fn number_of(&self, f: &Arc<MediaFrame>) -> Option<u64> {
+    pub(super) fn number_of(&self, f: &Arc<MediaFrame>) -> Option<u64> {
         let addr = Arc::as_ptr(f) as usize;
         let n = self.numbers.lock_ok();
         n.1.iter()
@@ -245,9 +231,90 @@ impl MachineRings {
     /// `f`'s picture in this output's picture ring for receivers on this machine (§E.26),
     /// written once however many receivers ask, and never after a newer one; a ring too
     /// small for it is replaced by a larger one (a new generation, offered again). Its
-    /// 16-bit planes go in beside the 8-bit ones while a receiver wants them.
+    /// 16-bit planes go in beside the 8-bit ones while a receiver wants them, unless every
+    /// reader takes it from the GPU ring in 16 bits.
+    ///
+    /// On a receiver's own thread: a copy of it on the GPU is waited for here, not on the
+    /// application's thread.
     pub(super) fn picture(&self, f: &Arc<MediaFrame>) -> InRing {
+        #[cfg(feature = "gpu")]
+        if let Some(number) = self.number_of(f) {
+            self.settle(number);
+        }
         self.picture_by(f, None)
+    }
+
+    /// The copies on the GPU of the pictures up to `number` waited for ([`GPU_COPY_LIMIT`])
+    /// and their slots stamped, then the receivers told of pictures put in the picture
+    /// ring meanwhile. A copy that isn't done in time is never read as its picture.
+    #[cfg(feature = "gpu")]
+    pub(super) fn settle(&self, number: u64) {
+        let _settling = self.settling.lock_ok();
+        loop {
+            // (Taken out one by one: the application's thread notes the next ones meanwhile.)
+            let copy = {
+                let mut m = self.rings.lock_ok();
+                let due = m.gpu_pending.front().is_some_and(|c| c.at.number <= number);
+                if due { m.gpu_pending.pop_front() } else { None }
+            };
+            let Some(copy) = copy else {
+                break;
+            };
+            let done = copy.work.wait(GPU_COPY_LIMIT);
+            self.stamp(&copy, done);
+        }
+        let mut m = self.rings.lock_ok();
+        let mut newest = None;
+        while let Some(&(n, seq)) = m.unrung.front()
+            && n <= number
+        {
+            m.unrung.pop_front();
+            newest = Some(seq);
+        }
+        if let Some(seq) = newest {
+            m.ring_the_bell(seq);
+        }
+    }
+
+    /// Stamps `copy`'s slot as holding its picture (`done`), or as holding none.
+    #[cfg(feature = "gpu")]
+    fn stamp(&self, copy: &GpuCopy, done: bool) {
+        if let Some(stamp) = copy.control.gpu_stamp(copy.at.slot as usize) {
+            // (Not when the slot has been given to a later picture meanwhile.)
+            let _ = stamp.compare_exchange(
+                copy.at.gseq * 2 + 1,
+                if done { copy.at.gseq * 2 } else { 0 },
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        }
+        if !done {
+            crate::log::log("machine: a picture on the GPU wasn't copied in time");
+            self.rings.lock_ok().gpu_written.retain(|e| *e != copy.at);
+        }
+    }
+
+    /// This GPU can't be used for the rings: not tried again, unless another was given since
+    /// they were at `turn`.
+    #[cfg(feature = "gpu")]
+    pub(super) fn gpu_fails(&self, turn: u64) {
+        let mut m = self.rings.lock_ok();
+        m.gpu_failed |= m.gpu_turn == turn;
+    }
+
+    /// The application has another GPU, or none: the GPU ring goes, and whether the GPU can
+    /// share is asked anew. (What went may have to be waited for: [`LeftGpu::done`].)
+    #[cfg(feature = "gpu")]
+    pub(super) fn let_go_gpu(&self) -> LeftGpu {
+        let mut m = self.rings.lock_ok();
+        let there = m.gpu.is_some();
+        let rings = there.then(|| m.change_gpu(None));
+        m.gpu_turn = next_generation();
+        m.gpu_failed = false;
+        LeftGpu {
+            _rings: rings,
+            copies: std::mem::take(&mut m.gpu_pending),
+        }
     }
 
     /// As [`picture`](Self::picture), `f`'s planes having their sizes only and `fill`
@@ -260,6 +327,17 @@ impl MachineRings {
         let Some(number) = self.number_of(f) else {
             return InRing::Stale;
         };
+        self.put(number, f, fill)
+    }
+
+    /// `f`'s picture put in the picture ring as frame `number`
+    /// ([`picture_by`](Self::picture_by)).
+    pub(super) fn put(
+        &self,
+        number: u64,
+        f: &Arc<MediaFrame>,
+        fill: Option<&mut crate::machine::PlaneFill>,
+    ) -> InRing {
         // The pictures one after another; `rings` only to look and to note, not for the
         // copy (a sound block waited for a whole picture).
         let _putting = self.putting.lock_ok();
@@ -270,17 +348,31 @@ impl MachineRings {
         if m.pictures_written.back().is_some_and(|e| e.0 > number) {
             return InRing::Stale;
         }
-        let eight = if fill.is_some() {
-            crate::machine::PIC_HEAD
-                + f.planes.iter().map(|p| p.width * p.height).sum::<usize>()
-                + f.metadata.as_deref().map_or(0, str::len)
+        // (8 bits not made yet: by their sizes, and made only once they are to be written.)
+        let eight = if fill.is_some() || !f.planes.is_made() {
+            let samples: usize = f.planes.sizes().iter().map(|(w, h)| w * h).sum();
+            crate::machine::PIC_HEAD + samples + f.metadata.as_deref().map_or(0, str::len)
         } else {
             crate::machine::picture_bytes(&f.planes, f.metadata.as_deref())
         };
+        // Its slot in the GPU ring, what the samples there are kept in, and whether it came
+        // with more than 8 bits.
+        #[cfg(feature = "gpu")]
+        let there = m.gpu_written.iter().find(|e| e.number == number);
+        #[cfg(feature = "gpu")]
+        let gpu = there.map(|e| ((e.slot, e.gseq), e.depth, e.deep));
+        #[cfg(feature = "gpu")]
+        let turn = m.gpu_turn;
+        #[cfg(not(feature = "gpu"))]
+        let gpu: Option<((u32, u64), Depth, bool)> = None;
+        let gpu_depth = gpu.map_or(Depth::Eight, |g| g.1);
+        // Every reader has its 16 bits there: none are copied here.
+        let all_sixteen = gpu_depth == Depth::Sixteen && m.cpu_takers == 0;
         // (Not when they would make it larger than a slot may be.)
         let precise = f.precise.as_deref().map(Vec::as_slice).filter(|v| {
             fill.is_none()
                 && m.precise_users > 0
+                && !all_sixteen
                 && crate::machine::slot_can_hold(eight + crate::machine::precise_bytes(v))
         });
         let need = eight + precise.map_or(0, crate::machine::precise_bytes);
@@ -298,27 +390,45 @@ impl MachineRings {
                 (Arc::new(r), true)
             }
         };
-        let Some(control) = m.control() else {
+        if m.control().is_none() {
             return InRing::No;
-        };
-        #[cfg(feature = "gpu")]
-        let gpu = m.gpu_written.iter().find(|e| e.0 == number).map(|e| e.1);
-        #[cfg(not(feature = "gpu"))]
-        let gpu = None;
+        }
         // Every reader takes it on the GPU: its samples aren't copied here at all.
         let gpu_only = gpu.is_some() && m.cpu_takers == 0 && precise.is_none();
+        // Its samples were to be read from the GPU's memory, which a newer picture has by now:
+        // it came too late. (A ring just made is offered with the next.)
+        if fill.is_none() && f.planes.taken_back() && !gpu_only {
+            return InRing::Stale;
+        }
         // No samples to write for those that read them here (a picture on the GPU only).
         if fill.is_none() && f.samples_missing() && !gpu_only {
             if new {
                 // (Offered all the same: a receiver reading it is what makes the samples
                 // wanted.)
                 m.pic = Some(ring);
-                m.generation += 1;
+                m.generation = next_generation();
             }
             return InRing::No;
         }
         m.pic_seq += 1;
         let seq = m.pic_seq;
+        drop(m);
+        // Samples still in memory the GPU wrote: from there straight into the slot while only
+        // receivers of this ring want them, else into this memory once for everyone. On this
+        // receiver's thread, and with the rings free.
+        let later = fill.is_none() && !gpu_only && f.planes.is_later();
+        let straight = f.planes.straight().filter(|_| later);
+        if later && straight.is_none() && !f.planes.bring() {
+            return InRing::Stale;
+        }
+        // (Written nowhere, or read into the slot: 8 bits aren't made for their sizes.)
+        let sizes;
+        let planes: &[Plane] = if straight.is_some() || (gpu_only && !f.planes.is_made()) {
+            sizes = crate::picture::sizes_only(&f.planes.sizes());
+            &sizes
+        } else {
+            &f.planes
+        };
         let parts = crate::machine::Parts {
             fourcc: f.fourcc,
             width: f.width,
@@ -326,17 +436,20 @@ impl MachineRings {
             frame_rate: f.frame_rate,
             timecode: f.timecode,
             timestamp: f.timestamp,
-            planes: &f.planes,
+            planes,
             precise,
-            high_precision: f.precise.is_some(),
+            high_precision: f.precise.is_some() || gpu.is_some_and(|g| g.2),
             metadata: f.metadata.as_deref(),
-            gpu,
+            gpu: gpu.map(|g| g.0),
+            gpu_depth,
             gpu_only,
         };
-        drop(m);
-        let put = match fill {
-            Some(fill) => crate::machine::put_picture_filled(&ring, seq, &parts, fill),
-            None => crate::machine::put_picture(&ring, seq, &parts),
+        let put = match (fill, straight) {
+            (Some(fill), _) => crate::machine::put_picture_filled(&ring, seq, &parts, fill),
+            (None, Some(from)) => {
+                crate::machine::put_picture_filled(&ring, seq, &parts, |p| from.read(p))
+            }
+            (None, None) => crate::machine::put_picture(&ring, seq, &parts),
         };
         let mut m = self.rings.lock_ok();
         // (The numbers began again: the last receiver went meanwhile, and the rings with
@@ -344,15 +457,39 @@ impl MachineRings {
         if m.pic_seq != seq {
             return InRing::No;
         }
+        // (Its first picture is in a GPU ring that went meanwhile: it would be looked for in
+        // the next one.)
+        #[cfg(feature = "gpu")]
+        if new && gpu.is_some() && m.gpu_turn != turn {
+            return InRing::No;
+        }
         // A new ring is there for the receivers from its first picture on.
         if new {
             m.pic = Some(ring);
-            m.generation += 1;
+            m.generation = next_generation();
         }
         if !put {
-            return InRing::No;
+            // (Taken back just before it was read: too late, as above.)
+            return if straight.is_some() {
+                InRing::Stale
+            } else {
+                InRing::No
+            };
         }
-        control.publish(false, seq);
+        // While its copy on the GPU isn't done, the receivers are told by the first
+        // receiver's thread that takes it on (`settle`).
+        #[cfg(feature = "gpu")]
+        let waits = m.gpu_pending.iter().any(|c| c.at.number == number);
+        #[cfg(not(feature = "gpu"))]
+        let waits = false;
+        if waits {
+            if m.unrung.len() >= 8 {
+                m.unrung.pop_front();
+            }
+            m.unrung.push_back((number, seq));
+        } else {
+            m.ring_the_bell(seq);
+        }
         if m.pictures_written.len() >= 8 {
             m.pictures_written.pop_front();
         }
@@ -371,38 +508,63 @@ impl MachineRings {
         self.rings.lock_ok().precise_written.contains(&seq)
     }
 
-    /// `f`'s sound in this output's sound ring (§E.26), as [`picture`](Self::picture) does.
-    pub(super) fn sound(&self, f: &Arc<MediaFrame>) -> InRing {
-        let Some(number) = self.number_of(f) else {
-            return InRing::Stale;
-        };
-        let mut m = self.rings.lock_ok();
-        if let Some(&(_, seq)) = m.sound_written.iter().find(|e| e.0 == number) {
-            return InRing::At(seq);
-        }
-        if m.sound_written.back().is_some_and(|e| e.0 > number) {
-            return InRing::Stale;
-        }
+    /// Whether picture `seq` of the ring, one of the last few, is in the GPU ring in 16 bits.
+    #[cfg(feature = "gpu")]
+    pub(super) fn has_sixteen_on_gpu(&self, seq: u64) -> bool {
+        let m = self.rings.lock_ok();
+        let number = m.pictures_written.iter().find(|e| e.1 == seq).map(|e| e.0);
+        m.gpu_written
+            .iter()
+            .any(|e| Some(e.number) == number && e.depth == Depth::Sixteen)
+    }
+
+    /// Whether `f`'s picture, or a later one, may be in the GPU ring in 16 bits: a receiver
+    /// that takes 8 there, counted just now, isn't told to read from `f`'s on. (The next
+    /// picture put in has 8 for it.)
+    #[cfg(feature = "gpu")]
+    pub(super) fn sixteen_from(&self, f: &Arc<MediaFrame>) -> bool {
+        let number = self.number_of(f).unwrap_or_default();
+        let last = self.rings.lock_ok().gpu_sixteen;
+        last > 0 && last >= number
+    }
+
+    /// `f`'s sound put in this output's sound ring (§E.26): its number there, and the
+    /// generation that ring came with. Called once for each block, by the thread that sends
+    /// the output's sound and nobody else. `None`: not there (no ring yet, or a block too
+    /// large for it): the ring it needs is asked for, which a receiver's own thread makes
+    /// ([`ready_sound`](Self::ready_sound)), and the block goes over the connections. (One too
+    /// large for any ring does for good.)
+    ///
+    /// Where the blocks became so short that the ring holds too little of them, one with more
+    /// slots is asked for too, once this one is full of those. They go into it until then.
+    pub(super) fn sound(&self, f: &MediaFrame) -> Option<(u64, u64)> {
         let need =
             crate::machine::sound_bytes(&f.audio, f.metadata.as_deref(), f.account.is_some());
-        if m.sound.as_ref().is_none_or(|r| !r.fits(need)) {
-            // Room for longer blocks than this one (a source's block length varies).
-            let Ok(r) = crate::machine::Ring::create(
-                "idn-machine-a",
-                need.max(64 << 10),
-                crate::machine::AUDIO_SLOTS,
-            ) else {
-                return InRing::No;
-            };
-            m.sound = Some(Arc::new(r));
-            m.generation += 1;
-        }
-        let Some(control) = m.control() else {
-            return InRing::No;
+        let samples = f.audio.first().map_or(0, |c| c.len());
+        let wanted = crate::machine::sound_ring(need, samples, f.sample_rate);
+        let ask = || {
+            if let Some((bytes, slots)) = wanted {
+                let ring = ((bytes as u64) << 16) | slots as u64;
+                self.sound_need.fetch_max(ring, Ordering::Relaxed);
+            }
         };
+        let mut m = self.rings.lock_ok();
+        let ring = m.sound.clone().filter(|r| r.fits(need));
+        let Some((ring, control)) = ring.zip(m.control.clone()) else {
+            ask();
+            return None;
+        };
+        m.sound_short = if wanted.is_some_and(|(_, slots)| slots > ring.slots()) {
+            m.sound_short + 1
+        } else {
+            0
+        };
+        if m.sound_short >= ring.slots() {
+            m.sound_short = 0;
+            ask();
+        }
         m.sound_seq += 1;
         let seq = m.sound_seq;
-        let ring = m.sound.clone().expect("made above");
         if !crate::machine::put_sound(
             &ring,
             seq,
@@ -413,19 +575,61 @@ impl MachineRings {
             f.metadata.as_deref(),
             f.account.as_ref(),
         ) {
-            return InRing::No;
+            return None;
         }
         control.publish(true, seq);
-        if m.sound_written.len() >= 64 {
-            m.sound_written.pop_front();
+        Some((seq, m.sound_since))
+    }
+
+    /// Whether a block of sound found no ring that holds it.
+    pub(super) fn sound_wanted(&self) -> bool {
+        self.sound_need.load(Ordering::Relaxed) > 0
+    }
+
+    /// Makes the sound ring a block asked for ([`sound`](Self::sound)), a new generation. On
+    /// a receiver's own thread: shared memory is never made on the sound's.
+    pub(super) fn ready_sound(&self) {
+        if !self.sound_wanted() {
+            return;
         }
-        m.sound_written.push_back((number, seq));
-        InRing::At(seq)
+        // (Several receivers' threads come for the same one.)
+        let _one = self.making_sound.lock_ok();
+        let asked = self.sound_need.swap(0, Ordering::Relaxed);
+        let (bytes, slots) = ((asked >> 16) as usize, (asked & 0xffff) as usize);
+        let old = {
+            let m = self.rings.lock_ok();
+            m.sound.as_ref().map(|r| (r.slot_bytes(), r.slots()))
+        };
+        if bytes == 0 || old.is_some_and(|o| o.0 >= bytes && o.1 >= slots) {
+            return;
+        }
+        // With what the one before held too, where there is room for both: a source whose block
+        // length varies has one ring soon, not another at each turn.
+        let (bytes, slots) = old
+            .map(|o| (o.0.max(bytes), o.1.max(slots)))
+            .filter(|both| both.0 * both.1 <= crate::machine::MAX_SOUND_RING)
+            .unwrap_or((bytes, slots));
+        let Ok(ring) = crate::machine::Ring::with_slots("idn-machine-a", bytes, slots) else {
+            return;
+        };
+        let _old = {
+            let mut m = self.rings.lock_ok();
+            // (The last receiver went meanwhile: nobody to make it for.)
+            if m.users == 0 || m.control().is_none() {
+                return;
+            }
+            m.generation = next_generation();
+            m.sound_since = m.generation;
+            m.sound_short = 0;
+            m.sound.replace(Arc::new(ring))
+        };
     }
 
     /// `f`'s picture, which the application has on its GPU (`gpu`'s) in `src` (planes
-    /// `from`), copied into this output's GPU ring for receivers on this machine that take
-    /// it there (§E.27), now: the application may use `src` again as soon as this returns.
+    /// `from`, and what their samples are kept in), copied into this output's GPU ring for
+    /// receivers on this machine that take it there (§E.27): handed to the GPU, not waited
+    /// for. The application may use `src` again as soon as this returns (the GPU keeps the
+    /// order of what it is given).
     /// The ring is made while receivers on this machine may use the rings (so it is in
     /// their offer); pictures go in once one of them takes them on the GPU.
     #[cfg(feature = "gpu")]
@@ -433,7 +637,7 @@ impl MachineRings {
         &self,
         gpu: &GpuShq,
         f: &Arc<MediaFrame>,
-        src: &wgpu::Buffer,
+        src: (&wgpu::Buffer, Depth),
         from: &[crate::gpu::PlaneAt],
     ) {
         if !self.is_live() {
@@ -442,62 +646,173 @@ impl MachineRings {
         let Some(number) = self.number_of(f) else {
             return;
         };
-        let Some(hand) = gpu.hand() else {
+        let Some(hand) = gpu.hand_for(f) else {
             return;
         };
+        self.put_gpu(number, &hand, src, from, Depth::Sixteen);
+    }
+
+    /// The picture in `src` (planes `from`, on `hand`'s GPU) put in the GPU ring as frame
+    /// `number` ([`gpu_picture`](Self::gpu_picture)). Whether it is there, or on its way:
+    /// to be waited for ([`settle`](Self::settle)) before a receiver is told of it.
+    ///
+    /// The ring is made on that GPU for the picture's own depth, `most` at most, and offered
+    /// so; the picture goes in with 16 bits while every receiver that reads there takes them,
+    /// else rounded to 8.
+    #[cfg(feature = "gpu")]
+    pub(super) fn put_gpu(
+        &self,
+        number: u64,
+        hand: &crate::gpu::GpuHandIn,
+        (src, src_depth): (&wgpu::Buffer, Depth),
+        from: &[crate::gpu::PlaneAt],
+        most: Depth,
+    ) -> bool {
         let sizes: Vec<(u32, u32)> = from.iter().map(|p| (p.width, p.height)).collect();
-        let (to, need) = crate::gpu::slot_layout(&sizes);
-        let (ring, slot, gseq, control) = {
-            let mut m = self.rings.lock_ok();
-            if m.gpu_failed {
-                return;
+        let bytes = |depth| crate::gpu::slot_layout(&sizes, depth).1;
+        // (One too large for a slot in 16 bits goes in 8.)
+        let sixteen = (src_depth, most) == (Depth::Sixteen, Depth::Sixteen)
+            && bytes(Depth::Sixteen) <= crate::gpu::MAX_SLOT_BYTES;
+        let offered = if sixteen {
+            Depth::Sixteen
+        } else {
+            Depth::Eight
+        };
+        let need = bytes(offered);
+        let device = crate::gpu::device_key(&hand.device);
+        let (ring, at, control) = {
+            let fits = |r: &Arc<crate::gpu::GpuRing>| {
+                r.is_on(device)
+                    && r.slot_bytes() >= need
+                    && (!sixteen || r.depth() == Depth::Sixteen)
+            };
+            let (failed, there, turn) = {
+                let m = self.rings.lock_ok();
+                (m.gpu_failed, m.gpu.as_ref().is_some_and(fits), m.gpu_turn)
+            };
+            if failed {
+                return false;
             }
-            if m.gpu.as_ref().is_none_or(|r| r.slot_bytes() < need) {
-                match crate::gpu::GpuRing::create(&hand, need) {
+            if !there {
+                // (Made with the rings free: their lock is the sound's too.)
+                match crate::gpu::GpuRing::create(hand, need, offered) {
                     Ok(r) => {
-                        m.gpu = Some(Arc::new(r));
-                        m.generation += 1;
+                        let _old = {
+                            let mut m = self.rings.lock_ok();
+                            // (The application's GPU is another now.)
+                            if m.gpu_turn != turn {
+                                return false;
+                            }
+                            m.change_gpu(Some(Arc::new(r)))
+                        };
                     }
                     Err(e) => {
                         crate::log::log(&format!(
                             "machine: pictures on the GPU: {e}; through shared memory"
                         ));
-                        m.gpu_failed = true;
-                        return;
+                        self.gpu_fails(turn);
+                        return false;
                     }
                 }
             }
+            let mut m = self.rings.lock_ok();
             if m.gpu_takers == 0 {
-                return;
+                return false;
             }
             let Some(control) = m.control() else {
-                return;
+                return false;
             };
+            // Every slot still being copied into (no receiver's thread came by, or the GPU
+            // is far behind): a slot whose copy is done is stamped here, without waiting;
+            // with none done this picture isn't put there.
+            if m.gpu_pending.len() >= crate::gpu::GPU_SLOTS {
+                if !m.gpu_pending.front().is_some_and(|c| c.work.done()) {
+                    return false;
+                }
+                if let Some(copy) = m.gpu_pending.pop_front() {
+                    // (Takes no lock for one that is done.)
+                    self.stamp(&copy, true);
+                }
+            }
             m.gpu_seq += 1;
             let gseq = m.gpu_seq;
-            let slot = (gseq % crate::gpu::GPU_SLOTS as u64) as usize;
-            (m.gpu.clone().expect("made above"), slot, gseq, control)
+            let all = m.gpu_takers_sixteen == m.gpu_takers;
+            let depth = if sixteen && all {
+                // (Noted here, with the takers looked at: one counted after this sees it.)
+                m.gpu_sixteen = number;
+                Depth::Sixteen
+            } else {
+                Depth::Eight
+            };
+            let at = InGpuRing {
+                number,
+                slot: (gseq % crate::gpu::GPU_SLOTS as u64) as u32,
+                gseq,
+                depth,
+                deep: src_depth == Depth::Sixteen,
+            };
+            let Some(ring) = m.gpu.clone().filter(fits) else {
+                // (The last receiver went meanwhile, and the rings with it, or the GPU is
+                // another.)
+                return false;
+            };
+            (ring, at, control)
         };
+        let slot = at.slot as usize;
         let Some(stamp) = control.gpu_stamp(slot) else {
-            return;
+            return false;
         };
-        stamp.store(gseq * 2 + 1, Ordering::Release);
-        if let Err(e) = ring.write(slot, src, from, &to) {
-            // Never read as this picture.
-            stamp.store(0, Ordering::Release);
-            crate::log::log(&format!("machine: a picture on the GPU: {e}"));
-            return;
-        }
-        stamp.store(gseq * 2, Ordering::Release);
+        stamp.store(at.gseq * 2 + 1, Ordering::Release);
+        let (to, _) = crate::gpu::slot_layout(&sizes, at.depth);
+        let work = match ring.write(slot, (src, src_depth), from, (&to, at.depth)) {
+            Ok(work) => work,
+            Err(e) => {
+                // Never read as this picture.
+                stamp.store(0, Ordering::Release);
+                crate::log::log(&format!("machine: a picture on the GPU: {e}"));
+                return false;
+            }
+        };
+        self.copying(GpuCopy {
+            at,
+            control,
+            work,
+            ring: Some(ring),
+        })
+    }
+
+    /// Notes `copy` as on its way into the GPU ring. Not as in it when that ring went
+    /// meanwhile (`false`): then it is only waited for.
+    #[cfg(feature = "gpu")]
+    pub(super) fn copying(&self, copy: GpuCopy) -> bool {
         let mut m = self.rings.lock_ok();
-        if m.gpu_written.len() >= 8 {
-            m.gpu_written.pop_front();
+        let there = copy
+            .ring
+            .as_ref()
+            .is_none_or(|r| m.gpu.as_ref().is_some_and(|g| Arc::ptr_eq(g, r)));
+        if there {
+            if m.gpu_written.len() >= 8 {
+                m.gpu_written.pop_front();
+            }
+            m.gpu_written.push_back(copy.at);
         }
-        m.gpu_written.push_back((number, (slot as u32, gseq)));
+        m.gpu_pending.push_back(copy);
+        there
+    }
+
+    /// The generation of the rings while there is something in them to offer.
+    pub(super) fn generation(&self) -> Option<u64> {
+        let m = self.rings.lock_ok();
+        (m.pic.is_some() || m.sound.is_some()).then_some(m.generation)
     }
 
     /// The rings' offer to a receiver on this machine: (generation, the message).
     pub(super) fn offer(&self) -> Option<(u64, String)> {
+        self.offer_with("")
+    }
+
+    /// [`offer`](Self::offer) with `more` attributes in the message.
+    pub(super) fn offer_with(&self, more: &str) -> Option<(u64, String)> {
         let mut m = self.rings.lock_ok();
         let control = m.control()?;
         #[cfg(feature = "gpu")]
@@ -511,9 +826,86 @@ impl MachineRings {
                 &control,
                 m.pic.as_deref(),
                 m.sound.as_deref(),
-                &gpu,
+                &(gpu + more),
             ),
         ))
+    }
+}
+
+#[cfg(feature = "gpu")]
+impl LeftGpu {
+    /// Waits for what was being copied into it, then lets it go.
+    pub(super) fn done(self) {
+        for copy in &self.copies {
+            copy.work.wait(GPU_COPY_LIMIT);
+        }
+    }
+}
+
+#[cfg(feature = "gpu")]
+impl TheirGpu {
+    /// The application gave `hand`. Whether it is another than before (one whose device can't
+    /// be told apart is).
+    pub(super) fn give(&mut self, hand: Option<crate::gpu::GpuHandIn>) -> bool {
+        let key = |h: &Option<crate::gpu::GpuHandIn>| {
+            h.as_ref().map(|h| crate::gpu::device_key(&h.device))
+        };
+        let other = match (key(&self.hand), key(&hand)) {
+            (None, None) => false,
+            (Some(Some(old)), Some(Some(new))) => old != new,
+            _ => true,
+        };
+        if other {
+            self.since = Some(Instant::now());
+        }
+        self.hand = hand;
+        other
+    }
+
+    /// The GPU that `f`'s picture is on, if it is on one: none for a frame handed to the sender
+    /// before the application gave this one.
+    pub(super) fn for_frame(&self, f: &MediaFrame) -> Option<crate::gpu::GpuHandIn> {
+        let before = match (self.since, f.handed) {
+            (Some(since), Some(handed)) => handed < since,
+            _ => false,
+        };
+        self.hand.clone().filter(|_| !before)
+    }
+}
+
+impl EncodeCache {
+    /// The application has another GPU, or none: what is known of the one before is
+    /// forgotten, and the rings on it go. What may have to be waited for is left to
+    /// [`let_go_gpu`](Self::let_go_gpu) and given back ([`LeftGpu::done`]).
+    #[cfg(feature = "gpu")]
+    pub(super) fn another_gpu(&self) -> Vec<LeftGpu> {
+        self.gpu.ok.store(false, Ordering::Relaxed);
+        self.gpu.said.store(false, Ordering::Relaxed);
+        *self.gpu.failed.lock_ok() = None;
+        *self.gpu.missed.lock_ok() = None;
+        self.gpu.warmed.lock_ok().clear();
+        let mut left = self.small.let_go_gpu();
+        left.push(self.machine.let_go_gpu());
+        left
+    }
+
+    /// What was made on a GPU the application no longer gives is let go of. Waits for an
+    /// encode there: not on the application's thread.
+    #[cfg(feature = "gpu")]
+    pub(super) fn let_go_gpu(&self) {
+        {
+            let mut g = self.gpu.encoder.lock_ok();
+            let now = self.gpu.hand();
+            let now = now.and_then(|h| crate::gpu::device_key(&h.device));
+            if g.as_ref().is_some_and(|(k, _)| k.is_none() || *k != now) {
+                *g = None;
+                self.gpu.ok.store(false, Ordering::Relaxed);
+            }
+        }
+        *self.gpu.narrow.lock_ok() = None;
+        self.gpu.eight.clear();
+        *self.scaled.shrink.lock_ok() = None;
+        self.scaled.gpu.clear();
     }
 }
 
@@ -521,45 +913,95 @@ impl MachineRings {
 impl GpuShq {
     /// The application's GPU, when it gave it.
     pub(super) fn hand(&self) -> Option<crate::gpu::GpuHandIn> {
-        self.hand.lock_ok().clone()
+        self.hand.lock_ok().hand.clone()
     }
 
-    /// The GPU couldn't encode or shrink a picture just now.
+    /// [`TheirGpu::for_frame`] of the one there is now.
+    pub(super) fn hand_for(&self, f: &MediaFrame) -> Option<crate::gpu::GpuHandIn> {
+        self.hand.lock_ok().for_frame(f)
+    }
+
+    /// `f`'s picture on the GPU in 8 bits a sample: as it is, or rounded there, once
+    /// however many take it so. `None` where it isn't there or couldn't be.
+    pub(super) fn eight(&self, f: &Arc<MediaFrame>) -> Option<crate::gpu::GpuPicture> {
+        let pic = f.gpu.as_ref()?;
+        match pic.desc.depth {
+            Depth::Eight => Some(pic.clone()),
+            Depth::Sixteen => self
+                .eight
+                .get_or_init(f, (), || self.narrowed(&self.hand_for(f)?, pic)),
+        }
+    }
+
+    /// `pic`, of 16 bits a sample, rounded to 8 on `hand`, the application's GPU. `None` where
+    /// it can't be: pictures come with their samples again for a while.
+    fn narrowed(
+        &self,
+        hand: &crate::gpu::GpuHandIn,
+        pic: &crate::gpu::GpuPicture,
+    ) -> Option<crate::gpu::GpuPicture> {
+        let narrow = {
+            let mut n = self.narrow.lock_ok();
+            let key = crate::gpu::device_key(&hand.device);
+            if n.as_ref().is_none_or(|(k, _)| key.is_none() || *k != key) {
+                *n = Some((key, Arc::new(crate::gpu::PlaneNarrow::new(&hand.device))));
+            }
+            n.as_ref().expect("made above").1.clone()
+        };
+        let out = narrow.run(hand, pic).ok();
+        if out.is_none() {
+            self.missed_now();
+        }
+        out
+    }
+
+    /// The GPU couldn't encode, shrink or round a picture just now.
     fn missed_now(&self) {
         *self.missed.lock_ok() = Some(Instant::now());
     }
 
-    /// The encoder made in `g` (the `encoder` lock, held) from `hand`, if it isn't yet.
-    fn make_in(
-        &self,
-        g: &mut Option<Result<crate::shq::gpu_encode::GpuShqEncoder, ()>>,
-        hand: &crate::gpu::GpuHandIn,
-    ) {
-        if g.is_none() {
-            *g = Some(make_gpu_shq(hand));
-            self.ok.store(matches!(*g, Some(Ok(_))), Ordering::Relaxed);
+    /// The encoder made in `g` (the `encoder` lock, held) from `hand`, if there is none of
+    /// that GPU yet.
+    fn make_in(&self, g: &mut Option<EncoderThere>, hand: &crate::gpu::GpuHandIn) {
+        let key = crate::gpu::device_key(&hand.device);
+        if g.as_ref().is_none_or(|(k, _)| *k != key) {
+            *g = Some((key, self.make(hand)));
+            self.ok
+                .store(matches!(*g, Some((_, Ok(_)))), Ordering::Relaxed);
         }
     }
 
-    /// `pic` encoded as SpeedHQ on the application's GPU, where the picture is (§E.27): no
-    /// read-back and none of the CPU's cores; `None` where it can't (the CPU encodes).
+    /// Whether pictures of `fourcc` at `width` × `height` are encoded on the application's GPU:
+    /// their layout, and what one of its buffers holds. (Without a GPU: by the layout.)
+    pub(super) fn takes(&self, fourcc: Fourcc, width: usize, height: usize) -> bool {
+        let most = self
+            .hand()
+            .map_or(u64::MAX, |h| crate::shq::gpu_idct::most_bytes(&h.device));
+        crate::shq::gpu_encode::fits(fourcc, width, height, most)
+    }
+
+    /// `pic`, `f`'s picture at some size, encoded as SpeedHQ on the application's GPU, where
+    /// the picture is (§E.27): no read-back and none of the CPU's cores; one of 16 bits a
+    /// sample from all of them, at high precision (§3.9.5). `None` where it can't (the CPU
+    /// encodes).
     pub(super) fn encode(
         &self,
+        f: &MediaFrame,
         pic: &crate::gpu::GpuPicture,
         fourcc: Fourcc,
         width: usize,
         height: usize,
         opt: &EncodeOptions,
     ) -> Option<Vec<u8>> {
-        if !crate::node::video::shq_on_gpu_allowed() {
+        // (One it never takes is no miss: the GPU goes on with the others.)
+        if !crate::node::video::shq_on_gpu_allowed() || !self.takes(fourcc, width, height) {
             return None;
         }
         let mut g = self.encoder.lock_ok();
-        if g.is_none() {
-            let hand = self.hand()?;
-            self.make_in(&mut g, &hand);
-        }
-        let e = g.as_mut()?.as_mut().ok()?;
+        // (Asked with the encoder held: one of another GPU is never given the picture.)
+        let hand = self.hand_for(f)?;
+        self.make_in(&mut g, &hand);
+        let e = g.as_mut()?.1.as_mut().ok()?;
         if !self.said.swap(true, Ordering::Relaxed) {
             crate::log::log("SpeedHQ encoded on the GPU, from the pictures there");
         }
@@ -570,11 +1012,39 @@ impl GpuShq {
         out
     }
 
+    /// The encoder on the GPU, or `Err` (logged) when it can't be made there now: SpeedHQ is
+    /// then encoded on the CPU, the device's other users carry on, and it is made again
+    /// after a while ([`warm_size`](Self::warm_size)).
+    fn make(
+        &self,
+        hand: &crate::gpu::GpuHandIn,
+    ) -> Result<crate::shq::gpu_encode::GpuShqEncoder, ()> {
+        crate::shq::gpu_encode::GpuShqEncoder::new(hand).map_err(|e| {
+            let wait = self
+                .failed
+                .lock_ok()
+                .get_or_insert_with(idn_common::backoff::Retry::of_gpu)
+                .failed(Instant::now());
+            let next = wait.map_or(String::new(), |w| {
+                format!("; tried again in {} s", w.as_secs_f64().round())
+            });
+            crate::log::log(&format!(
+                "SpeedHQ on the CPU: the GPU's encoder failed ({e}){next}"
+            ));
+        })
+    }
+
     /// Makes the encoder ahead of the first receiver that needs it (see
-    /// [`Sender::use_gpu`](super::Sender::use_gpu)).
-    pub(super) fn warm(&self, hand: &crate::gpu::GpuHandIn) {
+    /// [`Sender::use_gpu`](super::Sender::use_gpu)), also when it couldn't be made before.
+    pub(super) fn warm(&self) {
         let mut g = self.encoder.lock_ok();
-        self.make_in(&mut g, hand);
+        let Some(hand) = self.hand() else {
+            return;
+        };
+        if matches!(*g, Some((_, Err(())))) {
+            *g = None;
+        }
+        self.make_in(&mut g, &hand);
     }
 
     /// A blank picture of `f`'s size encoded on the GPU once, apart, the first time that
@@ -588,9 +1058,17 @@ impl GpuShq {
         {
             return;
         }
-        let sizes: Vec<(u32, u32)> = f.planes[..3]
+        // It couldn't be made earlier and its wait is over: made again, apart.
+        let again = |r: &mut idn_common::backoff::Retry| r.due(Instant::now());
+        if self.failed.lock_ok().as_mut().is_some_and(again) {
+            let gpu = self.clone();
+            let _ = std::thread::Builder::new()
+                .name("idn-gpu-shq-warm".into())
+                .spawn(move || gpu.warm());
+        }
+        let sizes: Vec<(u32, u32)> = f.planes.sizes()[..3]
             .iter()
-            .map(|p| (p.width as u32, p.height as u32))
+            .map(|&(w, h)| (w as u32, h as u32))
             .collect();
         let key = (f.width, f.height, f.fourcc);
         {
@@ -600,26 +1078,31 @@ impl GpuShq {
             }
             w.push(key);
         }
+        if !self.takes(f.fourcc, f.width, f.height) {
+            crate::log::log(&format!(
+                "SpeedHQ on the CPU: a picture of {}x{} is too large for this GPU's buffers",
+                f.width, f.height
+            ));
+            return;
+        }
         let gpu = self.clone();
         let _ = std::thread::Builder::new()
             .name("idn-gpu-shq-warm".into())
             .spawn(move || {
+                let mut g = gpu.encoder.lock_ok();
                 let Some(hand) = gpu.hand() else {
                     return;
                 };
-                let (planes, bytes) = crate::gpu::slot_layout(&sizes);
-                let pic = crate::gpu::GpuPicture {
-                    buffer: Arc::new(hand.device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("SpeedHQ warm-up"),
-                        size: bytes,
-                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                        mapped_at_creation: false,
-                    })),
-                    planes,
-                };
-                let mut g = gpu.encoder.lock_ok();
+                let (planes, bytes) = crate::gpu::slot_layout(&sizes, Depth::Eight);
+                let buffer = hand.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("SpeedHQ warm-up"),
+                    size: bytes,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                });
+                let pic = crate::gpu::GpuPicture::eight(Arc::new(buffer), planes);
                 gpu.make_in(&mut g, &hand);
-                if let Some(Ok(e)) = g.as_mut() {
+                if let Some((_, Ok(e))) = g.as_mut() {
                     let _ = e.encode(&pic, key.2, key.0, key.1, &EncodeOptions::default());
                 }
             });
@@ -655,7 +1138,8 @@ impl<K: PartialEq, V: Clone, const CAP: usize> PerFrame<K, V, CAP> {
         let addr = Arc::as_ptr(f) as usize;
         let cell = {
             let mut c = self.entries.lock_ok();
-            let found = c.iter().find(|e| {
+            // (The newest first: that is the one asked for, nearly always.)
+            let found = c.iter().rev().find(|e| {
                 e.addr == addr
                     && e.key == key
                     && e.frame.upgrade().is_some_and(|x| Arc::ptr_eq(&x, f))
@@ -683,17 +1167,12 @@ impl<K: PartialEq, V: Clone, const CAP: usize> PerFrame<K, V, CAP> {
         };
         cell.get_or_init(make).clone()
     }
-}
 
-/// The GPU's SpeedHQ encoder, or `Err` (logged) when this GPU can't run it: SpeedHQ is then
-/// encoded on the CPU, and the device's other users carry on.
-#[cfg(feature = "gpu")]
-fn make_gpu_shq(hand: &crate::gpu::GpuHandIn) -> Result<crate::shq::gpu_encode::GpuShqEncoder, ()> {
-    crate::shq::gpu_encode::GpuShqEncoder::new(hand).map_err(|e| {
-        crate::log::log(&format!(
-            "SpeedHQ on the CPU: the GPU's encoder failed ({e})"
-        ));
-    })
+    /// Lets go of them all.
+    #[cfg(feature = "gpu")]
+    pub(super) fn clear(&self) {
+        self.entries.lock_ok().clear();
+    }
 }
 
 #[cfg(test)]

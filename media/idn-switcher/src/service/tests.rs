@@ -401,6 +401,65 @@ fn a_waiting_shot_is_never_out_of_the_saved_inputs() {
     svc.close(Duration::from_secs(1));
 }
 
+/// How the program is mixed: what is asked for is said in the state and kept for the next
+/// start, where what the host gives wins over it; what can't be is refused, and nothing of it
+/// taken. Without a GPU the mix stays on the coded samples, and says why.
+#[test]
+fn the_mixing_setting_is_kept_and_said() {
+    let dir = idn_common::testing::TempDir::new("switcher-mixing");
+    let svc = small_service(&dir);
+    let said = |svc: &Service| svc.state()["mixing"].clone();
+    let m = said(&svc);
+    assert_eq!(
+        (&m["setting"], &m["mode"]),
+        (&json!("auto"), &json!("coded"))
+    );
+    assert_eq!((&m["knee"], &m["peak_nits"]), (&json!(1.0), &json!(1000.0)));
+    assert!(
+        m["why"].as_str().is_some_and(|w| w.contains("the CPU")),
+        "{m}"
+    );
+    assert!(m["waiting"].is_null() && m["trial_ms"].is_null(), "{m}");
+    let set = |v: Value| svc.command("compositor_mixing", &v);
+    set(json!({"setting": "linear", "knee": 0.75, "peak_nits": 4000.0})).unwrap();
+    for bad in [
+        json!({"setting": "light"}),
+        json!({"setting": 1}),
+        json!({"setting": "coded", "knee": 2.0}),
+        json!({"peak_nits": 100.0}),
+    ] {
+        assert!(set(bad.clone()).is_err(), "{bad}");
+    }
+    let m = said(&svc);
+    assert_eq!(
+        (&m["setting"], &m["mode"]),
+        (&json!("linear"), &json!("coded"))
+    );
+    assert_eq!(
+        (&m["knee"], &m["peak_nits"]),
+        (&json!(0.75), &json!(4000.0))
+    );
+    svc.close(Duration::from_secs(1));
+    drop(svc);
+    // The next start has it before its engine does.
+    let svc = small_service(&dir);
+    let m = said(&svc);
+    assert_eq!(
+        (&m["setting"], &m["knee"]),
+        (&json!("linear"), &json!(0.75))
+    );
+    svc.close(Duration::from_secs(1));
+    drop(svc);
+    let svc = Service::start(ServiceConfig {
+        mixing: Some(crate::mixing::MixingSetting::Coded),
+        ..small_config(&dir, SwitcherConfig::default().stop_wait)
+    })
+    .unwrap();
+    let m = said(&svc);
+    assert_eq!((&m["setting"], &m["knee"]), (&json!("coded"), &json!(0.75)));
+    svc.close(Duration::from_secs(1));
+}
+
 /// Every save of what the folder keeps waits for the one under way: none writes an older
 /// look over a newer one.
 #[test]
@@ -408,14 +467,17 @@ fn saves_wait_for_the_one_under_way() {
     let dir = idn_common::testing::TempDir::new("switcher-saves");
     let svc = small_service(&dir);
     type Save = (&'static str, fn(&Service));
-    let saves: [Save; 9] = [
+    let saves: [Save; 12] = [
         ("multiview", Service::save_multiview),
         ("mixes", Service::save_mixes),
         ("sources", Service::save_sources),
         ("screens", Service::save_screens),
         ("monitor", Service::save_monitor),
         ("chroma", Service::save_chroma),
+        ("mixing", Service::save_mixing),
         ("clock", Service::save_clock),
+        ("delay memory", Service::save_delay_memory),
+        ("network", Service::save_network),
         ("recordings", Service::save_recordings),
         ("timers", Service::save_timers),
     ];
@@ -886,6 +948,59 @@ fn a_new_input_whose_file_doesnt_open_in_time_waits_in_its_place() {
     svc.close(Duration::from_secs(1));
 }
 
+/// A title whose picture doesn't answer in time holds up no command: a new one has its place
+/// and waits there, one on air keeps its layers and is changed once the picture is there, a
+/// field set meanwhile kept.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn a_title_whose_picture_doesnt_answer_in_time_changes_later() {
+    use idn_common::testing::wait_until;
+    let dir = idn_common::testing::TempDir::new("switcher-title-wait");
+    let svc = Service::start(ServiceConfig {
+        open_wait: Some(Duration::from_millis(100)),
+        ..small_config(&dir, SwitcherConfig::default().stop_wait)
+    })
+    .unwrap();
+    let (server, url) = silent_server("a.jpg");
+    let plain = json!({"layers": [], "fields": {"name": "before"}});
+    let add = json!({"label": "Name", "title": plain});
+    let id = svc.command("add_input", &add).unwrap()["id"].clone();
+    let number = id.as_u64().unwrap() as u32;
+    let with_logo = json!({"id": id, "layers": [{"type": "picture", "file": url}],
+        "fields": {"name": "before"}});
+    let begun = Instant::now();
+    let said = svc.command("title", &with_logo).unwrap();
+    assert_eq!(said, json!({"waiting": NOT_ANSWERED}));
+    let new = json!({"label": "Logo", "title": {"layers": with_logo["layers"]}});
+    let added = svc.command("add_input", &new).unwrap();
+    assert_eq!(added["waiting"], NOT_ANSWERED);
+    assert!(
+        begun.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        begun.elapsed()
+    );
+    let set = json!({"id": id, "fields": {"name": "after"}});
+    svc.command("title_fields", &set).unwrap();
+    assert_eq!(svc.sw.title_to_keep(number)["layers"], json!([]));
+    answer(server, Frame::solid(64, 36, Ycc(120, 128, 128)).jpeg(90));
+    let changed = wait_until(Duration::from_secs(60), || {
+        svc.sw.title_to_keep(number)["layers"][0]["file"] == url
+    });
+    assert!(changed, "{}", svc.sw.title_to_keep(number));
+    assert_eq!(svc.sw.title_to_keep(number)["fields"]["name"], "after");
+    assert!(wait_until(Duration::from_secs(60), || {
+        retry(&svc);
+        svc.unrestored.lock_ok().is_empty()
+    }));
+    // Not a title: refused at once, with nothing read.
+    let colour = svc
+        .command("add_input", &json!({"colour": "#ff0000"}))
+        .unwrap();
+    let wrong = json!({"id": colour["id"], "layers": with_logo["layers"]});
+    assert!(svc.command("title", &wrong).is_err());
+    svc.close(Duration::from_secs(1));
+}
+
 /// Work on a disk that hangs is given up at the limit and told so; work that ends in time
 /// gives what it found.
 #[test]
@@ -1332,6 +1447,7 @@ fn who_may_run_each_command() {
         "remove_input",
         "rename_input",
         "input_delay",
+        "input_fields",
         "title",
         "title_fields",
         "title_row",
@@ -1348,7 +1464,10 @@ fn who_may_run_each_command() {
         "multiview",
         "publish_program",
         "compositor_chroma",
+        "compositor_mixing",
         "clock",
+        "delay_memory",
+        "mdns_fallback",
         "preview",
         "program",
         "cut",
@@ -1527,6 +1646,33 @@ fn a_null_wait_for_the_network_is_unchanged() {
     svc.close(Duration::from_secs(1));
 }
 
+/// `audio` takes how much of its own way's delay a source is waited for on top, alone and with the
+/// source; null is unchanged, and what is no such share is refused and changes nothing.
+#[test]
+fn the_share_on_top_of_the_sounds_delay_is_set_and_told() {
+    let dir = idn_common::testing::TempDir::new("switcher-net-safety");
+    let svc = small_service(&dir);
+    let told = || svc.state()["audio"]["net_safety_pct"].clone();
+    assert_eq!(told(), json!(5));
+    for (given, then) in [
+        (json!({"net_safety_pct": 0}), 0),
+        (json!({"net_safety_pct": 12}), 12),
+        (json!({"net_safety_pct": null}), 12),
+        (json!({"source": "none", "net_safety_pct": 50}), 50),
+    ] {
+        svc.command("audio", &given)
+            .unwrap_or_else(|e| panic!("{given}: {e}"));
+        assert_eq!(told(), json!(then), "{given}");
+    }
+    for wrong in [json!(51), json!(-1), json!(2.5), json!("5")] {
+        let given = json!({"source": "program", "net_safety_pct": wrong});
+        assert!(svc.command("audio", &given).is_err(), "{given}");
+        assert_eq!(told(), json!(50), "{given}");
+        assert_eq!(svc.state()["audio"]["source"], json!("none"), "{given}");
+    }
+    svc.close(Duration::from_secs(1));
+}
+
 /// A new global layer undone, redone and undone again takes itself away, never the input
 /// whose number is the layer's; one removed comes back in the scenes it was in, in its place.
 #[test]
@@ -1631,6 +1777,7 @@ fn a_recording() -> idn_ffmpeg::gateway::DestinationStatus {
         id: 1,
         target: "/recordings/program.mp4".into(),
         state: idn_ffmpeg::gateway::State::Live,
+        encode: 1,
         bytes: 1_000_000,
         reconnects: 0,
         dropped: 0,
@@ -1873,6 +2020,11 @@ fn recordings_go_in_the_place_set() {
         .unwrap();
     let e = svc.command("recordings", &json!({"iso_back_after_s": 0}));
     assert_eq!(e.unwrap_err(), "iso_back_after_s: 1 to 3600 seconds");
+    assert_eq!(svc.state()["recordings"]["own_encoder"], Value::Null);
+    let e = svc.command("recordings", &json!({"own_encoder": "yes"}));
+    assert_eq!(e.unwrap_err(), "recordings: own_encoder: true or false");
+    svc.command("recordings", &json!({"own_encoder": true}))
+        .unwrap();
     let both = json!({"recordings_place": "library", "timecode": "drop"});
     assert!(svc.command("recordings", &both).is_err());
     assert_eq!(shown(&svc).0, "folder", "nothing set by a refused command");
@@ -1881,7 +2033,8 @@ fn recordings_go_in_the_place_set() {
     let svc = small_service(&dir);
     assert_eq!(shown(&svc).0, "folder");
     let kept = json!({"timecode": "utc", "iso_gives_way": true,
-        "iso_gives_way_after_s": 2.0, "iso_back_after_s": 45.0, "start_again": true,
+        "iso_gives_way_after_s": 2.0, "iso_back_after_s": 45.0, "own_encoder": true,
+        "start_again": true,
         "back_on_air": true});
     assert_eq!(svc.state()["recordings"], kept);
     svc.command("recordings", &json!({"recordings_place": "library"}))
@@ -2889,6 +3042,48 @@ fn go_back_and_follow_on_fire_the_right_cue() {
     cmd("cue_go", json!({}));
     assert!(at() == Some(5) && fired(5));
     assert!(svc.command("cue_go", &json!({})).is_err(), "at its end");
+    svc.close(Duration::from_secs(1));
+}
+
+/// A cue made the next one after the follow time has passed isn't fired by itself: stood by on
+/// at the show's end, added there, or the follow time set once it is past.
+#[test]
+fn a_cue_ready_after_the_follow_time_waits_for_go() {
+    let dir = idn_common::testing::TempDir::new("switcher-follow-spent");
+    let svc = small_service(&dir);
+    let cmd = |name: &str, v: Value| svc.command(name, &v).unwrap();
+    let at = || svc.show.lock_ok().current.map(|(k, _)| k);
+    // (Longer than the follow time and some rounds of the thread that looks.)
+    let later = || std::thread::sleep(Duration::from_millis(500));
+    cmd(
+        "show_set",
+        json!({"show": {"name": "Sunday", "cues": [
+            {"name": "One"},
+            {"name": "Two", "follow": 0.1},
+        ]}}),
+    );
+    cmd("cue_fire", json!({"n": 2}));
+    later();
+    cmd("cue_standby", json!({"n": 1}));
+    later();
+    assert_eq!(at(), Some(1), "stood by on, not fired");
+
+    cmd("cue_fire", json!({"n": 2}));
+    later();
+    cmd("cue_add", json!({"cue": {"name": "Three"}}));
+    later();
+    assert_eq!(at(), Some(1), "added, not fired");
+
+    cmd("cue_fire", json!({"n": 1}));
+    later();
+    cmd("cue_update", json!({"n": 1, "cue": {"follow": 0.1}}));
+    later();
+    assert_eq!(at(), Some(0), "set once past, not fired");
+    // Fired again, it follows on, and the one after too.
+    cmd("cue_fire", json!({"n": 1}));
+    idn_common::testing::wait_for("the cues that follow on", Duration::from_secs(10), || {
+        at() == Some(2)
+    });
     svc.close(Duration::from_secs(1));
 }
 

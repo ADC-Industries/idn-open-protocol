@@ -224,6 +224,42 @@ fn what_a_card_was_wrongly_said_to_take_is_not_held() {
     assert!((need - usual).abs() < MS, "needs {need} ns, plays {usual}");
 }
 
+/// On top of a long way comes a share of it, and the fixed room alone where that is asked
+/// for or the wait is set by hand.
+#[test]
+fn the_room_on_top_is_a_share_of_a_long_delay() {
+    for (safety, wait, want) in [
+        (Safety::default(), NetWait::Auto, 1_750_000),
+        (Safety::default().alone(), NetWait::Auto, 300_000),
+        (Safety::default(), NetWait::Fixed(35 * MS), 300_000),
+    ] {
+        let mut rig = Rig::new();
+        rig.end.set_safety(safety);
+        rig.end.set_wait(wait);
+        // (2 ms on its way and numbers 33 ms old: 35 ms. Its block of 5 ms is not counted.)
+        rig.run(4_000, Some(33 * MS));
+        let needs = rig.end.shared.needs.now();
+        assert_eq!(needs.part(Part::Network), 35 * MS, "{wait:?}");
+        assert_eq!(needs.part(Part::Safety), want, "{wait:?}");
+    }
+}
+
+/// The share as the variable says it; what is none leaves the usual one.
+#[test]
+fn the_share_on_top_is_read_as_a_percentage() {
+    for (says, pct) in [
+        (None, 5),
+        (Some("0"), 0),
+        (Some(" 12 "), 12),
+        (Some("50"), 50),
+        (Some("51"), 5),
+        (Some("-1"), 5),
+        (Some("much"), 5),
+    ] {
+        assert_eq!(safety_from(says), Safety::of_pct(pct), "{says:?}");
+    }
+}
+
 /// The wait for the network changed while it plays: longer or shorter, it is there at once. A
 /// shorter one again right after that is moved to slowly, until 3 s after the last time. The
 /// sound goes on through all of it, and what the network asks for stays known.

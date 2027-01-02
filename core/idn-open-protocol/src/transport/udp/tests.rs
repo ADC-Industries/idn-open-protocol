@@ -107,22 +107,14 @@ fn packets_are_byte_for_byte_the_reference() {
         1_078_000,
     ];
     let mut packets = Packets::default();
-    for data_packet in [NDI_DATA_PACKET, NDI_DATA_PACKET - 61] {
-        for start in [0u16, 32, u16::MAX - 47] {
-            let (mut a, mut b) = (start, start);
-            for &n in &sizes {
-                let msg = message(n);
-                let mut c = a;
-                let want = packetize_reference(&msg, 0x0102_0304, &mut a, data_packet);
-                packets.cut(&msg, 0x0102_0304, &mut b, data_packet);
-                assert_eq!(packets.joined(&msg), want, "{n} bytes, {data_packet}");
-                assert_eq!(a, b, "sequence after {n} bytes");
-                assert_eq!(
-                    packetize_sized(&msg, 0x0102_0304, &mut c, data_packet),
-                    want
-                );
-                assert_eq!(c, a);
-            }
+    for start in [0u16, 32, u16::MAX - 47] {
+        let (mut a, mut b) = (start, start);
+        for &n in &sizes {
+            let msg = message(n);
+            let want = packetize_reference(&msg, 0x0102_0304, &mut a, NDI_DATA_PACKET);
+            packets.cut(&msg, 0x0102_0304, &mut b, Form::Ndi);
+            assert_eq!(packets.joined(&msg), want, "{n} bytes");
+            assert_eq!(a, b, "sequence after {n} bytes");
         }
     }
 }
@@ -143,7 +135,7 @@ fn packets_sent_are_the_reference_datagrams() {
     assert_eq!(want.len(), 80);
     let mut packets = Packets::default();
     packets
-        .send_message(&tx, rx.local_addr().unwrap(), &msg, 7, &mut seq)
+        .send_message(&tx, rx.local_addr().unwrap(), &msg, 7, &mut seq, Form::Ndi)
         .unwrap();
     let mut buf = [0u8; MAX_PACKET];
     for (i, w) in want.iter().enumerate() {
@@ -527,4 +519,356 @@ fn packet_buffers_used_again_carry_nothing_over() {
     let got: Vec<Frame> = out.into_iter().map(Result::unwrap).collect();
     assert_eq!(got, want);
     assert_eq!(r.stats.recovered, 40);
+}
+
+/// Most bytes of a message in one packet.
+const ROOM: usize = NDI_DATA_PACKET - HEADER;
+
+/// A frame whose message is `n` bytes.
+fn frame_of(n: usize, tag: u8) -> Frame {
+    let f = frame(n - frame(0, tag).encode().len(), tag);
+    assert_eq!(f.encode().len(), n);
+    f
+}
+
+fn short(f: &Frame, seq: &mut u16) -> Vec<Vec<u8>> {
+    packetize_short(&f.encode(), 9, seq, NDI_DATA_PACKET)
+}
+
+/// What a receiver makes of `packets`, and its counts.
+fn received<'a>(packets: impl IntoIterator<Item = &'a Vec<u8>>) -> (Vec<Frame>, UdpStats) {
+    let mut r = UdpReassembler::new(9, Limits::default());
+    let mut out = Vec::new();
+    packets.into_iter().for_each(|p| r.push(p, &mut out));
+    (out.into_iter().map(Result::unwrap).collect(), r.stats)
+}
+
+/// A small block of sound is two datagrams, the second in effect a copy of the first: their
+/// bytes.
+#[test]
+fn a_small_message_is_two_datagrams() {
+    let (mut seq, f) = (0x0102, frame_of(240, 7));
+    let p = short(&f, &mut seq);
+    assert_eq!((p.len(), seq), (2, 0x0104));
+    let msg = f.encode();
+    // First and last, place 0.
+    let data = [&[0x02u8, 0x01, 0x0b, 9, 0, 0, 0][..], &msg].concat();
+    assert_eq!(p[0], data);
+    // Parity after 1 data packet: its XOR is that packet, then the length.
+    let parity = [
+        &[0x03u8, 0x01, 0x1c, 9, 0, 0, 0][..],
+        &data,
+        &[240u8, 0, 0, 0],
+    ]
+    .concat();
+    assert_eq!(p[1], parity);
+    let (got, stats) = received(&p);
+    assert_eq!(got, [f]);
+    assert_eq!((stats.packets, stats.messages, stats.lost), (2, 1, 0));
+}
+
+/// Through a tunnel no datagram is larger than the smallest MTU tunnels have takes, parity
+/// packets and IPv6's headers (40 and 8 bytes) included, and the messages arrive, one packet of
+/// each lost. On any other path they are as large as NDI's.
+#[test]
+fn packets_through_a_tunnel_are_not_split() {
+    use idn_common::net::Path;
+    let form = Form::short_over(Path::Tunnel);
+    for path in [Path::Local, Path::Wired, Path::Wireless, Path::Unknown] {
+        assert_eq!(Form::short_over(path), Form::Short(NDI_DATA_PACKET));
+    }
+    let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    rx.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let to = rx.local_addr().unwrap();
+    let (mut packets, mut seq, mut buf) = (Packets::default(), 0, [0u8; MAX_PACKET]);
+    let room = TUNNEL_DATA_PACKET - HEADER;
+    for (n, data) in [
+        (240, 1u16),
+        (room, 1),
+        (room + 1, 2),
+        (1400, 2),
+        (15 * room, 15),
+        (20_000, 17),
+        (30 * room, 30),
+    ] {
+        let (f, first) = (frame_of(n, 3), seq);
+        packets
+            .send_message(&tx, to, &f.encode(), 9, &mut seq, form)
+            .unwrap();
+        assert_eq!(seq - first, data + data.div_ceil(15), "{n} bytes");
+        let mut came = Vec::new();
+        for _ in first..seq {
+            let len = rx.recv(&mut buf).unwrap();
+            assert!(len + 40 + 8 <= 1280, "{n} bytes: a datagram of {len}");
+            came.push(buf[..len].to_vec());
+        }
+        assert_eq!(received(&came).0, std::slice::from_ref(&f), "{n} bytes");
+        assert_eq!(received(&came[1..]).0, [f], "{n} bytes, the first lost");
+    }
+}
+
+/// Messages of every size around a packet's and a group's bounds: as many packets as they need
+/// and no more, each group's places and sizes as they say, and the whole message back.
+#[test]
+fn short_messages_of_every_size_arrive() {
+    // (Bytes, data packets.)
+    let sizes = [
+        (100, 1usize),
+        (ROOM - 1, 1),
+        (ROOM, 1),
+        (ROOM + 1, 2),
+        (2 * ROOM, 2),
+        (14 * ROOM + 1, 15),
+        (15 * ROOM, 15),
+        (15 * ROOM + 1, 16),
+        (16 * ROOM, 16),
+        (30 * ROOM, 30),
+        (30 * ROOM + 1, 31),
+        (31 * ROOM, 31),
+    ];
+    let (mut seq, mut all, mut want) = (5u16, Vec::new(), Vec::new());
+    for (k, (bytes, data)) in sizes.into_iter().enumerate() {
+        let f = frame_of(bytes, k as u8);
+        let first = seq;
+        let p = short(&f, &mut seq);
+        assert_eq!(p.len(), data + data.div_ceil(15), "{bytes} bytes");
+        assert_eq!(seq, first + p.len() as u16);
+        assert!(p.iter().all(|p| p.len() <= NDI_DATA_PACKET + 11));
+        // All of one size but the last, which is no larger, and not empty.
+        let of: Vec<usize> = (p.iter().filter(|p| p[2] & FLAG_PARITY == 0))
+            .map(|p| p.len())
+            .collect();
+        assert!(of[..data - 1].iter().all(|l| *l == of[0]), "{of:?}");
+        assert!((HEADER + 1..=of[0]).contains(&of[data - 1]), "{of:?}");
+        let parities = p.iter().filter(|p| p[2] & FLAG_PARITY != 0).count();
+        assert_eq!(parities, data.div_ceil(15), "{bytes} bytes");
+        assert_eq!(
+            received(&p).0,
+            std::slice::from_ref(&f),
+            "{bytes} bytes alone"
+        );
+        all.extend(p);
+        want.push(f);
+    }
+    let (got, stats) = received(&all);
+    assert_eq!(got, want);
+    assert_eq!((stats.recovered, stats.lost), (0, 0));
+    assert_eq!(stats.packets, all.len() as u64);
+}
+
+/// Any one packet of a group lost, its parity included, loses nothing: in groups of one data
+/// packet, of some and full ones, and one in every group of a message at once.
+#[test]
+fn one_loss_in_a_short_group_is_repaired() {
+    for bytes in [100, ROOM + 7, 15 * ROOM - 3, 15 * ROOM + 1, 33 * ROOM] {
+        let frames: Vec<Frame> = (0..3).map(|i| frame_of(bytes, i)).collect();
+        let mut seq = 0;
+        let sent: Vec<_> = frames.iter().map(|f| short(f, &mut seq)).collect();
+        let parity = |p: &Vec<u8>| p[2] & FLAG_PARITY != 0;
+        for lost in 0..sent[1].len() {
+            let middle = sent[1].iter().enumerate().filter(|(i, _)| *i != lost);
+            let (got, stats) = received(
+                (sent[0].iter())
+                    .chain(middle.map(|(_, p)| p))
+                    .chain(&sent[2]),
+            );
+            assert_eq!(got, frames, "{bytes} bytes, packet {lost}");
+            let repaired = u64::from(!parity(&sent[1][lost]));
+            assert_eq!(
+                (stats.recovered, stats.lost),
+                (repaired, 0),
+                "packet {lost}"
+            );
+            assert_eq!(stats.dropped_messages, 0);
+        }
+        // The first packet of every group.
+        let kept = (sent.iter().flatten()).filter(|p| p[2] >> 4 != 0 || parity(p));
+        let (got, stats) = received(kept);
+        assert_eq!(got, frames, "{bytes} bytes, each group's first lost");
+        assert_eq!((stats.lost, stats.dropped_messages), (0, 0));
+    }
+}
+
+/// Two losses in a group lose its message, counted once, and no other: whichever two they are,
+/// those that leave the group's size unknown too.
+#[test]
+fn two_losses_in_a_short_group_lose_one_message() {
+    for bytes in [100, 2 * ROOM, 5 * ROOM, 15 * ROOM, 17 * ROOM] {
+        let frames: Vec<Frame> = (0..8).map(|i| frame_of(bytes, i)).collect();
+        let mut seq = 0;
+        let sent: Vec<_> = frames.iter().map(|f| short(f, &mut seq)).collect();
+        // (The last group of message 3.)
+        let all = sent[3].len();
+        let start = all - 1 - usize::from(sent[3][all - 1][2] >> 4);
+        for a in start..all {
+            for b in a + 1..all {
+                let mut sent = sent.clone();
+                sent[3].remove(b);
+                sent[3].remove(a);
+                let (got, stats) = received(sent.iter().flatten());
+                let want: Vec<&Frame> = (0..8).filter(|i| *i != 3).map(|i| &frames[i]).collect();
+                assert_eq!(got.iter().collect::<Vec<_>>(), want, "{bytes}: {a}, {b}");
+                assert_eq!(stats.dropped_messages, 1, "{bytes}: {a}, {b}");
+                let data = if b == all - 1 { 1 } else { 2 };
+                assert_eq!(stats.lost, data, "{bytes}: {a}, {b}");
+            }
+        }
+    }
+}
+
+/// Small messages lost whole, several in a row: the next one comes out as soon as three packets
+/// came past them, and the count says at least one is gone.
+#[test]
+fn small_messages_lost_whole_hold_the_next_up_for_three_packets() {
+    let mut seq = 0;
+    let sent: Vec<_> = (0..20).map(|i| short(&frame(200, i), &mut seq)).collect();
+    let mut r = UdpReassembler::new(9, Limits::default());
+    let mut out = Vec::new();
+    for p in sent[..5].iter().chain(&sent[9..10]).flatten() {
+        r.push(p, &mut out);
+    }
+    assert_eq!(out.len(), 5, "two packets past the gap: waited for");
+    r.push(&sent[10][0], &mut out);
+    assert_eq!(out.len(), 7, "9 and 10");
+    sent[11..]
+        .iter()
+        .flatten()
+        .for_each(|p| r.push(p, &mut out));
+    assert_eq!(out.len(), 16);
+    assert_eq!((r.stats.lost, r.stats.dropped_messages), (4, 1));
+}
+
+/// Packets that overtake others, within a message and from the next one, change nothing.
+#[test]
+fn short_packets_out_of_order_arrive_in_order() {
+    let mut seq = 0;
+    let sizes = [
+        200,
+        200,
+        200,
+        3000,
+        200,
+        15 * ROOM,
+        200,
+        200,
+        16 * ROOM,
+        200,
+    ];
+    let frames: Vec<Frame> = (sizes.iter().cycle().take(40).enumerate())
+        .map(|(i, n)| frame(*n, i as u8))
+        .collect();
+    let sent: Vec<Vec<u8>> = (frames.iter()).flat_map(|f| short(f, &mut seq)).collect();
+    // (The first packet says where the stream starts.)
+    for step in 2..9 {
+        let mut p = sent.clone();
+        (1..p.len() - 1)
+            .step_by(step)
+            .for_each(|i| p.swap(i, i + 1));
+        let (got, stats) = received(&p);
+        assert_eq!(got, frames, "one in {step} swapped");
+        assert_eq!((stats.lost, stats.dropped_messages), (0, 0));
+    }
+    // Small messages swapped whole.
+    let mut seq = 0;
+    let frames: Vec<Frame> = (0..20).map(|i| frame(200, i)).collect();
+    let mut sent: Vec<_> = frames.iter().map(|f| short(f, &mut seq)).collect();
+    (1..19).step_by(3).for_each(|i| sent.swap(i, i + 1));
+    let (got, stats) = received(sent.iter().flatten());
+    assert_eq!(got, frames);
+    assert_eq!((stats.lost, stats.dropped_messages), (0, 0));
+}
+
+/// Sequence numbers that wrap, anywhere in a group, with one packet in each group lost.
+#[test]
+fn short_groups_go_on_over_the_sequences_end() {
+    let frames: Vec<Frame> = (0..30).map(|i| frame(100 + i * 997, i as u8)).collect();
+    for start in 65_400..65_420 {
+        let mut seq = start as u16;
+        let sent: Vec<_> = frames.iter().flat_map(|f| short(f, &mut seq)).collect();
+        assert!(seq < 1000, "wrapped");
+        let (got, stats) = received(&sent);
+        assert_eq!((got, stats.lost), (frames.clone(), 0), "from {start}");
+        let kept = (sent.iter()).filter(|p| p[2] >> 4 != 0 || p[2] & FLAG_PARITY != 0);
+        let (got, stats) = received(kept);
+        assert_eq!((got, stats.lost), (frames.clone(), 0), "from {start}");
+        assert!(stats.recovered >= 30);
+    }
+}
+
+/// A sender that starts again at 0 is followed, and joining in the middle of a message loses
+/// only that one, uncounted.
+#[test]
+fn a_short_stream_starts_again_and_is_joined_late() {
+    let run = |tags: std::ops::Range<u8>| -> Vec<Vec<u8>> {
+        let mut seq = 0;
+        tags.flat_map(|i| short(&frame(200, i), &mut seq)).collect()
+    };
+    let (before, after) = (run(0..200), run(200..250));
+    let (got, _) = received(before.iter().chain(&after));
+    let tags: Vec<u8> = got[200..].iter().map(|f| f.ext[0]).collect();
+    assert_eq!(
+        tags,
+        (200..250).collect::<Vec<u8>>(),
+        "the restart lost none"
+    );
+    let mut seq = 40;
+    let sent: Vec<_> = (0..4).map(|i| short(&frame(5000, i), &mut seq)).collect();
+    let (got, stats) = received(sent[0][2..].iter().chain(sent[1..].iter().flatten()));
+    assert_eq!(got.len(), 3);
+    assert_eq!(stats.dropped_messages, 0);
+}
+
+/// The two forms can't be taken for each other: no packet of §6.3.3's form has the bit that
+/// marks the short one, whose packets all have it, and where only the one form goes the other's
+/// bits mean nothing.
+#[test]
+fn the_forms_are_told_apart() {
+    for n in [0, 240, 20_000, 60_000] {
+        let msg = message(n);
+        assert!(packetize(&msg, 9, &mut 0).iter().all(|p| p[2] < 4));
+        let all = packetize_short(&msg, 9, &mut 0, NDI_DATA_PACKET);
+        assert!(all.iter().all(|p| p[2] & FLAG_SHORT != 0));
+        // None is the length of a probe with the probe's bit.
+        assert!((all.iter()).all(|p| p.len() > HEADER || p[2] & FLAG_PROBE == 0));
+    }
+    // Flags that mean nothing in the form of §6.3.3 are passed over.
+    let f = frame(3000, 1);
+    let mut p = packetize(&f.encode(), 9, &mut 0);
+    p.iter_mut().for_each(|p| p[2] |= 0xf8);
+    let mut r = UdpReassembler::new(9, Limits::default());
+    r.ndi_only = true;
+    let mut out = Vec::new();
+    p.iter().for_each(|p| r.push(p, &mut out));
+    assert_eq!(out, [Ok(f)]);
+}
+
+/// Places that can't be are refused, and short packets of any flags and numbers, in any order,
+/// harm nothing.
+#[test]
+fn impossible_short_packets_are_harmless() {
+    assert_eq!(
+        Place::of(70_000, FLAG_SHORT | 0xf0, false),
+        None,
+        "data, 15"
+    );
+    let parity = FLAG_SHORT | FLAG_PARITY;
+    assert_eq!(Place::of(70_000, parity, false), None, "parity of none");
+    let mut r = UdpReassembler::new(1, Limits::default());
+    let (mut out, mut seed) = (Vec::new(), 1u64);
+    for i in 0..50_000u64 {
+        seed = (seed.wrapping_mul(6364136223846793005)).wrapping_add(1442695040888963407);
+        let near = (i / 3) as u16;
+        let seq = near.wrapping_add((seed >> 60) as u16);
+        let mut d = vec![0u8; HEADER + (seed >> 40) as usize % 40];
+        d[..2].copy_from_slice(&seq.to_le_bytes());
+        // (Of the other form now and then.)
+        let short = if i % 50 == 0 { 0 } else { FLAG_SHORT };
+        d[2] = ((seed >> 48) as u8 & !FLAG_SHORT) | short;
+        d[3] = 1;
+        r.push(&d, &mut out);
+        out.clear();
+        assert!(r.groups.len() < 5000);
+    }
 }

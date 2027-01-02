@@ -8,7 +8,7 @@ use common::free_port;
 use idn_common::sync::LockOk as _;
 use idn_ffmpeg::Ffmpeg;
 use idn_open_protocol::api::{Output, OutputConfig, Publisher, PublisherConfig, VideoFrame};
-use idn_open_protocol::codec::{CodecInput, CodecOutput, CodecUse, EncoderFactory};
+use idn_open_protocol::codec::{CodecInput, CodecOutput, CodecUse, DecoderFactory, EncoderFactory};
 use idn_open_protocol::color::AlphaMode;
 use idn_open_protocol::input::{Input, InputConfig, InputEvent};
 use idn_open_protocol::link::LinkConfig;
@@ -55,12 +55,18 @@ type Seen = Arc<Mutex<BTreeMap<i64, ([u8; 4], Vec<u8>, Instant)>>>;
     debug_assertions,
     ignore = "needs an optimised build: cargo test --release"
 )]
-fn a_remote_room_input_gets_h264_from_the_gpu() {
+fn a_remote_room_input_gets_compressed_video_from_the_gpu() {
     let ff = Arc::new(Ffmpeg::probe());
     if EncoderFactory::codecs(&*ff).is_empty() {
         idn_common::testing::skip("gpu-encoder", "no hardware encoder here");
         return;
     }
+    // The first codec in the decoder's order that the GPU encodes: the best both can do.
+    let encoded = EncoderFactory::codecs(&*ff);
+    let best = DecoderFactory::codecs(&*ff)
+        .into_iter()
+        .find(|c| encoded.contains(c))
+        .expect("a codec both encoded and decoded here");
     let p = Publisher::new(PublisherConfig {
         mdns: Some(false),
         link: Some(LinkConfig::ephemeral()),
@@ -141,19 +147,20 @@ fn a_remote_room_input_gets_h264_from_the_gpu() {
         })
         .collect();
 
-    let (h264, shq) = (&seen[0], &seen[1]);
-    assert!(h264.len() > 150, "{} compressed pictures", h264.len());
-    assert!(h264.values().rev().take(30).all(|v| &v.0 == b"H264"));
+    let (coded, shq) = (&seen[0], &seen[1]);
+    assert!(coded.len() > 150, "{} compressed pictures", coded.len());
+    let fourcc = best.fourcc();
+    assert!(coded.values().rev().take(30).all(|v| v.0 == fourcc));
     assert!(shq.values().rev().take(30).all(|v| &v.0 == b"SHQ2"));
     let st = inputs[0].stats();
     assert_eq!(st.video_errors, 0, "{st:?}");
     // About the 8 Mbit/s for 1080p, scaled to 720p (3.6), against SpeedHQ's tens.
     let rate = |i: &Input| i.stats().video_bytes as f64 * 8.0 / 6.0 / 1e6;
-    let (r_h264, r_shq) = (rate(&inputs[0]), rate(&inputs[1]));
+    let (r_coded, r_shq) = (rate(&inputs[0]), rate(&inputs[1]));
     // The same pictures as SpeedHQ shows (luma PSNR), and the latency added.
     let sent = sent.lock_ok();
     let (mut worst_psnr, mut lat_h, mut lat_s, mut n) = (f64::MAX, 0.0, 0.0, 0);
-    for (ts, (_, y, at)) in h264.iter().skip(30) {
+    for (ts, (_, y, at)) in coded.iter().skip(30) {
         if let Some((_, y2, at2)) = shq.get(ts) {
             let mse: f64 = y
                 .iter()
@@ -168,12 +175,13 @@ fn a_remote_room_input_gets_h264_from_the_gpu() {
         }
     }
     println!(
-        "H.264 {r_h264:.1} Mbit/s vs SpeedHQ {r_shq:.1}; luma PSNR vs SpeedHQ >= {worst_psnr:.1} dB over {n} pictures; latency {:.1} ms vs {:.1} ms",
+        "{} {r_coded:.1} Mbit/s vs SpeedHQ {r_shq:.1}; luma PSNR vs SpeedHQ >= {worst_psnr:.1} dB over {n} pictures; latency {:.1} ms vs {:.1} ms",
+        best.name(),
         lat_h * 1000.0 / n as f64,
         lat_s * 1000.0 / n as f64
     );
     assert!(n > 100);
-    assert!(r_h264 > 1.5 && r_h264 < 7.0, "{r_h264:.1} Mbit/s");
-    assert!(r_h264 * 3.0 < r_shq);
+    assert!(r_coded > 1.5 && r_coded < 7.0, "{r_coded:.1} Mbit/s");
+    assert!(r_coded * 3.0 < r_shq);
     assert!(worst_psnr > 30.0, "{worst_psnr:.1} dB");
 }

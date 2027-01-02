@@ -1,10 +1,11 @@
 //! Encrypted multicast (`mcast/1`, spec/extensions/idn-extensions.md §E.17): the §6.4
 //! multicast stream, each packet sealed with ChaCha20-Poly1305 under a group key that
 //! travels only inside receivers' links, and each message signed by the output.
-use idn_common::sync::LockOk as _;
+use idn_common::sync::{BoostMutex, LockOk as _};
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use sha2::{Digest, Sha256};
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,7 +16,7 @@ const MAGIC: u8 = 0xE1;
 /// Sealed datagram header: magic, stream, key number, packet number (§E.17.3).
 pub const HEADER: usize = 12;
 const TAG: usize = 16;
-/// Bytes a sealed datagram adds to a §6.3.3 packet.
+/// Bytes a sealed datagram adds to a packet.
 pub const OVERHEAD: usize = HEADER + TAG;
 /// The message number after each message (§E.17.4).
 pub const NUMBER: usize = 8;
@@ -37,6 +38,8 @@ pub const SWITCH_DELAY: Duration = Duration::from_secs(1);
 const KEPT: usize = 3;
 /// Streams: video, low video, audio.
 pub const STREAMS: usize = 3;
+/// The audio's.
+const SOUND: usize = 2;
 
 /// Who gets multicast from an output that sends it (§E.17.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -62,6 +65,11 @@ pub struct McConfig {
     pub signatures: bool,
     /// How often the group key changes (it also changes whenever a receiver leaves).
     pub key_interval: Duration,
+    /// The network it goes out on: this machine's address there. One stream goes out on one
+    /// network, and receivers on another don't get it. `None` (the default): as the machine
+    /// is set (`IDN_MULTICAST_INTERFACE`), else the publisher's own interface where it was
+    /// given one, else as the system chooses.
+    pub interface: Option<Ipv4Addr>,
     /// Tests: leave every n-th message off the network (still re-sendable). 0: none.
     #[doc(hidden)]
     pub test_drop_every: u64,
@@ -73,8 +81,39 @@ impl Default for McConfig {
             mode: Mode::Plain,
             signatures: true,
             key_interval: Duration::from_secs(30 * 60),
+            interface: None,
             test_drop_every: 0,
         }
+    }
+}
+
+/// The machine's setting of the network multicast goes out on.
+const INTERFACE_SWITCH: &str = "IDN_MULTICAST_INTERFACE";
+
+impl McConfig {
+    /// The network to send on: the one set here, else the machine's (`IDN_MULTICAST_INTERFACE`),
+    /// else `media`, the interface the program uses for its media if it was given one. `None`:
+    /// as the system chooses.
+    pub fn outgoing(&self, media: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
+        let text = idn_common::switches::value(INTERFACE_SWITCH);
+        let machine = text.as_deref().and_then(|t| {
+            let address = t.trim().parse::<Ipv4Addr>().ok();
+            if address.is_none() {
+                crate::log::log(&format!(
+                    "{INTERFACE_SWITCH}={t:?} isn't an IPv4 address: not used"
+                ));
+            }
+            address
+        });
+        self.outgoing_of(machine, media)
+    }
+
+    /// [`outgoing`](Self::outgoing), with the machine's setting given. (Loopback only where
+    /// it is asked for: receivers don't join there.)
+    fn outgoing_of(&self, machine: Option<Ipv4Addr>, media: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
+        let set = self.interface.or(machine);
+        set.or(media.filter(|a| !a.is_loopback()))
+            .filter(|a| !a.is_unspecified())
     }
 }
 
@@ -146,14 +185,20 @@ type Kept = (u64, Arc<Vec<u8>>, Instant);
 #[doc(hidden)]
 pub struct Group {
     cfg: McConfig,
-    state: Mutex<GroupState>,
+    /// (The output's sound sender takes it too: held for a moment only, and whoever holds
+    /// it is let run.)
+    state: BoostMutex<GroupState>,
     /// Bumped whenever a key is made: sessions send receivers the keys again.
     version: AtomicU64,
     signer: Option<Ed25519KeyPair>,
     members: AtomicUsize,
     key_changes: AtomicU64,
     /// Recent messages per stream, for re-sending: (number, message with trailer, when).
-    history: Mutex<[std::collections::VecDeque<Kept>; STREAMS]>,
+    /// A lock for each stream: the sound is sent by a thread of its own, which isn't to wait
+    /// for a picture's.
+    history: [BoostMutex<std::collections::VecDeque<Kept>>; STREAMS],
+    /// The bytes in them, all streams together.
+    kept_bytes: AtomicUsize,
     resent: AtomicU64,
 }
 
@@ -168,7 +213,7 @@ impl Group {
         let first = u16::from_le_bytes(crate::random::secure_random::<2>());
         Arc::new(Group {
             cfg,
-            state: Mutex::new(GroupState {
+            state: BoostMutex::new(GroupState {
                 current: Key::new(first),
                 pending: None,
                 asked: Instant::now(),
@@ -180,7 +225,8 @@ impl Group {
             signer,
             members: AtomicUsize::new(0),
             key_changes: AtomicU64::new(0),
-            history: Mutex::default(),
+            history: Default::default(),
+            kept_bytes: AtomicUsize::new(0),
             resent: AtomicU64::new(0),
         })
     }
@@ -198,20 +244,24 @@ impl Group {
     /// The `x_idn_mc_key` messages a receiver needs now: the current key, and the next
     /// one if a change is pending.
     pub fn key_messages(&self) -> Vec<String> {
-        let st = self.state.lock_ok();
+        // (Written out with the lock free.)
+        let keys = {
+            let st = self.state.lock_ok();
+            let pending = st.pending.as_ref().map(|(k, _)| (k.n, k.raw));
+            [Some((st.current.n, st.current.raw)), pending]
+        };
         let sign = self.signer.as_ref().map_or(String::new(), |s| {
             format!(
                 r#" sign="{}""#,
                 idn_common::text::base64(s.public_key().as_ref())
             )
         });
-        std::iter::once(&st.current)
-            .chain(st.pending.as_ref().map(|(k, _)| k))
-            .map(|k| {
+        keys.into_iter()
+            .flatten()
+            .map(|(n, raw)| {
                 format!(
-                    r#"<x_idn_mc_key n="{}" key="{}"{sign}/>"#,
-                    k.n,
-                    idn_common::text::base64(k.raw)
+                    r#"<x_idn_mc_key n="{n}" key="{}"{sign}/>"#,
+                    idn_common::text::base64(raw)
                 )
             })
             .collect()
@@ -241,7 +291,9 @@ impl Group {
         self.version.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Switches to a pending key once it is due, and starts a change every interval.
+    /// Switches to a pending key once it is due, and starts a change every interval. Called
+    /// by one thread of the output, the one that sends its sound: also while there is no
+    /// picture.
     pub fn tick(&self) {
         let interval_due = {
             let mut st = self.state.lock_ok();
@@ -276,30 +328,53 @@ impl Group {
             out.extend_from_slice(signer.sign(&signed_digest(stream, number, msg)).as_ref());
         }
         let out = Arc::new(out);
-        let mut h = self.history.lock_ok();
         let now = Instant::now();
-        h[stream as usize].push_back((number, out.clone(), now));
-        let mut bytes: usize = h.iter().flatten().map(|m| m.1.len()).sum();
-        for q in h.iter_mut() {
-            while q
-                .front()
-                .is_some_and(|m| now - m.2 > HISTORY || bytes > HISTORY_BYTES)
-            {
-                bytes -= q.pop_front().unwrap().1.len();
-            }
-        }
+        self.kept_bytes.fetch_add(out.len(), Ordering::Relaxed);
+        self.history[stream as usize]
+            .lock_ok()
+            .push_back((number, out.clone(), now));
+        self.forget_of(stream as usize, now);
         out
+    }
+
+    /// Forgets the messages of stream `i` too old to re-send at `now`; of the pictures', the
+    /// oldest too while there is more kept than may be. (Sound is small, and goes by its age
+    /// alone.)
+    fn forget_of(&self, i: usize, now: Instant) {
+        let full = || i != SOUND && self.kept_bytes.load(Ordering::Relaxed) > HISTORY_BYTES;
+        loop {
+            // (Its memory given back with the lock free.)
+            let old = {
+                let mut q = self.history[i].lock_ok();
+                let due = q
+                    .front()
+                    .is_some_and(|m| now.saturating_duration_since(m.2) > HISTORY || full());
+                if due { q.pop_front() } else { None }
+            };
+            let Some(old) = old else { return };
+            self.kept_bytes.fetch_sub(old.1.len(), Ordering::Relaxed);
+        }
+    }
+
+    /// Forgets the pictures too old to re-send at `now`: for the pictures' sender while none
+    /// come.
+    pub(crate) fn forget_pictures(&self, now: Instant) {
+        (0..STREAMS)
+            .filter(|&i| i != SOUND)
+            .for_each(|i| self.forget_of(i, now));
     }
 
     /// The kept messages `from .. from + count` of `stream`, for a receiver that lost
     /// them (§E.17.6).
     pub fn resend(&self, stream: u8, from: u64, count: u64) -> Vec<Arc<Vec<u8>>> {
-        let Some(q) = self.history.lock_ok().get(stream as usize).cloned() else {
+        let Some(kept) = self.history.get(stream as usize) else {
             return Vec::new();
         };
-        let out: Vec<_> = q
+        let until = from.saturating_add(count.min(MAX_GAP));
+        let out: Vec<_> = kept
+            .lock_ok()
             .iter()
-            .filter(|m| m.0 >= from && m.0 < from.saturating_add(count.min(MAX_GAP)))
+            .filter(|m| m.0 >= from && m.0 < until)
             .map(|m| m.1.clone())
             .collect();
         self.resent.fetch_add(out.len() as u64, Ordering::Relaxed);
@@ -325,7 +400,7 @@ impl Group {
         self.resent.load(Ordering::Relaxed)
     }
 
-    /// Seals one §6.3.3 packet under the current key (§E.17.3).
+    /// Seals one packet (§E.33) under the current key (§E.17.3).
     pub fn seal(&self, stream: u8, packet: &[u8]) -> Vec<u8> {
         // Only the packet number is taken under the lock; the sealing runs after, so
         // sign_message and key_messages don't wait on it.
@@ -522,8 +597,12 @@ impl Keyring {
         }
         let mut keys = self.keys.lock_ok();
         // The same key sent again (with each key change) keeps its packet numbers, so a
-        // datagram opened before is still refused.
-        if keys.iter().any(|k| k.n == n && k.raw == raw) {
+        // datagram opened before is still refused. It becomes the newest given: the key
+        // in use comes with every change, and several changes in a row must not push it
+        // out as the oldest.
+        if let Some(i) = keys.iter().position(|k| k.n == n && k.raw == raw) {
+            let kept = keys.remove(i);
+            keys.push(kept);
             return true;
         }
         keys.retain(|k| k.n != n);
@@ -549,7 +628,7 @@ impl Keyring {
         None
     }
 
-    /// Opens a sealed datagram of `stream` into its §6.3.3 packet. A datagram opened
+    /// Opens a sealed datagram of `stream` into its packet (§E.33). A datagram opened
     /// before, or older than the window of packet numbers kept, is refused (a replay).
     pub fn open(&self, stream: u8, d: &[u8]) -> Option<Vec<u8>> {
         if d.len() < OVERHEAD || d[0] != MAGIC || d[1] != stream || stream as usize >= STREAMS {
@@ -756,6 +835,25 @@ impl<T> Sequencer<T> {
 mod tests {
     use super::*;
 
+    /// The network multicast goes out on: the output's own setting, then the machine's, then
+    /// the one its media is on.
+    #[test]
+    fn multicast_goes_out_on_the_network_set() {
+        let [own, machine, media] = [1, 2, 3].map(|n| Ipv4Addr::new(10, 0, n, 1));
+        let set = McConfig {
+            interface: Some(own),
+            ..Default::default()
+        };
+        let unset = McConfig::default();
+        assert_eq!(set.outgoing_of(Some(machine), Some(media)), Some(own));
+        assert_eq!(unset.outgoing_of(Some(machine), Some(media)), Some(machine));
+        assert_eq!(unset.outgoing_of(None, Some(media)), Some(media));
+        assert_eq!(unset.outgoing_of(None, None), None);
+        assert_eq!(unset.outgoing_of(None, Some(Ipv4Addr::LOCALHOST)), None);
+        let any = Some(Ipv4Addr::UNSPECIFIED);
+        assert_eq!(unset.outgoing_of(any, Some(media)), None);
+    }
+
     /// §E.17.3, §E.17.4: a datagram and a signed message with a known key, taken apart
     /// here with nothing of ours: the header, the nonce, what is authenticated, what is
     /// signed.
@@ -830,6 +928,25 @@ mod tests {
         (k, rejected)
     }
 
+    /// Three receivers leaving before the switch bring three new keys; the key in use,
+    /// given again with each, stays with its packet numbers.
+    #[test]
+    fn the_key_in_use_outlasts_changes_in_a_row() {
+        let g = Group::new(McConfig::default());
+        let (k, _) = keyring_for(&g);
+        let first = g.seal(0, b"p");
+        assert_eq!(k.open(0, &first).unwrap(), b"p");
+        for _ in 0..3 {
+            g.change_key();
+            for m in g.key_messages() {
+                assert!(k.add(&crate::control::parse_element(&m).unwrap()));
+            }
+        }
+        assert_eq!(g.key_changes(), 0, "still the first key");
+        assert_eq!(k.open(0, &g.seal(0, b"q")).unwrap(), b"q");
+        assert!(k.open(0, &first).is_none(), "opened before");
+    }
+
     #[test]
     fn packets_open_only_with_the_key_and_untampered() {
         let g = Group::new(McConfig::default());
@@ -885,6 +1002,28 @@ mod tests {
         // Kept for re-sending.
         assert_eq!(g.resend(2, 1, 2), [m1.clone(), m2.clone()]);
         assert_eq!(g.resend(2, 50, 3), Vec::<Arc<Vec<u8>>>::new());
+    }
+
+    /// The sound is signed and kept while another thread is busy with the pictures' history
+    /// (a sound thread would wait for it there), and the pictures too old to re-send are let
+    /// go of when none come, the sound's stay.
+    #[test]
+    fn sound_is_kept_apart_from_the_pictures() {
+        let g = Group::new(McConfig::default());
+        let picture = g.sign_message(0, &[7; 1000]);
+        let sound = {
+            let _busy = [g.history[0].lock_ok(), g.history[1].lock_ok()];
+            g.sign_message(2, b"sound")
+        };
+        assert_eq!(g.resend(0, 1, 1), std::slice::from_ref(&picture));
+        assert_eq!(
+            g.kept_bytes.load(Ordering::Relaxed),
+            picture.len() + sound.len()
+        );
+        g.forget_pictures(Instant::now() + 2 * HISTORY);
+        assert!(g.resend(0, 1, 1).is_empty());
+        assert_eq!(g.resend(2, 1, 1), std::slice::from_ref(&sound));
+        assert_eq!(g.kept_bytes.load(Ordering::Relaxed), sound.len());
     }
 
     #[test]

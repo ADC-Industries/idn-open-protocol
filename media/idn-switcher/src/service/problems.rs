@@ -9,7 +9,20 @@
 //!   again under another name at the same address), `format_mismatch` (its size or frame
 //!   rate isn't the program's).
 //! - Delays: `delay_short` (an input's picture delay cut short by the most held, §S.28:
-//!   `by` `pictures` or `memory`, the hold asked for and reached), the same with `over`.
+//!   `by` `pictures` or `memory`, a delay input's delay `delay_memory`; the hold asked for and
+//!   reached), the same with `over`. `delay_needs_memory` (a problem only): an input's delays as
+//!   set need more memory than this machine has free; nothing is cut for it. `delay_fills_gpu`
+//!   (a problem only): for [`FILLS_GPU`] and longer an input has kept more pictures on the GPU
+//!   than it may: they come faster than they are read into memory, or can't be read (not said
+//!   beside `delay_thinned`).
+//!   `delay_thinned` (a problem only): an input's delayed pictures are shown less often, `one_in`
+//!   so many, as all of them would take more of the GPU's memory than they may and there is no
+//!   time to read them from there beside the program's frames, or they can't be read from there
+//!   (`gpu_stuck`; then also where they are to be kept whole). Until the last of those pictures
+//!   has been shown. `delay_costs_program` (a problem only): delayed pictures are kept whole
+//!   (`delay_memory`), and the program's frames were late for that within [`COSTS_FOR`].
+//! - An HDR program: `hdr_pictures_missing` (a problem only): pictures were left out while it was
+//!   recorded or streamed, within [`COSTS_FOR`]: the file or stream hasn't them.
 //! - Pictures: `gpu_read_failed` (a problem only): an input's pictures, kept on the GPU,
 //!   can't be read back from there; the last one read stays.
 //! - Stream inputs: `stream_input_lost` (one that was received stopped coming for
@@ -22,6 +35,9 @@
 //!   the program reading it, once more or for good: `bad`), the same with `over`.
 //! - Compositing: `gpu_failed` (a problem only): the GPU failed, the switcher composes on
 //!   the CPU until the GPU, tried again after a while, composes again.
+//! - Compositing: `mixing_changed` (an event only): the program is mixed another way (`from`
+//!   and `to`, `coded` or `linear`; `why`), which changes how a transition looks: `on_air`
+//!   only where the GPU failed.
 //! - PTZ: `camera_unreachable`, and the same with `over` once it answers.
 //! - Sound: `realtime_refused` (a problem only): the system refused the program's sound
 //!   threads real-time priority, and gave it to none; it runs all the same.
@@ -206,14 +222,154 @@ fn delay_short(i: &Value) -> (String, Value) {
         d["hold_ms"].as_u64().unwrap_or(0),
         match by {
             "pictures" => "300 pictures".to_owned(),
+            "delay_memory" => format!("{} MiB", d["delay_mb_most"].as_f64().unwrap_or(0.0)),
             _ => format!("{} MiB", d["held_mb_most"].as_f64().unwrap_or(0.0)),
         }
     );
     let f = json!({"input": i["id"], "label": name, "by": by,
                    "hold_ms": d["hold_ms"], "reached_ms": d["reached_ms"],
                    "held": d["held"], "held_mb": d["held_mb"],
-                   "held_mb_most": d["held_mb_most"]});
+                   "held_mb_most": d["held_mb_most"], "delay_mb_most": d["delay_mb_most"]});
     (text, f)
+}
+
+/// An input whose delays need more memory than this machine has free, if it is one: its text,
+/// and its fields.
+fn delay_needs_memory(i: &Value) -> Option<(String, Value)> {
+    let d = &i["delay"];
+    let short = d["needs_short_mb"].as_f64()?;
+    let (name, needs) = (label(i), d["needs_mb"].as_f64().unwrap_or(0.0));
+    let text = format!(
+        "{name}: its delay needs {needs:.0} MiB of memory, {short:.0} MiB more than this machine \
+         has free"
+    );
+    let f = json!({"input": i["id"], "label": name, "needs_mb": needs,
+                   "needs_short_mb": short, "held_mb": d["held_mb"]});
+    Some((text, f))
+}
+
+/// How long an input keeps more pictures on the GPU than it may before that is a problem, s (a
+/// delay just set takes a moment to be read down).
+const FILLS_GPU: f64 = 5.0;
+
+/// An input that has kept more pictures on the GPU than it may for that long, if it is one: its
+/// text, and its fields. `all`: what all inputs keep there (the state's `gpu_kept`).
+fn delay_fills_gpu(i: &Value, all: &Value) -> Option<(String, Value)> {
+    let d = &i["delay"];
+    d["gpu_over_s"].as_f64().filter(|s| *s >= FILLS_GPU)?;
+    let name = label(i);
+    let mb = |v: &Value| v.as_f64().unwrap_or(0.0);
+    let stuck = d["gpu_stuck"].as_u64().unwrap_or(0);
+    let why = match stuck {
+        0 => "they come faster than they are read into memory",
+        _ => "they can't be read from there",
+    };
+    let text = format!(
+        "{name}: its delayed pictures take {:.0} MiB on the GPU, more than they may ({:.0} MiB \
+         for each input, {:.0} MiB for all): {why}",
+        mb(&d["gpu_mb"]),
+        mb(&d["gpu_mb_most"]),
+        mb(&all["mb_most"])
+    );
+    let f = json!({"input": i["id"], "label": name, "gpu_mb": d["gpu_mb"],
+                   "gpu_mb_most": d["gpu_mb_most"], "all_mb": all["mb"],
+                   "all_mb_most": all["mb_most"], "gpu_stuck": stuck});
+    Some((text, f))
+}
+
+/// An input whose delayed pictures are shown less often, for want of room on the GPU and of time
+/// to read them from there, or because they can't be read, if it is one: its text, and its fields.
+fn delay_thinned(i: &Value) -> Option<(String, Value)> {
+    let d = &i["delay"];
+    let one_in = d["one_in"].as_u64().filter(|n| *n > 1)?;
+    let name = label(i);
+    let stuck = d["gpu_stuck"].as_u64().unwrap_or(0);
+    // (A single one that can't be read isn't why others are left out.)
+    let why = match stuck {
+        0 | 1 => "reading them from there would hold up the program",
+        _ => "they can't be read from there (so it is with delay_memory: whole too)",
+    };
+    let text = format!(
+        "{name}: delayed, one of {one_in} of its pictures is shown: all of them take more of the \
+         GPU's memory than they may ({:.0} MiB), and {why}",
+        d["gpu_mb_most"].as_f64().unwrap_or(0.0)
+    );
+    let f = json!({"input": i["id"], "label": name, "one_in": one_in,
+                   "left_out": d["left_out"], "gpu_mb": d["gpu_mb"],
+                   "gpu_mb_most": d["gpu_mb_most"], "gpu_stuck": stuck});
+    Some((text, f))
+}
+
+/// The scenes with a picture delay that the independent mixes keep pictures of (the state's
+/// `gpu_kept`), each as an input is in the state, for [`delay_thinned`] and [`delay_fills_gpu`];
+/// with its mix's id.
+fn mixes_delayed(st: &Value) -> Vec<(u64, Value)> {
+    let named = |list: &Value, id: &Value, name: &str| {
+        let of = list.as_array().into_iter().flatten();
+        let of = of.filter(|i| i["id"] == *id);
+        of.map(|i| s(i, name).to_owned()).find(|n| !n.is_empty())
+    };
+    let those = st["gpu_kept"]["mixes"].as_array().into_iter().flatten();
+    let of = |m: &Value| {
+        let (mix, scene) = (&m["mix"], &m["scene"]);
+        let name = named(&st["mixes"], mix, "name").unwrap_or_else(|| mix.to_string());
+        let label = named(&st["inputs"], scene, "label").unwrap_or_else(|| scene.to_string());
+        let i = json!({"id": scene, "label": format!("{label} in the mix {name}"), "delay": {
+            "gpu_mb": m["mb"], "gpu_mb_most": m["mb_most"], "gpu_stuck": m["stuck"],
+            "gpu_over_s": m["over_s"], "one_in": m["one_in"], "left_out": m["left_out"]}});
+        (mix.as_u64().unwrap_or(0), i)
+    };
+    those.map(of).collect()
+}
+
+/// What is wrong with the delayed pictures of `i` on the GPU, if anything is. (With fewer pictures
+/// it may rest a little over what it may take: one thing to say.)
+fn delay_on_gpu(i: &Value, all: &Value) -> Option<(&'static str, String, Value)> {
+    if let Some((text, f)) = delay_thinned(i) {
+        return Some(("delay_thinned", text, f));
+    }
+    let (text, f) = delay_fills_gpu(i, all)?;
+    Some(("delay_fills_gpu", text, f))
+}
+
+/// How long after the program was last late for delayed pictures, or a picture last went missing
+/// from its recordings, that stays a problem, s.
+const COSTS_FOR: f64 = 30.0;
+
+/// Pictures of an HDR program are missing from its recordings and streams (`m`: the state's
+/// `hdr_left_out`; `path`: where they are made HDR), if they are: the text, and the fields.
+fn hdr_pictures_missing(m: &Value, path: &str) -> Option<(String, Value)> {
+    m["recorded_ago_s"].as_f64().filter(|s| *s <= COSTS_FOR)?;
+    let n = m["recorded"].as_u64().unwrap_or(0);
+    let why = match path {
+        "cpu" => "made HDR on the CPU, which can't keep up",
+        _ => "their sender can't keep up",
+    };
+    let text = format!(
+        "the HDR program's recordings and streams miss pictures: {n} so far ({why}; a smaller \
+         format or frame rate helps)"
+    );
+    Some((text, json!({"pictures": n, "hdr_path": path})))
+}
+
+/// The program pays for delayed pictures that are kept whole (`m`: the state's `delay_memory`), if
+/// it does: the text, and the fields.
+fn delay_costs_program(m: &Value) -> Option<(String, Value)> {
+    m["late_ago_s"]
+        .as_f64()
+        .filter(|s| m["whole"] == true && *s <= COSTS_FOR)?;
+    let frames = m["late_frames"].as_u64().unwrap_or(0);
+    let text = format!(
+        "the program pays for a delay: {frames} of its frames were late so far, as all delayed \
+         pictures are kept (delay_memory: whole). More room for them on the GPU ({} MiB for each \
+         input, {} MiB for all) or a shorter delay helps; with whole off the delay shows fewer \
+         pictures instead",
+        m["gpu_mb"].as_u64().unwrap_or(0),
+        m["gpu_total_mb"].as_u64().unwrap_or(0)
+    );
+    let f = json!({"late_frames": frames, "gpu_mb_most": m["gpu_mb"],
+                   "all_mb_most": m["gpu_total_mb"]});
+    Some((text, f))
 }
 
 /// The sources of sound ([`Value`]s of the state's `audio.lane.sources`), each by its name on
@@ -383,6 +539,33 @@ fn clock_changed(before: &Value, now: &Value) -> Option<Ev> {
         "info",
         format!("this machine is on another clock now ({which}){step}; its sound goes on"),
         json!({"kind": clock["kind"], "step_ms": clock["step_ms"], "times": times}),
+    ))
+}
+
+/// The program is mixed another way than in the state before (coded samples, or linear light).
+fn mixing_changed(before: &Value, now: &Value) -> Option<Ev> {
+    let of = |st: &Value, k: &str| st["mixing"][k].as_u64();
+    let changed = of(now, "switches")? > of(before, "switches")?;
+    let (from, to) = (s(&before["mixing"], "mode"), s(&now["mixing"], "mode"));
+    let on_air = of(now, "changed_on_air")? > of(before, "changed_on_air")?;
+    // (There and back between two looks: nothing to say, unless it was seen.)
+    if !changed || (from == to && !on_air) {
+        return None;
+    }
+    let how = match to {
+        "linear" => "in linear light",
+        _ => "on its coded samples",
+    };
+    let why = s(&now["mixing"], "why");
+    let seen = match on_air {
+        true => ", while it was on air: a transition looks different",
+        false => "",
+    };
+    Some((
+        "mixing_changed",
+        if on_air { "warning" } else { "info" },
+        format!("the program is mixed {how} now ({why}){seen}"),
+        json!({"from": from, "to": to, "why": why, "on_air": on_air}),
     ))
 }
 
@@ -570,6 +753,7 @@ pub fn transitions(before: &Value, now: &Value) -> Vec<Ev> {
     }
     // Another clock on this machine.
     out.extend(clock_changed(before, now));
+    out.extend(mixing_changed(before, now));
     // More sources than voices.
     let (vb, vn) = (voices_left_out(before), voices_left_out(now));
     for (part, (text, f)) in &vn {
@@ -613,10 +797,28 @@ pub fn problems(st: &Value) -> Vec<Value> {
             ));
         }
     }
+    for (mix, i) in mixes_delayed(st) {
+        if let Some((name, text, mut f)) = delay_on_gpu(&i, &st["gpu_kept"]) {
+            f["mix"] = json!(mix);
+            out.push(problem(name, "warning", &text, f));
+        }
+    }
+    if let Some((text, f)) = delay_costs_program(&st["delay_memory"]) {
+        out.push(problem("delay_costs_program", "warning", &text, f));
+    }
+    if let Some((text, f)) = hdr_pictures_missing(&st["hdr_left_out"], s(st, "hdr_path")) {
+        out.push(problem("hdr_pictures_missing", "warning", &text, f));
+    }
     for i in st["inputs"].as_array().into_iter().flatten() {
         if i["delay"]["cut_short"].is_string() {
             let (text, f) = delay_short(i);
             out.push(problem("delay_short", "warning", &text, f));
+        }
+        if let Some((text, f)) = delay_needs_memory(i) {
+            out.push(problem("delay_needs_memory", "warning", &text, f));
+        }
+        if let Some((name, text, f)) = delay_on_gpu(i, &st["gpu_kept"]) {
+            out.push(problem(name, "warning", &text, f));
         }
         if let Some(e) = i["read_back_error"].as_str() {
             out.push(problem(
@@ -1062,6 +1264,8 @@ pub struct Watcher {
     unlisted: BTreeMap<u64, (String, Instant, bool)>,
     /// Each listed source's address as last seen, by name in small letters.
     addr_of: BTreeMap<String, String>,
+    /// Sources are looked for in a site's list.
+    pub site_list: bool,
     /// The engine's late frames at the last round, and the overload: since when, why,
     /// and when it last showed.
     late: Option<u64>,
@@ -1241,6 +1445,18 @@ impl Watcher {
                     format!("{src} is now named {to}: the input still asks for the old name"),
                     json!({"input": id, "source": src, "to": to}),
                 ),
+                // (Never listed while this watched: nothing that was there and went.)
+                None if self.site_list && !self.addr_of.contains_key(&key) => {
+                    let also = match st["mdns_fallback"] == true {
+                        true => ": it is looked for on the local network",
+                        false => "",
+                    };
+                    (
+                        "gone",
+                        format!("the site has no source named {src}{also}"),
+                        json!({"input": id, "source": src}),
+                    )
+                }
                 None => (
                     "gone",
                     format!("{src} isn't on the network any more"),
@@ -1567,6 +1783,44 @@ mod tests {
         let other = [("X (Y)".to_owned(), "10.0.0.9:5961".to_owned())];
         w.sources(&st, Some(&other), t0);
         w.sources(&st, Some(&other), t0 + Duration::from_secs(11));
+        assert_eq!(
+            told(&w.problems()),
+            (vec!["gone"], "BOOTH (Cam 1) isn't on the network any more")
+        );
+    }
+
+    /// A source the site's list never had isn't one that went away: the text says what is so.
+    /// One it had, or that was on the local network, is gone from there.
+    #[test]
+    fn a_source_the_site_never_had_is_said_so() {
+        let t0 = Instant::now();
+        let after = t0 + Duration::from_secs(11);
+        let mut st = state(Some("connection timed out"), 0, false, 0, 0.0);
+        let other = [("X (Y)".to_owned(), "10.0.0.9:5961".to_owned())];
+        for (fallback, text) in [
+            (false, "the site has no source named BOOTH (Cam 1)"),
+            (
+                true,
+                "the site has no source named BOOTH (Cam 1): it is looked for on the local network",
+            ),
+        ] {
+            st["mdns_fallback"] = json!(fallback);
+            let mut w = Watcher {
+                site_list: true,
+                ..Watcher::default()
+            };
+            w.sources(&st, Some(&other), t0);
+            w.sources(&st, Some(&other), after);
+            assert_eq!(told(&w.problems()), (vec!["gone"], text));
+        }
+        let mut w = Watcher {
+            site_list: true,
+            ..Watcher::default()
+        };
+        let had = [("BOOTH (Cam 1)".to_owned(), "10.0.0.5:5961".to_owned())];
+        w.sources(&st, Some(&had), t0);
+        w.sources(&st, Some(&other), t0);
+        w.sources(&st, Some(&other), after);
         assert_eq!(
             told(&w.problems()),
             (vec!["gone"], "BOOTH (Cam 1) isn't on the network any more")
@@ -2151,6 +2405,26 @@ mod tests {
         assert_eq!(w.problems().len(), 2);
     }
 
+    /// Another way of mixing is told once; as a warning only where it was seen.
+    #[test]
+    fn another_way_of_mixing_is_told_once() {
+        let st = |mode: &str, switches: u64, on_air: u64| {
+            json!({"mixing": {"mode": mode, "why": "set so", "switches": switches,
+                "changed_on_air": on_air}})
+        };
+        let (coded, linear) = (st("coded", 0, 0), st("linear", 1, 0));
+        assert!(transitions(&Value::Null, &linear).is_empty());
+        assert!(transitions(&linear, &linear).is_empty());
+        let e = transitions(&coded, &linear);
+        assert_eq!((names(&e), e[0].1), (vec!["mixing_changed"], "info"));
+        assert_eq!(e[0].3["from"], "coded");
+        assert_eq!(e[0].3["to"], "linear");
+        assert_eq!(e[0].3["on_air"], false);
+        let e = transitions(&linear, &st("coded", 2, 1));
+        assert_eq!((names(&e), e[0].1), (vec!["mixing_changed"], "warning"));
+        assert_eq!(e[0].3["on_air"], true);
+    }
+
     /// Another clock on this machine is told once, with by how much its time differs.
     #[test]
     fn another_clock_here_is_told_once() {
@@ -2291,6 +2565,12 @@ mod tests {
             (Some(1250), Some(2000))
         );
         assert!(e[0].2.contains("1250 ms of 2000 ms"), "{}", e[0].2);
+        // A delay input's, by the memory set for that.
+        let mut late = st(Some("delay_memory"), 1250);
+        late["inputs"][0]["delay"]["delay_mb_most"] = json!(512.0);
+        let e = transitions(&full, &late);
+        assert_eq!(e[0].3["by"].as_str(), Some("delay_memory"));
+        assert!(e[0].2.contains("512 MiB"), "{}", e[0].2);
         assert!(transitions(&short, &st(Some("memory"), 1240)).is_empty());
         let p = problems(&short);
         assert_eq!(
@@ -2303,6 +2583,151 @@ mod tests {
         assert_eq!(e[0].3["over"], true);
         // Removed while cut short: nothing said of it.
         assert!(transitions(&short, &json!({"inputs": [], "feeds": []})).is_empty());
+    }
+
+    /// A delay that needs more memory than the machine has free: a problem as soon as it is
+    /// set, with how much.
+    #[test]
+    fn a_delay_without_the_memory_is_a_problem() {
+        let st = |short: Value| {
+            json!({"inputs": [{"id": 4, "label": "Wide", "source": {"colour": "#000000"},
+                "delay": {"held_mb": 40.0, "needs_mb": 7168.0, "needs_short_mb": short,
+                          "cut_short": null}}], "feeds": []})
+        };
+        assert!(problems(&st(Value::Null)).is_empty());
+        let p = problems(&st(json!(1500.0)));
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert_eq!(p[0]["problem"], "delay_needs_memory");
+        assert_eq!(
+            (&p[0]["input"], &p[0]["level"]),
+            (&json!(4), &json!("warning"))
+        );
+        let text = p[0].to_string();
+        assert!(
+            text.contains("7168 MiB") && text.contains("1500 MiB"),
+            "{text}"
+        );
+    }
+
+    /// An input that keeps more on the GPU than it may: a problem once that has lasted, and why;
+    /// none before, and none once it is over.
+    #[test]
+    fn a_delay_that_fills_the_gpu_is_a_problem() {
+        let st = |over: Value, stuck: u32| {
+            json!({"inputs": [{"id": 4, "label": "Wide", "source": {"colour": "#000000"},
+                "delay": {"gpu_mb": 640.0, "gpu_mb_most": 512.0, "gpu_stuck": stuck,
+                          "gpu_over_s": over, "cut_short": null}}],
+                "gpu_kept": {"mb": 900.0, "mb_most": 1024.0}, "feeds": []})
+        };
+        assert!(problems(&st(Value::Null, 0)).is_empty());
+        assert!(problems(&st(json!(1.5), 0)).is_empty());
+        let p = problems(&st(json!(5.0), 0));
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert_eq!(p[0]["problem"], "delay_fills_gpu");
+        assert_eq!(p[0]["all_mb_most"], json!(1024.0));
+        let text = p[0].to_string();
+        assert!(
+            text.contains("640 MiB") && text.contains("come faster"),
+            "{text}"
+        );
+        let text = problems(&st(json!(60.0), 2))[0].to_string();
+        assert!(text.contains("can't be read"), "{text}");
+    }
+
+    /// A mix's scene with a picture delay that keeps more on the GPU than it may, or shows fewer
+    /// pictures: the same problems, with the mix and the scene named, beside none for the scene's
+    /// own input.
+    #[test]
+    fn a_mixs_scene_that_fills_the_gpu_is_a_problem() {
+        let st = |over: Value, one_in: u32| {
+            json!({"inputs": [{"id": 7, "label": "Wide", "source": "scene", "delay": {}}],
+                "mixes": [{"id": 3, "name": "Vertical"}], "feeds": [],
+                "gpu_kept": {"mb": 900.0, "mb_most": 1024.0, "mixes": [{"mix": 3, "scene": 7,
+                    "mb": 640.0, "mb_most": 512.0, "stuck": 0, "over_s": over,
+                    "one_in": one_in, "left_out": 0}]}})
+        };
+        assert!(problems(&st(Value::Null, 1)).is_empty());
+        assert!(problems(&st(json!(1.5), 1)).is_empty());
+        for (one_in, name) in [(1, "delay_fills_gpu"), (4, "delay_thinned")] {
+            let p = problems(&st(json!(5.0), one_in));
+            assert_eq!(p.len(), 1, "{p:?}");
+            assert_eq!(p[0]["problem"], name);
+            assert_eq!((&p[0]["mix"], &p[0]["input"]), (&json!(3), &json!(7)));
+            let text = p[0].to_string();
+            assert!(text.contains("Wide in the mix Vertical"), "{text}");
+        }
+    }
+
+    /// An input whose delayed pictures are shown less often: a problem for as long as that is so,
+    /// with how many are, and why; that it keeps a little more than it may on the GPU isn't said
+    /// beside it.
+    #[test]
+    fn a_delay_that_shows_fewer_pictures_is_a_problem() {
+        let st = |one_in: u32, stuck: u32| {
+            json!({"inputs": [{"id": 4, "label": "Wide", "source": {"colour": "#000000"},
+                "delay": {"gpu_mb": 290.0, "gpu_mb_most": 256.0, "one_in": one_in,
+                          "gpu_over_s": (one_in > 1).then_some(60.0),
+                          "gpu_stuck": stuck, "left_out": 120, "cut_short": null}}],
+                "feeds": []})
+        };
+        assert!(problems(&st(1, 0)).is_empty());
+        let p = problems(&st(3, 0));
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert_eq!(p[0]["problem"], "delay_thinned");
+        assert_eq!(
+            (&p[0]["one_in"], &p[0]["left_out"]),
+            (&json!(3), &json!(120))
+        );
+        let text = p[0].to_string();
+        assert!(
+            text.contains("one of 3") && text.contains("256 MiB"),
+            "{text}"
+        );
+        assert!(text.contains("would hold up the program"), "{text}");
+        let p = problems(&st(3, 2));
+        assert_eq!((p.len(), &p[0]["gpu_stuck"]), (1, &json!(2)));
+        let text = p[0].to_string();
+        assert!(text.contains("can't be read"), "{text}");
+    }
+
+    /// The program's frames late for delayed pictures that are kept whole: a problem for a while
+    /// after the last one; none where the delay pays.
+    #[test]
+    fn a_program_that_pays_for_a_delay_is_a_problem() {
+        let st = |whole: bool, ago: Value| {
+            json!({"inputs": [], "feeds": [], "delay_memory": {"whole": whole,
+                "gpu_mb": 512, "gpu_total_mb": 2048, "late_frames": 7, "late_ago_s": ago}})
+        };
+        assert!(problems(&st(true, Value::Null)).is_empty());
+        assert!(problems(&st(false, json!(1.0))).is_empty());
+        assert!(problems(&st(true, json!(31.0))).is_empty());
+        let p = problems(&st(true, json!(1.0)));
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert_eq!(p[0]["problem"], "delay_costs_program");
+        assert_eq!(p[0]["late_frames"], json!(7));
+        let text = p[0].to_string();
+        assert!(text.contains("the program pays for a delay"), "{text}");
+    }
+
+    /// Pictures of an HDR program missing from its recording: a problem for a while after the
+    /// last one; none for those only receivers missed.
+    #[test]
+    fn pictures_missing_from_an_hdr_recording_are_a_problem() {
+        let st = |recorded: u64, ago: Value| {
+            json!({"inputs": [], "feeds": [], "hdr_path": "cpu", "hdr_left_out":
+                {"pictures": 12, "recorded": recorded, "recorded_ago_s": ago}})
+        };
+        assert!(problems(&st(0, Value::Null)).is_empty());
+        assert!(problems(&st(3, json!(31.0))).is_empty());
+        let p = problems(&st(3, json!(1.0)));
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert_eq!(p[0]["problem"], "hdr_pictures_missing");
+        assert_eq!(
+            (&p[0]["pictures"], &p[0]["hdr_path"]),
+            (&json!(3), &json!("cpu"))
+        );
+        let text = p[0].to_string();
+        assert!(text.contains("miss pictures: 3"), "{text}");
     }
 
     /// A stream refused by its platform is `auth_expired`; other errors aren't.

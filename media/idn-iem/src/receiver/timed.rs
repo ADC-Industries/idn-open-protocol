@@ -68,6 +68,7 @@ use idn_sound::fit::{Fit, FitSettings, NetworkFit};
 use idn_sound::last::{Last, LastSettings};
 use idn_sound::play::{Edge, PlaySettings, Player};
 use idn_sound::ring::{Reader, Writer, ring};
+use idn_sound::safety::Safety;
 use idn_sound::still::Still;
 use idn_sound::time::{Account, Clock, Ns, SampleNo, length_ns, sample_at, samples_up};
 use idn_voice_audio::jitter::SeqExtend;
@@ -105,8 +106,8 @@ pub(crate) struct TimedSettings {
     pub hold: HoldSettings,
     /// How a channel is covered where the codec has not.
     pub conceal: ConcealSettings,
-    /// The fixed room on top, ns.
-    pub safety_ns: i64,
+    /// The room on top: a share of the wait for the network, and at least a fixed one.
+    pub safety: Safety,
     /// How long the codec covers frames that are not there, ns.
     pub codec_conceal_ns: i64,
     /// How long before a frame's time its cover is made, ns: what a thread's waking up may
@@ -161,7 +162,7 @@ impl Default for TimedSettings {
             },
             hold: HoldSettings::default(),
             conceal: ConcealSettings::default(),
-            safety_ns: 300_000,
+            safety: Safety::default(),
             codec_conceal_ns: 20_000_000,
             cover_ahead_ns: 1_000_000,
             decode_ns: 100_000,
@@ -194,6 +195,7 @@ impl TimedSettings {
                 },
                 ..base.learn
             },
+            safety: Safety::of_pct(cfg.net_safety_pct),
             ..base
         }
     }
@@ -202,7 +204,8 @@ impl TimedSettings {
     /// as is learned.
     fn waited_ns(&self) -> Option<i64> {
         let most = self.learn.wait.most_ns()?;
-        Some(most.saturating_add(self.safety_ns - self.decode_ns))
+        // (Under a ceiling the share is inside it: beyond it there is the least alone.)
+        Some(most.saturating_add(self.safety.least_ns - self.decode_ns))
     }
 
     /// A ring's length: twice the longest wait for the network, and the rest of the path.
@@ -825,6 +828,16 @@ impl<D: Decode> In<D> {
         self.learned.need(now).max(self.brief.ns())
     }
 
+    /// What the path up to the mix needs, the room on top included. (A frame's first sample
+    /// waits for the whole frame and the coder's look-ahead.)
+    fn needs(&mut self, now: Ns) -> Delay {
+        let samples = self.newest.map_or(0, |n| n.samples + D::LOOK_AHEAD);
+        let needs = Delay::none()
+            .with(Part::Source, length_ns(samples as i64, crate::RATE))
+            .with(Part::Network, self.need(now));
+        self.settings.safety.on(needs, self.settings.learn.wait)
+    }
+
     fn note_loss(&mut self, share: f32) {
         self.loss += (share - self.loss) * 0.005;
     }
@@ -1129,7 +1142,10 @@ impl<D: Decode> In<D> {
         let same_line = self.shared.in_force_of.load(Ordering::Acquire) == self.lines + self.rises;
         match self.shared.in_force_ns.load(Ordering::Relaxed) {
             ns if ns > 0 && same_line => ns,
-            _ => self.need(now) + self.settings.safety_ns,
+            _ => {
+                let needs = self.needs(now);
+                needs.part(Part::Network) + needs.part(Part::Safety)
+            }
         }
     }
 
@@ -1138,7 +1154,8 @@ impl<D: Decode> In<D> {
     fn cover_after(&mut self, now: Ns) -> i64 {
         let s = self.settings;
         let allowed = self.allowed(now);
-        let usual = self.usual.ns.min(allowed - s.safety_ns) + s.decode_ns;
+        let safety_ns = self.needs(now).part(Part::Safety);
+        let usual = self.usual.ns.min(allowed - safety_ns) + s.decode_ns;
         (allowed - s.cover_ahead_ns.max(0)).max(usual).min(allowed)
     }
 
@@ -1170,13 +1187,14 @@ impl<D: Decode> In<D> {
 
     /// The line and the needs, for the card's side.
     fn tell(&mut self, now: Ns) {
-        let Some(n) = self.newest.filter(|_| !self.settling()) else {
+        if self.newest.is_none() || self.settling() {
             return;
-        };
+        }
         let Some(count) = self.fit.frame_at(now) else {
             return;
         };
-        let network = self.need(now);
+        let needs = self.needs(now);
+        let network = needs.part(Part::Network);
         self.shared.net_ns.store(network, Ordering::Relaxed);
         let learned = self.learned.own_need(now);
         self.shared.net_learned_ns.store(learned, Ordering::Relaxed);
@@ -1189,14 +1207,7 @@ impl<D: Decode> In<D> {
                 place: Position::new(whole as i64, count - whole),
                 ppm: self.fit.ppm(),
             }),
-            // A frame's first sample waits for the whole frame and the coder's look-ahead.
-            needs: Delay::none()
-                .with(
-                    Part::Source,
-                    length_ns((n.samples + D::LOOK_AHEAD) as i64, crate::RATE),
-                )
-                .with(Part::Network, network)
-                .with(Part::Safety, self.settings.safety_ns),
+            needs,
             anew: self.anew,
             lines: self.lines + self.rises,
             waits: self.waits,

@@ -149,7 +149,7 @@ pub(in crate::engine) fn update_routed(sh: &Shared) {
     // channel was parked and silent on every desk with a Node.)
     let fed: std::collections::BTreeSet<usize> = {
         let feeds = sh.feeds.lock_ok();
-        let maps = feeds.values().flat_map(|(_, map)| map.iter());
+        let maps = feeds.values().flat_map(|(_, map, _)| map.iter());
         maps.map(|&(_, input)| usize::from(input) + 1).collect()
     };
     let routes = given
@@ -245,6 +245,8 @@ pub(in crate::engine) fn update_routed(sh: &Shared) {
                 via: Some(r.tx.clone()),
                 via_channel: Some(u32::from(r.tx_ch) + 1),
                 machine: o.map(|(m, _)| m.clone()).filter(|m| !m.is_empty()),
+                // (Put in as the state is made, from the router.)
+                found_by: None,
                 origin: o.and_then(|(_, o)| origin_of(o, r.tx_ch as usize)),
                 talkers: talker_names,
                 talkers_ids: talking.map(|t| t.iter().map(|(_, id)| id.clone()).collect()),
@@ -273,6 +275,7 @@ pub(in crate::engine) fn update_routed(sh: &Shared) {
                     via: Some(device.clone()),
                     via_channel: Some(n),
                     machine: None,
+                    found_by: None,
                     origin: Some(state::InputOrigin {
                         kind: "sound_card".into(),
                         device,
@@ -296,6 +299,7 @@ pub(in crate::engine) fn update_routed(sh: &Shared) {
                     via: sh.cfg.network_audio.as_ref().map(|c| c.device.clone()),
                     via_channel: Some(j as u32 + 1),
                     machine: None,
+                    found_by: None,
                     // What its receive channel subscribes to on the network.
                     origin: subs.get(j).cloned().flatten().map(|(device, channel)| {
                         state::InputOrigin {
@@ -364,6 +368,7 @@ pub(in crate::engine) fn update_routed(sh: &Shared) {
         .collect();
     sh.card_engine.set_pairs(&pairs);
     sh.card_engine.set_net_wait(s.network_wait());
+    sh.card_engine.set_safety_pct(s.net_safety_pct);
     let shown_before: Vec<Option<bool>> = s.channels.iter().map(|c| c.shown).collect();
     // Manual parking (the default): a channel not yet placed stays
     // parked until the first time its input is routed (or it is added by hand), then goes
@@ -518,26 +523,45 @@ pub(in crate::engine) fn send_feeds(sh: &Shared) {
 /// ([`Desk::outputs_late`](crate::desk::Desk::outputs_late)), ms to a hundredth.
 pub(in crate::engine) fn outputs_late_ms(sh: &Shared) -> Vec<f64> {
     let late = asks::seen(sh).outputs_late;
-    late.iter()
-        .map(|&n| (n as f64 * 100_000.0 / f64::from(sh.rate)).round() / 100.0)
-        .collect()
+    late.iter().map(|&n| late_ms(sh, n)).collect()
+}
+
+/// `n` samples of the desk in ms, to a hundredth.
+fn late_ms(sh: &Shared, n: usize) -> f64 {
+    (n as f64 * 100_000.0 / f64::from(sh.rate)).round() / 100.0
+}
+
+/// What the receivers are told of [`outputs_late_ms`]: each output's without the last stage's
+/// part, and that part by itself, which is the same for all. It is in the numbers the sound
+/// goes out with (`idn_audio::timed_desk::Due::account`): a receiver that plays by them and
+/// took it off once more would play the sound too soon, and one that plays the sound by when
+/// it arrives has to take it off.
+pub(in crate::engine) type ToldLate = (Vec<f64>, f64);
+
+fn told_late_ms(sh: &Shared) -> ToldLate {
+    let seen = asks::seen(sh);
+    let told = |n: &usize| late_ms(sh, n.saturating_sub(seen.last_delay));
+    let outputs = seen.outputs_late.iter().map(told).collect();
+    (outputs, late_ms(sh, seen.last_delay))
 }
 
 /// Tells the receivers of the desk's output and of its endpoints how late its processing
-/// has their sound (idn-switcher.md §S.28): when that changed since it was last `said`, and
+/// has their sound (idn-switcher.md §S.28), and what of it the sound's numbers say
+/// ([`told_late_ms`]): when that changed since it was last `said`, and
 /// again every 2 s, for one that came since.
-pub(in crate::engine) fn say_late(sh: &Shared, said: &mut Option<(Instant, Vec<f64>)>) {
-    let late = outputs_late_ms(sh);
+pub(in crate::engine) fn say_late(sh: &Shared, said: &mut Option<(Instant, ToldLate)>) {
+    let late = told_late_ms(sh);
     let known = said
         .as_ref()
         .is_some_and(|(at, was)| *was == late && at.elapsed() < Duration::from_secs(2));
     if known {
         return;
     }
+    let (outputs, last) = &late;
     let _ = sh
         .out
-        .send_metadata(&crate::switchers::late_xml(late.iter().copied()));
-    sh.endpoints.send_late(&late);
+        .send_metadata(&crate::switchers::late_xml(outputs.iter().copied(), *last));
+    sh.endpoints.send_late(outputs, *last);
     *said = Some((Instant::now(), late));
 }
 

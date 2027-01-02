@@ -1,9 +1,11 @@
-//! A picture on the application's GPU drawn as NV12 into a buffer, scaled to an
-//! encoder's size (bilinear, averaged below half size): the step the ways into an encoder
-//! that can't be drawn into directly share (NVENC through CUDA, Vulkan Video through
-//! FFmpeg's own device, Direct3D 12's textures).
+//! A picture on the application's GPU drawn as NV12, or as P010 for an encoder of 10 bits,
+//! into a buffer, scaled to an encoder's size (bilinear, averaged below half size): the step
+//! the ways into an encoder that can't be drawn into directly share (NVENC through CUDA,
+//! Vulkan Video through FFmpeg's own device, Direct3D 12's textures). P010 lies as NV12
+//! does, with two bytes a sample.
 
 use idn_open_protocol::gpu::{Bind, GpuHandIn, GpuPicture, compute_pipeline};
+use idn_open_protocol::picture::Depth;
 use std::io;
 
 const NV12_WGSL: &str = r#"
@@ -51,16 +53,42 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
 }
 "#;
 
-/// A picture drawn as NV12 (scaled to the encoder's size) into a buffer.
+/// As [`NV12_WGSL`], P010: one word two luma samples, or one Cb and Cr.
+const P010_WGSL: &str = r#"
+struct P { yoff: u32, yrow: u32, sw: u32, sh: u32, cboff: u32, croff: u32, crow: u32, scw: u32, sch: u32, dw: u32, dh: u32, ypitch: u32, uvoff: u32, uvpitch: u32, wide: u32, p2: u32 };
+@group(0) @binding(0) var<storage, read> src: array<u32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(2) var<uniform> p: P;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) g: vec3<u32>) {
+    if (g.y < p.dh) {
+        let x = g.x * 2u;
+        if (x >= p.dw) { return; }
+        let next = luma(min(x + 1u, p.dw - 1u), g.y);
+        dst[(g.y * p.ypitch) / 4u + g.x] = luma(x, g.y) | (next << 16u);
+    } else {
+        let y = g.y - p.dh;
+        if (g.x >= (p.dw + 1u) / 2u || y >= (p.dh + 1u) / 2u) { return; }
+        let cb = chroma(p.cboff, g.x, y);
+        let cr = chroma(p.croff, g.x, y);
+        dst[(p.uvoff + y * p.uvpitch) / 4u + g.x] = cb | (cr << 16u);
+    }
+}
+"#;
+
+/// A picture drawn as NV12 or P010 (scaled to the encoder's size) into a buffer.
 pub(crate) struct Nv12Draw {
     hand: GpuHandIn,
+    /// What it draws: NV12 (8 bits), or P010.
+    surface: Depth,
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
 }
 
-/// Where an NV12 picture's planes lie in a buffer, bytes (each a multiple of 4): Y's rows
-/// `ypitch` apart from its start, CbCr's `uvpitch` apart from `uvoff`.
+/// Where an NV12 or P010 picture's planes lie in a buffer, bytes (each a multiple of 4): Y's
+/// rows `ypitch` apart from its start, CbCr's `uvpitch` apart from `uvoff`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Nv12At {
     pub(crate) ypitch: u32,
@@ -79,52 +107,71 @@ pub(crate) fn nv12_at(dh: u32, pitch: u32) -> Nv12At {
     }
 }
 
-/// The rows' pitch for an NV12 picture `dw` wide: 256-byte aligned.
+/// The rows' pitch for an NV12 picture `dw` wide, or a P010 one ([`Depth::Sixteen`]):
+/// 256-byte aligned.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn nv12_pitch(dw: u32) -> u32 {
-    (dw.div_ceil(4) * 4).next_multiple_of(256)
+pub(crate) fn nv12_pitch(dw: u32, surface: Depth) -> u32 {
+    (dw.div_ceil(4) * 4 * surface.bytes()).next_multiple_of(256)
 }
 
-/// An NV12 buffer's size: Y rows, then half as many CbCr rows.
+/// An NV12 or P010 buffer's size: Y rows, then half as many CbCr rows.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn nv12_size(dh: u32, pitch: u32) -> u64 {
     u64::from(pitch) * u64::from(dh + dh.div_ceil(2))
 }
 
 impl Nv12Draw {
-    pub(crate) fn new(hand: &GpuHandIn) -> Nv12Draw {
+    /// Draws NV12, or P010 for `surface` [`Depth::Sixteen`].
+    pub(crate) fn new(hand: &GpuHandIn, surface: Depth) -> Nv12Draw {
         let d = &hand.device;
+        let (label, own) = match surface {
+            Depth::Eight => ("NV12 for an encoder", NV12_WGSL),
+            Depth::Sixteen => ("P010 for an encoder", P010_WGSL),
+        };
         let (pipeline, layout) = compute_pipeline(
             d,
-            "NV12 for an encoder",
-            super::shader(NV12_WGSL),
+            label,
+            super::shader(own, surface),
             &[Bind::Read, Bind::Write, Bind::Uniform],
         );
         let params = d.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("NV12 for an encoder"),
+            label: Some(label),
             size: 64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         Nv12Draw {
             hand: hand.clone(),
+            surface,
             pipeline,
             layout,
             params,
         }
     }
 
-    /// `pic` drawn into `out` as NV12 of `dw` × `dh`, its planes where `at` says, the GPU
-    /// done with it on return.
+    /// `pic` drawn into `out` as NV12 (P010) of `dw` × `dh`, its planes where `at` says, the
+    /// GPU done with it on return.
     pub(crate) fn draw(
+        &self,
+        pic: &GpuPicture,
+        out: &wgpu::Buffer,
+        size: (u32, u32),
+        at: Nv12At,
+    ) -> io::Result<()> {
+        self.draw_then(pic, out, size, at, None)
+    }
+
+    /// As [`draw`](Self::draw), with `then` submitted right after it and waited for too.
+    pub(crate) fn draw_then(
         &self,
         pic: &GpuPicture,
         out: &wgpu::Buffer,
         (dw, dh): (u32, u32),
         at: Nv12At,
+        then: Option<wgpu::CommandBuffer>,
     ) -> io::Result<()> {
-        let mut words = super::sample_params(pic, (dw, dh))?.to_vec();
-        words.extend([at.ypitch, at.uvoff, at.uvpitch, 0, 0]);
+        let mut words = super::sample_params(pic, (dw, dh), self.surface)?.to_vec();
+        words.extend([at.ypitch, at.uvoff, at.uvpitch, super::wide(pic), 0]);
         let bytes = super::param_bytes(&words);
         self.hand.queue.write_buffer(&self.params, 0, &bytes);
         let group = self
@@ -153,9 +200,12 @@ impl Nv12Draw {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(dw.div_ceil(4).div_ceil(64), dh + dh.div_ceil(2), 1);
+            // (A word is four samples of a byte, or two of 16 bits.)
+            let words = dw.div_ceil(4 / self.surface.bytes());
+            pass.dispatch_workgroups(words.div_ceil(64), dh + dh.div_ceil(2), 1);
         }
-        let sub = self.hand.queue.submit([enc.finish()]);
+        let all = std::iter::once(enc.finish()).chain(then);
+        let sub = self.hand.queue.submit(all);
         super::wait(&self.hand, sub)?;
         Ok(())
     }
@@ -182,7 +232,7 @@ mod tests {
         sizes: &[(u32, u32); 3],
         seed: &mut u32,
     ) -> (GpuPicture, Vec<Vec<u8>>) {
-        let (at, bytes) = slot_layout(sizes);
+        let (at, bytes) = slot_layout(sizes, Depth::Eight);
         let mut data = vec![0u8; bytes as usize];
         let mut planes = Vec::new();
         for p in &at {
@@ -204,10 +254,7 @@ mod tests {
             mapped_at_creation: false,
         });
         hand.queue.write_buffer(&buffer, 0, &data);
-        let pic = GpuPicture {
-            buffer: Arc::new(buffer),
-            planes: at,
-        };
+        let pic = GpuPicture::eight(Arc::new(buffer), at);
         (pic, planes)
     }
 
@@ -234,15 +281,11 @@ mod tests {
             width,
             height,
         };
-        GpuPicture {
-            buffer: out,
-            planes: vec![
-                plane(0, at.ypitch, dw, dh),
-                plane(u64::from(at.uvoff), at.uvpitch, 2 * cw, ch),
-            ],
-        }
-        .read_planes(hand)
-        .unwrap()
+        let planes = vec![
+            plane(0, at.ypitch, dw, dh),
+            plane(u64::from(at.uvoff), at.uvpitch, 2 * cw, ch),
+        ];
+        GpuPicture::eight(out, planes).read_planes(hand).unwrap()
     }
 
     /// The worst and the mean difference of two planes.
@@ -266,7 +309,7 @@ mod tests {
             idn_common::testing::skip("gpu", "no GPU here");
             return;
         };
-        let draw = Nv12Draw::new(&hand);
+        let draw = Nv12Draw::new(&hand, Depth::Eight);
         let mut seed = 5u32;
         // (source, its chroma: 4:2:0 or 4:2:2, the encoder's size)
         let cases = [
@@ -288,7 +331,7 @@ mod tests {
             let (pic, src) = source(&hand, &[(sw, sh), sc, sc], &mut seed);
             // As the CUDA and Vulkan buffers have the planes, and as Direct3D 12's copies
             // may: CbCr's start aligned past Y, its rows a pitch of their own.
-            let pitch = nv12_pitch(dw);
+            let pitch = nv12_pitch(dw, Depth::Eight);
             let packed = nv12_at(dh, pitch);
             assert_eq!(
                 nv12_size(dh, pitch),

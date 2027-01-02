@@ -159,7 +159,9 @@ impl VideoHeader {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioHeader {
     /// The codec code: `*b"fowt"` (standard), `*b"IDF3"` (lossless) or `[0xff, 0, 0, 0]`
-    /// (AAC, from NDI|HX sources).
+    /// (AAC, from NDI|HX sources). Sound taken from this machine's shared memory
+    /// (`AudioIn::via` is `"machine"`) is the source's own float samples, never coded:
+    /// `IDF3`, whether lossless sound was asked for or not.
     pub fourcc: [u8; 4],
     /// Samples per channel in this block.
     pub samples: u32,

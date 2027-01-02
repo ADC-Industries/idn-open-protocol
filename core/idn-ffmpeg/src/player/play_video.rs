@@ -154,15 +154,7 @@ impl Play {
                 // lateness, so that the sound waiting in the queue is delayed by the same
                 // amount and stays with the picture (sound 0.2 s early at NDI
                 // receivers).
-                let mut late_ms = 0.0;
-                if self.running() {
-                    let now_media = self.now_media();
-                    if t < now_media {
-                        let late = Duration::from_micros((now_media - t) as u64);
-                        late_ms = late.as_secs_f64() * 1e3;
-                        self.picture_late(late);
-                    }
-                }
+                let late_ms = self.late_by(t).as_secs_f64() * 1e3;
                 let hardware = gpu;
                 // The hardware decoder gives pictures decoded in software: the GPU can't
                 // take this video. Said once, and nothing measured (the measuring waited for
@@ -289,12 +281,13 @@ impl Play {
             }
         }
         // Kept on the GPU (§E.27): while only this process's inputs on the application's
-        // GPU take the pictures, converted there and handed over as they are.
+        // GPU take the pictures, converted there and handed over as they are, those above 8
+        // bits too.
         #[cfg(all(feature = "gpu", target_os = "linux"))]
         let why = if gpu {
-            self.out.gpu_only_why()
+            self.may_stay(&frame)
         } else {
-            Err("")
+            Err(on_gpu::Down::Work(""))
         };
         #[cfg(all(feature = "gpu", target_os = "linux"))]
         let gpu_only = why.is_ok();
@@ -306,11 +299,11 @@ impl Play {
                     "player: pictures kept on the GPU (only this process's inputs on it take them)"
                         .to_owned()
                 }
-                Err(w) => format!("player: pictures downloaded ({w} takes them here)"),
+                Err(w) => format!("player: pictures downloaded ({w})"),
             });
         }
         #[cfg(all(feature = "gpu", target_os = "linux"))]
-        if gpu_only && let Some(pic) = self.on_gpu(&frame) {
+        if gpu_only && let Some((pic, hand)) = self.on_gpu(&frame) {
             let at = &pic.planes;
             let (w, h) = (at[0].width as usize, at[0].height as usize);
             let layout = if at[1].height as usize == h {
@@ -321,19 +314,26 @@ impl Play {
             let sizes = crate::gpu_planes::plane_sizes(&pic);
             let coded = self.coded_for(t);
             drop(frame); // (the surface goes back to the decoder)
-            let pf = PlanarFrame {
+            let sizes_only = PlanarFrame {
                 layout,
                 width: w,
                 height: h,
                 planes: Arc::new(sizes),
                 timestamp: None,
                 timecode: None,
+                own_clock: false,
                 audio: None,
                 coded,
+                color: None,
             };
             self.errors.picture_out();
             self.pass_pictures += 1;
-            self.due.put((t, 0), Item::VideoGpu(pf, pic));
+            let kept = on_gpu::Kept {
+                frame: sizes_only,
+                pic,
+                hand,
+            };
+            self.due.put((t, 0), Item::VideoGpu(kept));
             return;
         }
         if gpu && self.downloads.is_some() {
@@ -459,6 +459,19 @@ impl Play {
         }
     }
 
+    /// How far past its time the picture of time `t` comes out of the decoder now, taken
+    /// account of ([`Play::picture_late`]); zero: in time, or nothing runs.
+    pub(super) fn late_by(&mut self, t: i64) -> Duration {
+        if !self.running() {
+            return Duration::ZERO;
+        }
+        let late = lateness(self.now_media(), t);
+        if !late.is_zero() {
+            self.picture_late(late);
+        }
+        late
+    }
+
     /// A picture `late` past its time. The clock is pushed back by it, so that the sound
     /// waits with the picture (the decoder's own latency at the start) — but once a file
     /// with sound plays (45 pictures decoded), the sound keeps time: pushed back at every
@@ -491,38 +504,14 @@ impl Play {
         self.ctl.status.lock_ok().shifted += late;
     }
 
-    /// `frame` (a VA-API surface) converted on the application's GPU; `None` without one,
-    /// or where it can't be (said once, then downloaded as before).
-    #[cfg(all(feature = "gpu", target_os = "linux"))]
-    pub(super) fn on_gpu(&mut self, frame: &Frame) -> Option<idn_open_protocol::gpu::GpuPicture> {
-        if self.va.is_none() {
-            let hand = self.ctl.gpu.lock_ok().clone()?;
-            self.va = Some(crate::va_gpu::VaToGpu::new(&hand).map_err(|e| {
-                idn_open_protocol::log::log(&format!("player: {e}; pictures downloaded"));
-            }));
-        }
-        let conv = self.va.as_mut()?.as_mut().ok()?;
-        match conv.picture(frame) {
-            Ok(p) => Some(p),
-            Err(e) => {
-                idn_open_protocol::log::log(&format!("player: {e}; pictures downloaded"));
-                self.va = Some(Err(()));
-                None
-            }
-        }
-    }
-
     /// Queues a picture. One already past its time (the decoder or the GPU couldn't keep
     /// up, or the end of a pass took a while) holds the clock back by its lateness, so
     /// that the sound waits with it and overdue pictures don't go out in a burst, of
     /// which a receiver's connection keeps only the last.
     pub(super) fn queue_video(&mut self, t: i64, pf: Sent) {
         // (A compressed picture alone, as it was read, isn't the decoder's lateness.)
-        if self.running() && !pf.frame.planes.is_empty() {
-            let now_media = self.now_media();
-            if t < now_media {
-                self.picture_late(Duration::from_micros((now_media - t) as u64));
-            }
+        if !pf.frame.planes.is_empty() {
+            self.late_by(t);
         }
         // Only a pass's first picture is kept (a still has one): video's aren't held.
         self.pass_pictures += 1;
@@ -547,8 +536,10 @@ impl Play {
             planes: Arc::default(),
             timestamp: None,
             timecode: None,
+            own_clock: false,
             audio: None,
             coded: Some(c),
+            color: None,
         };
         Some(frame.into())
     }
@@ -779,4 +770,24 @@ pub(super) fn start_downloads(
             (r, timing)
         })
     })
+}
+
+/// How far media time `t` lies before `now_media` (µs both); zero: it is still to come.
+fn lateness(now_media: i64, t: i64) -> Duration {
+    Duration::from_micros(now_media.saturating_sub(t).max(0) as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A picture is late by what its time has gone by, across a loop's seam too: its time is
+    /// that of the pass it is of.
+    #[test]
+    fn a_picture_is_late_by_what_has_gone_by() {
+        assert_eq!(lateness(5_000, 5_000), Duration::ZERO);
+        assert_eq!(lateness(5_000, 9_000), Duration::ZERO);
+        assert_eq!(lateness(10_040_000, 10_000_000), Duration::from_millis(40));
+        assert_eq!(lateness(i64::MIN, i64::MAX), Duration::ZERO);
+    }
 }

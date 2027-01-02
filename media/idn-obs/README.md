@@ -38,6 +38,8 @@ without it.
 - **IDN Source** (`idn_source`): a source picker filled with the sources at the
   Discovery Server (the field's, else the IDN Node's; without one, those mDNS finds), video and audio from an IDN input into OBS, and OBS's
   program/preview state sent back as tally.
+  A name typed in that the server doesn't have is looked for on the local network (mDNS) too
+  and received unencrypted, unless the source's `mdns_fallback` setting is off (on by default).
 - **IDN Source (GPU)** (`idn_source_gpu`): the same, its pictures drawn by OBS from
   textures shared with the plugin's GPU device (§E.27).
 - **IDN Routed Audio** (`idn_routed_audio`): a routable receiver on the IDN Node.

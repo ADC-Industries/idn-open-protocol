@@ -1,5 +1,5 @@
-//! App data in a program of its own: people's requests, and what becomes of their sessions,
-//! handed to the Site Manager for the site's program ([`wire::DATA`]) by a thread of its own,
+//! App data in a program of its own: people's requests, and what becomes of their sessions
+//! and of the pushes to them, handed to the Site Manager for the site's program ([`wire::DATA`]) by a thread of its own,
 //! and the program's answers given back ([`Waiting::answer`]). Live only, as in the Site
 //! Manager's process: while it is away a request is refused at once, and what is told of a
 //! session then is lost (the program reads the sessions there are as it starts). No payload is
@@ -9,7 +9,9 @@ use crate::remote::{Clock, Remote};
 use crate::wire::{self, Answer, AnswerSaid, Became, Said, SaidOne, SessionIs};
 use idn_common::code::{Code, Refusal};
 use idn_common::sync::LockOk as _;
-use idn_voice::data::{DataAnswer, DataFrom, DataHost, DataReply, DataRequest, SessionEvent};
+use idn_voice::data::{
+    DataAnswer, DataDelivery, DataFrom, DataHost, DataReply, DataRequest, SessionEvent,
+};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io;
@@ -103,7 +105,7 @@ impl ToSite {
 fn hands_over(remote: &Remote, waiting: &Waiting, said: &Receiver<SaidOne>) {
     let size = |s: &SaidOne| match s {
         SaidOne::Request { payload, .. } => payload.len(),
-        SaidOne::Session { .. } => 0,
+        SaidOne::Session { .. } | SaidOne::Delivery(_) => 0,
     };
     while let Ok(first) = said.recv() {
         let mut bytes = size(&first);
@@ -125,7 +127,7 @@ fn hand_over(remote: &Remote, waiting: &Waiting, all: Vec<SaidOne>) {
         .iter()
         .filter_map(|s| match s {
             SaidOne::Request { request, .. } => Some(request.clone()),
-            SaidOne::Session { .. } => None,
+            SaidOne::Session { .. } | SaidOne::Delivery(_) => None,
         })
         .collect();
     let said = Said { said: all };
@@ -190,6 +192,11 @@ impl DataHost for ToSite {
             what,
             who: whose(who),
         });
+    }
+
+    fn delivered(&self, d: DataDelivery) {
+        // (Lost, it can still be asked for.)
+        let _ = self.say.try_send(SaidOne::Delivery(d));
     }
 }
 

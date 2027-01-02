@@ -5,25 +5,75 @@
 //!
 //! ```text
 //! cargo run --release --example avsync -- "HOST (name)" [seconds]
+//!     [--transport link,quic,tcp,udp,multicast | inline]
 //! ```
+//!
+//! `--transport`: the transports to offer, as `idn recv --transport` (`inline`: none, media on
+//! the control connection); without it the input's default. A source on this machine hands its
+//! media over through shared memory whatever is offered: set `IDN_MACHINE=off` to measure a
+//! transport there. How the media came is said at the end.
 
-use idn_open_protocol::input::{Input, InputConfig, InputEvent};
+use idn_open_protocol::input::{Input, InputConfig, InputEvent, Transport};
 use std::time::{Duration, Instant};
 
+const USAGE: &str = "usage: avsync \"HOST (name)\" [seconds] \
+                     [--transport link,quic,tcp,udp,multicast | inline]";
+
+/// Says what is wrong with the command line, and ends.
+fn usage(why: &str) -> ! {
+    eprintln!("avsync: {why}\n{USAGE}");
+    std::process::exit(2)
+}
+
+/// The transports `names` lists, separated by commas; `inline`: none.
+fn transports(names: &str) -> Vec<Transport> {
+    if names == "inline" {
+        return Vec::new();
+    }
+    names
+        .split(',')
+        .map(|t| match t {
+            "link" => Transport::Link,
+            "quic" => Transport::Quic,
+            "tcp" => Transport::Tcp,
+            "udp" => Transport::Udp,
+            "multicast" => Transport::Multicast,
+            _ => usage(&format!("unknown transport: {t}")),
+        })
+        .collect()
+}
+
 fn main() {
+    let (mut plain, mut offer) = (Vec::new(), None);
     let mut args = std::env::args().skip(1);
-    let source = args.next().expect("a source name");
-    let secs: u64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(12);
+    while let Some(a) = args.next() {
+        if a == "--transport" {
+            let names = args
+                .next()
+                .unwrap_or_else(|| usage("--transport needs a value"));
+            offer = Some(transports(&names));
+        } else if a.starts_with("--") {
+            usage(&format!("unknown option: {a}"));
+        } else {
+            plain.push(a);
+        }
+    }
+    let mut plain = plain.into_iter();
+    let source = plain.next().unwrap_or_else(|| usage("no source name"));
+    let secs: u64 = plain.next().and_then(|s| s.parse().ok()).unwrap_or(12);
     // The machine's IDN Node, if one runs (IDN_NODE=off: none): its site identity, as a
     // source in a site talks only to the site's members (nothing came).
     let node = idn_open_protocol::node::Node::connect("avsync").ok();
-    let input = Input::open(InputConfig {
+    let mut cfg = InputConfig {
         queue: 64,
         skip_late: false,
         secure: node.as_ref().map(|n| n.secure_config()),
         ..InputConfig::new(&source)
-    })
-    .expect("input");
+    };
+    if let Some(offer) = offer {
+        cfg.transports = offer;
+    }
+    let input = Input::open(cfg).expect("input");
     let (mut flashes, mut beeps) = (Vec::<i64>::new(), Vec::<i64>::new());
     let mut last_bright = false;
     let mut quiet = 0usize;
@@ -65,6 +115,8 @@ fn main() {
             _ => {}
         }
     }
+    // (An offer isn't what was used: the source may not have it.)
+    eprintln!("{source}: came as {:?}", input.stats().via);
     let d: Vec<f64> = beeps
         .iter()
         .filter_map(|&b| {

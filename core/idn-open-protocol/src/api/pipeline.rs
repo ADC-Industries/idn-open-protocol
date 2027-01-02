@@ -2,6 +2,7 @@
 //! and its state reported to the Node.
 
 use super::*;
+use crate::picture::Planes8;
 
 pub(super) fn worker(shared: Arc<Shared>, sender: Arc<Sender>, cfg: OutputConfig) {
     let _stop_on_panic = StopOnPanic(&shared);
@@ -38,49 +39,20 @@ pub(super) fn worker(shared: Arc<Shared>, sender: Arc<Sender>, cfg: OutputConfig
     }
 }
 
-/// Converts one handed-over frame (and its audio) and offers it to the receivers.
+/// Converts one handed-over picture and offers it to the receivers. (Its sound went out as
+/// it was handed over, [`Output::send`].)
 pub(super) fn process(
     shared: &Shared,
     sender: &Sender,
     cfg: &OutputConfig,
     st: &mut WorkerState,
-    item: (VideoFrame, Instant, usize),
+    item: (VideoFrame, i64),
 ) {
-    let (mut frame, handed_over, carried) = item;
+    let (frame, timecode) = item;
     let format = *shared.format.lock_ok();
-    let (fourcc, frame_dur) = (format.fourcc(), format.frame_dur() as i64);
-    let timecode = frame.timecode.unwrap_or_else(|| {
-        clock_tc(
-            shared.clock.at(handed_over),
-            st.expected,
-            frame_dur / 2,
-            frame_dur / 8,
-        )
-    });
-    st.expected = Some(timecode + frame_dur);
-    // The site clock's tag (§C.3), for the picture and the sound with it.
-    let clock = clock_tag();
-    // Audio carried over from replaced frames starts before this frame: it goes out
-    // on its own, its timecode moved back by the carried samples, so every sample
-    // keeps its time (the first sample of a frame's own audio is at the frame's
-    // timecode).
-    if carried > 0
-        && let Some(a) = frame.audio.take()
-    {
-        // Its timestamp too: with the site clock's tag receivers play it by that time,
-        // and at the frame's own it read as up to a second later than it was.
-        let back = carried as i64 * 10_000_000 / a.sample_rate.max(1) as i64;
-        sender.send(MediaFrame {
-            fourcc,
-            frame_rate: format.frame_rate,
-            timecode: timecode - back,
-            audio: a.channels,
-            sample_rate: a.sample_rate,
-            timestamp: frame.timestamp.unwrap_or_else(now_100ns) - back,
-            metadata: clock.clone(),
-            ..Default::default()
-        });
-    }
+    let fourcc = format.fourcc();
+    // The site clock's tag (§C.3), unless the picture is on a clock of its own.
+    let clock = super::output_send::picture_mark(frame.own_clock);
     let (w, h) = (frame.width, frame.height);
     // 16-bit Y'CbCr: 4:2:2 (P216) or 4:2:0 (P016, sent as SHQ0).
     let precise16 = match &frame.pixels {
@@ -92,8 +64,6 @@ pub(super) fn process(
         *shared.layout.lock_ok() = Some(layout);
         if st.rests(sender, (w, h, layout)) && !st.is_last16(data, w, h, layout) {
             shared.rested.fetch_add(1, Ordering::Relaxed);
-            let stamps = (timecode, frame.timestamp.unwrap_or_else(now_100ns));
-            sound_alone(sender, &format, frame.audio, stamps, clock);
             return;
         }
         let (planes, precise, same) = st.precise_planes(data, w, h, layout);
@@ -101,18 +71,12 @@ pub(super) fn process(
         if same {
             shared.repeated.fetch_add(1, Ordering::Relaxed);
         }
-        let (audio, sample_rate) = match frame.audio {
-            Some(a) => (a.channels, a.sample_rate),
-            None => (Vec::new(), 48_000),
-        };
         sender.send(MediaFrame {
             fourcc: layout,
             width: frame.width,
             height: frame.height,
             planes,
             frame_rate: format.frame_rate,
-            audio,
-            sample_rate,
             timecode,
             timestamp: frame.timestamp.unwrap_or_else(now_100ns),
             metadata: clock,
@@ -151,8 +115,6 @@ pub(super) fn process(
         // Nothing takes it: not converted (it was, every picture, for nobody).
         *shared.layout.lock_ok() = Some(fourcc);
         shared.rested.fetch_add(1, Ordering::Relaxed);
-        let stamps = (timecode, frame.timestamp.unwrap_or_else(now_100ns));
-        sound_alone(sender, &format, frame.audio, stamps, clock);
         return;
     } else {
         st.content_id += 1;
@@ -181,46 +143,18 @@ pub(super) fn process(
         p
     };
     *shared.layout.lock_ok() = Some(fourcc);
-    let (audio, sample_rate) = match frame.audio {
-        Some(a) => (a.channels, a.sample_rate),
-        None => (Vec::new(), 48_000),
-    };
     sender.send(MediaFrame {
         fourcc,
         width: frame.width,
         height: frame.height,
-        planes,
+        planes: planes.into(),
         frame_rate: format.frame_rate,
-        audio,
-        sample_rate,
         timecode,
         timestamp: frame.timestamp.unwrap_or_else(now_100ns),
         metadata: clock,
         content_id: Some(st.content_id),
         ..Default::default()
     });
-}
-
-/// The sound of a picture that isn't sent, stamped as it (timecode, timestamp).
-fn sound_alone(
-    sender: &Sender,
-    format: &LiveFormat,
-    audio: Option<AudioBlock>,
-    (timecode, timestamp): (i64, i64),
-    clock: Option<String>,
-) {
-    if let Some(a) = audio {
-        sender.send(MediaFrame {
-            fourcc: format.fourcc(),
-            frame_rate: format.frame_rate,
-            audio: a.channels,
-            sample_rate: a.sample_rate,
-            timecode,
-            timestamp,
-            metadata: clock,
-            ..Default::default()
-        });
-    }
 }
 
 impl WorkerState {
@@ -240,9 +174,10 @@ impl WorkerState {
         })
     }
 
-    /// A 16-bit picture's planes at 8 bits and at 16, and whether it is the one sent
-    /// before: its planes and its content id then stay, so it isn't encoded again. (Every
-    /// one was taken as new, a still picture encoded at the full rate.)
+    /// A 16-bit picture's planes at 8 bits (made if somebody takes them) and at 16, and
+    /// whether it is the one sent before: its planes and its content id then stay, so it
+    /// isn't encoded again. (Every one was taken as new, a still picture encoded at the full
+    /// rate.)
     #[allow(clippy::type_complexity)]
     fn precise_planes(
         &mut self,
@@ -250,7 +185,7 @@ impl WorkerState {
         w: usize,
         h: usize,
         layout: Fourcc,
-    ) -> (Arc<Vec<Plane>>, Arc<Vec<crate::shq::Plane16>>, bool) {
+    ) -> (Planes8, Arc<Vec<crate::shq::Plane16>>, bool) {
         self.last = None;
         if self.is_last16(data, w, h, layout)
             && let Some(l) = &self.last16
@@ -264,8 +199,7 @@ impl WorkerState {
             h
         };
         let precise = Arc::new(planes16(data, w, h, chroma_rows));
-        let planes: Arc<Vec<Plane>> =
-            Arc::new(precise.iter().map(crate::shq::Plane16::to_8bit).collect());
+        let planes = Planes8::from_sixteen(precise.clone());
         self.last16 = Some(Last16 {
             data: data.clone(),
             width: w,
@@ -338,9 +272,16 @@ pub(super) fn report_status(
             ("x-idn-fps", format!("{fps:.2}")),
             ("x-idn-receivers-encrypted", st.encrypted.to_string()),
             ("x-idn-frames-skipped", st.skipped.to_string()),
+            // Of those, for receivers on this machine: reading its memory, and on the GPU.
+            (
+                "x-idn-frames-skipped-memory",
+                st.skipped_by.memory.to_string(),
+            ),
+            ("x-idn-frames-skipped-gpu", st.skipped_by.gpu.to_string()),
             // Same-machine pictures (§E.26): receivers on the ring, and the encoding done.
             ("x-idn-machine-receivers", st.machine_readers.to_string()),
             ("x-idn-gpu-receivers", st.gpu_readers.to_string()),
+            ("x-idn-small-receivers", st.small_readers.to_string()),
             ("x-idn-shq-encodes", st.shq_encodes.to_string()),
             ("x-idn-codec-encoders", st.codec_encoders.to_string()),
         ] {
@@ -408,9 +349,13 @@ mod tests {
         for again in [a.clone(), picture(100 << 8)] {
             let (p8, p16, same) = st.precise_planes(&again, 4, 2, Fourcc::Shq2);
             assert!(same);
-            assert!(Arc::ptr_eq(&p8, &planes) && Arc::ptr_eq(&p16, &precise));
+            assert!(!p8.is_made(), "8 bits made for nobody");
+            assert!(Arc::ptr_eq(&p16, &precise));
             assert_eq!(st.content_id, 1);
         }
+        let again = st.precise_planes(&a, 4, 2, Fourcc::Shq2).0;
+        assert_eq!(planes[0].data, [100; 8]);
+        assert!(again.is_made() && Arc::ptr_eq(again.made(), planes.made()));
         // (The low byte counts: it is sent.)
         let b = picture((100 << 8) + 1);
         assert!(!st.precise_planes(&b, 4, 2, Fourcc::Shq2).2);

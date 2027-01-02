@@ -10,7 +10,9 @@
 //! touched: what comes out is a [`Mapping`] from monotonic time to site time.
 //!
 //! Arrivals are timed by the kernel (SO_TIMESTAMPNS) on Linux, elsewhere as the program
-//! reads them; departures as the program sends.
+//! reads them; departures as the program sends. The clock's threads ask for the sound
+//! threads' priority ([`idn_common::rt`]), at the same step: none interrupts another, and a
+//! busy machine holds up neither an answer nor the servo.
 //!
 //! Parts: this file (the types, [`Clock`] and its threads), `sockets` (datagrams in and
 //! out, timed by the kernel; the version filter; each port's timers) and `instance`
@@ -21,11 +23,10 @@ mod instance;
 mod sockets;
 
 use instance::{run, versions};
-use sockets::{
-    Io, Packet, from_accepted, site_at, socket, v1_from_another, v1_leader_sync, wanted,
-};
+use sockets::{Io, Packet, from_accepted, socket, v1_from_another, v1_leader_sync, wanted};
 pub use sockets::{recv_timed, timestamps_on};
 
+use idn_common::rt::{Ask, spawn_sound_thread};
 use idn_common::sync::LockOk as _;
 use statime::config::TimePropertiesDS;
 use statime::overlay_clock::DoNotExport;
@@ -42,6 +43,12 @@ pub type Ns = i128;
 
 /// The PTP primary multicast group.
 pub const PTP_GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 1, 129);
+/// A clock this far from its leader's time, in nanoseconds, or further has been stepped (the
+/// leader's or its own): the lock is lost at once, and by default the servo steps the clock
+/// there ([`ClockConfig::step_ns`]).
+pub const STEP_NS: i64 = 5_000_000;
+/// What [`ClockConfig::step_ns`] may be: 1 ms to 1 s.
+pub const STEP_RANGE_NS: std::ops::RangeInclusive<i64> = 1_000_000..=1_000_000_000;
 /// TAI − UTC, in seconds, since 2017.
 pub const UTC_OFFSET_S: i16 = 37;
 
@@ -244,6 +251,31 @@ fn leaders_from_switch() -> Option<Vec<[u8; 8]>> {
     }))
 }
 
+/// [`ClockConfig::step_ns`] as `IDN_CLOCK_STEP_MS` says, else [`STEP_NS`] (also for a value
+/// that can't be taken, which the log then says).
+fn step_from_switch() -> i64 {
+    let v = idn_common::switches::value("IDN_CLOCK_STEP_MS");
+    step_of(v.as_deref()).unwrap_or_else(|e| {
+        let usual = STEP_NS as f64 / 1e6;
+        crate::log::log(&format!("IDN_CLOCK_STEP_MS: {e}; {usual} ms used"));
+        STEP_NS
+    })
+}
+
+/// [`step_from_switch`] for the switch's value `v` in milliseconds (`None`: not set); `Err`
+/// (why) for one out of [`STEP_RANGE_NS`] or not a number.
+fn step_of(v: Option<&str>) -> Result<i64, String> {
+    let Some(v) = v else {
+        return Ok(STEP_NS);
+    };
+    let ns = v.trim().parse::<f64>().ok().map(|ms| (ms * 1e6) as i64);
+    ns.filter(|ns| STEP_RANGE_NS.contains(ns)).ok_or_else(|| {
+        let ms = |ns: &i64| ns / 1_000_000;
+        let (least, most) = (ms(STEP_RANGE_NS.start()), ms(STEP_RANGE_NS.end()));
+        format!("{v}: a number of milliseconds, {least} to {most}")
+    })
+}
+
 /// How to run.
 #[derive(Debug, Clone)]
 pub struct ClockConfig {
@@ -271,6 +303,16 @@ pub struct ClockConfig {
     pub leads: bool,
     /// The offset under which a slave counts as locked, ns.
     pub lock_ns: f64,
+    /// As a follower: a measurement that is off by more than this, in nanoseconds, steps the
+    /// clock; one that is off by less turns it there slowly (taken within [`STEP_RANGE_NS`]).
+    /// One packet timed badly, by a thread put aside for a millisecond, looks like a clock that
+    /// is off by that: stepped, every program's time jumped there, and back a second later.
+    /// The price: where the leader's time really steps by less than this, or this clock starts
+    /// that near to it, it is followed at the servo's pace (about 0.2 ms a second: 5 ms take
+    /// 25 s) and not at once. A clock that starts isn't locked until it is there; a locked one
+    /// stays so meanwhile, its time off by what is left.
+    /// Default: as the switch `IDN_CLOCK_STEP_MS` says, else [`STEP_NS`].
+    pub step_ns: i64,
     /// The clocks this one may follow, by identity as they send it on this segment (a
     /// boundary clock's own, not that of the one behind it); `None`: whichever the
     /// standard's choice finds best. Others' time is not taken, whatever priority they
@@ -308,6 +350,7 @@ impl ClockConfig {
             priority1,
             leads: false,
             lock_ns: 50_000.0,
+            step_ns: step_from_switch(),
             leaders: leaders_from_switch(),
             start_offset_ns: 0,
         }
@@ -443,64 +486,61 @@ impl Clock {
         for (sock, is_event) in [(event.try_clone()?, true), (general.try_clone()?, false)] {
             let (v1_heard, v1_any) = (v1_heard.clone(), v1_any.clone());
             let leaders = cfg.leaders.clone();
-            let (tx, stop, clock, me, protocol) = (
-                tx.clone(),
-                stop.clone(),
-                clock.clone(),
-                cfg.identity,
-                cfg.protocol,
-            );
+            let (tx, stop, me, protocol) = (tx.clone(), stop.clone(), cfg.identity, cfg.protocol);
             sock.set_read_timeout(Some(Duration::from_millis(100)))?;
-            this.threads.push(
-                std::thread::Builder::new()
-                    .name("idn-ptp-rx".into())
-                    .spawn(move || {
-                        let mut buf = [0u8; 512];
-                        while !stop.load(Ordering::Relaxed) {
-                            match recv_timed(&sock, &mut buf) {
-                                Ok((n, mono)) => {
-                                    if !from_accepted(leaders.as_deref(), &buf[..n]) {
-                                        continue;
-                                    }
-                                    let at = site_at(&clock, mono);
-                                    // (Whatever this clock speaks: what tells the Node a
-                                    // v1 leader is there, and still there.)
-                                    if v1_leader_sync(&buf[..n], &me) {
-                                        v1_heard.store(mono.max(1), Ordering::Relaxed);
-                                    }
-                                    if v1_from_another(&buf[..n], &me) {
-                                        v1_any.store(mono.max(1), Ordering::Relaxed);
-                                    }
-                                    if wanted(protocol, &buf[..n], &me) {
-                                        let _ = tx.send(Packet {
-                                            data: buf[..n].to_vec(),
-                                            at,
-                                            is_event,
-                                        });
-                                    }
+            this.threads
+                .push(spawn_sound_thread("idn-ptp-rx", Ask::MayWait, move || {
+                    let mut buf = [0u8; 512];
+                    // (Packets without a break would keep a thread at this priority
+                    // from ever waiting. Arrivals are timed by the system where it can,
+                    // so the pause costs no accuracy there.)
+                    let mut pause = idn_common::pause::Pause::new();
+                    while !stop.load(Ordering::Relaxed) {
+                        pause.turn();
+                        match recv_timed(&sock, &mut buf) {
+                            Ok((n, came)) => {
+                                if !from_accepted(leaders.as_deref(), &buf[..n]) {
+                                    continue;
                                 }
-                                // A lasting error would otherwise spin this loop; the
-                                // timeout and one-off errors retry at once.
-                                Err(e) if !idn_common::backoff::retry_at_once(&e) => {
-                                    std::thread::sleep(Duration::from_millis(50))
+                                let mono = came.unwrap_or_else(mono_ns);
+                                // (Whatever this clock speaks: what tells the Node a
+                                // v1 leader is there, and still there.)
+                                if v1_leader_sync(&buf[..n], &me) {
+                                    v1_heard.store(mono.max(1), Ordering::Relaxed);
                                 }
-                                Err(_) => {}
+                                if v1_from_another(&buf[..n], &me) {
+                                    v1_any.store(mono.max(1), Ordering::Relaxed);
+                                }
+                                // An event is its time of arrival: without one it is as good
+                                // as lost on the way, which the clock copes with.
+                                if is_event && came.is_none() {
+                                    continue;
+                                }
+                                if wanted(protocol, &buf[..n], &me) {
+                                    let _ = tx.send(Packet {
+                                        data: buf[..n].to_vec(),
+                                        mono,
+                                        is_event,
+                                    });
+                                }
                             }
+                            // A lasting error would otherwise spin this loop; the
+                            // timeout and one-off errors retry at once.
+                            Err(e) if !idn_common::backoff::retry_at_once(&e) => {
+                                std::thread::sleep(Duration::from_millis(50))
+                            }
+                            Err(_) => {}
                         }
-                    })?,
-            );
+                    }
+                })?);
         }
         {
             let (status, stop, clock) = (status.clone(), stop.clone(), clock.clone());
             this.threads
-                .push(
-                    std::thread::Builder::new()
-                        .name("idn-ptp".into())
-                        .spawn(move || {
-                            let io = Io::new(event, general, versions(cfg.protocol).len());
-                            run(cfg, io, clock, status, rx, &stop)
-                        })?,
-                );
+                .push(spawn_sound_thread("idn-ptp", Ask::MayWait, move || {
+                    let io = Io::new(event, general, versions(cfg.protocol).len());
+                    run(cfg, io, clock, status, rx, &stop)
+                })?);
         }
         Ok(this)
     }
@@ -579,6 +619,23 @@ mod tests {
         );
         for bad in ["001dc1123456", "+01dc1fffe123456", "leader"] {
             assert!(parse_leaders(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// `IDN_CLOCK_STEP_MS` within its range only.
+    #[test]
+    fn the_step_is_read_in_milliseconds_and_has_a_range() {
+        assert_eq!(step_of(None), Ok(STEP_NS));
+        assert!(STEP_RANGE_NS.contains(&STEP_NS));
+        for (v, ns) in [
+            ("1", 1_000_000),
+            (" 2.5 ", 2_500_000),
+            ("1000", 1_000_000_000),
+        ] {
+            assert_eq!(step_of(Some(v)), Ok(ns), "{v}");
+        }
+        for v in ["0", "0.9", "1001", "-5", "NaN", "inf", "5 ms", ""] {
+            assert!(step_of(Some(v)).is_err(), "{v}");
         }
     }
 

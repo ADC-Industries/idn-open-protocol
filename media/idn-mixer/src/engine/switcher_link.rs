@@ -10,6 +10,11 @@ pub(super) fn feed_key(name: &str) -> String {
     format!("feed {name}")
 }
 
+/// The host's feed `name` of which nothing has come yet.
+fn new_feed(name: &str) -> HostFeed {
+    (feed_key(name).into(), Vec::new().into(), FeedRoom::Desk)
+}
+
 impl Console {
     /// Brings switcher output `name` (its full source name) onto two free desk inputs, or
     /// takes it off them (it stays off until brought in again).
@@ -142,7 +147,7 @@ impl Console {
     /// over); `channels` is one `Vec` of samples per channel; they land on desk
     /// inputs from `first` (1-based, as a channel's `source` patch counts). Call it per
     /// block at the desk's rate. It plays by its count of samples, as late as its blocks are
-    /// found to come. A
+    /// found to come, or with the room given to it ([`feed_room`](Self::feed_room)). A
     /// channel plays a fed input when its `source` points at that desk input and the
     /// channel is shown (without a Node every channel is shown by default).
     pub fn feed(
@@ -168,13 +173,13 @@ impl Console {
         // (The feed's name and its map made only when new or changed: nothing allocated
         // per block. Both taken out, and pushed with the feeds let go: the state's reader
         // and the other feeds waited for the whole push.)
-        let (key, map) = {
+        let (key, map, room) = {
             let mut feeds = self.shared.feeds.lock_ok();
             let f = match feeds.get_mut(name) {
                 Some(f) => f,
                 None => feeds
                     .entry(name.to_owned())
-                    .or_insert_with(|| (feed_key(name).into(), Vec::new().into())),
+                    .or_insert_with(|| new_feed(name)),
             };
             let at = (first - 1) as u16;
             if f.1.len() != channels.len() || f.1.first().is_some_and(|m| m.1 != at) {
@@ -188,12 +193,40 @@ impl Console {
         let block = Unnumbered {
             rate: sample_rate,
             stamp: None,
+            room,
         };
         // (Its latency is the desk's own matter, none of the site's: no floor.)
         self.shared
             .card_engine
             .unnumbered_arrived(&key, block, channels, &map, Some(0));
         Ok(())
+    }
+
+    /// How much room feed `name` ([`feed`](Self::feed)) has for blocks that come late: as the
+    /// desk waits for its network sources (`net_wait`; so until this is called), never less
+    /// than a figure, or exactly a figure with nothing learned. In milliseconds, 0 to 1000;
+    /// more counts as 1000. With [`FeedRoom::AtLeast`] what was learned may still add to it, as
+    /// far as `net_wait` lets it. A program that knows how long its own threads may be held up
+    /// says so here: what is learned falls again on a quiet machine, and the next late block
+    /// then loses sound.
+    ///
+    /// The feed is played that much later than its blocks come. Call it before the first
+    /// block, or at any time: it counts from the feed's next block on, with one short
+    /// cross-fade (or, where the room becomes only a little larger, by playing slightly slower
+    /// for a moment); a room made smaller again within a few seconds of the last time is gone to
+    /// gradually. It is forgotten with [`feed_stop`](Self::feed_stop).
+    pub fn feed_room(&self, name: &str, room: FeedRoom) {
+        let room = room.within();
+        let before = {
+            let mut feeds = self.shared.feeds.lock_ok();
+            let feed = feeds
+                .entry(name.to_owned())
+                .or_insert_with(|| new_feed(name));
+            std::mem::replace(&mut feed.2, room)
+        };
+        if before != room {
+            self.changed();
+        }
     }
 
     /// Drops a feed added with [`feed`](Self::feed), so what plays it is freed.

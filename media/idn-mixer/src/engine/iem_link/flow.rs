@@ -434,7 +434,7 @@ pub(super) fn flow(sh: &Arc<Shared>, ends: FlowEnds) {
             }
         }
         // When the block was due; the blocks before it that never came here are counted.
-        let due = due_of(b.stamp);
+        let due = due_of(b.goes.stamp);
         // (Left out by the clock when it was far behind, or not taken by the queue here: both
         // are counted before the next block is handed over.)
         let left_out = sh.late.load(Ordering::Relaxed) + sh.iem.dropped.load(Ordering::Relaxed);
@@ -454,7 +454,7 @@ pub(super) fn flow(sh: &Arc<Shared>, ends: FlowEnds) {
             sh.iem
                 .frames
                 .fetch_add(u64::from(passed), Ordering::Relaxed);
-            hand_on(sh, &f.out, &pool, &ends.spare, b.audio, b.stamp, block);
+            hand_on(sh, &f.out, &pool, &ends.spare, b.audio, b.goes, block);
             continue;
         };
         // To 48 kHz, onto each channel's waiting samples.
@@ -476,7 +476,7 @@ pub(super) fn flow(sh: &Arc<Shared>, ends: FlowEnds) {
             // At another rate with no converter (said when it failed): nothing encoded.
             None => f.acc.iter_mut().for_each(Vec::clear),
         }
-        hand_on(sh, &f.out, &pool, &ends.spare, b.audio, b.stamp, block);
+        hand_on(sh, &f.out, &pool, &ends.spare, b.audio, b.goes, block);
         // Sound is sent again: from the next whole frame of the desk's count on.
         let before = f.numbers.before_a_frame(f.frame);
         if before > 0 {
@@ -491,7 +491,7 @@ pub(super) fn flow(sh: &Arc<Shared>, ends: FlowEnds) {
         while f.acc.first().is_some_and(|a| a.len() >= samples) && f.enc.len() == f.acc.len() {
             // The end of the waiting samples is the block's: when that was due, not when this
             // thread came to it.
-            let (time, flags) = wire_time(b.stamp, due);
+            let (time, flags) = wire_time(b.goes.stamp, due);
             // (The frame's first sample was taken the waiting samples' time ago.)
             let behind = f.acc[0].len() as u64 * 1_000_000_000 / u64::from(idn_iem::RATE);
             let mut entries = Vec::with_capacity(f.acc.len());

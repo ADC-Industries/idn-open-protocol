@@ -239,11 +239,19 @@ pub fn source_from_element(e: &Element) -> Option<Source> {
     })
 }
 
+/// A server host that vanishes breaks the connection `s` to it: while it is quiet by
+/// keepalive, with something sent and not acknowledged by a time limit (no keepalive probe is
+/// sent then, and it stayed up for a quarter of an hour).
+fn notice_gone(s: &TcpStream) {
+    crate::transport::keepalive(s, Duration::from_secs(5));
+    crate::transport::user_timeout(s, crate::transport::UNACKNOWLEDGED);
+}
+
 /// Registers a source (§8.2.1). The registration lasts while the returned stream is open.
 pub fn register_source(server: SocketAddr, p: &Published) -> io::Result<TcpStream> {
     let mut s = connect_server(server, Duration::from_secs(5))?;
     // A server host that vanishes is noticed, so the caller re-registers (§8.3.9).
-    crate::transport::keepalive(&s, Duration::from_secs(5));
+    notice_gone(&s);
     s.set_write_timeout(Some(crate::transport::WRITE_TIMEOUT))?;
     write_plain(
         &mut s,
@@ -298,7 +306,7 @@ impl SourceWatcher {
     /// As [`connect`](Self::connect), with this TCP connect timeout.
     pub fn connect_within(server: SocketAddr, timeout: Duration) -> io::Result<Self> {
         let mut s = connect_server(server, timeout)?;
-        crate::transport::keepalive(&s, Duration::from_secs(5));
+        notice_gone(&s);
         s.set_write_timeout(Some(crate::transport::WRITE_TIMEOUT))?;
         write_plain(&mut s, "<query/>")?;
         Ok(SourceWatcher {
@@ -396,7 +404,7 @@ impl Session {
         timeout: Duration,
     ) -> io::Result<Self> {
         let mut w = connect_server(server, connect)?;
-        crate::transport::keepalive(&w, Duration::from_secs(5));
+        notice_gone(&w);
         w.set_write_timeout(Some(crate::transport::WRITE_TIMEOUT))?;
         let r = MsgReader::new(w.try_clone()?);
         let role_tag = match role {
@@ -664,6 +672,7 @@ pub const IDN_SOURCE_PROPERTIES: &[(&str, &str)] = &[
     ("x-idn-receivers-encrypted", "int"),
     ("x-idn-machine-receivers", "int"),
     ("x-idn-gpu-receivers", "int"),
+    ("x-idn-small-receivers", "int"),
     ("x-idn-shq-encodes", "int"),
     ("x-idn-codec-encoders", "int"),
     ("x-idn-frames-skipped", "int"),
@@ -1031,7 +1040,7 @@ impl SourceRegistration {
                         // A server host that vanished breaks the read below with an error,
                         // so the registration is renewed with the server when it is back.
                         && {
-                            crate::transport::keepalive(&s, Duration::from_secs(5));
+                            notice_gone(&s);
                             true
                         }
                         && s.set_write_timeout(Some(crate::transport::WRITE_TIMEOUT)).is_ok()

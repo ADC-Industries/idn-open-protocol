@@ -55,17 +55,21 @@ fn forget(dir: &Path, name: Option<&str>) -> std::io::Result<()> {
         let text = std::fs::read_to_string(&f)?;
         let is_it =
             |l: &str| name.is_none_or(|n| l.split_once(' ').is_some_and(|(_, theirs)| theirs == n));
-        let kept: String = text
-            .lines()
-            .filter(|l| !is_it(l))
-            .map(|l| format!("{l}\n"))
-            .collect();
+        let without = |text: &str| -> String {
+            text.lines()
+                .filter(|l| !is_it(l))
+                .map(|l| format!("{l}\n"))
+                .collect()
+        };
         let n = text.lines().filter(|l| is_it(l)).count();
         gone += n;
-        if kept.is_empty() {
+        if without(&text).is_empty() {
             std::fs::remove_file(&f)?;
         } else if n > 0 {
-            idn_common::fsutil::write_private(&f, kept.as_bytes())?;
+            // (Still its account's, run as root on another's folder: its programs read it.)
+            idn_common::fsutil::rewrite_private(&f, |b| {
+                without(&String::from_utf8_lossy(b)).into_bytes()
+            })?;
         }
     }
     println!("{gone} forgotten in {}", dir.display());

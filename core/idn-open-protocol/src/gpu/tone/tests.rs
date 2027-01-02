@@ -19,7 +19,7 @@ fn upload(g: &GpuHandIn, planes: &[Plane]) -> GpuPicture {
         .iter()
         .map(|p| (p.width as u32, p.height as u32))
         .collect();
-    let (at, bytes) = slot_layout(&sizes);
+    let (at, bytes) = slot_layout(&sizes, Depth::Eight);
     let mut data = vec![0u8; bytes as usize];
     for (p, a) in planes.iter().zip(&at) {
         for y in 0..p.height {
@@ -36,10 +36,7 @@ fn upload(g: &GpuHandIn, planes: &[Plane]) -> GpuPicture {
         mapped_at_creation: false,
     });
     g.queue.write_buffer(&buffer, 0, &data);
-    GpuPicture {
-        buffer: std::sync::Arc::new(buffer),
-        planes: at,
-    }
+    GpuPicture::eight(std::sync::Arc::new(buffer), at)
 }
 
 /// One picture and configuration through the GPU, the CPU and the exact sums

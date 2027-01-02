@@ -923,8 +923,9 @@ pub struct NetIn {
     behind: Behind,
     /// How the last block's numbers were taken.
     grade: Option<Grade>,
-    /// Blocks whose numbers were left out.
+    /// Blocks whose numbers were left out, and those of them whose sound was too.
     left_out: u64,
+    dropped: u64,
     /// How often the way the source is taken has changed, its clock was set, or its
     /// numbers became those of another clock or rate.
     taken_anew: u64,
@@ -1015,6 +1016,7 @@ impl NetIn {
             behind: Behind::default(),
             grade: None,
             left_out: 0,
+            dropped: 0,
             taken_anew: 0,
             waits_anew: 0,
             in_time: false,
@@ -1205,8 +1207,17 @@ impl NetIn {
     /// Also the blocks that came at a time that cannot be (this machine's clock for one
     /// moment another), whose sound goes on all the same, and those later than any way takes
     /// ([`LearnSettings::most_ns`]): nothing is learned from either.
+    ///
+    /// Of most of these the sound is played, only beside their numbers. Those whose sound was
+    /// left out as well are [`NetIn::dropped`].
     pub fn left_out(&self) -> u64 {
         self.left_out
+    }
+
+    /// How many of the blocks [`NetIn::left_out`] counts had their sound left out too: no
+    /// place was known for it. Only that is lost; the others' was played beside their numbers.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
     }
 
     /// How often the network brought nothing for a while and then all of it at once, and the
@@ -1853,6 +1864,7 @@ impl NetIn {
         let lay = std::mem::take(&mut self.lay_ns);
         let odd = self.odd;
         let Some((now, here)) = self.moment_of(account, len as i64, now, here) else {
+            self.dropped += 1;
             return 0;
         };
         let named = (account.clock, account.rate);
@@ -1954,6 +1966,7 @@ impl NetIn {
                 // Numbers far from right, perhaps only for a moment: not played by
                 // them, and nothing learned from them.
                 None => {
+                    self.dropped += 1;
                     if off > 0 && account.rate == self.rate && self.foreign.is_none() {
                         // (If they are right, the source had sent all the same.)
                         for writer in &mut self.writers {
@@ -2205,6 +2218,11 @@ impl NetIn {
             self.learned.set(LearnSettings { wait, ..settings }, now);
             self.waits_anew += 1;
         }
+    }
+
+    /// How long is waited for on the network's account, as it is set ([`NetIn::set_wait`]).
+    pub fn wait(&self) -> NetWait {
+        self.learned.settings().wait
     }
 
     /// How often that was changed, or the source's first moments turned out to have made it

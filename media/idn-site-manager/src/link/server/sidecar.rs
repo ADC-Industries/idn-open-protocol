@@ -22,6 +22,7 @@ mod stop;
 mod voice_health;
 mod voice_notices;
 
+pub(crate) use app_data::DeliveryNotice;
 #[cfg(test)]
 pub(crate) use app_data::{DataNotice, SessionNotice};
 pub(crate) use health::{DoorHealth, DoorTurnedAway};

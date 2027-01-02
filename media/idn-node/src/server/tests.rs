@@ -1806,6 +1806,59 @@ fn a_token_joined_site_found_on_the_lan_uses_its_certificate() {
     assert!(!core.release_lan());
 }
 
+/// A Site Manager found on the network that moves to another address, or with this machine to
+/// another network, is followed there, and its link is tried there too: at the link's own
+/// port, before the addresses it had, which stay.
+#[test]
+fn the_link_follows_its_site_to_a_new_address() {
+    use crate::link::sites::{Joined, SiteStore as _};
+    use idn_open_protocol::discovery::site::SiteInfo;
+    use idn_open_protocol::trust::pki::{Anchor, Ca, KeyFile};
+    use std::net::Ipv4Addr;
+    let answers = |_: &str, _: std::net::SocketAddr| -> io::Result<()> { Ok(()) };
+    let dir = idn_common::testing::TempDir::new("idn-node-link-follows");
+    let core = NodeCore::start(dir.path()).unwrap();
+    let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+    let (cert, _) = ca.issue(&core.device_key.spki(), "PC", "app").unwrap();
+    core.join_by_token(&Joined {
+        ca: ca.cert_der(),
+        cert,
+        crl: Vec::new(),
+        urls: vec![
+            "idn://10.255.255.1:29206".into(),
+            "wss://sm.example/idn/link".into(),
+        ],
+        name: "PC".into(),
+        name_given: true,
+        site_name: None,
+        tags: Default::default(),
+    })
+    .unwrap();
+    let ca_fp = Anchor::new(ca.cert_der()).unwrap().ca_fp;
+    let site = |addr: Ipv4Addr| SiteInfo {
+        name: "sm".into(),
+        addr,
+        port: 5959,
+        ca: ca_fp.clone(),
+    };
+    let first = Ipv4Addr::new(10, 255, 255, 1);
+    assert!(core.adopt_lan(&[site(first)], &answers));
+    assert!(!core.link_to(first), "its address already");
+    let mut urls = core.active().unwrap().urls;
+    // On the same network, then both on another one.
+    for to in [
+        Ipv4Addr::new(10, 255, 255, 77),
+        Ipv4Addr::new(192, 168, 50, 10),
+    ] {
+        assert!(core.follow_lan(&[site(to)], &answers), "{to}");
+        assert_eq!(core.settings().server, Some(format!("{to}:5959")));
+        assert!(core.link_to(to), "{to}");
+        urls.insert(0, format!("idn://{to}:29206"));
+        assert_eq!(core.active().unwrap().urls, urls);
+        assert!(!core.link_to(to), "once");
+    }
+}
+
 /// An address typed without its port is numbers too, at the usual port; a name is not.
 #[test]
 fn a_kept_address_without_its_port_is_numbers_too() {

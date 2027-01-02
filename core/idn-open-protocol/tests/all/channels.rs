@@ -95,10 +95,12 @@ fn receivers_get_the_channels_they_ask_for() {
     drop(input);
 
     // 4. A receiver that asks for neither channels nor lossless sound (the baseline, as an
-    // NDI receiver): whole blocks, no channel metadata, `fowt`.
+    // NDI receiver): whole blocks, no channel metadata, `fowt`. (Over the connection: this
+    // machine's shared memory has every block uncoded.)
     let plain = Input::open(InputConfig {
         receive_video: false,
         lossless_audio: false,
+        machine: false,
         ..InputConfig::new(&addr)
     })
     .unwrap();

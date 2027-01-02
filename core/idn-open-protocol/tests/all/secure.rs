@@ -484,3 +484,60 @@ fn an_output_that_refused_takes_its_encryption_while_it_runs() {
     src.out.take_site(&site(with_key())).unwrap();
     assert_eq!(videos(&input(&addr, None), 1), 0);
 }
+
+/// An output on this machine only that sends unencrypted takes an encryption while it runs:
+/// who is connected goes on, who comes from then on is encrypted. One on the network stays as
+/// it is.
+#[test]
+fn a_local_output_takes_its_encryption_while_it_runs() {
+    let _g = SQUIC.lock_ok();
+    let publisher = |local_only, secure| {
+        Publisher::new(PublisherConfig {
+            mdns: Some(false),
+            unlisted: true,
+            local_only,
+            secure,
+            link: None,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let with_key = || SecureConfig::new("St Mark's AV").unwrap();
+    let mut secure = with_key();
+    secure.require = true;
+    let site = publisher(false, Some(secure));
+    let open = |local_only| {
+        let cfg = OutputConfig {
+            port: free_port(),
+            ..OutputConfig::new("Clip")
+        };
+        Output::new(&publisher(local_only, None), cfg).unwrap()
+    };
+    let (local, network) = (open(true), open(false));
+    let connected = |out: &Output, secure| {
+        let rx = input(&format!("127.0.0.1:{}", out.port()), secure);
+        let end = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < end && out.receivers() == 0 {
+            let _ = rx.recv(Duration::from_millis(50));
+        }
+        rx
+    };
+    let before = connected(&local, None);
+    assert_eq!(local.receivers(), 1);
+    local.take_site(&site).unwrap();
+    network.take_site(&site).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(local.receivers(), 1, "it goes on");
+    drop(before);
+    let end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < end && local.receivers() > 0 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let plain = connected(&local, None);
+    assert_eq!(local.receivers(), 0, "not unencrypted any more");
+    drop(plain);
+    let _rx = connected(&local, Some(with_key()));
+    assert_eq!(local.receivers(), 1);
+    let _rx = connected(&network, None);
+    assert_eq!(network.receivers(), 1);
+}

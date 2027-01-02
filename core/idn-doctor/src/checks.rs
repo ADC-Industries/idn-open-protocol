@@ -1062,6 +1062,8 @@ impl<F: FnMut(Progress<'_>)> Run<'_, F> {
             transports,
             reconnect: false,
             discovery_server: self.server.clone(),
+            // (What the list doesn't have is the finding.)
+            mdns_fallback: false.into(),
             interface: self.opts.interface,
             queue: 256,
             secure: self.opts.secure.clone(),

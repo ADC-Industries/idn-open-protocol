@@ -17,6 +17,7 @@ mod commands;
 mod control;
 #[cfg(test)]
 mod fallback;
+mod genlock;
 #[cfg(target_os = "linux")]
 mod kms;
 mod pads;
@@ -104,11 +105,12 @@ enum Wake {
     /// This machine's Node answers, that didn't when a screen's process started
     /// (`--commands`): the site's encryption from now on.
     Node(Box<idn_open_protocol::node::Node>),
-    /// The screen refreshed (a screen driven directly showing a wall's pictures by time,
-    /// §D.8.7): the picture due by the next refresh is drawn, if there is a new one.
+    /// The screen refreshed at this moment (a screen driven directly showing a wall's
+    /// pictures by time, §D.8.7): the picture due by the next refresh is drawn, if there is a
+    /// new one.
     // (Made on Linux only: the refreshes are read through KMS.)
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    Refresh,
+    Refresh(std::time::Instant),
 }
 
 /// What wakes the program's loop: winit's event loop, or (a screen with no desktop,
@@ -184,6 +186,8 @@ struct App {
     /// driven directly has them (its vertical blanks); `None` on a desktop, and with
     /// `IDN_DISPLAY_BY_TIME=0`: pictures shown as they come.
     paced: Option<Arc<timing::ScreenClock>>,
+    /// Its refreshes in step with the site clock, or why they aren't.
+    genlock: genlock::Lock,
 }
 
 /// The source names known, sorted, with `current` among them.
@@ -242,6 +246,7 @@ impl App {
             audio: base.audio.clone(),
             secure: base.secure.clone(),
             discovery_server: base.discovery_server.clone(),
+            mdns_fallback: base.mdns_fallback.clone(),
             gpu: self.renderer.as_ref().map(|r| r.hand_in()),
             gpu_software: self.renderer.as_ref().is_some_and(|r| r.software),
             gpu_errors: self.gpu_errors(),
@@ -486,6 +491,7 @@ fn run(args: Vec<String>) {
         audio: audio.clone(),
         secure: node.as_ref().map(|n| n.secure_config()),
         discovery_server: None,
+        mdns_fallback: Default::default(),
         gpu: None,
         gpu_software: false,
         gpu_errors: Default::default(),
@@ -574,6 +580,7 @@ fn run(args: Vec<String>) {
         audio: audio.clone(),
         secure: node.as_ref().map(|n| n.secure_config()),
         discovery_server: None,
+        mdns_fallback: Default::default(),
         gpu: None,
         gpu_software: false,
         gpu_errors: Default::default(),
@@ -613,6 +620,7 @@ fn run(args: Vec<String>) {
         dirty: Default::default(),
         remode: Default::default(),
         paced: None,
+        genlock: Default::default(),
     };
     if commands {
         commands::read_stdin(proxy.clone());

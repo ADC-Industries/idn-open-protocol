@@ -181,6 +181,101 @@ fn a_cue_follows_on_after_its_time() {
     assert!(!r.follow_due(), "the last cue has nothing to follow on to");
 }
 
+/// Cues of these names, each with its follow time.
+fn following(cues: &[(&str, Option<f64>)]) -> Show {
+    let cues = cues.iter().map(|(name, follow)| Cue {
+        follow: *follow,
+        ..cue(name, "item")
+    });
+    Show {
+        cues: cues.collect(),
+        ..Default::default()
+    }
+}
+
+/// The current cue fired `secs` ago.
+fn fired_ago(r: &mut Runner, secs: u64) {
+    let (k, _) = r.current.unwrap();
+    let at = Instant::now().checked_sub(Duration::from_secs(secs));
+    r.current = Some((k, at.expect("a clock older than that")));
+}
+
+/// A follow time that passed at the show's end is spent: a cue stood by on, or added, later
+/// doesn't fire by itself. The cue fired again, it counts again.
+#[test]
+fn a_follow_time_passed_at_the_end_is_spent() {
+    let show = following(&[("a", None), ("b", Some(5.0))]);
+    let mut r = Runner::new(show.clone());
+    r.fire(1);
+    fired_ago(&mut r, 9);
+    r.standby(0).unwrap();
+    assert_eq!(r.next, Some(0));
+    assert!(!r.follow_due(), "stood by on, not fired");
+
+    let more = following(&[("a", None), ("b", Some(5.0)), ("c", None)]);
+    let mut r = Runner::new(show);
+    r.fire(1);
+    fired_ago(&mut r, 9);
+    r.rearrange(more, &[Some(0), Some(1), None]);
+    assert_eq!(r.next, Some(2));
+    assert!(!r.follow_due(), "added, not fired");
+    r.fire(1);
+    fired_ago(&mut r, 9);
+    assert!(r.follow_due(), "fired again: it follows on");
+}
+
+/// A follow time set or changed on the current cue counts while it is ahead, not once past.
+#[test]
+fn a_follow_time_set_when_past_does_not_count() {
+    let with = |f: Option<f64>| following(&[("a", f), ("b", None)]);
+    let same = [Some(0), Some(1)];
+    for was in [None, Some(60.0)] {
+        let mut r = Runner::new(with(was));
+        r.go();
+        fired_ago(&mut r, 9);
+        r.rearrange(with(Some(5.0)), &same);
+        assert!(!r.follow_due(), "past as it was set (from {was:?})");
+        // (The show set as a whole: the same.)
+        r.replace(with(was));
+        r.replace(with(Some(5.0)));
+        assert!(!r.follow_due(), "past as the show was set (from {was:?})");
+        // Another one, still ahead: it counts when it passes.
+        r.rearrange(with(Some(20.0)), &same);
+        assert!(!r.follow_due());
+        fired_ago(&mut r, 21);
+        assert!(r.follow_due(), "set while ahead (from {was:?})");
+    }
+    // An edit of something else as the time has just passed doesn't lose it.
+    let mut r = Runner::new(with(Some(5.0)));
+    r.go();
+    fired_ago(&mut r, 6);
+    let mut noted = with(Some(5.0));
+    noted.cues[0].notes = "slowly".into();
+    r.rearrange(noted, &same);
+    assert!(r.follow_due());
+}
+
+/// A cue stood by on, or added, before the follow time is the one fired when it passes.
+#[test]
+fn a_standby_before_the_follow_time_is_fired_at_it() {
+    let show = following(&[("a", None), ("b", Some(5.0))]);
+    let mut r = Runner::new(show.clone());
+    r.fire(1);
+    r.standby(0).unwrap();
+    assert!(!r.follow_due());
+    fired_ago(&mut r, 6);
+    assert!(r.follow_due());
+    assert_eq!(r.go(), Some(0));
+
+    let more = following(&[("a", None), ("b", Some(5.0)), ("c", None)]);
+    let mut r = Runner::new(show);
+    r.fire(1);
+    r.rearrange(more, &[Some(0), Some(1), None]);
+    fired_ago(&mut r, 6);
+    assert!(r.follow_due());
+    assert_eq!(r.go(), Some(2));
+}
+
 #[test]
 fn shows_round_trip_and_bad_actions_are_named() {
     let v = json!({"name": "Sunday", "cues": [

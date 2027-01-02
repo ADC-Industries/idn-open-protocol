@@ -2,6 +2,7 @@
 //! receivers' messages and statistics.
 
 use super::*;
+use crate::picture::{PictureDesc, Planes8};
 
 /// A Y'CbCr picture for [`Output::send_planes`].
 #[derive(Debug, Clone)]
@@ -12,21 +13,49 @@ pub struct PlanarFrame {
     pub width: usize,
     /// Height in pixels.
     pub height: usize,
-    /// Y, Cb, Cr: 8 bits, limited range (Y 16–235, Cb/Cr 16–240), BT.709.
+    /// Y, Cb, Cr: 8 bits, limited range (Y 16–235, Cb/Cr 16–240), BT.709 unless
+    /// [`color`](Self::color) or the output says otherwise.
     pub planes: Arc<Vec<crate::shq::Plane>>,
+    /// The picture's own colours: receivers and taps are told its matrix, transfer and
+    /// primaries in place of the output's, for this picture. Its range and alpha stay the
+    /// output's, which receivers are told once, as they connect. `None`: the output's
+    /// ([`OutputConfig::color`], [`Output::set_color`]). Nothing is converted.
+    pub color: Option<crate::color::ColorConfig>,
     /// As [`VideoFrame::timestamp`].
     pub timestamp: Option<i64>,
     /// As [`VideoFrame::timecode`].
     pub timecode: Option<i64>,
-    /// Audio to send with this picture.
+    /// As [`VideoFrame::own_clock`].
+    pub own_clock: bool,
+    /// Sound to send with this picture ([`AudioBlock`] says how): it goes out on its own,
+    /// just before the picture, with the picture's timecode, timestamp and clock.
     pub audio: Option<AudioBlock>,
     /// The same picture, already compressed (from a file), for IDN inputs that take its
     /// codec (`codec/1`); needs [`OutputConfig::codec`] offering that codec.
     pub coded: Option<crate::codec::CodedPicture>,
 }
 
-/// A picture (or an audio block alone: no planes) as an output sent it, for
-/// [`Output::tap`].
+/// No picture (a starting point for `..Default::default()`): 4:2:2, 0 × 0, no planes, the
+/// output's colours and times.
+impl Default for PlanarFrame {
+    fn default() -> Self {
+        PlanarFrame {
+            layout: Fourcc::Shq2,
+            width: 0,
+            height: 0,
+            planes: Arc::default(),
+            color: None,
+            timestamp: None,
+            timecode: None,
+            own_clock: false,
+            audio: None,
+            coded: None,
+        }
+    }
+}
+
+/// A picture, or a block of sound (no planes, no size), as an output sent it, for
+/// [`Output::tap`]. Never both: sound sent with a picture comes on its own, just before it.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct TappedFrame {
@@ -36,8 +65,12 @@ pub struct TappedFrame {
     pub width: usize,
     /// Height in pixels.
     pub height: usize,
-    /// Y, Cb, Cr (and alpha): 8 bits, limited range. Empty for audio alone.
-    pub planes: Arc<Vec<crate::shq::Plane>>,
+    /// Y, Cb, Cr (and alpha) in 8 bits. Empty for audio alone. Those of a picture above 8
+    /// bits ([`precise`](Self::precise)) are made as they are first used: a tap that takes
+    /// the 16-bit ones costs no rounding.
+    pub planes: Planes8,
+    /// The picture's colours: matrix, range, transfer, primaries.
+    pub color: crate::color::ColorConfig,
     /// The output's frame rate.
     pub frame_rate: (u32, u32),
     /// Timecode, 100 ns units.
@@ -50,8 +83,8 @@ pub struct TappedFrame {
     /// whose own steps it follows. For a time that goes on across a step of over 50 ms, take
     /// `timecode` (by default the output's own clock, [`Output::timecode_now`]).
     pub timestamp: i64,
-    /// Planar float audio sent with it (may be empty); shared with the output's
-    /// receivers, not a copy.
+    /// Planar float audio (empty for a picture); shared with the output's receivers, not a
+    /// copy.
     pub audio: Vec<Samples>,
     /// Audio sample rate.
     pub sample_rate: u32,
@@ -65,22 +98,30 @@ pub struct TappedFrame {
     pub captions: Vec<u8>,
     /// The picture on the application's GPU too, for a tap made with
     /// [`Output::tap_gpu_while`] (§E.27): then `planes` may have their sizes and no
-    /// samples. The tap's own copy.
+    /// samples. The tap's own copy, in 8 bits a sample unless the tap takes more
+    /// ([`Output::tap_gpu_precise_while`]).
     #[cfg(feature = "gpu")]
     pub gpu: Option<crate::gpu::GpuPicture>,
+    /// The GPU that one is on: the application's as the picture was sent
+    /// ([`Output::use_gpu`]), whichever it gives after that. What takes the picture later than
+    /// at once (an encoder's queue) uses this one, never [`Output::gpu`]'s of the moment. `None`:
+    /// the picture can't be used there.
+    #[cfg(feature = "gpu")]
+    pub gpu_hand: Option<crate::gpu::GpuHandIn>,
     /// The picture above 8 bits, when the output sent one ([`Pixels::P216`],
     /// [`Pixels::P016`] or [`Output::send_planes_precise`]: HDR or 10-bit): 16-bit Y, Cb,
     /// Cr (4:2:2, or 4:2:0 with `layout` SHQ0; an 8-bit value v as v × 256), beside
     /// `planes`. What a recorder of an HDR program encodes in 10 bits
-    /// (`Output::color_info` says its transfer).
+    /// ([`color`](Self::color) says its transfer).
     pub precise: Option<Arc<Vec<crate::shq::Plane16>>>,
 }
 
 impl TappedFrame {
     /// A picture built outside an output, for whatever takes tapped frames (a recorder such
     /// as `idn-ffmpeg`'s gateway): e.g. a switcher input recorded on its own. Planes are
-    /// 8-bit limited-range Y'CbCr in `layout` (SHQ2 4:2:2, SHQ7 with alpha, SHQ0, SHQ4).
-    /// No sound; add it with [`with_audio`](Self::with_audio).
+    /// 8-bit limited-range Y'CbCr in `layout` (SHQ2 4:2:2, SHQ7 with alpha, SHQ0, SHQ4),
+    /// BT.709 unless [`with_color`](Self::with_color) says otherwise. No sound; add it with
+    /// [`with_audio`](Self::with_audio).
     pub fn picture(
         layout: Fourcc,
         width: usize,
@@ -94,7 +135,8 @@ impl TappedFrame {
             layout,
             width,
             height,
-            planes,
+            planes: planes.into(),
+            color: Default::default(),
             frame_rate,
             timecode,
             timestamp,
@@ -104,6 +146,8 @@ impl TappedFrame {
             captions: Vec::new(),
             #[cfg(feature = "gpu")]
             gpu: None,
+            #[cfg(feature = "gpu")]
+            gpu_hand: None,
             precise: None,
         }
     }
@@ -127,6 +171,30 @@ impl TappedFrame {
             timestamp,
         )
         .with_audio(audio, sample_rate)
+    }
+
+    /// The same frame, its picture's colours said.
+    pub fn with_color(mut self, color: crate::color::ColorConfig) -> TappedFrame {
+        self.color = color;
+        self
+    }
+
+    /// What its picture is: layout, size, depth and colours. 16 bits when it has
+    /// [`precise`](Self::precise) planes, all of them taken to mean something (the source's
+    /// own number is [`Output::color_info`]'s); of a picture on the GPU only, as it is there.
+    pub fn desc(&self) -> PictureDesc {
+        #[cfg(feature = "gpu")]
+        if let Some(g) = &self.gpu
+            && !self.planes.has_samples()
+        {
+            return g.desc.with_color(self.color);
+        }
+        let (w, h) = (self.width as u32, self.height as u32);
+        match self.precise {
+            Some(_) => PictureDesc::sixteen(self.layout, w, h, 16),
+            None => PictureDesc::eight(self.layout, w, h),
+        }
+        .with_color(self.color)
     }
 
     /// The same frame with sound: planar float, one buffer per channel (`Vec<f32>`s,
@@ -155,14 +223,16 @@ impl TappedFrame {
 /// Either attach it to video frames ([`VideoFrame::audio`], about one frame's duration
 /// with each, e.g. 1601 or 1602 samples per channel at 48 kHz and 29.97 fps), or send it
 /// on its own with [`Output::send_audio`], in blocks of any length, e.g. from an audio
-/// callback.
+/// callback. Either way it goes out on its own, at once: it never waits for a picture to
+/// be converted or encoded, and none is lost with a picture that was replaced or dropped.
+/// Receivers and taps get it apart from the picture.
 ///
-/// Timing of attached audio: the block's **first sample** gets the frame's timecode, so
+/// Timing of attached audio: the block's **first sample** gets the frame's timecode (the
+/// one the picture goes out with, also when the frame gives none) and its timestamp, so
 /// attach the samples that start with that picture. Samples that belong to an earlier
-/// picture, attached to a later frame, come out late by the difference (a frame's worth
-/// of queued audio on the next frame is about 33 ms late at 30 fps). Audio from a frame
-/// that was replaced before sending keeps its own time. When audio and video come from
-/// separate clocks or queues, prefer [`Output::send_audio`] with the media timecode.
+/// picture, attached to a later frame, come out late by the difference (a frame's worth of
+/// queued audio on the next frame is about 33 ms late at 30 fps). When audio and video come
+/// from separate clocks or queues, prefer [`Output::send_audio`] with the media timecode.
 ///
 /// The default is empty (no channels, rate 0): what `std::mem::take` leaves of a block
 /// whose channels went on to be sent.
@@ -222,7 +292,15 @@ pub struct VideoFrame {
     /// timeline for [`Output::send_audio`]). `None` (the usual case): the output's clock
     /// (see [`Output::timecode_now`]), which `send_audio` also uses by default.
     pub timecode: Option<i64>,
-    /// Audio to send with this frame, if any.
+    /// The timestamp runs on a clock of the source's own (a stream that isn't on this
+    /// site's time), not on this machine's: the picture goes out with no clock mark
+    /// (spec/extensions/idn-clock.md §C.3), also while the site clock is usable, and
+    /// receivers don't take its timestamp for their own site time. The sound with it
+    /// follows it; sound sent on its own has [`AudioOptions::own_clock`]. `false` (the
+    /// default): marked while the site clock is usable.
+    pub own_clock: bool,
+    /// Sound to send with this frame, if any ([`AudioBlock`] says how): sent at once, not
+    /// when the picture has been converted.
     pub audio: Option<AudioBlock>,
 }
 
@@ -265,6 +343,7 @@ impl VideoFrame {
             pixels,
             timestamp: None,
             timecode: None,
+            own_clock: false,
             audio: None,
         }
     }
@@ -414,11 +493,35 @@ pub struct OutputStats {
     /// Of those, the ones taking them GPU to GPU (§E.27); while all do, the pictures'
     /// samples aren't copied into shared memory.
     pub gpu_readers: usize,
+    /// Of [`machine_readers`](Self::machine_readers), the ones taking a smaller picture:
+    /// scaled once for each size, not encoded.
+    pub small_readers: usize,
     /// SpeedHQ pictures encoded since the start: still while only receivers on this
     /// machine watch.
     pub shq_encodes: u64,
     /// Compressed-video encoders running now (`codec/1`).
     pub codec_encoders: usize,
+    /// The pictures waiting for the receivers now, how long since the oldest of them was
+    /// handed to the output, and how many were skipped so far for receivers that were
+    /// behind.
+    pub waited: idn_common::waiting::Waited,
+    /// Those skipped pictures (`waited.dropped`) by how the receiver took its pictures then.
+    pub skipped_by: crate::sender::SkippedBy,
+    /// Blocks of sound that receivers didn't get, counted for each receiver: left out because it
+    /// was behind, or because this machine can't send them all in time (said in the log as it
+    /// starts and when it is over), or not sent by an error.
+    pub sound_dropped: u64,
+    /// How many threads send the sound now: one, and more while that has too much to do
+    /// (`IDN_SOUND_THREADS` at most).
+    pub sound_threads: usize,
+    /// Turns of the sound's threads that took longer than the block they carried plays. A turn
+    /// is from taking a block until every receiver's way has it (time a thread didn't get to
+    /// run included; however many threads were late with a block, it counts once). One now and
+    /// then is caught up; a number that keeps growing means the sound can't keep up on this
+    /// machine.
+    pub sound_late_turns: u64,
+    /// The longest turn of the sound's threads.
+    pub sound_worst_turn: std::time::Duration,
 }
 
 /// A receiver listening to an output, from [`Output::listeners`].

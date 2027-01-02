@@ -399,7 +399,7 @@ fn refusals_are_one_rule() {
         name: "PC".into(),
         carrier: "example-player".into(),
         update: update.map(|(s, v)| (s.to_owned(), v.to_owned())),
-        tags: BTreeMap::new(),
+        ..Default::default()
     };
     let why = u.refusal("aa", &facts(None), &r).unwrap();
     assert_eq!(
@@ -935,4 +935,272 @@ fn a_rollout_kept_in_the_store_is_read_by_its_fields_names() {
     assert_eq!(sent[1]["error"], "disk full");
     assert_eq!(went(2), (json!("ee"), json!(true), json!(true)));
     assert_eq!(went(3), (json!("ff"), json!(false), json!(false)));
+}
+
+/// What `way` says of its machine number `i`'s update from now.
+fn says(way: &FakeWay, i: usize, state: &str, version: &str) {
+    way.machines.lock_ok()[i].1.update = Some((state.into(), version.into()));
+}
+
+/// The whole site sent a version again: the machines that have it are left out with that
+/// reason and never the first, whether they report it or only answer so; with none that needs
+/// it there is nothing to do.
+#[test]
+fn a_machine_that_has_the_version_is_left_out() {
+    /// A LAN way whose machine `has` answers that it has the version.
+    struct Has {
+        way: Arc<FakeWay>,
+        has: &'static str,
+    }
+    impl UpdateWay for Has {
+        fn name(&self) -> &'static str {
+            self.way.name()
+        }
+        fn machines(&self) -> Vec<(String, UpdateFacts)> {
+            self.way.machines()
+        }
+        fn connected(&self, fp: &str) -> bool {
+            self.way.connected(fp)
+        }
+        fn send(&self, fp: &str, r: &Release, t: &str, w: &str, d: bool, b: &str) -> Tried<()> {
+            if fp == self.has {
+                return Tried::Refused(
+                    "example-player 2.0.0 is the version installed here already".into(),
+                );
+            }
+            self.way.send(fp, r, t, w, d, b)
+        }
+        fn rollback(&self, fp: &str, by: &str) -> io::Result<()> {
+            self.way.rollback(fp, by)
+        }
+    }
+    let dir = idn_common::testing::TempDir::new("idn-site-updates-has-it");
+    let u = with_release(&dir, "example-player", "2.0.0");
+    let names = ["aa", "bb", "cc", "dd"];
+    let machines = names.map(|fp| (fp, "PC", "example-player"));
+    let lan = fake("lan", &machines);
+    lan.connected.lock_ok().extend(names.map(String::from));
+    says(&lan, 0, "done", "2.0.0");
+    u.set_lan(Arc::new(Has {
+        way: lan.clone(),
+        has: "bb",
+    }));
+    let send = || {
+        u.send("example-player", "2.0.0", &To::All, "now", true, false, "t")
+            .unwrap()
+            .1
+    };
+    let j = send();
+    assert_eq!((&j["state"], &j["first"]), (&json!("first"), &json!("cc")));
+    assert_eq!(j["waiting"], json!(["dd"]));
+    for (i, fp) in ["aa", "bb"].into_iter().enumerate() {
+        let s = &j["sent"][i];
+        assert_eq!((&s["fingerprint"], &s["ok"]), (&json!(fp), &json!(false)));
+        let why = s["error"].as_str().unwrap();
+        assert!(why.contains("installed here already"), "{why}");
+    }
+    assert_eq!(*lan.sent.lock_ok(), ["cc"]);
+    says(&lan, 2, "done", "2.0.0");
+    u.tick();
+    assert_eq!(*lan.sent.lock_ok(), ["cc", "dd"]);
+    assert_eq!(u.job()["state"], "sent");
+    // One left without it: sent it at once.
+    for i in [1, 2] {
+        says(&lan, i, "done", "2.0.0");
+    }
+    assert_eq!(send()["state"], "sent");
+    assert_eq!(lan.sent.lock_ok().last().unwrap(), "dd");
+    // None left.
+    says(&lan, 3, "done", "2.0.0");
+    let j = send();
+    assert_eq!(j["state"], NOTHING_TO_DO);
+    assert_eq!(j["sent"].as_array().unwrap().len(), 4);
+    assert_eq!(lan.sent.lock_ok().len(), 3);
+    assert!(!u.stop(), "nothing under way");
+}
+
+/// A version tried again after it failed: the failure the first machine reported before the
+/// offer doesn't stop it, over a restart too; one that comes after does, also when it reads
+/// the same.
+#[test]
+fn an_old_failure_does_not_stop_the_next_try() {
+    let dir = idn_common::testing::TempDir::new("idn-site-updates-old-failure");
+    let u = with_release(&dir, "example-player", "2.0.0");
+    let machines = [
+        ("aa", "Stage PC", "example-player"),
+        ("cc", "Booth", "example-player"),
+    ];
+    let start = |u: &Updates| {
+        let to = vec!["aa".to_owned(), "cc".to_owned()];
+        let j = u.start("example-player", "2.0.0", to, "now", true, "test");
+        assert_eq!(j.unwrap()["state"], "first");
+    };
+    const FAILED: &str = "stopped: the first machine failed";
+    // Held for the link: the value kept there is the old one until the machine says another.
+    let link = fake("link", &machines);
+    says(&link, 0, "failed", "2.0.0");
+    u.set_link(link.clone());
+    start(&u);
+    u.tick();
+    assert_eq!(u.job()["state"], "first");
+    says(&link, 0, "downloading", "2.0.0");
+    u.tick();
+    says(&link, 0, "failed", "2.0.0");
+    let again = Updates::new(&dir, u.authority.clone(), u.store.clone(), None);
+    again.set_link(link.clone());
+    for u in [&u, &again] {
+        u.tick();
+        assert_eq!(u.job()["state"], FAILED);
+    }
+    assert_eq!(*link.sent.lock_ok(), ["aa"]);
+    // On the LAN: the same report again, with nothing else heard between, is a new failure
+    // once it came well after the offer.
+    let lan = fake("lan", &machines);
+    says(&lan, 0, "failed", "2.0.0");
+    let heard = |ms: i64| lan.machines.lock_ok()[0].1.heard_ms = Some(ms);
+    heard(now_ms());
+    u.set_lan(lan.clone());
+    start(&u);
+    u.tick();
+    assert_eq!(u.job()["state"], "first");
+    heard(now_ms() + 10_000);
+    u.tick();
+    assert_eq!(u.job()["state"], FAILED);
+    assert_eq!(*lan.sent.lock_ok(), ["aa"]);
+}
+
+/// An offer with no answer isn't settled by what the machine reported before it.
+#[test]
+fn an_unanswered_offer_is_settled_by_a_later_report() {
+    let dir = idn_common::testing::TempDir::new("idn-site-updates-unanswered-old");
+    let u = with_release(&dir, "example-player", "2.0.0");
+    let lan = fake("lan", &[("aa", "Stage PC", "example-player")]);
+    says(&lan, 0, "failed", "2.0.0");
+    *lan.silent.lock_ok() = Some(true);
+    u.set_lan(lan.clone());
+    u.offer("example-player", "2.0.0", "all", "now", "test")
+        .unwrap();
+    u.tick();
+    assert_eq!(u.job()["sent"][0]["state"], "unanswered");
+    says(&lan, 0, "installing", "2.0.0");
+    u.tick();
+    assert_eq!(u.job()["sent"][0]["state"], "sent");
+}
+
+/// A machine away when it was offered the release starts up and reports its last failure on
+/// the LAN, which wasn't known of then: that one counts for nothing, over a restart too; the
+/// next one there does. So for an offer that got no answer.
+#[test]
+fn an_old_failure_on_another_way_does_not_count() {
+    let dir = idn_common::testing::TempDir::new("idn-site-updates-other-way");
+    let u = with_release(&dir, "example-player", "2.0.0");
+    let machines = [
+        ("aa", "Stage PC", "example-player"),
+        ("cc", "Booth", "example-player"),
+    ];
+    let link = fake("link", &machines);
+    u.set_link(link.clone());
+    let to = vec!["aa".to_owned(), "cc".to_owned()];
+    u.start("example-player", "2.0.0", to, "now", true, "test")
+        .unwrap();
+    let lan = fake("lan", &machines[..1]);
+    says(&lan, 0, "failed", "2.0.0");
+    u.set_lan(lan.clone());
+    u.tick();
+    assert_eq!(u.job()["state"], "first");
+    let again = Updates::new(&dir, u.authority.clone(), u.store.clone(), None);
+    again.set_link(link);
+    again.set_lan(lan.clone());
+    again.tick();
+    assert_eq!(again.job()["state"], "first");
+    for state in ["downloading", "failed"] {
+        says(&lan, 0, state, "2.0.0");
+        again.tick();
+    }
+    assert_eq!(again.job()["state"], "stopped: the first machine failed");
+
+    // No answer on the LAN, and then the link's kept value is all there is.
+    let dir = idn_common::testing::TempDir::new("idn-site-updates-other-way-silent");
+    let u = with_release(&dir, "example-player", "2.0.0");
+    let lan = fake("lan", &machines[..1]);
+    *lan.silent.lock_ok() = Some(true);
+    u.set_lan(lan.clone());
+    u.offer("example-player", "2.0.0", "all", "now", "test")
+        .unwrap();
+    lan.machines.lock_ok().clear();
+    let link = fake("link", &machines[..1]);
+    says(&link, 0, "failed", "2.0.0");
+    u.set_link(link.clone());
+    u.tick();
+    assert_eq!(u.job()["sent"][0]["state"], "unanswered");
+    link.machines.lock_ok()[0].1.error = "disk full".into();
+    u.tick();
+    assert_eq!(u.job()["sent"][0]["state"], "refused");
+}
+
+/// A machine whose last word is that it had the version when it was offered it may have
+/// another by now: asked like any other, but not as the first. One named alone is asked
+/// whatever it reports.
+#[test]
+fn a_machine_that_had_the_version_is_asked_but_not_first() {
+    let dir = idn_common::testing::TempDir::new("idn-site-updates-had-it");
+    let u = with_release(&dir, "example-player", "2.0.0");
+    let names = ["aa", "bb", "cc"];
+    let link = fake("link", &names.map(|fp| (fp, "PC", "example-player")));
+    // (The only one connected, too.)
+    link.connected.lock_ok().push("aa".into());
+    says(&link, 0, "failed", "2.0.0");
+    link.machines.lock_ok()[0].1.error =
+        "update: example-player 2.0.0 is the version installed here already".into();
+    u.set_link(link.clone());
+    let send = |to: &To| u.send("example-player", "2.0.0", to, "now", true, false, "t");
+    let j = send(&To::All).unwrap().1;
+    assert_eq!(j["first"], "bb");
+    assert_eq!(j["waiting"], json!(["cc", "aa"]));
+    assert!(u.stop());
+    let j = send(&To::These(names.map(String::from).to_vec()))
+        .unwrap()
+        .1;
+    assert_eq!(j["first"], "bb");
+    says(&link, 1, "done", "2.0.0");
+    u.tick();
+    assert_eq!(u.job()["state"], "sent");
+    assert!(link.sent.lock_ok().contains(&"aa".to_owned()));
+    // Named alone: that one, and one that reports the version installed.
+    for fp in ["aa", "bb"] {
+        for to in [To::Machine(fp.into()), To::These(vec![fp.into()])] {
+            link.sent.lock_ok().clear();
+            send(&to).unwrap();
+            assert_eq!(*link.sent.lock_ok(), [fp]);
+        }
+    }
+}
+
+/// There is nothing to do only when all that could take the release have it: one installing
+/// another version could, one another application carries couldn't.
+#[test]
+fn nothing_to_do_is_said_only_when_all_have_it() {
+    let dir = idn_common::testing::TempDir::new("idn-site-updates-nothing");
+    let u = with_release(&dir, "example-player", "2.0.0");
+    let lan = fake(
+        "lan",
+        &[
+            ("aa", "Stage PC", "example-player"),
+            ("bb", "Booth", "example-player"),
+            ("cc", "Lobby", "other-app"),
+        ],
+    );
+    says(&lan, 0, "done", "2.0.0");
+    says(&lan, 1, "installing", "1.9.0");
+    u.set_lan(lan.clone());
+    let send = || {
+        u.send("example-player", "2.0.0", &To::All, "now", true, false, "t")
+            .unwrap()
+    };
+    let (offered, job) = send();
+    assert_eq!(job, Value::Null);
+    assert_eq!(offered.refused.len(), 3, "{:?}", offered.refused);
+    says(&lan, 1, "done", "2.0.0");
+    assert_eq!(send().1["state"], NOTHING_TO_DO);
+    assert!(lan.sent.lock_ok().is_empty());
 }

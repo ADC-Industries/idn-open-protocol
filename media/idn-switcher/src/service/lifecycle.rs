@@ -43,11 +43,13 @@ impl Service {
             recordings,
             clips_in_process,
             bad_clip,
+            clip_node_away,
             pictures,
             open_wait,
+            mixing,
         } = sc;
         #[cfg(not(feature = "ffmpeg"))]
-        let _ = (clips_in_process, bad_clip, pictures);
+        let _ = (clips_in_process, bad_clip, clip_node_away, pictures);
         // (One given in the engine's own settings alone reached the engine, not the media,
         // the streams nor the site's tokens.)
         let node = node.or_else(|| cfg.node.clone());
@@ -71,6 +73,11 @@ impl Service {
         }
         let show_version: Arc<std::sync::atomic::AtomicU64> = Arc::default();
         let store = Arc::new(store::Store::new(dir.clone(), show_version.clone()));
+        // (Before the engine starts: its first look at the GPU goes by it.)
+        if let Some(v) = store.value(MIXING_FILE) {
+            cfg.mixing = saved::mixing_saved(&v, cfg.mixing);
+        }
+        cfg.mixing.setting = mixing.unwrap_or(cfg.mixing.setting);
         // (Before all that ends with a signal: its hook is the first.)
         let back = after_crash::Back::new(store.clone());
         let mk = Makings {
@@ -86,6 +93,7 @@ impl Service {
             #[cfg(feature = "ffmpeg")]
             clips: Arc::new(
                 crate::clips::Clips::new(clips_in_process, no_node, bad_clip, pictures)
+                    .node_away(clip_node_away)
                     .kept_in(dir.join(BAD_FILES_FILE)),
             ),
             #[cfg(feature = "ffmpeg")]
@@ -95,9 +103,15 @@ impl Service {
         #[cfg(feature = "ffmpeg")]
         {
             let sw = Arc::downgrade(&sw);
+            let ended = sw.clone();
             mk.clips.when_ended(move |address| {
-                if let Some(sw) = sw.upgrade() {
+                if let Some(sw) = ended.upgrade() {
                     sw.source_ended(address);
+                }
+            });
+            mk.clips.when_unencrypted(move |address, on| {
+                if let Some(sw) = sw.upgrade() {
+                    sw.source_unencrypted(address, on);
                 }
             });
         }
@@ -130,6 +144,7 @@ impl Service {
             unrestored: Mutex::new(Vec::new()),
             restoring: Mutex::new(()),
             retry_now: Mutex::new(Some(retry_now)),
+            changes: Default::default(),
             store,
             kept_settings: OnceLock::new(),
             starting: Mutex::new(()),
@@ -251,6 +266,9 @@ impl Service {
         self.restore_monitor();
         self.restore_chroma();
         self.restore_clock();
+        self.restore_delay_memory();
+        // (Before any input looks for its source.)
+        self.restore_network();
         self.restore_recordings();
         self.streams.learn_library();
         // (The first look at the own folder: what it holds now tells when its disk goes.)
@@ -287,16 +305,9 @@ impl Service {
         let what = "the switcher's following of cues";
         self.keep_thread("idn-switcher-show", "show", what, |service, rounds| {
             while let Some(api) = service.upgrade() {
-                // The cue it follows on to, fired only if it is still the next one:
-                // a Go pressed meanwhile fired it already, and this fired the one
-                // after at once.
-                let due = {
-                    let r = api.show.lock_ok();
-                    r.follow_due().then_some(r.next).flatten()
-                };
-                if let Some(k) = due {
-                    let _ = api.command("cue_go", &json!({ "if_next": k }));
-                }
+                // (Looked at and fired with the show held: a Go or a standby pressed
+                // meanwhile is before it or after it, never between.)
+                let _ = api.fire_chosen(|r| Ok(r.follow_due().then_some(r.next).flatten()));
                 rounds.done();
                 drop(api);
                 std::thread::sleep(Duration::from_millis(100));
@@ -359,9 +370,16 @@ impl Service {
                 sw.input_delays(id, picture, sound)
             },
         )?;
+        // Inputs' settings for interlaced pictures.
+        let fields = self.keep_by_input(
+            INPUT_FIELDS_FILE,
+            "fields",
+            super::setups::saved_fields,
+            |sw, id, v| sw.input_fields(id, super::setups::fields_from(v)),
+        )?;
         let _ = self
             .kept_settings
-            .set(vec![filters, cameras, active, snapshots, delays]);
+            .set(vec![filters, cameras, active, snapshots, delays, fields]);
         Ok(())
     }
 
@@ -628,6 +646,7 @@ impl Media {
                 trying: Arc::default(),
                 asking: Arc::default(),
                 opening: Arc::default(),
+                titles_read: Default::default(),
                 held: Default::default(),
                 #[cfg(feature = "ffmpeg")]
                 clips: mk.clips,
@@ -667,6 +686,7 @@ impl Service {
             let mut w = self.watcher.lock_ok();
             let mut evs = problems::transitions(&w.before, &st);
             evs.extend(w.clocks(&st));
+            w.site_list = self.sw.has_site_list();
             evs.extend(w.sources(&st, listed.as_deref(), now));
             evs.extend(w.stream_inputs(&st, &media, now));
             evs.extend(w.clips(&st, &media));

@@ -26,6 +26,18 @@ impl<A, C: Clock, F: Filter, R, S> Port<'_, Running, A, R, C, F, S> {
             if let Some(mean_delay) = filter_updates.mean_delay {
                 self.mean_delay = Some(mean_delay);
             }
+            // IDN change 16: a Sync waiting for its Follow_Up, or a Delay_Req waiting for its
+            // Delay_Resp, has a time from before the step. Completed after it, the offset the
+            // step removed would be measured once more and the clock stepped by it again. Both
+            // are dropped (the late half finds nothing to complete), and so is the last Sync's
+            // offset, which a delay measured after the step would be worked out from.
+            if filter_updates.stepped {
+                if let PortState::Slave(ref mut state) = self.port_state {
+                    state.sync_state = SyncState::Empty;
+                    state.delay_state = DelayState::Empty;
+                    state.last_raw_sync_offset = None;
+                }
+            }
             PortActionIterator::from_filter(filter_updates)
         } else {
             actions![]
@@ -754,20 +766,25 @@ impl<A, C: Clock, F: Filter, R: Rng, S: PtpInstanceStateMutex> Port<'_, Running,
 
 #[cfg(test)]
 mod tests {
-    use std::borrow::ToOwned;
+    use core::cell::{Cell, RefCell};
+    use std::{borrow::ToOwned, rc::Rc};
 
     use super::*;
     use crate::{
+        config::{AcceptAnyMaster, PortConfig, PtpMinorVersion},
         datastructures::{
-            common::{PortIdentity, TimeInterval},
+            common::{ClockIdentity, PortIdentity, TimeInterval},
             messages::MessageBody,
+            messages_v1::MessageBody as MessageBodyV1,
         },
-        filters::FilterUpdate,
+        filters::{FilterUpdate, KalmanConfiguration, KalmanFilter},
+        overlay_clock::{DoNotExport, OverlayClock},
         port::{
             state::SlaveState,
             tests::{setup_test_port_custom_filter, setup_test_state},
             Measurement,
         },
+        PtpInstanceState, SharedClock,
     };
 
     struct TestFilter {
@@ -789,6 +806,7 @@ mod tests {
                 FilterUpdate {
                     next_update: None,
                     mean_delay: Some(delay),
+                    stepped: false,
                 }
             } else {
                 Default::default()
@@ -1833,5 +1851,292 @@ mod tests {
             })
         );
         assert!(!matches!(port.port_state, PortState::Faulty));
+    }
+
+    /// A clock that shows the nanoseconds the test sets, and can't be steered itself.
+    #[derive(Debug, Clone)]
+    struct HandClock(Rc<Cell<u64>>);
+
+    impl Clock for HandClock {
+        type Error = ();
+
+        fn now(&self) -> Time {
+            Time::from_nanos(self.0.get())
+        }
+
+        fn step_clock(&mut self, _offset: Duration) -> Result<Time, Self::Error> {
+            panic!("Only the overlay is stepped");
+        }
+
+        fn set_frequency(&mut self, _ppm: f64) -> Result<Time, Self::Error> {
+            panic!("Only the overlay is steered");
+        }
+
+        fn set_properties(
+            &mut self,
+            _time_properties_ds: &crate::config::TimePropertiesDS,
+        ) -> Result<(), Self::Error> {
+            panic!("Only the overlay has properties");
+        }
+    }
+
+    type SiteClock = SharedClock<OverlayClock<HandClock, DoNotExport>>;
+
+    const LEADER: PortIdentity = PortIdentity {
+        clock_identity: ClockIdentity([2, 0, 0, 0, 0, 1, 0, 0]),
+        port_number: 1,
+    };
+
+    /// The path's delay, each way.
+    const PATH_US: u64 = 100;
+
+    /// Whether the filter took a measurement and steers by it: it then asks to be called
+    /// again. Not so for a measurement it refused, nor for one that stepped the clock.
+    fn steers(mut actions: PortActionIterator) -> bool {
+        matches!(
+            actions.next(),
+            Some(PortAction::ResetFilterUpdateTimer { .. })
+        )
+    }
+
+    /// A port following LEADER with the Kalman filter, its clock an hour ahead at the start.
+    /// The leader's time is the hand clock itself, so the two differ by the overlay alone.
+    struct AheadFollower<'a> {
+        version: ProtocolVersion,
+        state: &'a RefCell<PtpInstanceState>,
+        leader_nanos: Rc<Cell<u64>>,
+        clock: SiteClock,
+        port: Port<
+            'a,
+            Running,
+            AcceptAnyMaster,
+            rand::rngs::mock::StepRng,
+            SiteClock,
+            KalmanFilter,
+        >,
+    }
+
+    impl<'a> AheadFollower<'a> {
+        fn new(state: &'a RefCell<PtpInstanceState>, version: ProtocolVersion) -> Self {
+            // (A v1 port sends no Delay_Req before it knows a v1 grandmaster.)
+            state.borrow_mut().parent_ds.grandmaster_v1 = Some(Default::default());
+
+            let leader_nanos = Rc::new(Cell::new(1_000_000_000_000_000));
+            let mut clock = SharedClock::new(OverlayClock::new(
+                HandClock(leader_nanos.clone()),
+                DoNotExport {},
+            ));
+            clock.step_clock(Duration::from_secs(3600)).unwrap();
+
+            let port = Port::<_, _, _, _, KalmanFilter>::new(
+                state,
+                PortConfig {
+                    acceptable_master_list: AcceptAnyMaster,
+                    delay_mechanism: DelayMechanism::E2E {
+                        interval: Interval::from_log_2(0),
+                    },
+                    announce_interval: Interval::from_log_2(0),
+                    announce_receipt_timeout: 3,
+                    sync_interval: Interval::from_log_2(-3),
+                    master_only: false,
+                    delay_asymmetry: Duration::ZERO,
+                    protocol_version: version,
+                    minor_ptp_version: PtpMinorVersion::Zero,
+                },
+                KalmanConfiguration::default(),
+                clock.clone(),
+                Default::default(),
+                rand::rngs::mock::StepRng::new(2, 1),
+            );
+            let (mut port, _) = port.end_bmca();
+            port.set_forced_port_state(PortState::Slave(SlaveState::new(LEADER)));
+
+            AheadFollower {
+                version,
+                state,
+                leader_nanos,
+                clock,
+                port,
+            }
+        }
+
+        fn pass_micros(&mut self, micros: u64) {
+            self.leader_nanos
+                .set(self.leader_nanos.get() + micros * 1_000);
+        }
+
+        fn leader_time(&self) -> Time {
+            Time::from_nanos(self.leader_nanos.get())
+        }
+
+        /// How far the follower's clock is ahead of the leader's.
+        fn ahead(&self) -> Duration {
+            self.clock.now() - self.leader_time()
+        }
+
+        fn is_near_leader(&self) -> bool {
+            self.ahead().abs() < Duration::from_millis(1)
+        }
+
+        /// The delay request timer, and the send time of the Delay_Req: its sequence id, and
+        /// when it reaches the leader.
+        fn delay_req(&mut self) -> (u16, Time) {
+            let context = self
+                .port
+                .handle_delay_request_timer()
+                .find_map(|action| match action {
+                    PortAction::SendEvent { context, .. } => Some(context),
+                    _ => None,
+                })
+                .expect("No delay request sent");
+            let TimestampContextInner::DelayReq { id } = context.inner else {
+                panic!("Incorrect timestamp context");
+            };
+            let sent = self.clock.now();
+            assert!(!steers(self.port.handle_send_timestamp(context, sent)));
+            (
+                id,
+                self.leader_time() + Duration::from_micros(PATH_US as i64),
+            )
+        }
+
+        fn delay_resp(&mut self, id: u16, received: Time) -> bool {
+            steers(match self.version {
+                ProtocolVersion::PTPv2 => self.port.handle_delay_resp(
+                    Header {
+                        source_port_identity: LEADER,
+                        sequence_id: id,
+                        ..Header::new(0)
+                    },
+                    DelayRespMessage {
+                        receive_timestamp: received.into(),
+                        requesting_port_identity: Default::default(),
+                    },
+                ),
+                ProtocolVersion::PTPv1 => {
+                    let request = messages_v1::Header {
+                        sequence_id: id,
+                        ..Default::default()
+                    };
+                    let message = MessageV1::delay_resp(0, LEADER, &request, received);
+                    let MessageBodyV1::DelayResp(body) = message.body else {
+                        panic!("Incorrect message type");
+                    };
+                    self.port.handle_delay_resp_v1(message.header, body)
+                }
+            })
+        }
+
+        /// A two-step Sync the leader sends now, handled as it arrives: when it was sent.
+        fn sync(&mut self, id: u16) -> Time {
+            let sent = self.leader_time();
+            self.pass_micros(PATH_US);
+            let arrived = self.clock.now();
+            let steered = steers(match self.version {
+                ProtocolVersion::PTPv2 => self.port.handle_sync(
+                    Header {
+                        two_step_flag: true,
+                        source_port_identity: LEADER,
+                        sequence_id: id,
+                        ..Header::new(0)
+                    },
+                    SyncMessage {
+                        origin_timestamp: sent.into(),
+                    },
+                    arrived,
+                ),
+                ProtocolVersion::PTPv1 => {
+                    let message = MessageV1::sync(&self.state.borrow(), LEADER, id, 0, sent);
+                    let MessageBodyV1::Sync(body) = message.body else {
+                        panic!("Incorrect message type");
+                    };
+                    self.port.handle_sync_v1(message.header, body, arrived)
+                }
+            });
+            assert!(!steered, "A two-step Sync is no measurement by itself");
+            sent
+        }
+
+        fn follow_up(&mut self, id: u16, sent: Time) -> bool {
+            steers(match self.version {
+                ProtocolVersion::PTPv2 => self.port.handle_follow_up(
+                    Header {
+                        source_port_identity: LEADER,
+                        sequence_id: id,
+                        ..Header::new(0)
+                    },
+                    FollowUpMessage {
+                        precise_origin_timestamp: sent.into(),
+                    },
+                ),
+                ProtocolVersion::PTPv1 => {
+                    let message = MessageV1::follow_up(0, LEADER, id, sent);
+                    let MessageBodyV1::FollowUp(body) = message.body else {
+                        panic!("Incorrect message type");
+                    };
+                    self.port.handle_follow_up_v1(message.header, body)
+                }
+            })
+        }
+
+        /// The next Delay_Req and Sync are measured as usual, and the clock stays with the
+        /// leader's.
+        fn assert_follows_on(&mut self) {
+            self.pass_micros(100_000);
+            let (id, received) = self.delay_req();
+            self.pass_micros(2 * PATH_US);
+            assert!(self.delay_resp(id, received), "{:?}", self.version);
+
+            self.pass_micros(1_000);
+            let sent = self.sync(8);
+            assert!(self.follow_up(8, sent), "{:?}", self.version);
+            assert!(self.is_near_leader(), "{:?}", self.version);
+        }
+    }
+
+    /// IDN change 16: a Delay_Req sent before the step, answered after it.
+    #[test]
+    fn test_delay_resp_after_step_does_not_step_again() {
+        for version in [ProtocolVersion::PTPv2, ProtocolVersion::PTPv1] {
+            let state = setup_test_state();
+            let mut follower = AheadFollower::new(&state, version);
+
+            let (id, received) = follower.delay_req();
+            follower.pass_micros(50);
+            let sent = follower.sync(7);
+            assert!(!follower.is_near_leader(), "{version:?}");
+            follower.follow_up(7, sent);
+            let ahead = follower.ahead();
+            assert!(follower.is_near_leader(), "{version:?}: {ahead}");
+
+            follower.pass_micros(50);
+            assert!(!follower.delay_resp(id, received), "{version:?}");
+            assert_eq!(follower.ahead(), ahead, "{version:?}");
+
+            follower.assert_follows_on();
+        }
+    }
+
+    /// IDN change 16: a Sync that arrived before the step, its Follow_Up after it.
+    #[test]
+    fn test_follow_up_after_step_does_not_step_again() {
+        for version in [ProtocolVersion::PTPv2, ProtocolVersion::PTPv1] {
+            let state = setup_test_state();
+            let mut follower = AheadFollower::new(&state, version);
+
+            let (id, received) = follower.delay_req();
+            follower.pass_micros(50);
+            let sent = follower.sync(7);
+            assert!(!follower.is_near_leader(), "{version:?}");
+            follower.delay_resp(id, received);
+            let ahead = follower.ahead();
+            assert!(follower.is_near_leader(), "{version:?}: {ahead}");
+
+            follower.pass_micros(50);
+            assert!(!follower.follow_up(7, sent), "{version:?}");
+            assert_eq!(follower.ahead(), ahead, "{version:?}");
+
+            follower.assert_follows_on();
+        }
     }
 }

@@ -1674,7 +1674,10 @@ fn the_switches_are_changed_while_voice_runs() {
     let now = super::set_features(r.asked(), Some(false), Some(false), Some(true), "ann").unwrap();
     assert_eq!((now.voice, now.messaging, now.data), (false, false, true));
     let sent = super::send_data(r.asked(), &["person:ann".into()], "t", "p").unwrap();
-    assert_eq!(sent, 0, "nobody is connected");
+    assert_eq!((sent.sessions, sent.kept), (0, 0), "nobody is connected");
+    assert!(super::data_state(r.asked(), sent.push).unwrap().is_empty());
+    let e = super::data_state(r.asked(), sent.push + 1).unwrap_err();
+    assert_eq!(e.code, crate::Code::NotFound);
     let e = super::send_data(r.asked(), &["person:ann".into()], "no spaces", "p").unwrap_err();
     assert_eq!(e.code, crate::Code::BadRequest);
     assert!(super::sessions(r.asked()).unwrap().is_empty());

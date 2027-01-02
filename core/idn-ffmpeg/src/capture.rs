@@ -58,6 +58,11 @@ pub struct CaptureConfig {
     /// duplication repeats none to keep a rate), and the capture's thread at real-time
     /// priority where allowed. Pair with a high `fps` (120–144).
     pub game: bool,
+    /// Send the pictures of a camera or capture card that gives 10 bits or more in 10 bits
+    /// (default on; 12-bit ones as 10). Off, or in an output the application described
+    /// ([`OutputConfig::color_info`]) as 8 bits: in 8, as a screen's always are.
+    /// `IDN_PLAYER_10BIT=0` turns it off for the whole program.
+    pub ten_bit: bool,
 }
 
 impl Default for CaptureConfig {
@@ -70,6 +75,7 @@ impl Default for CaptureConfig {
             format: None,
             control: false,
             game: false,
+            ten_bit: true,
         }
     }
 }
@@ -391,9 +397,16 @@ impl Capture {
         // (Packets name FFmpeg's stream number, not the place in `streams`.)
         let v_idx = demux.streams[v].index;
         let time_base = demux.streams[v].time_base;
+        let described = crate::player::stream_description(&demux.streams[v]);
         machine_codecs(&mut out, ff, cfg.encoding, cfg.format);
         out.frame_rate = (cfg.fps.max(1), 1);
+        // (Bits the application described its output with stay as it said.)
+        let own_colour = out.color_info.is_none();
         let output = Arc::new(Output::new(publisher, out)?);
+        let make = crate::player::Make {
+            rotation: 0,
+            ten_bit: crate::player::may_send_ten(&output, cfg.ten_bit, own_colour),
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let sent = Arc::new(AtomicU64::new(0));
         let heard = Arc::new(AtomicU64::new(mark()));
@@ -417,6 +430,8 @@ impl Capture {
                     let mut gpu = OnGpu::open(&output);
                     let mut last_ok = Instant::now();
                     let mut stamps = DeviceStamps::default();
+                    let mut said =
+                        crate::player::Said::new(own_colour.then_some(make.ten_bit));
                     while !stop.load(Ordering::Relaxed) {
                         let Some(p) = demux.read()? else {
                             return Err(io::Error::other("the device stopped"));
@@ -433,6 +448,10 @@ impl Capture {
                         while let Some((frame, ts)) = dec.receive_or_skip()? {
                             let pts = ts.or(p.pts).and_then(|t| pts_ns(t, time_base));
                             let taken = Some(stamps.stamp(pts, arrived, wall));
+                            // (A screen's RGB is made BT.709 here.)
+                            if !screen {
+                                said.say(&output, &frame, &described);
+                            }
                             // A screen's RGB made planar on the GPU while what takes its
                             // pictures takes them there (§E.27).
                             #[cfg(feature = "gpu")]
@@ -481,13 +500,14 @@ impl Capture {
                                 last_ok = Instant::now();
                                 continue;
                             }
-                            let mut planar = if screen {
+                            let mut made: crate::player::Sent = if screen {
                                 crate::player::screen_to_planar(frame, &mut scaler, &mut scaled)?
+                                    .into()
                             } else {
-                                crate::player::to_planar(frame, &mut scaler, &mut scaled, None)?
+                                make.sent(frame, &mut scaler, &mut scaled, None, false)?
                             };
-                            planar.timestamp = taken;
-                            let _ = output.send_planes(planar);
+                            made.frame.timestamp = taken;
+                            let _ = made.go(&output);
                             sent.fetch_add(1, Ordering::Relaxed);
                             last_ok = Instant::now();
                         }

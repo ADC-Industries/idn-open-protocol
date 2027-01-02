@@ -210,6 +210,7 @@ fn two_programs_share_one_enrolment_and_revocation_reaches_both() {
             interface: None,
             discovery_server: Some(server.clone()),
             secure: None,
+            mdns_fallback: None,
         })
         .unwrap();
     wait_until(Duration::from_secs(5), || {

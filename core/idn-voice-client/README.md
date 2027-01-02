@@ -122,6 +122,12 @@ client.request_data("orders/accept", r#"{"order": 12}"#, Some("accept-12"),
   within the time given, or the program gave none in the site's: `timeout`. After either the
   program may have handled it: try again with the same `id` (told to the program), by which
   it knows the request. Without an `id` the library makes one, a number.
+- **Pushes come once.** The library acknowledges each push when the event callback has returned;
+  the program can learn that. One the server has no word of is kept there, 60 s unless the site
+  says otherwise (`data_keep_s`) and 32 at most, and comes on the next connection, in order;
+  one the app has had is dropped here. Lost are those kept longer than that, so ask the program
+  for the present state after a longer time away. (An app started again with its `resume_state`
+  may be told one again that it had just before it ended.)
 - **When the link goes.** Requests that wait are told first, each once (`machine_offline`,
   "link lost before the answer"), then `Event::Reconnecting` comes. From `Event::Connected` on
   a request goes again (one made in between ends `machine_offline`, "not connected", at once).

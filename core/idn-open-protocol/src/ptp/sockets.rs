@@ -111,10 +111,64 @@ pub fn timestamps_on(sock: &UdpSocket) {
     let _ = sock;
 }
 
+/// A pair of readings of the two clocks taken further apart than this, in nanoseconds, is
+/// taken again.
+#[cfg(target_os = "linux")]
+const APART_NS: i64 = 50_000;
+
+/// The longest a datagram may have waited to be read, in nanoseconds, for its time of arrival
+/// to be believed. What seems older more likely came before the real-time clock was set.
+#[cfg(target_os = "linux")]
+const OLDEST_NS: i64 = 100_000_000;
+
+/// The monotonic time of the moment the real-time clock showed `stamp`; the clocks read by
+/// `read`: the monotonic one, the real-time one, and the monotonic one again. Read anew when
+/// the thread was put aside in between: the arrival would be off by that, and the clock with
+/// it. `None` when that moment is over [`OLDEST_NS`] ago or still to come. (Taken for 100 ms
+/// ago, or for now, the arrival was wrong by the rest, and the site clock could be set by it.)
+#[cfg(target_os = "linux")]
+fn mono_of(stamp: i64, mut read: impl FnMut() -> (i64, i64, i64)) -> Option<i64> {
+    // The closest pair: how far apart, its monotonic time, and the stamp's age by it.
+    let mut best = (i64::MAX, 0, 0);
+    for _ in 0..4 {
+        let (before, real, after) = read();
+        let apart = after - before;
+        if apart < best.0 {
+            best = (apart, before + apart / 2, real.saturating_sub(stamp));
+        }
+        if apart < APART_NS {
+            break;
+        }
+    }
+    let (_, mono, ago) = best;
+    (0..=OLDEST_NS).contains(&ago).then(|| mono - ago)
+}
+
+#[cfg(target_os = "linux")]
+fn ns_of(t: &libc::timespec) -> i64 {
+    // 32-bit on 32-bit ARM.
+    #[allow(clippy::unnecessary_cast)]
+    let ns = t.tv_sec as i64 * 1_000_000_000 + t.tv_nsec as i64;
+    ns
+}
+
+/// The real-time clock, in nanoseconds.
+#[cfg(target_os = "linux")]
+fn real_ns() -> i64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: fills a timespec of our own.
+    unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut now) };
+    ns_of(&now)
+}
+
 /// A datagram and when it arrived (monotonic): the kernel's time where it gives one (the
-/// socket must have SO_TIMESTAMPNS on, [`timestamps_on`]; tests use it too).
+/// socket must have SO_TIMESTAMPNS on, [`timestamps_on`]; tests use it too). `None`: that time
+/// can't be right, so when it arrived isn't known.
 #[doc(hidden)]
-pub fn recv_timed(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, i64)> {
+pub fn recv_timed(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, Option<i64>)> {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
@@ -134,7 +188,6 @@ pub fn recv_timed(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, i64)> 
         if n < 0 {
             return Err(io::Error::last_os_error());
         }
-        let mono = mono_ns();
         // SAFETY: `msg` as the kernel left it; the CMSG macros stay within `control`.
         let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
         while !cmsg.is_null() {
@@ -145,36 +198,34 @@ pub fn recv_timed(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, i64)> 
                 let ts: libc::timespec = unsafe {
                     std::ptr::read_unaligned(libc::CMSG_DATA(cmsg) as *const libc::timespec)
                 };
-                // The kernel's stamp is on the real-time clock: how long ago, in monotonic time.
-                let mut now = libc::timespec {
-                    tv_sec: 0,
-                    tv_nsec: 0,
-                };
-                // SAFETY: fills a timespec of our own.
-                unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut now) };
-                let ago = (now.tv_sec - ts.tv_sec) as i64 * 1_000_000_000
-                    + (now.tv_nsec - ts.tv_nsec) as i64;
-                return Ok((n as usize, mono - ago.clamp(0, 100_000_000)));
+                // The kernel's stamp is on the real-time clock.
+                let came = mono_of(ns_of(&ts), || (mono_ns(), real_ns(), mono_ns()));
+                return Ok((n as usize, came));
             }
             // SAFETY: `cmsg` is a header within `msg`'s control buffer (above).
             cmsg = unsafe { libc::CMSG_NXTHDR(&msg, cmsg) };
         }
-        Ok((n as usize, mono))
+        Ok((n as usize, Some(mono_ns())))
     }
     #[cfg(not(target_os = "linux"))]
     {
         let (n, _) = sock.recv_from(buf)?;
-        Ok((n, mono_ns()))
+        Ok((n, Some(mono_ns())))
     }
 }
 
 pub(super) struct Packet {
     pub(super) data: Vec<u8>,
-    pub(super) at: Time,
+    /// When it arrived, on the monotonic clock. Site time is taken from it only where the packet
+    /// is handled ([`site_at`]), on the thread that steps the clock: taken as it arrived, a
+    /// packet that waited while the clock was stepped had a time from before the step, and the
+    /// clock was stepped by as much once more.
+    pub(super) mono: i64,
     pub(super) is_event: bool,
 }
 
-/// A port's timers, and the event it sent last (its send time, for statime).
+/// A port's timers, and the event it sent last (its send time on the monotonic clock, for
+/// statime as site time once it is handled, as a [`Packet`]'s).
 #[derive(Default)]
 pub(super) struct Timers {
     pub(super) announce: Option<Instant>,
@@ -182,7 +233,7 @@ pub(super) struct Timers {
     pub(super) delay_req: Option<Instant>,
     pub(super) announce_receipt: Option<Instant>,
     pub(super) filter: Option<Instant>,
-    pub(super) sent: Option<(TimestampContext, Time)>,
+    pub(super) sent: Option<(TimestampContext, i64)>,
 }
 
 impl Timers {
@@ -225,7 +276,7 @@ impl Io {
     }
 
     /// Port `k`'s actions.
-    pub(super) fn handle(&mut self, k: usize, actions: PortActionIterator<'_>, clock: &Site) {
+    pub(super) fn handle(&mut self, k: usize, actions: PortActionIterator<'_>) {
         let at = |d: Duration| Some(Instant::now() + d);
         for action in actions {
             let t = &mut self.ports[k];
@@ -239,7 +290,7 @@ impl Io {
                     let _ = self
                         .event
                         .send_to(data, SocketAddrV4::new(self.groups[k], self.event_port));
-                    t.sent = Some((context, site_at(clock, mono)));
+                    t.sent = Some((context, mono));
                 }
                 PortAction::SendGeneral { data, .. } => {
                     let _ = self
@@ -262,6 +313,54 @@ impl Io {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An arrival is timed right although the thread was put aside between the readings of the
+    /// two clocks; where it was each time, the closest pair is taken.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pause_between_the_two_clocks_moves_no_arrival() {
+        const US: i64 = 1_000;
+        // The real-time clock shows this much more; the datagram came at 1 s, monotonic.
+        let (more, came) = (1_700_000_000_000_000_000, 1_000_000_000);
+        let timed = |reads: &[(i64, i64, i64)]| {
+            let mut reads = reads.iter();
+            let at = mono_of(came + more, || {
+                let &(before, real, after) = reads.next().expect("no more are needed");
+                let mono = |us: i64| came + us * US;
+                (mono(before), mono(real) + more, mono(after))
+            })
+            .expect("just arrived");
+            (at - came, reads.len())
+        };
+        // At once; and after a pause of 1 ms before the real-time clock was read.
+        assert_eq!(timed(&[(20, 20, 20), (30, 30, 30)]), (0, 1));
+        assert_eq!(timed(&[(20, 1_020, 1_020), (1_030, 1_030, 1_030)]), (0, 0));
+        // A pause each time: no further off than half the shortest.
+        let paused = [
+            (0, 900, 900),
+            (1_000, 1_060, 1_060),
+            (2_000, 2_400, 2_400),
+            (3_000, 3_300, 3_300),
+        ];
+        assert_eq!(timed(&paused), (-30 * US, 0));
+    }
+
+    /// A datagram read long after it came, or stamped before the real-time clock was set, has
+    /// no time of arrival, rather than a wrong one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_arrival_too_long_ago_is_not_timed() {
+        const MS: i64 = 1_000_000;
+        let (mono, real) = (5_000 * MS, 1_700_000_000_000 * MS);
+        let came = |ago: i64| mono_of(real - ago, || (mono, real, mono));
+        assert_eq!(came(0), Some(mono));
+        assert_eq!(came(100 * MS), Some(mono - 100 * MS));
+        assert_eq!(came(100 * MS + 1), None);
+        assert_eq!(came(250 * MS), None);
+        // The real-time clock was set back, or from nowhere near.
+        assert_eq!(came(-40 * MS), None);
+        assert_eq!(came(real), None);
+    }
 
     /// With the leaders to accept set, another's time messages are not taken, whatever
     /// priority they carry; a follower's requests are.

@@ -7,8 +7,11 @@
 //! end receives it like any IDN receiver and feeds the source's output here, so every
 //! receiver here (NDI programs too) gets it as before.
 
+use super::choice::{is_deep, own_colours};
+use super::media::dated;
+use super::times::{At, Placed, SoundCount, Times};
 use super::*;
-use idn_open_protocol::api::AudioOptions;
+use idn_open_protocol::shq::Fourcc;
 
 /// A remote end's default: sources go direct when the link's limit is at least this many
 /// Mbit/s (a 1080p60 source at full quality is about 100–150).
@@ -118,15 +121,32 @@ fn feed(
     receiving: &AtomicUsize,
 ) -> io::Result<()> {
     let at = node_path(to)?;
-    let input = Input::open(InputConfig {
-        secure: Some(settings.secure.clone()),
-        receiver_name: "site link".into(),
-        queue: 4,
-        ..InputConfig::new(&at.to_string())
-    })?;
+    // (`precise`: with more than 8 bits, asked for once the source turns out to have them.)
+    let from = |precise: bool| {
+        Input::open(InputConfig {
+            secure: Some(settings.secure.clone()),
+            receiver_name: "site link".into(),
+            queue: 4,
+            precise,
+            ..InputConfig::new(&at.to_string())
+        })
+    };
+    let mut input = from(false)?;
+    let mut precise = false;
+    // The bits a sample the output says its pictures have.
+    let mut bits = output.color_info().bits;
     let started = Instant::now();
     let mut last: Option<Instant> = None;
     let mut alone = false;
+    // The source's own times, for its pictures and its sound alike. (Its own: this way is
+    // quicker than the link's copy.)
+    let mut times = Times::default();
+    let mut count = SoundCount::default();
+    let mut placed = |timestamp: i64, metadata: Option<&str>, came: Instant| -> Option<Placed> {
+        let t = SourceTime::of(timestamp, metadata)?;
+        let ours = idn_open_protocol::node::clock::is_our_clock(t.clock);
+        Some(times.place(&settings.times, t, ours, At::ago(came.elapsed())))
+    };
     while !with.stop.load(Ordering::Relaxed) {
         let silent = match last {
             None => started.elapsed() > FIRST_MEDIA,
@@ -157,25 +177,49 @@ fn feed(
                 if n > 0 && d > 0 {
                     output.set_frame_rate((n, d));
                 }
+                let deep = settings.bits != Bits::Eight && is_deep(&v);
+                if deep && !precise {
+                    (input, precise) = (from(true)?, true);
+                    continue;
+                }
+                let h = &v.header;
+                let placed = placed(h.timestamp, h.metadata.as_deref(), v.received);
+                let color = own_colours(v.rgb).filter(|_| deep);
                 let p = v.picture;
-                let _ = output.send_planes(PlanarFrame {
+                // (An output takes 16 bits of these layouts, so none with alpha.)
+                let sixteen = p
+                    .precise
+                    .filter(|_| deep && matches!(p.fourcc, Fourcc::Shq0 | Fourcc::Shq2));
+                let now = if sixteen.is_some() { 10 } else { 8 };
+                if std::mem::replace(&mut bits, now) != now {
+                    output.set_bits(now);
+                }
+                let mut frame = PlanarFrame {
                     layout: p.fourcc,
                     width: p.width,
                     height: p.height,
                     planes: Arc::new(p.planes),
                     timestamp: None,
                     timecode: None,
+                    own_clock: false,
                     audio: None,
                     coded: None,
-                });
+                    color,
+                };
+                dated(&mut frame, placed);
+                let _ = match sixteen {
+                    Some(planes) => output.send_planes_precise(frame, Arc::new(planes)),
+                    None => output.send_planes(frame),
+                };
             }
             InputEvent::Audio(mut a) => {
                 last = Some(Instant::now());
+                let h = &a.header;
+                let (rate, n) = (h.sample_rate, a.channels.first().map_or(0, Vec::len));
+                let placed = placed(h.timestamp, h.metadata.as_deref(), a.received);
+                let opts = count.options(placed, n, rate);
                 // (Sent on in the input's own buffers, which go back to it afterwards.)
-                let _ = output.send_audio(
-                    AudioBlock::shared(a.header.sample_rate, a.share_channels()),
-                    AudioOptions::default(),
-                );
+                let _ = output.send_audio(AudioBlock::shared(rate, a.share_channels()), opts);
             }
             InputEvent::Metadata { kind: 3, xml } if alone => {
                 let _ = output.send_metadata(&xml);

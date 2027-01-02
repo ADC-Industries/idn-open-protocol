@@ -1,6 +1,6 @@
 //! HDR pictures (PQ, HLG) tone-mapped to SDR RGBA on the GPU: what
 //! [`crate::color::planes_to_rgba`] does on the CPU for an HDR [`ColorConfig`], done to a
-//! picture already on the GPU ([`GpuPicture`], 8-bit planes), into an RGBA buffer there. A
+//! picture already on the GPU ([`GpuPicture`]), into an RGBA buffer there. A
 //! display then copies it into its texture: no reading back, no RGBA upload (at 2160p a
 //! picture read back, tone-mapped and its 33 MB uploaded again each frame).
 //!
@@ -14,12 +14,19 @@
 //!
 //! A picture decoded on the CPU (a codec's, SpeedHQ's where the GPU can't) goes up as its
 //! 8-bit planes ([`GpuToneMap::tone_map_planes`]): about half the bytes of the RGBA a
-//! CPU tone map uploads (4:2:2), and none of its work. 8 bits are what such a picture has
-//! here: decoders hand the receiver 8-bit planes, which the CPU's tone map reads too.
+//! CPU tone map uploads (4:2:2), and none of its work.
+//!
+//! **Pictures of 16 bits a sample** have a shader of their own ([`deep`]), with the sums
+//! pictures are mixed by ([`crate::color::linear`]): dithered into the same RGBA, or made
+//! into 10 bits a colour for a screen, SDR ones too ([`GpuToneMap::rgb10`]). An 8-bit
+//! picture goes through the shader here and comes out as it always did.
 
 use super::*;
+use crate::color::linear::Shoulder;
 use crate::color::{ColorConfig, Primaries, Transfer};
-use crate::shq::Plane;
+use crate::shq::{Fourcc, Plane};
+
+mod deep;
 
 const TONE_WGSL: &str = r#"
 // One invocation: one pixel. Planes of 8-bit samples, four to a word.
@@ -116,6 +123,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 pub struct GpuToneMap {
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
+    /// [`deep`]'s, on the same layout, made at the first picture that needs it.
+    deep: Option<wgpu::ComputePipeline>,
+    /// How light above the SDR white is brought under it.
+    shoulder: Shoulder,
     out: Buffers,
     /// Planes from this program's memory: written into `staging` (kept mapped), copied
     /// into one of `up` on the GPU.
@@ -123,24 +134,85 @@ pub struct GpuToneMap {
     staging: Staging,
 }
 
-/// Planes from memory packed one after another in a buffer (rows `width` bytes, each
-/// plane on 4 bytes): where each lies, and the bytes they take (a multiple of 4).
-fn packed_layout(planes: &[Plane]) -> (Vec<PlaneAt>, u64) {
+/// A plane in this program's memory: its size in samples, and their bytes.
+struct Here<'a> {
+    width: usize,
+    height: usize,
+    data: &'a [u8],
+}
+
+/// Planes from memory of `sample` bytes a sample packed one after another in a buffer (rows
+/// with nothing between them, each plane on 4 bytes): where each lies, and the bytes they
+/// take (a multiple of 4).
+fn packed_layout(planes: &[Here<'_>], sample: usize) -> (Vec<PlaneAt>, u64) {
     let mut at = 0u64;
     let placed = planes
         .iter()
         .map(|p| {
             let a = PlaneAt {
                 offset: at,
-                row_bytes: p.width as u32,
+                row_bytes: (p.width * sample) as u32,
                 width: p.width as u32,
                 height: p.height as u32,
             };
-            at = (at + (p.width * p.height) as u64).next_multiple_of(4);
+            at = (at + (p.width * p.height * sample) as u64).next_multiple_of(4);
             a
         })
         .collect();
     (placed, at.max(4))
+}
+
+/// A picture that isn't one to be tone-mapped, and why.
+fn bad(m: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, format!("tone map: {m}"))
+}
+
+/// The bytes a row of a result `width` pixels wide takes: 4 a pixel, on [`ROW_ALIGN`].
+fn out_row(width: u32) -> u64 {
+    (width as u64 * 4).next_multiple_of(ROW_ALIGN)
+}
+
+/// Where the first three planes of `picture` end in its buffer (a slot may be larger): what
+/// a shader reads, a multiple of 4. `InvalidInput`: they aren't those of a `width` ×
+/// `height` picture, or not inside it.
+fn extent(picture: &GpuPicture, width: u32, height: u32) -> io::Result<u64> {
+    let p = &picture.planes;
+    if p.len() < 3 || width == 0 || height == 0 {
+        return Err(bad("no picture"));
+    }
+    if !planes_of(p, width, height) {
+        return Err(bad("planes not of the picture's size"));
+    }
+    let end = p[..3]
+        .iter()
+        .map(|q| q.offset + q.row_bytes as u64 * q.height as u64)
+        .max()
+        .unwrap_or(0)
+        .next_multiple_of(4);
+    let sample = picture.desc.depth.bytes();
+    if p[..3].iter().any(|q| {
+        u64::from(q.row_bytes) < u64::from(q.width) * u64::from(sample)
+            || q.offset > u32::MAX as u64
+            || !q.offset.is_multiple_of(u64::from(sample))
+            || !q.row_bytes.is_multiple_of(sample)
+    }) || end > picture.buffer.size()
+    {
+        return Err(bad("a plane outside its buffer"));
+    }
+    Ok(end)
+}
+
+/// What `make` makes on `device`, or the error the device had for it, caught here: its other
+/// users go on.
+fn caught<T>(device: &wgpu::Device, make: impl FnOnce() -> T) -> Result<T, String> {
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let made = make();
+    let errors = [block_on(internal.pop()), block_on(validation.pop())];
+    match errors.into_iter().flatten().next() {
+        Some(err) => Err(err.to_string()),
+        None => Ok(made),
+    }
 }
 
 /// Whether `p` (Y, Cb, Cr: at least three) are the planes of a `width` × `height`
@@ -236,14 +308,7 @@ impl GpuToneMap {
     /// here (as the SpeedHQ encoder's), so the device's other users go on and pictures are
     /// tone-mapped on the CPU.
     pub fn new(hand: &GpuHandIn) -> Result<GpuToneMap, String> {
-        let validation = hand.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let internal = hand.device.push_error_scope(wgpu::ErrorFilter::Internal);
-        let t = Self::make(&hand.device);
-        let errors = [block_on(internal.pop()), block_on(validation.pop())];
-        match errors.into_iter().flatten().next() {
-            Some(err) => Err(err.to_string()),
-            None => Ok(t),
-        }
+        caught(&hand.device, || Self::make(&hand.device))
     }
 
     fn make(device: &wgpu::Device) -> GpuToneMap {
@@ -256,6 +321,8 @@ impl GpuToneMap {
         GpuToneMap {
             pipeline,
             layout,
+            deep: None,
+            shoulder: Shoulder::default(),
             out: Buffers::new(
                 "HDR tone-mapped",
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
@@ -285,36 +352,56 @@ impl GpuToneMap {
         height: u32,
         cfg: &ColorConfig,
     ) -> io::Result<GpuPicture> {
-        let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidInput, format!("tone map: {m}"));
         if cfg.transfer == Transfer::Sdr {
             return Err(bad("not an HDR picture"));
         }
+        let here: Vec<Here<'_>> = planes
+            .iter()
+            .map(|p| Here {
+                width: p.width,
+                height: p.height,
+                data: &p.data,
+            })
+            .collect();
+        let picture = self.put_up(hand, &here, Depth::Eight, (width, height))?;
+        self.tone_map(hand, &picture, width, height, cfg)
+    }
+
+    /// The first three of `planes` (samples of `depth`) of a `width` × `height` picture put
+    /// on the GPU, packed, through the staging buffer.
+    fn put_up(
+        &mut self,
+        hand: &GpuHandIn,
+        planes: &[Here<'_>],
+        depth: Depth,
+        (width, height): (u32, u32),
+    ) -> io::Result<GpuPicture> {
         if planes.len() < 3 || width == 0 || height == 0 {
             return Err(bad("no picture"));
         }
         let planes = &planes[..3];
-        let short = |p: &Plane| {
-            p.data.len() < p.width * p.height
+        let sample = depth.bytes() as usize;
+        let short = |p: &Here<'_>| {
+            p.data.len() < p.width * p.height * sample
                 || p.width > u32::MAX as usize
                 || p.height > u32::MAX as usize
         };
         if planes.iter().any(short) {
             return Err(bad("a plane shorter than its size"));
         }
-        let (at, bytes) = packed_layout(planes);
+        let (at, bytes) = packed_layout(planes, sample);
         if !planes_of(&at, width, height) {
             return Err(bad("planes not of the picture's size"));
         }
         // (Checked before going up: a picture too large goes nowhere.)
-        let out = (width as u64 * 4).next_multiple_of(ROW_ALIGN) * height as u64;
-        room(hand, bytes, out, width, height)?;
+        room(hand, bytes, out_row(width) * height as u64, width, height)?;
         let buffer = self.up.get(&hand.device, bytes);
         let wrote = self.staging.upload(
             hand,
             bytes,
             |view| {
                 for (p, a) in planes.iter().zip(&at) {
-                    let (o, n) = (a.offset as usize, p.width * p.height);
+                    let (o, n) = (a.offset as usize, p.width * p.height * sample);
                     view.slice(o..o + n).copy_from_slice(&p.data[..n]);
                 }
                 true
@@ -324,7 +411,12 @@ impl GpuToneMap {
         if !wrote {
             return Err(io::Error::other("tone map: the planes didn't go up"));
         }
-        self.tone_map(hand, &GpuPicture { buffer, planes: at }, width, height, cfg)
+        let mut picture = GpuPicture::eight(buffer, at);
+        if depth == Depth::Sixteen {
+            picture.desc.depth = depth;
+            picture.desc.bits = 16;
+        }
+        Ok(picture)
     }
 
     /// `picture` (Y, Cb, Cr of `width` × `height`, as `cfg` describes them, its transfer PQ
@@ -332,8 +424,9 @@ impl GpuToneMap {
     /// submitted after it on the queue sees it). The result has one plane: `width * 4`
     /// bytes a row, rows on [`ROW_ALIGN`] (what a copy into a texture needs). An error of
     /// kind `FileTooLarge`: this picture is more than the device's buffers take (the next
-    /// may fit); `InvalidInput`: not an HDR picture its planes describe; any other: the
-    /// GPU couldn't do it.
+    /// may fit); `InvalidInput`: not an HDR picture its planes describe; any other: the GPU
+    /// couldn't do it. One of 16-bit samples, or any with a
+    /// [`shoulder`](Self::set_shoulder), comes out dithered.
     pub fn tone_map(
         &mut self,
         hand: &GpuHandIn,
@@ -342,37 +435,43 @@ impl GpuToneMap {
         height: u32,
         cfg: &ColorConfig,
     ) -> io::Result<GpuPicture> {
-        let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidInput, format!("tone map: {m}"));
         if cfg.transfer == Transfer::Sdr {
             return Err(bad("not an HDR picture"));
         }
-        let p = &picture.planes;
-        if p.len() < 3 || width == 0 || height == 0 {
-            return Err(bad("no picture"));
+        if picture.desc.depth == Depth::Sixteen || self.shoulder.knee < 1.0 {
+            return self.run_deep(hand, picture, (width, height), cfg, deep::Out::Rgba8);
         }
-        if !planes_of(p, width, height) {
-            return Err(bad("planes not of the picture's size"));
-        }
-        // The planes' extent: what the shader reads, bound (a slot may be larger).
-        let end = p[..3]
-            .iter()
-            .map(|q| q.offset + q.row_bytes as u64 * q.height as u64)
-            .max()
-            .unwrap_or(0)
-            .next_multiple_of(4);
-        if p[..3]
-            .iter()
-            .any(|q| q.row_bytes < q.width || q.offset > u32::MAX as u64)
-            || end > picture.buffer.size()
-        {
-            return Err(bad("a plane outside its buffer"));
-        }
-        let out_row = (width as u64 * 4).next_multiple_of(ROW_ALIGN);
+        let end = extent(picture, width, height)?;
+        let row = out_row(width) as u32;
+        let u = job_bytes(&picture.planes, (width, height), row, cfg);
+        self.run(
+            hand,
+            false,
+            (picture.buffer.as_ref(), end),
+            (width, height),
+            &u,
+        )
+    }
+
+    /// The shader here, or [`deep`]'s (made before), given the first `end` bytes of `src` and
+    /// its uniform `u`, submitted: a `width` × `height` picture of 4 bytes a pixel.
+    fn run(
+        &mut self,
+        hand: &GpuHandIn,
+        deep: bool,
+        (src, end): (&wgpu::Buffer, u64),
+        (width, height): (u32, u32),
+        u: &[u8],
+    ) -> io::Result<GpuPicture> {
+        let out_row = out_row(width);
         let out_size = out_row * height as u64;
         room(hand, end, out_size, width, height)?;
         let d = &hand.device;
         let out = self.out.get(d, out_size);
-        let u = job_bytes(p, (width, height), out_row as u32, cfg);
+        let pipeline = match &self.deep {
+            Some(p) if deep => p,
+            _ => &self.pipeline,
+        };
         let params = d.create_buffer(&wgpu::BufferDescriptor {
             label: Some("HDR tone map"),
             size: u.len() as u64,
@@ -383,7 +482,7 @@ impl GpuToneMap {
             .slice(..)
             .get_mapped_range_mut()
             .map_err(|e| io::Error::other(format!("tone map: {e}")))?
-            .copy_from_slice(&u);
+            .copy_from_slice(u);
         params.unmap();
         let group = d.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("HDR tone map"),
@@ -396,7 +495,7 @@ impl GpuToneMap {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &picture.buffer,
+                        buffer: src,
                         offset: 0,
                         size: std::num::NonZeroU64::new(end),
                     }),
@@ -410,20 +509,20 @@ impl GpuToneMap {
         let mut enc = d.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &group, &[]);
             pass.dispatch_workgroups(width.div_ceil(64), height, 1);
         }
         hand.queue.submit([enc.finish()]);
-        Ok(GpuPicture {
-            buffer: out,
-            planes: vec![PlaneAt {
-                offset: 0,
-                row_bytes: out_row as u32,
-                width: width * 4,
-                height,
-            }],
-        })
+        let rgba = PlaneAt {
+            offset: 0,
+            row_bytes: out_row as u32,
+            width: width * 4,
+            height,
+        };
+        // (Its layout and matrix say nothing: it is R, G, B, A.)
+        let desc = PictureDesc::eight(Fourcc::Shq4, width, height);
+        Ok(GpuPicture::new(out, vec![rgba], desc))
     }
 }
 

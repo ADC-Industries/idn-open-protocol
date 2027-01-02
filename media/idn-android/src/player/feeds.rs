@@ -229,6 +229,7 @@ impl Run {
         let mut c = InputConfig::new(source);
         c.receiver_name = self.cfg.receiver_name.clone();
         c.discovery_server = self.cfg.discovery_server.clone();
+        c.mdns_fallback = self.cfg.mdns_fallback.clone();
         c.secure = secure;
         c.codec = Some(CodecInput {
             decoder: Arc::new(Codecs(self.cfg.codecs.clone())),

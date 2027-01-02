@@ -9,7 +9,11 @@ impl Console {
     /// The state (§M.5) as JSON: the settings, snapshots, outputs, load.
     pub fn state(&self) -> Value {
         let sh = &self.shared;
-        let lanes = sources_json(sh);
+        // Where each routed transmitter was found.
+        let found = (self.router.get())
+            .map(Router::found_by)
+            .unwrap_or_default();
+        let lanes = sources_json(sh, &found);
         let s = self.settings();
         let latency = latency_json(sh, &s);
         let switchers = sh.switchers.lock_ok().clone();
@@ -33,11 +37,19 @@ impl Console {
         let soundcheck = soundcheck_json(sh, &s);
         let afv = {
             let a = sh.afv.lock_ok().clone();
-            json!({"connected": a.connected, "program": a.program, "on_air": a.on_air, "inputs": a.inputs})
+            json!({"connected": a.connected, "program": a.program, "on_air": a.on_air, "inputs": a.inputs, "found_by": a.found_by})
         };
         // (Each lock taken and let go here: in the struct below a guard lives to the end of
         // the statement, and a second lock of the same mutex waited for ever.)
         let input_names = json!(sh.input_names.lock_ok().clone());
+        let mut input_sources = sh.input_sources.lock_ok().clone();
+        for i in input_sources
+            .iter_mut()
+            .filter(|i| i.kind.as_deref() == Some("idn"))
+        {
+            let by = i.via.as_ref().and_then(|tx| found.get(tx));
+            i.found_by = by.map(|f| f.name().to_owned());
+        }
         let presets: Vec<String> = sh.presets.lock_ok().keys().cloned().collect();
         let plugin_restarts = *sh.plugins.restarts.lock_ok();
         let network_audio = json!(
@@ -66,6 +78,9 @@ impl Console {
         let edit = self.edit_state();
         // Who is on the OSC port (§M.38): counts only.
         let osc = self.osc_state();
+        // How its sound goes out: by its own output, and by each endpoint's.
+        let sound = sh.out.stats();
+        let (endpoints_lost, endpoints_threads) = sh.endpoints.sound_sent();
         let st = DeskState {
             version: self.version(),
             name: sh.cfg.name.clone(),
@@ -80,7 +95,7 @@ impl Console {
             locked: self.locked(),
             bus_names: (0..BUS_STRIPS).map(bus_strip_name).collect(),
             input_names,
-            input_sources: sh.input_sources.lock_ok().clone(),
+            input_sources,
             on_b,
             presets,
             plugins: plugins_json(sh, plugin_latency, asleep, plugin_restarts),
@@ -91,6 +106,7 @@ impl Console {
             soundcheck: json!(soundcheck),
             offline: sh.cfg.offline,
             waiting_for_node: sh.late_node.waits(),
+            mdns_fallback: sh.mdns_fallback.is_on(),
             render: sh.cfg.offline.then(|| self.render_state()),
             player,
             moves,
@@ -98,6 +114,8 @@ impl Console {
             osc,
             recordings_dir: self.recordings_dir().to_string_lossy().into_owned(),
             receivers: json!(sh.out.receivers()),
+            receivers_sound_lost: sound.sound_dropped + endpoints_lost,
+            sound_threads: sound.sound_threads.max(endpoints_threads),
             listeners: self.listeners_state(),
             cards: json!(self.cards.as_ref().map(Cards::status)),
             network_audio,
@@ -276,13 +294,13 @@ impl Console {
 
 /// Each transmitter's sound into the desk and each in-process feed's ([`Console::feed`]), as
 /// the state's `lanes` gives them.
-fn sources_json(sh: &Shared) -> Vec<Value> {
+fn sources_json(sh: &Shared, found: &BTreeMap<String, FoundBy>) -> Vec<Value> {
     // (Taken out first, the JSON made with the map let go: each block fed takes it.)
-    let fed: Vec<(String, Arc<str>)> = sh
+    let fed: Vec<(String, Arc<str>, FeedRoom)> = sh
         .feeds
         .lock_ok()
         .iter()
-        .map(|(name, f)| (name.clone(), f.0.clone()))
+        .map(|(name, f)| (name.clone(), f.0.clone(), f.2))
         .collect();
     let sources = sh.card_engine.net_state();
     let wait = sh.said.settings().network_wait();
@@ -300,8 +318,11 @@ fn sources_json(sh: &Shared) -> Vec<Value> {
             // (Not believed yet, though right by now as far as can be told.)
             "clock_looks_right": s.clock_looks_right,
             "late_least_ms": s.late_least_ms, "clock_left_out": s.clock_left_out,
+            "clock_beside": s.clock_beside,
             // (What the network is waited for, and what it would be by itself.)
             "net_ms": s.net_ms, "net_learned_ms": s.net_learned_ms,
+            // (What is waited on top of all that its path needs.)
+            "safety_ms": s.safety_ms,
             // (How often it brought nothing for a while and then all at once, which no
             // delay is made for.)
             "dead_moments": s.dead_moments, "longest_dead_ms": s.longest_dead_ms});
@@ -311,9 +332,15 @@ fn sources_json(sh: &Shared) -> Vec<Value> {
             v["wait_needs_ms"] = json!(needs);
         }
         // (A host's own feed, or a transmitter.)
-        match fed.iter().find(|(_, key)| **key == *s.source) {
-            Some((name, _)) => v["feed"] = json!(name),
-            None => v["tx"] = json!(s.source),
+        match fed.iter().find(|(_, key, _)| **key == *s.source) {
+            Some((name, _, room)) => {
+                v["feed"] = json!(name);
+                v["room"] = room_json(*room);
+            }
+            None => {
+                v["tx"] = json!(s.source);
+                v["found_by"] = json!(found.get(&*s.source).map(|f| f.name()));
+            }
         }
         // (It began with a lateness remembered from the desk's run before.)
         if let Some(ms) = s.learned_from_kept_ms {
@@ -322,6 +349,15 @@ fn sources_json(sh: &Shared) -> Vec<Value> {
         v
     };
     sources.into_iter().map(one).collect()
+}
+
+/// The room a host gives its feed ([`Console::feed_room`]), as the state says it.
+fn room_json(room: FeedRoom) -> Value {
+    match room {
+        FeedRoom::Desk => json!("desk"),
+        FeedRoom::AtLeast(ms) => json!({"at_least_ms": ms}),
+        FeedRoom::Fixed(ms) => json!({"fixed_ms": ms}),
+    }
 }
 
 /// The delay of the desk's inputs, in ms: the longest a source that is heard is played at, or
@@ -365,7 +401,7 @@ fn latency_json(sh: &Shared, s: &Settings) -> Value {
         "plugins_ms": plugin_ms,
         "denoise_ms": denoise_ms,
         "bus_denoise_ms": bus_denoise_ms,
-        // (Each desk output's, by what it carries, as its receivers are told.)
+        // (Each desk output's, by what it carries, the last stage included.)
         "outputs_late_ms": outputs_late_ms(sh),
         "output_delay_ms": out_delay_ms,
         "last_stage_ms": last_ms,
@@ -541,6 +577,11 @@ pub struct InputSource {
     pub via_channel: Option<u32>,
     /// The machine sending it (an IDN route).
     pub machine: Option<String>,
+    /// Where its name was found (an IDN route): `site` (the Discovery Server's list) or
+    /// `local_network` (mDNS; in a site, as the list doesn't have it: it gets none of the
+    /// site's encryption). Absent until it was found, and for a source that is no route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found_by: Option<String>,
     /// Where the sound starts, where known: a network device's channel ("Stage Box Left",
     /// "Mic 5"), a sound card's input, a desk's bus.
     pub origin: Option<InputOrigin>,
@@ -641,6 +682,11 @@ pub struct DeskState {
     /// no receiver (they would be unencrypted) until the Node answers.
     #[serde(default)]
     pub waiting_for_node: bool,
+    /// Whether a source the site's Discovery Server doesn't have is looked for on the local
+    /// network, as it holds now (the settings' `mdns_fallback`, null where the desk goes by
+    /// how it was started).
+    #[serde(default)]
+    pub mdns_fallback: bool,
     /// The track player (§M.32): its set list, where it is, its unpatched roles; null while
     /// nothing is loaded.
     pub player: Value,
@@ -662,6 +708,15 @@ pub struct DeskState {
     pub recordings_dir: String,
     /// Receivers of the desk's output.
     pub receivers: Value,
+    /// Blocks of sound that receivers of the desk's output and its endpoints didn't get, since
+    /// those were made, counted for each receiver: it was behind, or this machine can't send to
+    /// all of them in time.
+    #[serde(default)]
+    pub receivers_sound_lost: u64,
+    /// How many threads send the sound of the desk's output now, or of the endpoint that has the
+    /// most: one, and more while that has too much to do.
+    #[serde(default)]
+    pub sound_threads: usize,
     /// Who listens to each output (§M.28): `{"desk": [...], "<endpoint id>": [...]}`, each
     /// receiver `{name, kind, transport}` (`kind`: `program`, `sound_card`, `asio_driver`,
     /// `network_device`, `desk`, `switcher` or `other`).

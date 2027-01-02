@@ -670,3 +670,36 @@ fn vector_v2_picture_reencodes_close() {
     .unwrap();
     assert!(psnr(&pic.planes, &p) > 50.0);
 }
+
+/// Coded from 16-bit planes, the 8-bit ones need only their sizes: the same payload.
+#[test]
+fn sixteen_bit_planes_need_no_8_bit_samples() {
+    let sizes = Fourcc::Shq2.plane_sizes(64, 32);
+    let precise: Vec<Plane16> = sizes
+        .iter()
+        .map(|&(width, height)| Plane16 {
+            width,
+            height,
+            data: (0..width * height)
+                .map(|i| 0x4000 + (i as u16 % 64) * 0x0123)
+                .collect(),
+        })
+        .collect();
+    let coded = |planes: &[Plane]| {
+        encode(
+            &EncodeInput {
+                fourcc: Fourcc::Shq2,
+                width: 64,
+                height: 32,
+                planes,
+                precise: Some(&precise),
+            },
+            &EncodeOptions {
+                new_format: true,
+                ..Default::default()
+            },
+        )
+    };
+    let rounded: Vec<Plane> = precise.iter().map(Plane16::to_8bit).collect();
+    assert_eq!(coded(&crate::picture::sizes_only(&sizes)), coded(&rounded));
+}

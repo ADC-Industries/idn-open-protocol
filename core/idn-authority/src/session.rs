@@ -8,6 +8,55 @@ use idn_common::code::code_of;
 /// How often one connection's revocation lists are looked at, at most.
 const CRL_EVERY: Duration = Duration::from_secs(1);
 
+/// A device's connection with no traffic is probed after this long.
+const QUIET: Duration = Duration::from_secs(10);
+
+/// What was sent to a device may stay unacknowledged this long before its connection is given
+/// up: as long as the probes of a quiet one take (three, a second apart). Linux ends a quiet
+/// connection by this time too, and not by the count of probes: with [`QUIET`] alone one lost
+/// probe would end it.
+const UNACKNOWLEDGED: Duration = Duration::from_secs(13);
+
+/// A machine that vanished without closing (power, cable, sleep) ends its connection `s`
+/// within about 13 s, quiet or with something on its way to it: no keepalive probe is sent
+/// then, and it showed as online for a quarter of an hour.
+pub(super) fn notice_gone(s: &TcpStream) {
+    idn_open_protocol::transport::keepalive(s, QUIET);
+    idn_open_protocol::transport::user_timeout(s, UNACKNOWLEDGED);
+}
+
+/// The most messages of one device read and not served yet.
+const WAITING: usize = 8;
+
+/// Shuts a device's session down as it goes out of scope, for the thread that reads from it.
+struct ShutAtEnd<'a>(&'a TcpStream);
+
+impl Drop for ShutAtEnd<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+/// Reads an enrolled device's messages to `to` until it closes or nobody takes them. Its
+/// question whether the site is there ([`proto::PING`]) is answered here, at once: a message
+/// being served may take long (the application's own code, a busy disk), and the device would
+/// count the site as gone.
+fn read_messages(
+    from: &mut impl Read,
+    w: &Mutex<TcpStream>,
+    to: &std::sync::mpsc::SyncSender<Element>,
+) -> io::Result<()> {
+    while let Some(m) = proto::recv(from)? {
+        if m.name == proto::PING {
+            let answer = Element::new(proto::PING_ANSWERED).to_xml();
+            proto::send_or_shut(&mut w.lock_ok(), &answer)?;
+        } else if to.send(m).is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
 impl Authority {
     /// An enrolled device's TLS trust connection: CRL pushes, the revocation notice and
     /// its own messages (§E.10.2, §E.10.6). `peer`: where it comes from, the address a
@@ -21,10 +70,8 @@ impl Authority {
     ) -> io::Result<()> {
         proto::send(&mut s, "<idn_starttls_ok/>")?;
         let _ = s.set_read_timeout(None);
-        // No read timeout (an idle device is fine), so keepalive: a machine that vanished
-        // without closing (power, cable, sleep) counts as offline within ~13 s, not never
-        // (no "offline" for a machine gone).
-        idn_open_protocol::transport::keepalive(&s, std::time::Duration::from_secs(10));
+        // No read timeout (an idle device is fine): one that is gone counts as offline by this.
+        notice_gone(&s);
         let raw = s.try_clone()?;
         let conn = rustls::ServerConnection::new(Arc::new(
             self.0.server.server_config_with(proto::TRUST_ALPN, false)?,
@@ -218,24 +265,33 @@ impl Authority {
         }
         // Inside TLS nothing follows a message that must stay unread: buffered reads.
         let mut rd = io::BufReader::new(tls.try_clone()?);
-        while let Some(m) = proto::recv(&mut rd)? {
-            // Revoked meanwhile (taken off `online`, told): nothing more it says is
-            // served, an administrator's request least of all; the session ends.
-            if !self
-                .0
-                .sessions
-                .lock_ok()
-                .online
-                .iter()
-                .any(|(_, id, _)| *id == e.conn_id)
-            {
-                break;
+        let w: &Mutex<TcpStream> = e.w;
+        std::thread::scope(|s| {
+            let (to, messages) = std::sync::mpsc::sync_channel(WAITING);
+            let reader = std::thread::Builder::new()
+                .name("idn-trust-in".into())
+                .spawn_scoped(s, move || read_messages(&mut rd, w, &to))?;
+            // (Also when serving panics: the reader is waited for.)
+            let _end = ShutAtEnd(tls);
+            for m in &messages {
+                // Revoked meanwhile (taken off `online`, told): nothing more it says is
+                // served, an administrator's request least of all; the session ends.
+                if !self
+                    .0
+                    .sessions
+                    .lock_ok()
+                    .online
+                    .iter()
+                    .any(|(_, id, _)| *id == e.conn_id)
+                {
+                    return Ok(());
+                }
+                if !self.enrolled_message(&mut e, &m)? {
+                    return Ok(());
+                }
             }
-            if !self.enrolled_message(&mut e, &m)? {
-                break;
-            }
-        }
-        Ok(())
+            reader.join().unwrap_or(Ok(()))
+        })
     }
 
     /// One message of an enrolled device's session. False when the session ends.

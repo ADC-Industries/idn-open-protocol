@@ -81,6 +81,20 @@ pub(super) unsafe fn video_format(ctx: *const ff::AVCodecContext, f: &Frame) -> 
     }
 }
 
+/// The name of the decoder [`Decoder::open`] takes for `id` (`hevc`, `libdav1d`); `None`
+/// where this FFmpeg has none.
+pub fn decoder_name(id: ff::AVCodecID) -> Option<&'static str> {
+    // SAFETY: a lookup in FFmpeg's codec table, whose entries and their NUL-terminated names
+    // are static; both pointers are checked for null.
+    unsafe {
+        let codec = ff::avcodec_find_decoder(id);
+        if codec.is_null() || (*codec).name.is_null() {
+            return None;
+        }
+        CStr::from_ptr((*codec).name).to_str().ok()
+    }
+}
+
 /// A decoded picture's planes as FFmpeg gave them.
 pub struct Picture<'a> {
     pub format: ff::AVPixelFormat,

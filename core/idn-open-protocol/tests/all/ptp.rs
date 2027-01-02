@@ -24,9 +24,10 @@ fn two_clocks_agree() {
         start_offset_ns,
         ..ClockConfig::standard([0x1d, 0x4e, 0, 0, 0, 0, 0, id], priority1)
     };
-    // The Site Manager's machine (priority1 200) and an ordinary one, which starts 5 ms off.
+    // The Site Manager's machine (priority1 200) and an ordinary one, which starts 50 ms off
+    // (further than the servo turns a clock slowly: it is stepped there).
     let manager = Clock::start(cfg(1, 200, 0)).unwrap();
-    let other = Clock::start(cfg(2, 248, 5_000_000)).unwrap();
+    let other = Clock::start(cfg(2, 248, 50_000_000)).unwrap();
     let start = Instant::now();
     let locked = loop {
         let (a, b) = (manager.status(), other.status());
@@ -177,7 +178,7 @@ mod v1_leader {
                 seq = seq.wrapping_add(1);
                 next = t + 250_000_000;
             }
-            if let Ok((n, mono)) = recv_timed(&event, &mut buf) {
+            if let Ok((n, Some(mono))) = recv_timed(&event, &mut buf) {
                 let got = mono as i128 + offset_ns;
                 // Delay_Req (control 1) from a follower; our own Sync comes back too.
                 if n >= 40 && is_v1(&buf[..n]) && buf[32] == 1 && buf[22..28] != UUID {
@@ -271,7 +272,8 @@ fn two_v1_clocks_choose_a_leader_and_agree() {
         ..ClockConfig::standard([0x1d, 0x4e, 0, 0, 0, id, 0, 0], 248)
     };
     let a = Clock::start(cfg(1, 0)).unwrap();
-    let b = Clock::start(cfg(2, 5_000_000)).unwrap();
+    // (Further off than the servo turns a clock slowly.)
+    let b = Clock::start(cfg(2, 50_000_000)).unwrap();
     let start = Instant::now();
     let (leader, follower) = loop {
         let (sa, sb) = (a.status(), b.status());

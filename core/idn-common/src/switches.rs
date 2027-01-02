@@ -179,6 +179,11 @@ pub const ALL: &[Switch] = &[
         "the Node: the PTP ports (event,general), for tests",
     ),
     s(
+        "IDN_CLOCK_STEP_MS",
+        Value,
+        "the site clock: how far off its leader, in milliseconds, one measurement must be to step a clock that follows; a smaller error is turned away slowly, about 0.2 ms a second (default 5; 1 to 1000, a value out of range not taken)",
+    ),
+    s(
         "IDN_CLOUDFLARED",
         Value,
         "Site Manager: the cloudflared program its tunnel runs (default: cloudflared on the PATH)",
@@ -316,6 +321,11 @@ pub const ALL: &[Switch] = &[
         "idn-display: a wall's pictures shown each at the refresh nearest its moment, on screens driven directly (§D.8.7)",
     ),
     s(
+        "IDN_DISPLAY_DEEP",
+        Default,
+        "idn-display: sources above 8 bits and HDR ones asked for in 16 bits a sample, made into 10-bit RGB on its GPU and dithered as they are drawn (§D.1)",
+    ),
+    s(
         "IDN_DISPLAY_GPU_DECODE",
         Default,
         "idn-display: SpeedHQ's inverse DCT on its GPU (§D.1)",
@@ -334,6 +344,16 @@ pub const ALL: &[Switch] = &[
         "IDN_DISPLAY_SCREEN_MS",
         Value,
         "idn-display, and the Android display where its app says nothing (`screenMs`): how long the screen itself takes to show a picture it was given, counted in where picture and sound are lined up (ms, default 0, at most 500)",
+    ),
+    s(
+        "IDN_DISPLAY_TONE_KNEE",
+        Value,
+        "idn-display: HDR on its GPU: light above this share of the SDR white is bent under it instead of cut off at it (0 to 1, default 1: cut off, nothing bent)",
+    ),
+    s(
+        "IDN_DISPLAY_TONE_PEAK",
+        Value,
+        "idn-display: with IDN_DISPLAY_TONE_KNEE below 1: the light that becomes white, more is cut off (nits, default 1000, 203 to 10000)",
     ),
     s(
         "IDN_DISPLAY_WAIT_MB",
@@ -369,6 +389,11 @@ pub const ALL: &[Switch] = &[
         "IDN_DOWNLINK_TRIES",
         Value,
         "Site Manager: how often an item for a machine is tried again (a timeout, a link error) before it becomes a dead letter (default 10)",
+    ),
+    s(
+        "IDN_ENCODER_TRIAL",
+        Default,
+        "video encoders: where several GPU encoders do a codec, each measured once for a size on this machine, in the background, and the first that keeps up used from then on (gpu-encoders.txt in the state folder)",
     ),
     s(
         "IDN_ENDPOINT_API_KEY",
@@ -465,6 +490,11 @@ pub const ALL: &[Switch] = &[
         "IDN_GPU_IDCT",
         Value,
         "SpeedHQ reconstructed on the GPU (switcher, display, OBS plugin): f32 or f64 inverse DCT (else f64 where the GPU has it)",
+    ),
+    s(
+        "IDN_GPU_RETRY_S",
+        Value,
+        "a step on the GPU that failed (SpeedHQ rebuilt or encoded there, HDR tone-mapped, inputs' filters and colours) is done on the CPU and tried again after this, s, twice as long after each failure up to the second number (default 10,600; 0: not until a restart)",
     ),
     s(
         "IDN_GPU_SHQ",
@@ -785,12 +815,12 @@ pub const ALL: &[Switch] = &[
     s(
         "IDN_MACHINE",
         Default,
-        "machine/1: shared memory between programs on one machine (§E.26)",
+        "machine/2: shared memory between programs on one machine (§E.26)",
     ),
     s(
         "IDN_MACHINE_NUMBERS",
         Value,
-        "machine/1: frames' numbers an output keeps for its rings (64-16384; default 2048); a receiver's thread further behind leaves its frame out of the rings. This process's memory only, not the rings' shared layout",
+        "machine/2: frames' numbers an output keeps for its rings (64-16384; default 2048); a receiver's thread further behind leaves its frame out of the rings. This process's memory only, not the rings' shared layout",
     ),
     s(
         "IDN_MALLOC_ARENAS",
@@ -808,6 +838,11 @@ pub const ALL: &[Switch] = &[
         "glibc's allocator kept from holding freed memory (idn_common::memory; off: glibc's own behaviour)",
     ),
     s(
+        "IDN_MDNS_FALLBACK",
+        Default,
+        "a source's name the site's Discovery Server doesn't have looked for on the local network (mDNS) too, and received as a stranger's (off: only the site's list)",
+    ),
+    s(
         "IDN_MEDIA_ACK_MS",
         Value,
         "media connections: the longest a receiver is asked to hold an acknowledgement back, ms (1-25; unset: the receiver's own, 25)",
@@ -816,6 +851,11 @@ pub const ALL: &[Switch] = &[
         "IDN_MEDIA_OPEN_WAIT_S",
         Value,
         "files played from a network address: how long opening one waits for its server, and then reading what it holds, s (default 10; 1 to 600)",
+    ),
+    s(
+        "IDN_MEDIA_PLAYLIST_LOOKS",
+        Value,
+        "files played from this machine: how often an HLS playlist without an end is looked at again, about each half part's length, with nothing new in it before it has ended (default 20; 2 to 1000)",
     ),
     s(
         "IDN_MEDIA_PORTS",
@@ -864,6 +904,11 @@ pub const ALL: &[Switch] = &[
         "MQTT broker (the Site Manager's and a Node's local one): MiB of retained messages at most; a client's past it is refused (default 256)",
     ),
     s(
+        "IDN_MULTICAST_INTERFACE",
+        Value,
+        "every output that chose none itself: the network its multicast stream goes out on, as this machine's IPv4 address there (default: the program's own interface where it was given one, else as the system chooses)",
+    ),
+    s(
         "IDN_NATIVE",
         Value,
         "the napi package's loader (index.js): another native module (.node file) to load than the package's own",
@@ -872,6 +917,11 @@ pub const ALL: &[Switch] = &[
         "IDN_NETAUDIO_UNCHECKED",
         Test,
         "the IDN Node: offers the network audio device settings not yet checked on real equipment (R.32 stage 2; lab runs only)",
+    ),
+    s(
+        "IDN_NETWORKS",
+        Value,
+        "every program that sends: how many networks an output that chose nothing itself sends over at once, one, both or auto, then, after a colon, the interfaces by name or address (both:eth0,eth1); default one",
     ),
     s(
         "IDN_NET_PATH",
@@ -937,6 +987,11 @@ pub const ALL: &[Switch] = &[
         "the site's passphrase, at least 8 characters: a machine that knows it joins the site by itself, nobody asked, and media between machines that know it is encrypted (the site's keys are not)",
     ),
     s(
+        "IDN_PICTURE_WAIT_MS",
+        Value,
+        "every IDN program: how long a picture may wait in one queue on its way, in ms, before the oldest goes when a newer comes (default 100; 20 to 5000; 0: limited by the queue's number of pictures only)",
+    ),
+    s(
         "IDN_PLAYER_10BIT",
         Default,
         "the file player: a 10-bit file's pictures sent in 10 bits (off: 8, less CPU and network)",
@@ -966,6 +1021,11 @@ pub const ALL: &[Switch] = &[
         "IDN_PUBLIC_URLS",
         Value,
         "Site Manager: its public addresses",
+    ),
+    s(
+        "IDN_QUALITY_STEP",
+        Value,
+        "adapt/1: the qualities receivers are given lie this far apart, so they share encodes (1-20; default 4; 1: each its own)",
     ),
     s("IDN_QUIC", Value, "Site Manager: its QUIC address"),
     s(
@@ -1027,12 +1087,17 @@ pub const ALL: &[Switch] = &[
     s(
         "IDN_SHM_GROUP",
         Value,
-        "machine/1: the group whose other accounts' programs may read and write this program's rings (Linux: when it is in the group too; Windows: the rings' access list) (§E.26; default idn; off: this account only)",
+        "machine/2: the group whose other accounts' programs may read and write this program's rings (Linux: when it is in the group too; Windows: the rings' access list) (§E.26; default idn; off: this account only)",
     ),
     s(
         "IDN_SHOT",
         Test,
         "plugin host test: screenshots of plugin windows",
+    ),
+    s(
+        "IDN_SHQ_DECODE",
+        Value,
+        "switcher, display: SpeedHQ made into pictures by the gpu (the inverse DCT) or the cpu, always; auto (the default): both tried once on the stream's own pictures, the GPU first, and the better one kept for that size and rate on this machine",
     ),
     s(
         "IDN_SHQ_GPU_MOST_MB",
@@ -1063,6 +1128,11 @@ pub const ALL: &[Switch] = &[
         "IDN_SITE_LINK_RELAY",
         Value,
         "idn link connect: the IDN Node's loopback relay to the site's door (set by the Node)",
+    ),
+    s(
+        "IDN_SITE_LINK_SLEW_PPM",
+        Value,
+        "idn link: how fast the times of a far source's pictures and sound are moved here, together, to follow its clock and the way, in parts per million (default 500, 10 to 10000)",
     ),
     s(
         "IDN_SITE_LINK_SOURCES",
@@ -1101,9 +1171,24 @@ pub const ALL: &[Switch] = &[
         "Site Manager: the folders /api/snapshot may write into (comma separated; every mode)",
     ),
     s(
+        "IDN_SOUND_SAFETY_PCT",
+        Value,
+        "displays, plug-ins, idn audio recv and hosts that play on a card: percent of the delay a source's connection itself needs that are waited on top, never less than 0.3 ms (0-50; default 5; 0: the 0.3 ms alone); a desk, a switcher and in-ears have a setting of their own",
+    ),
+    s(
         "IDN_SOUND_STATUS_FAST",
         Opt,
         "idn audio send and recv: the status line each second and not every ten; idn-display: the delay of picture and sound, part by part, each second, on its error output (of the display service: on the service's, so in the Node's log where that runs it)",
+    ),
+    s(
+        "IDN_SOUND_THREADS",
+        Value,
+        "every program that sends: the most threads one output's sound is sent by (1-32; default half the machine's cores, 8 at most). One does it until it has too much to do",
+    ),
+    s(
+        "IDN_SOUND_WAIT_MS",
+        Value,
+        "every program that sends: ms sound may wait for a receiver that is slow to take it, before the oldest is left out (50-5000; default 500)",
     ),
     s(
         "IDN_SOURCE_ASK_MS",
@@ -1231,6 +1316,16 @@ pub const ALL: &[Switch] = &[
         "switcher: SpeedHQ cameras reconstructed on its GPU",
     ),
     s(
+        "IDN_SWITCHER_DELAYS_WHOLE",
+        Opt,
+        "switcher: delayed pictures that don't fit in the GPU's memory are all kept and shown, at the cost of the program's frames (default: fewer of them are shown)",
+    ),
+    s(
+        "IDN_SWITCHER_DELAY_MB",
+        Value,
+        "switcher: the memory the pictures of an input kept for its delay inputs may take at most, MiB (64 or more; default no limit); past it the delay is cut short",
+    ),
+    s(
         "IDN_SWITCHER_FILTERS_CPU",
         Opt,
         "switcher: inputs' filters on the CPU",
@@ -1266,9 +1361,29 @@ pub const ALL: &[Switch] = &[
         "switcher: a faster source's pictures picked by the site's grid while both are on the site's time (off: taken as they come)",
     ),
     s(
+        "IDN_SWITCHER_HDR_WAITING",
+        Value,
+        "switcher: how many pictures of an HDR program may wait for the thread that makes them HDR and sends them while it is recorded or streamed (default 4, 1 to 32); past it the oldest is left out, and counted",
+    ),
+    s(
         "IDN_SWITCHER_HELD_MB",
         Value,
-        "switcher: the memory an input's delayed pictures may take at most, MiB, here and on the GPU (default 2048, 64 to 65536); past it the oldest are shown early",
+        "switcher: the memory an input's delayed pictures may take at most, MiB, here and on the GPU (default 2048, 64 or more, and no more than the machine has); past it the oldest are shown early",
+    ),
+    s(
+        "IDN_SWITCHER_KEPT_GPU_MB",
+        Value,
+        "switcher: the memory on the GPU the pictures an input keeps for its picture delay and its delay inputs may take, MiB (default 512); past it the newest are read into this machine's memory",
+    ),
+    s(
+        "IDN_SWITCHER_KEPT_GPU_READ",
+        Value,
+        "switcher: the most of each frame's time that reading those may take, percent (default 25; 0: none are read); what can't be read in that isn't kept, and the delayed pictures are shown less often",
+    ),
+    s(
+        "IDN_SWITCHER_KEPT_GPU_TOTAL_MB",
+        Value,
+        "switcher: the memory on the GPU those pictures of all inputs together may take, MiB (default a quarter of the GPU's memory, 1024 where that isn't known); past it the inputs that keep most there keep less",
     ),
     s(
         "IDN_SWITCHER_LOCAL",
@@ -1276,14 +1391,34 @@ pub const ALL: &[Switch] = &[
         "switcher: its own file players in-process",
     ),
     s(
+        "IDN_SWITCHER_PICTURE_PRIORITY",
+        Default,
+        "switcher: the thread that makes the program's pictures runs ahead of the machine's ordinary work while the GPU composes, behind the sound",
+    ),
+    s(
+        "IDN_SWITCHER_READ_KEPT",
+        Value,
+        "switcher: how many of the program's frames may wait on the GPU for its receivers to read them (default 4, 1 to 16); past it the oldest nobody reads yet is passed over for the newest",
+    ),
+    s(
         "IDN_SWITCHER_RING_READ",
         Default,
-        "switcher: the program read back straight into shared memory",
+        "switcher: a program only receivers want in memory read back by their own threads, straight into shared memory where only that wants it (off: by the frame clock, into this memory)",
+    ),
+    s(
+        "IDN_SWITCHER_SAME_FRAME",
+        Opt,
+        "switcher: a frame composed on the GPU goes out in the turn it was composed in, not with the next (a frame less delay, for a GPU that is done well inside a frame)",
     ),
     s(
         "IDN_SWITCHER_SCENES_CPU",
         Opt,
         "switcher: scenes drawn on the CPU",
+    ),
+    s(
+        "IDN_SWITCHER_SCENES_ON_CLOCK",
+        Default,
+        "switcher: with a GPU, the scenes in use drawn as part of the frames that show them, from the same pictures (off: by a thread of their own, ahead of the frames)",
     ),
     s(
         "IDN_SWITCHER_SEND_LATE_MS",
@@ -1294,6 +1429,11 @@ pub const ALL: &[Switch] = &[
         "IDN_SWITCHER_SOFTWARE_GPU",
         Opt,
         "switcher: allow a software GPU",
+    ),
+    s(
+        "IDN_SWITCHER_SOUND_AHEAD_PCT",
+        Value,
+        "switcher: where pictures leave after they are due, how much of each stretch of sound handed on (10.7 ms) may leave ahead of its own picture, % (default 50: its middle leaves with its picture; 100: its first sample; 0: its last)",
     ),
     s(
         "IDN_SWITCHER_SOUND_WAIT_MS",

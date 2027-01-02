@@ -60,8 +60,65 @@ fn picture(seq: u64) -> Shared {
         high_precision: false,
         metadata: Some("<x/>".into()),
         gpu: None,
+        gpu_depth: Depth::Eight,
         gpu_only: false,
     }
+}
+
+/// A picture's header says when its GPU slot has 16 bits a sample; for one of 8 bits, or
+/// not on the GPU at all, the flags are what they were without that.
+#[test]
+fn a_slot_says_when_the_gpus_planes_have_16_bits() {
+    let ring = Ring::create(
+        "idn-test-d",
+        picture_bytes(&picture(1).planes, Some("<x/>")),
+        PIC_SLOTS,
+    )
+    .unwrap();
+    let there = Some((1, 9));
+    for (seq, gpu, given, flags, read) in [
+        (1, there, Depth::Eight, 0, Depth::Eight),
+        (2, there, Depth::Sixteen, 8, Depth::Sixteen),
+        (3, None, Depth::Sixteen, 0, Depth::Eight),
+    ] {
+        let mut p = picture(seq);
+        (p.gpu, p.gpu_depth) = (gpu, given);
+        let h = pic_header(&p.parts()).unwrap();
+        let said = u32::from_le_bytes(h[PIC_FLAGS..PIC_FLAGS + 4].try_into().unwrap());
+        assert_eq!(said, flags, "{gpu:?} {given:?}");
+        assert!(put_picture(&ring, seq, &p.parts()));
+        let got = get_picture(&ring, seq, false).unwrap();
+        assert_eq!((got.gpu, got.gpu_depth), (gpu, read));
+        assert_eq!(got.planes, p.planes, "the samples here stay 8 bits");
+    }
+}
+
+/// 16 bits a sample in the GPU slots only where the source offers them and the receiver
+/// wants them; a peer that doesn't say so, or says something else, has 8.
+#[test]
+fn sixteen_bits_on_the_gpu_need_both_ends() {
+    let e = |xml: &str| crate::control::parse_element(xml).unwrap();
+    let deep = e(r#"<x_idn_machine gen="1" gpu="ab" gpu_bits="16"/>"#);
+    assert_eq!(gpu_depth(&deep), Depth::Sixteen);
+    let sixteen = r#" gpu="1" gpu_bits="16""#;
+    let eight = r#" gpu="1""#;
+    assert_eq!(gpu_answer(&deep, true, true), sixteen);
+    assert_eq!(gpu_answer(&deep, true, false), eight, "not wanted");
+    assert_eq!(gpu_answer(&deep, false, true), "", "the slots not opened");
+    for other in [
+        r#"<x_idn_machine gen="1" gpu="ab"/>"#,
+        r#"<x_idn_machine gen="1" gpu="ab" gpu_bits="8"/>"#,
+        r#"<x_idn_machine gen="1" gpu="ab" gpu_bits=""/>"#,
+        r#"<x_idn_machine gen="1" gpu="ab" gpu_bits="lots"/>"#,
+        r#"<x_idn_machine gen="1" gpu_bits="16"/>"#,
+    ] {
+        assert_eq!(gpu_depth(&e(other)), Depth::Eight, "{other}");
+        assert_eq!(gpu_answer(&e(other), true, true), eight, "{other}");
+    }
+    // The answer as the source reads it.
+    let answer = |words: &str| e(&format!(r#"<x_idn_machine_ok gen="1"{words}/>"#));
+    assert_eq!(gpu_depth(&answer(sixteen)), Depth::Sixteen);
+    assert_eq!(gpu_depth(&answer(eight)), Depth::Eight);
 }
 
 /// Planes the GPU copies out of imported memory itself (what a ring imported with
@@ -265,6 +322,36 @@ fn a_picture_in_the_gpu_ring_is_told_without_its_samples() {
         get_picture_in_gpu_ring(&ring, 2 + PIC_SLOTS as u64, false),
         None
     );
+}
+
+/// With 16-bit planes in memory too, an input that wants 16 bits takes a picture from the
+/// GPU ring when it has them there, else from memory.
+#[cfg(feature = "gpu")]
+#[test]
+fn sixteen_bits_are_taken_from_where_they_are() {
+    let mut p = picture(1);
+    let deep = |p: &Plane| Plane16 {
+        width: p.width,
+        height: p.height,
+        data: p.data.iter().map(|&v| u16::from(v) << 8).collect(),
+    };
+    let planes: Vec<Plane16> = p.planes.iter().map(deep).collect();
+    let need = picture_bytes(&p.planes, Some("<x/>")) + precise_bytes(&planes);
+    let ring = Ring::create("idn-test-d", need, PIC_SLOTS).unwrap();
+    p.precise = Some(planes);
+    p.gpu = Some((2, 41));
+    for (seq, depth) in [(1, Depth::Eight), (2, Depth::Sixteen)] {
+        p.gpu_depth = depth;
+        assert!(put_picture(&ring, seq, &p.parts()));
+        assert!(get_picture(&ring, seq, true).unwrap().precise.is_some());
+        let there = |precise| {
+            let sh = get_picture_in_gpu_ring(&ring, seq, precise)?;
+            assert!(sh.precise.is_none());
+            Some(sh.gpu_depth)
+        };
+        assert_eq!(there(false), Some(depth));
+        assert_eq!(there(true), Some(depth).filter(|d| *d == Depth::Sixteen));
+    }
 }
 
 #[test]
@@ -603,6 +690,53 @@ fn a_sounds_slot_has_the_spec_s_layout() {
     let other = Ring::create("idn-test-m", 1024, 64).unwrap();
     assert!(other.write(65, &[&want[16..]]));
     assert_eq!(get_sound(&other, 65), Some(sound));
+}
+
+/// The slots of a sound ring, by the blocks' length: half a second of them, within limits.
+#[test]
+fn a_sound_ring_has_slots_by_time() {
+    for (samples, rate, slots) in [
+        (32, 48_000, 1024),
+        (64, 48_000, 512),
+        (96, 48_000, 256),
+        (240, 48_000, 128),
+        (375, 48_000, 64),
+        (1_602, 48_000, 64),
+        (32, 96_000, MAX_SLOTS), // (341 ms: no ring has more)
+        (0, 48_000, MAX_SLOTS),
+        (480, 0, AUDIO_SLOTS),
+    ] {
+        assert_eq!(sound_slots(samples, rate), slots, "{samples} at {rate}");
+        let held = slots as u64 * samples as u64 * 1000;
+        assert!(slots == MAX_SLOTS || held >= 500 * u64::from(rate));
+    }
+    // In memory, by the channels too: no more than a ring may take, with fewer slots then.
+    for (channels, samples, rate, want) in [
+        (2, 32, 48_000, Some((4096, 1024))),
+        (64, 32, 48_000, Some((12_288, 1024))),
+        (128, 32, 48_000, Some((20_480, 819))),  // (546 ms)
+        (256, 32, 48_000, Some((40_960, 409))),  // (273 ms)
+        (256, 480, 48_000, Some((557_056, 30))), // (300 ms)
+        (2, 1_602, 48_000, Some((16_384, 64))),
+        (256, 7_000, 48_000, Some((8_065_024, 2))),
+        (256, 8_000, 48_000, None),
+    ] {
+        let need = AUDIO_HEAD + channels * samples * 4;
+        let got = sound_ring(need, samples, rate);
+        assert_eq!(got, want, "{channels} channels, {samples} samples");
+        assert!(got.is_none_or(|(bytes, slots)| bytes * slots <= MAX_SOUND_RING));
+    }
+    let ring = Ring::create("idn-test-t", 64, MAX_SLOTS).unwrap();
+    let open = |slots| {
+        Ring::open(
+            ring.name(),
+            ring.slot_bytes(),
+            slots,
+            ring.region.namespace(),
+        )
+    };
+    assert_eq!(open(MAX_SLOTS).unwrap().slots(), MAX_SLOTS);
+    assert!(open(MAX_SLOTS + 1).is_err() && open(0).is_err());
 }
 
 /// An item written over while it is copied out is dropped: the copy may be a mix of two.

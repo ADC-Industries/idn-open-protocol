@@ -13,19 +13,64 @@
 //! region. The CPU reads back the rows' lengths, then only the bits, and frames them as
 //! the CPU encoder does.
 //!
-//! 4:2:0 and 4:2:2 (SHQ0, SHQ2), 8-bit; anything else, or a row past its region (noise
-//! at very high quality), is `None`: the CPU encodes it.
+//! A picture of 16-bit samples is coded at high precision (§3.9.5), as the CPU codes
+//! [`EncodeInput::precise`](super::encode::EncodeInput::precise): levels from the samples
+//! with their fraction, every DC in eighths of a step, never short DC, and the header's
+//! high-precision bit. The bitstream is otherwise the same.
+//!
+//! 4:2:0 and 4:2:2 (SHQ0, SHQ2); anything else, a picture whose buffers are larger than the
+//! device takes, or a row past its region (noise at very high quality), is `None`: the CPU
+//! encodes it.
 
 use super::Fourcc;
 use super::encode::EncodeOptions;
+use super::gpu_idct::most_bytes;
 use super::layout::{TRAILER, chunk_len, mb_counts, new_header, push_chunk};
 use super::vlc::{DC_CHROMA_VLC, DC_LUMA_VLC, INTRA_QUANT, ZIGZAG, ac_words};
 use crate::gpu::{GpuHandIn, GpuPicture};
+use crate::picture::Depth;
 
 /// Words of a block's record: flags, DC, AC code bits, 32 words of 63 levels (i16 pairs).
 const RECORD: u32 = 35;
 
 const SHADER: &str = include_str!("gpu_encode.wgsl");
+
+/// The bytes of the largest buffers a picture is encoded with, besides its own.
+struct Need {
+    blk: u64,
+    rows_out: u64,
+    mbs: u64,
+    /// Words of a row's region in `rows_out`.
+    cap_words: u32,
+}
+
+impl Need {
+    fn of(fourcc: Fourcc, width: usize, height: usize) -> Need {
+        let (cols, rows) = mb_counts(width, height);
+        let (cols, rows) = (cols as u64, rows as u64);
+        let blocks = cols * rows * fourcc.blocks().0.len() as u64;
+        // A row's region: its raw samples and a quarter more, and some to spare.
+        let halves = if fourcc == Fourcc::Shq0 { 3 } else { 4 };
+        let cap_words = ((16 * width * halves / 2) * 5 / 4 / 4 + 1024) as u32;
+        Need {
+            blk: blocks * u64::from(RECORD) * 4,
+            rows_out: rows * u64::from(cap_words) * 4,
+            mbs: cols * rows * 16,
+            cap_words,
+        }
+    }
+}
+
+/// Whether a `width` × `height` picture of `fourcc` is encoded here, on a device whose
+/// buffers hold `most` bytes each ([`most_bytes`]): 4320p in 4:2:2 needs 145 MB for its
+/// blocks, more than the 128 MiB a device has unless it was asked for more.
+pub(crate) fn fits(fourcc: Fourcc, width: usize, height: usize, most: u64) -> bool {
+    if !matches!(fourcc, Fourcc::Shq0 | Fourcc::Shq2) {
+        return false;
+    }
+    let need = Need::of(fourcc, width, height);
+    need.blk.max(need.rows_out).max(need.mbs) <= most
+}
 
 /// Buffers sized for one picture size and layout.
 struct Sized {
@@ -52,6 +97,8 @@ pub struct GpuShqEncoder {
     /// Buffers for the sizes encoded lately, the newest last: a picture and its proxy
     /// each frame would else have made them anew twice a frame.
     sized: Vec<Sized>,
+    /// The most bytes one buffer may have on this device.
+    most: u64,
 }
 
 // SAFETY: wgpu's types are Send and Sync (checked in crate::gpu).
@@ -82,8 +129,10 @@ impl GpuShqEncoder {
     pub fn new(hand: &GpuHandIn) -> Result<GpuShqEncoder, String> {
         let validation = hand.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let internal = hand.device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let memory = hand.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let e = Self::make(hand);
         let errors = [
+            crate::gpu::block_on(memory.pop()),
             crate::gpu::block_on(internal.pop()),
             crate::gpu::block_on(validation.pop()),
         ];
@@ -137,6 +186,7 @@ impl GpuShqEncoder {
             tu: tu_buf,
             quality: None,
             sized: Vec::new(),
+            most: most_bytes(d),
         }
     }
 
@@ -171,8 +221,9 @@ impl GpuShqEncoder {
 
     /// `pic` (planes Y, Cb, Cr laid out as [`GpuPicture`] says) encoded as `fourcc` at
     /// `width` × `height` with `opt` (new format, compact): the same bytes the CPU
-    /// encoder's layout has. `None` where this can't (another format, a row past its
-    /// region, a GPU error): encode on the CPU.
+    /// encoder's layout has. One of 16-bit samples at high precision, whatever `opt` says
+    /// of that and of short DC. `None` where this can't (another format, too large for the
+    /// device's buffers, a row past its region, a GPU error): encode on the CPU.
     pub fn encode(
         &mut self,
         pic: &GpuPicture,
@@ -181,17 +232,27 @@ impl GpuShqEncoder {
         height: usize,
         opt: &EncodeOptions,
     ) -> Option<Vec<u8>> {
-        if !opt.new_format || !opt.compact || opt.high_precision || pic.planes.len() < 3 {
+        if !opt.new_format || !opt.compact || pic.planes.len() < 3 {
             return None;
         }
-        if !matches!(fourcc, Fourcc::Shq0 | Fourcc::Shq2) {
+        let sixteen = pic.desc.depth == Depth::Sixteen;
+        // (A sample of 16 bits is read from one word.)
+        let halves =
+            |p: &crate::gpu::PlaneAt| p.offset.is_multiple_of(2) && p.row_bytes.is_multiple_of(2);
+        if sixteen && !pic.planes.iter().take(3).all(halves) {
+            return None;
+        }
+        // (Past the device's limits a buffer is a validation error, which may end the
+        // program, not an answer.)
+        if !fits(fourcc, width, height, self.most) || pic.buffer.size() > self.most {
             return None;
         }
         let (order, _) = fourcc.blocks();
         let nb = order.len() as u32;
         let (cmw, cmh) = fourcc.mb_size(1);
         let q = opt.quality.clamp(1, 99);
-        let short = opt.short_dc && q <= 86;
+        // (Short DC would lose the fraction of 16-bit samples.)
+        let short = opt.short_dc && q <= 86 && !sixteen;
         self.tables(q);
         let (cols, rows) = mb_counts(width, height);
         let (cols, rows) = (cols as u32, rows as u32);
@@ -204,11 +265,7 @@ impl GpuShqEncoder {
                 self.sized.remove(0);
             }
             let d = &self.hand.device;
-            let blocks = u64::from(cols * rows * nb);
-            // A row's region: its raw samples and a quarter more, and some to spare.
-            let cap_words =
-                ((16 * width * if fourcc == Fourcc::Shq0 { 3 } else { 4 } / 2) * 5 / 4 / 4 + 1024)
-                    as u32;
+            let need = Need::of(fourcc, width, height);
             let buf = |size: u64, usage, label| {
                 d.create_buffer(&wgpu::BufferDescriptor {
                     label: Some(label),
@@ -220,17 +277,9 @@ impl GpuShqEncoder {
             use wgpu::BufferUsages as U;
             self.sized.push(Sized {
                 key: (width, height, fourcc),
-                blk: buf(blocks * u64::from(RECORD) * 4, U::STORAGE, "SpeedHQ blocks"),
-                rows_out: buf(
-                    u64::from(rows) * u64::from(cap_words) * 4,
-                    U::STORAGE | U::COPY_SRC,
-                    "SpeedHQ rows",
-                ),
-                mbs: buf(
-                    u64::from(cols * rows) * 16,
-                    U::STORAGE,
-                    "SpeedHQ macroblocks",
-                ),
+                blk: buf(need.blk, U::STORAGE, "SpeedHQ blocks"),
+                rows_out: buf(need.rows_out, U::STORAGE | U::COPY_SRC, "SpeedHQ rows"),
+                mbs: buf(need.mbs, U::STORAGE, "SpeedHQ macroblocks"),
                 lens: buf(
                     u64::from(rows).max(1) * 4,
                     U::STORAGE | U::COPY_SRC,
@@ -241,17 +290,13 @@ impl GpuShqEncoder {
                     U::MAP_READ | U::COPY_DST,
                     "SpeedHQ lengths read",
                 ),
-                out_read: buf(
-                    u64::from(rows) * u64::from(cap_words) * 4,
-                    U::MAP_READ | U::COPY_DST,
-                    "SpeedHQ out read",
-                ),
-                cap_words,
+                out_read: buf(need.rows_out, U::MAP_READ | U::COPY_DST, "SpeedHQ out read"),
+                cap_words: need.cap_words,
             });
         }
         let s = self.sized.last().expect("made above");
         let mut pr = [0u32; 64];
-        pr[..7].copy_from_slice(&[
+        pr[..8].copy_from_slice(&[
             cols,
             rows,
             nb,
@@ -259,6 +304,7 @@ impl GpuShqEncoder {
             cmh as u32,
             u32::from(short),
             s.cap_words,
+            u32::from(sixteen),
         ]);
         for (k, p) in pic.planes.iter().take(3).enumerate() {
             pr[8 + 4 * k..12 + 4 * k].copy_from_slice(&[
@@ -349,7 +395,8 @@ impl GpuShqEncoder {
         } else {
             Vec::new()
         };
-        let mut out = new_header(fourcc, width, height, q, false, short).to_vec();
+        let high = opt.high_precision || sixteen;
+        let mut out = new_header(fourcc, width, height, q, high, short).to_vec();
         out.reserve(data.len() + chunk_len(0) * lens.len() + TRAILER.len());
         for (&l, &w) in lens.iter().zip(&where_) {
             push_chunk(&mut out, &data[w as usize..w as usize + l as usize]);
@@ -364,8 +411,9 @@ mod tests {
     use super::*;
     use crate::gpu::block_on;
     use crate::gpu::slot_layout;
+    use crate::picture::{PictureDesc, sizes_only};
     use crate::shq::encode::{EncodeInput, encode};
-    use crate::shq::{Limits, Plane, VideoParams, decode, golden};
+    use crate::shq::{Limits, Plane, Plane16, VideoParams, decode, decode_precise, golden};
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
@@ -438,16 +486,42 @@ mod tests {
 
     /// `planes` in a GPU buffer, laid out as the IDN programs lay out theirs.
     fn upload(hand: &GpuHandIn, planes: &[Plane]) -> GpuPicture {
-        let sizes: Vec<(u32, u32)> = planes
+        let samples: Vec<_> = planes
             .iter()
-            .map(|p| (p.width as u32, p.height as u32))
+            .map(|p| (p.width, p.height, p.data.clone()))
             .collect();
-        let (at, bytes) = slot_layout(&sizes);
+        let (buffer, at) = upload_bytes(hand, Depth::Eight, &samples);
+        GpuPicture::eight(buffer, at)
+    }
+
+    /// [`upload`] for a picture of 16-bit samples.
+    fn upload16(hand: &GpuHandIn, fourcc: Fourcc, planes: &[Plane16]) -> GpuPicture {
+        let samples: Vec<_> = planes
+            .iter()
+            .map(|p| {
+                let bytes: Vec<u8> = p.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+                (p.width, p.height, bytes)
+            })
+            .collect();
+        let (buffer, at) = upload_bytes(hand, Depth::Sixteen, &samples);
+        let (w, h) = (planes[0].width as u32, planes[0].height as u32);
+        GpuPicture::new(buffer, at, PictureDesc::sixteen(fourcc, w, h, 16))
+    }
+
+    /// Planes (width, height, their samples' bytes) of `depth` in a GPU buffer.
+    fn upload_bytes(
+        hand: &GpuHandIn,
+        depth: Depth,
+        planes: &[(usize, usize, Vec<u8>)],
+    ) -> (Arc<wgpu::Buffer>, Vec<crate::gpu::PlaneAt>) {
+        let sizes: Vec<(u32, u32)> = planes.iter().map(|p| (p.0 as u32, p.1 as u32)).collect();
+        let (at, bytes) = slot_layout(&sizes, depth);
         let mut data = vec![0u8; bytes as usize];
-        for (p, a) in planes.iter().zip(&at) {
-            for y in 0..p.height {
+        for ((width, height, samples), a) in planes.iter().zip(&at) {
+            let row = width * depth.bytes() as usize;
+            for y in 0..*height {
                 let o = a.offset as usize + y * a.row_bytes as usize;
-                data[o..o + p.width].copy_from_slice(&p.data[y * p.width..(y + 1) * p.width]);
+                data[o..o + row].copy_from_slice(&samples[y * row..(y + 1) * row]);
             }
         }
         let buffer = hand.device.create_buffer(&wgpu::BufferDescriptor {
@@ -457,10 +531,7 @@ mod tests {
             mapped_at_creation: false,
         });
         hand.queue.write_buffer(&buffer, 0, &data);
-        GpuPicture {
-            buffer: Arc::new(buffer),
-            planes: at,
-        }
+        (Arc::new(buffer), at)
     }
 
     /// The GPU's bitstream decodes as the CPU's does: 4:2:2 and 4:2:0, short DC on and
@@ -670,5 +741,271 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 16-bit planes coded by the CPU.
+    fn cpu16(
+        fourcc: Fourcc,
+        w: usize,
+        h: usize,
+        planes: &[Plane16],
+        opt: &EncodeOptions,
+    ) -> Vec<u8> {
+        encode(
+            &EncodeInput {
+                fourcc,
+                width: w,
+                height: h,
+                planes: &sizes_only(&fourcc.plane_sizes(w, h)),
+                precise: Some(planes),
+            },
+            opt,
+        )
+    }
+
+    /// A picture above 8 bits, each quarter of a kind: flat blocks an eighth of a step
+    /// apart, a slow ramp, edges, and noise in all 16 bits.
+    fn picture16(fourcc: Fourcc, w: usize, h: usize) -> Vec<Plane16> {
+        let mut seed = 0x9e37_79b9u32;
+        fourcc
+            .plane_sizes(w, h)
+            .into_iter()
+            .map(|(pw, ph)| Plane16 {
+                width: pw,
+                height: ph,
+                data: (0..pw * ph)
+                    .map(|i| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 17;
+                        seed ^= seed << 5;
+                        let (x, y) = (i % pw, i / pw);
+                        let v = match x * 4 / pw {
+                            0 => (800 + x / 8 % 16) << 5,
+                            1 => (60 << 8) + x % 400 * 95 + y % 64 * 37,
+                            2 if (x / 7 + y / 5).is_multiple_of(2) => 30 << 8,
+                            2 => 220 << 8,
+                            _ => (16 << 8) + seed as usize % (220 << 8),
+                        };
+                        v as u16
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// How far `got` is from `want`, RMS, in 8-bit steps.
+    fn rms(got: &Plane16, want: &Plane16) -> f64 {
+        assert_eq!((got.width, got.height), (want.width, want.height));
+        let sum: f64 = got
+            .data
+            .iter()
+            .zip(&want.data)
+            .map(|(&a, &b)| ((f64::from(a) - f64::from(b)) / 256.0).powi(2))
+            .sum();
+        (sum / want.data.len() as f64).sqrt()
+    }
+
+    /// Pictures of 16-bit samples: as near the source as the CPU's encode of them, in 4:2:2
+    /// and 4:2:0 at three qualities and odd sizes; flat areas arrive with their eighths; the
+    /// header says high precision, and never short DC, allowed or not. An 8-bit picture of
+    /// the same size gives the same bytes before and after one.
+    #[test]
+    fn sixteen_bits_are_encoded_as_the_cpu_does() {
+        let Some(hand) = hand() else {
+            idn_common::testing::skip("gpu", "no Vulkan GPU here");
+            return;
+        };
+        let mut gpu = GpuShqEncoder::new(&hand).unwrap();
+        for (fourcc, w, h) in [
+            (Fourcc::Shq2, 1280usize, 720usize),
+            (Fourcc::Shq0, 722, 301),
+            (Fourcc::Shq2, 135, 50),
+        ] {
+            let planes = picture16(fourcc, w, h);
+            let pic = upload16(&hand, fourcc, &planes);
+            let eight = upload(&hand, &golden::picture(fourcc, w, h, false));
+            let vp = golden::params(fourcc, w, h);
+            for (what, opt) in options() {
+                let what = format!("{fourcc:?} {w}x{h} {what}");
+                let before = gpu.encode(&eight, fourcc, w, h, &opt).expect("8 bits");
+                let g = gpu.encode(&pic, fourcc, w, h, &opt).expect("16 bits");
+                let after = gpu.encode(&eight, fourcc, w, h, &opt).expect("8 bits");
+                assert!(before == after, "{what}: 8 bits beside 16");
+                assert_eq!(before[6] & 4, 0, "{what}: 8 bits aren't high precision");
+                assert_eq!(g[6] & 7, 4, "{what}: high precision, no short DC");
+                let c = cpu16(fourcc, w, h, &planes, &opt);
+                assert_eq!(g[..8], c[..8], "{what}: the header");
+                let samples = |payload: &[u8]| {
+                    let p = decode_precise(&vp, payload, &Limits::default()).expect("decodes");
+                    assert!(p.high_precision);
+                    p.precise.expect("a new-format payload")
+                };
+                let (dg, dc) = (samples(&g), samples(&c));
+                for (k, want) in planes.iter().enumerate() {
+                    let (eg, ec) = (rms(&dg[k], want), rms(&dc[k], want));
+                    eprintln!(
+                        "{what} plane {k}: GPU {eg:.3}, CPU {ec:.3} steps ({} / {} bytes)",
+                        g.len(),
+                        c.len()
+                    );
+                    assert!(eg < ec * 1.03 + 0.01, "{what} plane {k}: {eg} against {ec}");
+                    // The blocks wholly in the flat quarter, exactly.
+                    let flat = want.width / 4 / 8 * 8;
+                    for y in 0..want.height {
+                        let row = y * want.width..y * want.width + flat;
+                        assert_eq!(
+                            dg[k].data[row.clone()],
+                            want.data[row],
+                            "{what} plane {k} row {y}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A slow ramp of 16-bit samples comes back nearer than its 8-bit rounding does, both
+    /// from the GPU.
+    #[test]
+    fn a_ramp_of_16_bits_beats_its_rounding() {
+        let Some(hand) = hand() else {
+            idn_common::testing::skip("gpu", "no Vulkan GPU here");
+            return;
+        };
+        let mut gpu = GpuShqEncoder::new(&hand).unwrap();
+        let (fourcc, w, h) = (Fourcc::Shq2, 256usize, 32usize);
+        let ramp: Vec<Plane16> = fourcc
+            .plane_sizes(w, h)
+            .into_iter()
+            .enumerate()
+            .map(|(k, (width, height))| Plane16 {
+                width,
+                height,
+                data: (0..width * height)
+                    .map(|i| match k {
+                        0 => (60 << 8) + (i % width * 95) as u16,
+                        _ => 128 << 8,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let rounded: Vec<Plane> = ramp.iter().map(Plane16::to_8bit).collect();
+        let opt = EncodeOptions {
+            quality: 95,
+            ..Default::default()
+        };
+        let vp = golden::params(fourcc, w, h);
+        let mut off = |pic: &GpuPicture| {
+            let payload = gpu.encode(pic, fourcc, w, h, &opt).expect("encoded");
+            let p = decode_precise(&vp, &payload, &Limits::default()).expect("decodes");
+            rms(&p.precise.expect("a new-format payload")[0], &ramp[0])
+        };
+        let fine = off(&upload16(&hand, fourcc, &ramp));
+        let coarse = off(&upload(&hand, &rounded));
+        assert!(
+            fine < coarse && fine < 0.27,
+            "{fine:.3} steps against {coarse:.3}"
+        );
+    }
+
+    /// Flat blocks of 16-bit samples, each of its own value (between two eighths, black and
+    /// the most 16 bits have among them): the CPU's bytes, whatever the GPU.
+    #[test]
+    fn flat_blocks_of_16_bits_are_the_cpus_bytes() {
+        let Some(hand) = hand() else {
+            idn_common::testing::skip("gpu", "no Vulkan GPU here");
+            return;
+        };
+        let mut gpu = GpuShqEncoder::new(&hand).unwrap();
+        for fourcc in [Fourcc::Shq0, Fourcc::Shq2] {
+            for (w, h, _) in golden::SIZES {
+                let planes: Vec<Plane16> = fourcc
+                    .plane_sizes(w, h)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(pl, (width, height))| Plane16 {
+                        width,
+                        height,
+                        data: (0..width * height)
+                            .map(|i| {
+                                let (bx, by) = (i % width / 8, i / width / 8);
+                                // Steps of every size, small ones, the ends, and none.
+                                match bx / 6 % 4 {
+                                    0 => (bx * 9_431 + by * 23_297 + 50 * pl) as u16,
+                                    1 => (128 << 8) + (bx % 6 * 16) as u16,
+                                    2 => [0, u16::MAX][bx % 2],
+                                    _ => 128 << 8,
+                                }
+                            })
+                            .collect(),
+                    })
+                    .collect();
+                let pic = upload16(&hand, fourcc, &planes);
+                for (what, opt) in options() {
+                    let cpu = cpu16(fourcc, w, h, &planes, &opt);
+                    let gpu = gpu.encode(&pic, fourcc, w, h, &opt);
+                    assert!(gpu == Some(cpu), "{fourcc:?} {w}x{h} {what}");
+                }
+            }
+        }
+    }
+
+    /// What fits a device's buffers, by its layout and size: with the 128 MiB of a device not
+    /// asked for more, 4320p in 4:2:0 and not in 4:2:2; every size when it has 1 GiB.
+    #[test]
+    fn a_picture_past_the_devices_buffers_is_the_cpus() {
+        let usual = wgpu::Limits::default().max_storage_buffer_binding_size;
+        assert_eq!(usual, 128 << 20);
+        for (fourcc, w, h, fit) in [
+            (Fourcc::Shq2, 1920, 1080, true),
+            (Fourcc::Shq2, 3840, 2160, true),
+            (Fourcc::Shq0, 7680, 4320, true),
+            (Fourcc::Shq2, 7680, 4320, false),
+        ] {
+            assert_eq!(fits(fourcc, w, h, usual), fit, "{fourcc:?} {w}x{h}");
+            assert!(fits(fourcc, w, h, 1 << 30), "{fourcc:?} {w}x{h}");
+        }
+        assert_eq!(Need::of(Fourcc::Shq2, 7680, 4320).blk, 145_152_000);
+        // (Not a layout encoded here, whatever its size.)
+        assert!(!fits(Fourcc::Shq7, 64, 64, 1 << 30));
+    }
+
+    /// Past the limit `encode` says so before it makes a buffer: for the encode's own, and for
+    /// the picture's, which is bound whole. Within it, the picture is encoded.
+    #[test]
+    fn no_buffer_is_made_past_the_limit() {
+        let Some(hand) = hand() else {
+            idn_common::testing::skip("gpu", "no Vulkan GPU here");
+            return;
+        };
+        let mut gpu = GpuShqEncoder::new(&hand).unwrap();
+        let pic = upload16(&hand, Fourcc::Shq2, &picture16(Fourcc::Shq2, 64, 16));
+        let need = Need::of(Fourcc::Shq2, 64, 16);
+        let whole = pic.buffer.size();
+        // (So that the last limit is the picture's own.)
+        assert!(need.blk.max(need.rows_out) < whole);
+        let opt = EncodeOptions::default();
+        for most in [need.rows_out - 1, whole - 1] {
+            gpu.most = most;
+            assert!(gpu.encode(&pic, Fourcc::Shq2, 64, 16, &opt).is_none());
+            assert!(gpu.sized.is_empty(), "{most} bytes");
+        }
+        gpu.most = whole;
+        assert!(gpu.encode(&pic, Fourcc::Shq2, 64, 16, &opt).is_some());
+    }
+
+    /// 16-bit planes that don't start on a sample aren't read askew: the CPU's.
+    #[test]
+    fn sixteen_bits_off_their_samples_are_refused() {
+        let Some(hand) = hand() else {
+            idn_common::testing::skip("gpu", "no Vulkan GPU here");
+            return;
+        };
+        let mut gpu = GpuShqEncoder::new(&hand).unwrap();
+        let mut pic = upload16(&hand, Fourcc::Shq2, &picture16(Fourcc::Shq2, 64, 16));
+        let opt = EncodeOptions::default();
+        assert!(gpu.encode(&pic, Fourcc::Shq2, 64, 16, &opt).is_some());
+        pic.planes[1].offset += 1;
+        assert!(gpu.encode(&pic, Fourcc::Shq2, 64, 16, &opt).is_none());
     }
 }

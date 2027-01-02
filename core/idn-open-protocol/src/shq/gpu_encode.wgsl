@@ -1,7 +1,7 @@
 
 // pr: 0 cols, 1 rows, 2 blocks per MB, 3 chroma MB width, 4 chroma MB height, 5 short DC,
-// 6 words per row region, 7 -, 8..20 planes (offset, row bytes, width, height) Y Cb Cr,
-// 20..44 the MB's blocks (plane, dx, dy).
+// 6 words per row region, 7 samples of 16 bits (else 8), 8..20 planes (offset, row bytes,
+// width, height) Y Cb Cr, 20..44 the MB's blocks (plane, dx, dy).
 @group(0) @binding(0) var<storage, read> pic: array<u32>;
 @group(0) @binding(1) var<storage, read_write> blk: array<u32>;
 @group(0) @binding(2) var<storage, read> pr: array<u32>;
@@ -20,7 +20,12 @@ const AC0: u32 = 64u;
 const DCL: u32 = 2688u;  // 64 + 64 * 41
 const DCC: u32 = 2700u;
 
+// A sample in 8-bit units: a byte, or 16 bits with their fraction (both exact in f32).
 fn sample(off: u32, row: u32, x: u32, y: u32) -> f32 {
+    if (pr[7] != 0u) {
+        let at = off + y * row + 2u * x;
+        return f32((pic[at >> 2u] >> ((at & 2u) * 8u)) & 0xffffu) * 0.00390625;
+    }
     let i = off + y * row + x;
     return f32((pic[i >> 2u] >> ((i & 3u) * 8u)) & 255u);
 }
@@ -120,7 +125,8 @@ fn blocks(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
     let short = pr[5] != 0u;
     if (atomicLoad(&w_notflat) == 0u) {
         if (j == 0u) {
-            var d = 8u * u32(ws[0]);
+            // (Exactly 8 times a byte; of 16 bits, their fraction to an eighth.)
+            var d = u32(clamp(floor(8.0 * ws[0] + 0.5), 0.0, 2047.0));
             if (short) { d = u32(ws[0]); }
             blk[base] = 0u;
             blk[base + 1u] = d;
@@ -138,7 +144,8 @@ fn blocks(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
         var d: i32;
         if (short) {
             d = i32(clamp(floor(dc / 8.0 + 0.5), 0.0, 255.0));
-        } else if (any_ac) {
+        } else if (any_ac || pr[7] != 0u) {
+            // (Of 16 bits, a block without AC keeps its eighths too.)
             d = i32(clamp(floor(dc + 0.5), 0.0, 2047.0));
         } else {
             d = 8 * i32(clamp(floor(dc / 8.0 + 0.5), 0.0, 255.0));

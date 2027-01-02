@@ -625,15 +625,22 @@ impl Handle {
     }
 
     /// `payload` pushed under `topic` to every session of the people `keys` connected to IDN
-    /// Voice now; how many it was handed to. At most once: nothing is kept for the others.
+    /// Voice now: how many it was handed to, its id, and how many apps away now it is kept for
+    /// ([`SiteManager::send_data`](crate::link::server::SiteManager::send_data)).
     /// `not_running` when Voice doesn't run here.
     pub fn send_data(
         &self,
         keys: &[String],
         topic: &str,
         payload: &str,
-    ) -> Result<usize, SiteError> {
+    ) -> Result<idn_voice::DataPushed, SiteError> {
         crate::voice::send_data(self.running_voice(), keys, topic, payload)
+    }
+
+    /// What became of push `push` for each session it was for. `not_found`: no such push, or
+    /// longer ago than Voice's `data_state_s`; `not_running` when Voice doesn't run here.
+    pub fn data_state(&self, push: u64) -> Result<Vec<idn_voice::DataDelivery>, SiteError> {
+        crate::voice::data_state(self.running_voice(), push)
     }
 
     /// The answer to a session's request, which came to the link component's event stream

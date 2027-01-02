@@ -38,13 +38,21 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 mod adapt;
+mod deep;
 mod dest;
 mod easing;
 mod group;
 mod numbered;
 mod part;
+mod picture;
 mod queue;
+mod sharing;
 mod start;
+pub use deep::Bits;
+pub(crate) use deep::{as_422, same_colours, widened};
+use picture::{Made, Picture, Step};
+pub use sharing::EncodeStatus;
+use sharing::{Asked, Fed};
 pub use start::{FileStart, StartClock, TimecodeBase};
 
 /// Where a gateway sends.
@@ -160,8 +168,14 @@ impl Destination {
 /// How a gateway encodes for its destinations.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StreamSettings {
-    /// Video codec (H.264 by default: every platform takes it).
+    /// Video codec (H.264 by default: every platform and player takes it, and a platform or a
+    /// file's later player doesn't say what else it does). Video of 10 bits ([`bits`](Self::bits))
+    /// is HEVC then: hardly anything plays H.264 of 10.
     pub codec: Codec,
+    /// Bits a sample. [`Bits::Auto`], the default: 10 where the pictures have more than 8,
+    /// in this codec, else HEVC, else 8 bits; but 8 for an H.264 stream over RTMP, which most
+    /// platforms take nothing else by.
+    pub bits: Bits,
     /// Fit the picture inside this size (keeping its shape); `None`: the output's size.
     pub size: Option<(usize, usize)>,
     /// Video bit rate in Mbit/s (default 6, a good 1080p30 platform rate).
@@ -180,6 +194,17 @@ pub struct StreamSettings {
     /// (default on; `gateway.cut_stops`). Off: the stop stays, as a
     /// stretch with nothing in it. A jump of the clock alone is taken out either way.
     pub cut_stops: bool,
+    /// A recording gets an encoder of its own, with settings made for a file: a rate that
+    /// follows the picture around [`video_mbps`](Self::video_mbps) (up to twice as much where
+    /// a picture needs it), better modes, a look ahead where the encoder has one, and key
+    /// frames [`recording_keyframe`](Self::recording_keyframe) apart. Off (the default; site
+    /// option `gateway.recording_own_encoder`): it takes the encode of the streams with the
+    /// same settings, made for live viewers, and costs nothing beside them. Streams ignore
+    /// it, and so does [`Gateway::record`] (a stream as it is sent).
+    pub own_recording: bool,
+    /// The time between key frames of such a recording (default 4 s;
+    /// `gateway.recording_keyframe_s`). A crash loses at most that much of an MP4.
+    pub recording_keyframe: Duration,
     /// A recording: the most that waits in memory while its disk is slow or stalled, in
     /// megabytes (default 256, over five minutes at 6 Mbit/s; `gateway.file_buffer_mb`).
     /// Past it the file ends with what was waiting, and the recording goes on in a new
@@ -204,14 +229,19 @@ pub struct StreamSettings {
 }
 
 impl StreamSettings {
-    /// Fills in what the site sets for this device (`options/1`, §E.20): `gateway.codec`,
+    /// Fills in what the site sets for this device (`options/1`, §E.20): `gateway.codec`
+    /// (`auto`: the default), `gateway.bits`,
     /// `gateway.video_mbps`, `gateway.audio_kbps`, `gateway.keyframe_s`,
-    /// `gateway.cut_stops`, `gateway.file_buffer_mb`, `gateway.file_finish_s`,
+    /// `gateway.cut_stops`, `gateway.recording_own_encoder`, `gateway.recording_keyframe_s`,
+    /// `gateway.file_buffer_mb`, `gateway.file_finish_s`,
     /// `gateway.sound_step_ms`, `gateway.sound_carry_s`. Call it first, then set the user's
     /// own values: local wins.
     pub fn apply_site(&mut self, site: &idn_open_protocol::trust::Resolved) {
         if let Some(c) = site.get("gateway.codec").and_then(Codec::from_name) {
             self.codec = c;
+        }
+        if let Some(b) = site.get("gateway.bits").and_then(Bits::from_name) {
+            self.bits = b;
         }
         if let Some(m) = site.f64("gateway.video_mbps").filter(|m| *m > 0.0) {
             self.video_mbps = m;
@@ -228,6 +258,16 @@ impl StreamSettings {
         }
         if let Some(c) = site.bool("gateway.cut_stops") {
             self.cut_stops = c;
+        }
+        if let Some(own) = site.bool("gateway.recording_own_encoder") {
+            self.own_recording = own;
+        }
+        if let Some(d) = site
+            .f64("gateway.recording_keyframe_s")
+            .filter(|s| *s > 0.0)
+            .and_then(|s| Duration::try_from_secs_f64(s).ok())
+        {
+            self.recording_keyframe = d;
         }
         if let Some(mb) = site.f64("gateway.file_buffer_mb").filter(|m| *m >= 1.0) {
             self.file_buffer_mb = mb as u32;
@@ -255,10 +295,13 @@ impl StreamSettings {
         }
     }
 
-    /// The same encode as `other`'s: what only says how a file is written aside.
+    /// The same encode as `other`'s: what only says how a file is written aside, and what is
+    /// for recordings with an encoder of their own (they share none).
     fn same_encode(&self, other: &StreamSettings) -> bool {
         *self
             == StreamSettings {
+                own_recording: self.own_recording,
+                recording_keyframe: self.recording_keyframe,
                 file_buffer_mb: self.file_buffer_mb,
                 file_finish: self.file_finish,
                 ..other.clone()
@@ -270,12 +313,15 @@ impl Default for StreamSettings {
     fn default() -> Self {
         StreamSettings {
             codec: Codec::H264,
+            bits: Bits::Auto,
             size: None,
             video_mbps: 6.0,
             audio_kbps: 160,
             keyframe_interval: Duration::from_secs(2),
             audio_tracks: 1,
             cut_stops: true,
+            own_recording: false,
+            recording_keyframe: Duration::from_secs(4),
             file_buffer_mb: 256,
             file_finish: Duration::from_secs(60),
             sound_step: Duration::from_millis(250),
@@ -329,6 +375,9 @@ pub struct DestinationStatus {
     pub target: String,
     /// What it is doing.
     pub state: State,
+    /// The encode it is fed from ([`EncodeStatus::id`]): the same for those that share one.
+    /// 0: none any more.
+    pub encode: u64,
     /// Bytes written.
     pub bytes: u64,
     /// Times it had to connect again.
@@ -383,12 +432,12 @@ pub struct Gateway {
     /// process ends, when `shutdown::install` is in effect: a recording stopped that way
     /// lost its last second and ended mid-sample.
     _on_signal: idn_open_protocol::shutdown::Registration,
-    /// The application's GPU of the output attached, looked up as pictures come: the
-    /// encoders take them from there (§E.27).
-    #[cfg(feature = "gpu")]
-    gpu: Arc<Mutex<Option<GpuLookup>>>,
     /// The output attached sends HDR (R.24): its transfer, for 10-bit encoders.
     hdr: Arc<Mutex<Option<idn_open_protocol::color::Transfer>>>,
+    /// An output is attached, and it is SDR.
+    sdr: AtomicBool,
+    /// Its pictures have more than 8 bits (as it says, then as the latest had).
+    deep: AtomicBool,
     /// The rate the sound came at last (0: none yet): streams and recordings share an
     /// encode at 48 kHz, and a group opens its AAC encoder at it.
     rate: Arc<AtomicU32>,
@@ -397,9 +446,6 @@ pub struct Gateway {
     /// What its recordings' timecodes count from.
     starts: Arc<StartClock>,
 }
-
-#[cfg(feature = "gpu")]
-type GpuLookup = Box<dyn Fn() -> Option<idn_open_protocol::gpu::GpuHandIn> + Send + Sync>;
 
 impl Gateway {
     /// A gateway encoding with `ff`'s GPU (it has no destinations yet).
@@ -428,9 +474,9 @@ impl Gateway {
             stopped,
             default: Mutex::default(),
             _on_signal: on_signal,
-            #[cfg(feature = "gpu")]
-            gpu: Arc::default(),
             hdr: Arc::default(),
+            sdr: AtomicBool::new(false),
+            deep: AtomicBool::new(false),
             rate: Arc::default(),
             names: Mutex::default(),
             starts,
@@ -465,7 +511,9 @@ impl Gateway {
     }
 
     /// Adds a destination with its own settings. Destinations with equal settings share
-    /// one encode, unless `own_encoder` (then it gets an encoder of its own).
+    /// one encode, a recording the stream's too, unless `own_encoder` (then it gets an
+    /// encoder of its own). One that joins an encode starts on its next keyframe, asked for
+    /// at once.
     pub fn add_with(
         &self,
         dest: Destination,
@@ -491,7 +539,9 @@ impl Gateway {
         opts: AddOptions,
     ) -> io::Result<u64> {
         let adaptive = opts.adaptive_floor_mbps.filter(|_| !dest.is_file());
-        let own_encoder = opts.own_encoder || adaptive.is_some();
+        // A recording encoded as a file is, not as a stream.
+        let at_leisure = settings.own_recording && dest.is_file();
+        let own_encoder = opts.own_encoder || adaptive.is_some() || at_leisure;
         let target = (settings.video_mbps * 1e6) as u64;
         if !self.ff.file_codecs().contains(&settings.codec) {
             return Err(io::Error::other(format!(
@@ -499,35 +549,27 @@ impl Gateway {
                 settings.codec.name()
             )));
         }
-        // An H.264 stream over RTMP stays H.264 (8 bits, SDR) for an HDR output: FLV
-        // ingests (most platforms) don't take the HEVC an HDR program would become.
+        // An H.264 stream over RTMP stays H.264 (8 bits, SDR) for an output that is HDR or
+        // above 8 bits: FLV ingests (most platforms) don't take the HEVC it would become.
         let sdr_only = settings.codec == Codec::H264 && matches!(dest, Destination::Rtmp(_));
         let streams = !dest.is_file();
-        // Streams and recordings share one encode at 48 kHz; at another rate the streams'
-        // sound is converted to 48 kHz and the recordings' isn't, so they don't (
-        // they were once split always, two video encodes for one setting).
-        // (Apart too while the rate isn't known.)
-        let apart = self.sound_rate() != Some(48_000);
+        let asked = Asked {
+            settings: &settings,
+            file: !streams,
+            own: own_encoder,
+            sdr_only,
+        };
+        let fed = Fed {
+            at_48k: self.sound_rate() == Some(48_000),
+            sdr: self.sdr.load(Ordering::Relaxed)
+                && (settings.bits == Bits::Eight || !self.deep.load(Ordering::Relaxed)),
+        };
         let d = Dest::new(dest, adaptive, opts.via, target, &settings, &self.starts);
         let id = d.id;
         let mut groups = self.groups.lock_ok();
         groups.retain(|g| !g.stop.load(Ordering::Relaxed));
         let group = loop {
-            let found = groups
-                .iter()
-                .find(|g| {
-                    !g.own
-                        && !own_encoder
-                        && g.settings.same_encode(&settings)
-                        && g.sdr_only == sdr_only
-                        && (!apart
-                            || if streams {
-                                !g.files.load(Ordering::Relaxed)
-                            } else {
-                                !g.streams.load(Ordering::Relaxed)
-                            })
-                })
-                .cloned();
+            let found = groups.iter().find(|g| g.serves(&asked, fed)).cloned();
             match found {
                 Some(g) => {
                     // Joined under its `dests` lock: an idle group ends only under that
@@ -539,21 +581,20 @@ impl Gateway {
                         continue;
                     }
                     ds.push(d.clone());
-                    if streams {
-                        g.streams.store(true, Ordering::Relaxed);
-                    } else {
-                        g.files.store(true, Ordering::Relaxed);
-                    }
+                    g.joined(&asked);
                     break g.clone();
                 }
                 None => {
                     let g = Arc::new(Group {
+                        id: sharing::next_encode(),
                         settings: settings.clone(),
                         own: own_encoder,
+                        at_leisure,
+                        leaving: Mutex::default(),
                         streams: AtomicBool::new(streams),
                         files: AtomicBool::new(!streams),
                         rate: self.rate.clone(),
-                        sdr_only,
+                        sdr_only: AtomicBool::new(sdr_only),
                         bitrate: AtomicU64::new(target),
                         input: Mutex::default(),
                         ready: Condvar::new(),
@@ -568,8 +609,6 @@ impl Gateway {
                         sound_move_us: AtomicI32::new(0),
                         sound_left_out: AtomicU64::new(0),
                         sound_moved: AtomicU32::new(0),
-                        #[cfg(feature = "gpu")]
-                        gpu: self.gpu.clone(),
                         hdr: self.hdr.clone(),
                     });
                     groups.push(g.clone());
@@ -684,7 +723,12 @@ impl Gateway {
             let mut ds = g.dests.lock_ok();
             if let Some(i) = ds.iter().position(|d| d.id == id) {
                 let d = ds.remove(i);
-                stop_dest(&d, &self.stopped);
+                // (Another recording of the same encode goes on: its encoder can't end.)
+                if ds.is_empty() {
+                    g.stop_last(&d, &self.stopped);
+                } else {
+                    stop_dest(&d, &self.stopped);
+                }
             }
         }
     }
@@ -711,6 +755,13 @@ impl Gateway {
             .count()
     }
 
+    /// The encodes running ([`encodes`](Self::encodes) counts them), each with the
+    /// destinations that share it.
+    pub fn encoders(&self) -> Vec<EncodeStatus> {
+        let groups = self.groups.lock_ok();
+        groups.iter().filter_map(|g| g.encode_status()).collect()
+    }
+
     /// All destinations' status, and that of the recordings stopped whose files couldn't be
     /// finished.
     pub fn status(&self) -> Vec<DestinationStatus> {
@@ -728,6 +779,7 @@ impl Gateway {
                     .lock_ok()
                     .iter()
                     .map(|d| DestinationStatus {
+                        encode: g.id,
                         skipped_pictures: skipped,
                         skipping,
                         sound_move_us: g.sound_move_us.load(Ordering::Relaxed),
@@ -770,8 +822,12 @@ impl Gateway {
         if groups.is_empty() {
             return;
         }
+        if !f.planes.is_empty() {
+            self.deep.store(deep::is_deep(f), Ordering::Relaxed);
+        }
         // One copy, shared by every encode: its sound and captions copied once, not once
-        // per group.
+        // per group; what they make from its picture too.
+        let made: Arc<Made> = Arc::default();
         let mut f = f.clone();
         let len = f.audio.first().map_or(0, |c| c.len());
         // (Nothing to place: nothing is learned from it.)
@@ -785,9 +841,10 @@ impl Gateway {
         let by_stamp = (f.account.is_some() && !groups.iter().all(by_number)).then(|| {
             let mut f = f.clone();
             f.account = None;
-            Arc::new(f)
+            let made = made.clone();
+            Arc::new(Picture { f, made })
         });
-        let f = Arc::new(f);
+        let f = Arc::new(Picture { f, made });
         for g in groups.iter() {
             let by_stamp = by_stamp.as_ref().filter(|_| !by_number(g));
             g.push(by_stamp.unwrap_or(&f).clone());
@@ -796,10 +853,40 @@ impl Gateway {
 
     /// Feeds this gateway everything `out` sends, until the returned tap is dropped.
     pub fn attach(self: &Arc<Self>, out: &Output) -> Tap {
+        self.attach_by(out, |gateway, f| gateway.send(f))
+    }
+
+    /// As [`attach`](Self::attach), the pictures `out` sends and none of its sound: for a
+    /// recording whose sound comes another way ([`send`](Self::send)), several tracks of it.
+    pub fn attach_pictures(self: &Arc<Self>, out: &Output) -> Tap {
+        self.attach_by(out, |gateway, f| {
+            if f.planes.is_empty() {
+                return;
+            }
+            if f.audio.is_empty() {
+                return gateway.send(f);
+            }
+            let mut picture = f.clone();
+            picture.audio.clear();
+            gateway.send(&picture);
+        })
+    }
+
+    /// Takes what `out` sends, as it is best taken by the encoders here, and has `give` hand
+    /// it on, until the returned tap is dropped.
+    fn attach_by(
+        self: &Arc<Self>,
+        out: &Output,
+        give: impl Fn(&Gateway, &TappedFrame) + Send + Sync + 'static,
+    ) -> Tap {
         let me = Arc::downgrade(self);
         // An HDR output (R.24): recorded and streamed in 10 bits, BT.2100.
-        let t = idn_open_protocol::color::Transfer::from_name(&out.color_info().transfer);
-        *self.hdr.lock_ok() = (t != idn_open_protocol::color::Transfer::Sdr).then_some(t);
+        let info = out.color_info();
+        let t = idn_open_protocol::color::Transfer::from_name(&info.transfer);
+        let sdr = t == idn_open_protocol::color::Transfer::Sdr;
+        *self.hdr.lock_ok() = (!sdr).then_some(t);
+        self.sdr.store(sdr, Ordering::Relaxed);
+        self.deep.store(info.bits > 8, Ordering::Relaxed);
         // Pictures wanted only while something is recorded or streamed: meanwhile a
         // program composed on the GPU stays there for receivers that take it there
         // (the switcher read every 2160p picture back for nothing).
@@ -811,16 +898,16 @@ impl Gateway {
         };
         let send = move |f: &TappedFrame| {
             if let Some(g) = me.upgrade() {
-                g.send(f);
+                give(&g, f);
             }
         };
-        // Pictures on the application's GPU, where the output has them there: drawn into
-        // the encoder there (read back only where the encoder can't take them). Its GPU
-        // is looked up as pictures come: it may be given after this.
+        // Pictures on the application's GPU, where the output has them there, with all the bits
+        // they were sent with: drawn into the encoder there (read back only where the encoder
+        // can't take them). Each says which GPU it is on: another may be given while it waits
+        // for its encoder.
         #[cfg(feature = "gpu")]
         {
-            *self.gpu.lock_ok() = Some(Box::new(out.gpu_lookup()));
-            out.tap_gpu_while(wanted, send)
+            out.tap_gpu_precise_while(wanted, send)
         }
         #[cfg(not(feature = "gpu"))]
         out.tap_while(wanted, send)
@@ -852,13 +939,17 @@ fn start_writer(d: Arc<Dest>, g: Arc<Group>) -> io::Result<()> {
 /// Tells a destination taken out of its group to stop; a recording still being written is
 /// kept in `stopped`, to say if its file couldn't be finished.
 fn stop_dest(d: &Arc<Dest>, stopped: &Mutex<Vec<Arc<Dest>>>) {
+    keep_stopped(d, stopped);
+    d.end();
+}
+
+/// Keeps `d`, a recording still being written, in `stopped`.
+fn keep_stopped(d: &Arc<Dest>, stopped: &Mutex<Vec<Arc<Dest>>>) {
     if d.target.is_file() && !d.ended() {
         let mut s = stopped.lock_ok();
         s.retain(|d| !d.done());
         s.push(d.clone());
     }
-    d.stop.store(true, Ordering::Relaxed);
-    d.ready.notify_all();
 }
 
 /// Stops every destination of `groups` and waits up to `timeout` for their files and
@@ -875,11 +966,14 @@ fn close_groups(
         for g in groups.iter() {
             // Each destination's stop before its group's: a destination that sees only
             // its group's takes it for the encoding failing under it.
+            // (One whose encoder still holds pictures ends once it gave them.)
             for d in g.dests.lock_ok().drain(..) {
-                stop_dest(&d, stopped);
+                g.stop_last(&d, stopped);
                 all.push(d);
             }
-            g.stop.store(true, Ordering::Relaxed);
+            if !g.at_leisure {
+                g.stop.store(true, Ordering::Relaxed);
+            }
             g.ready.notify_all();
         }
         all
@@ -889,6 +983,9 @@ fn close_groups(
         && (dests.iter().any(|d| !d.ended()) || stopped.lock_ok().iter().any(|d| !d.ended()))
     {
         std::thread::sleep(Duration::from_millis(20));
+    }
+    for g in groups.lock_ok().iter() {
+        g.end();
     }
 }
 
@@ -926,8 +1023,16 @@ struct Streams {
 
 /// One encode (video and audio) and the destinations it feeds.
 struct Group {
+    /// [`EncodeStatus::id`].
+    id: u64,
     settings: StreamSettings,
     own: bool,
+    /// A recording's own encoder, with settings made for a file
+    /// ([`StreamSettings::own_recording`]): it may hold pictures back.
+    at_leisure: bool,
+    /// Its recordings stopped, still to be given the pictures its encoder holds
+    /// ([`Group::stop_last`]).
+    leaving: Mutex<Vec<Arc<Dest>>>,
     /// It has streams (sound at 48 kHz, §N.40) and/or recordings (sound at the session's
     /// rate): both only while the sound is at 48 kHz (a stream starting
     /// during a recording flipped the group's rate and split the file).
@@ -939,7 +1044,7 @@ struct Group {
     /// stream's connection can't keep up.
     bitrate: AtomicU64,
     /// Frames waiting to be encoded, each shared with the gateway's other groups.
-    input: Mutex<VecDeque<Arc<TappedFrame>>>,
+    input: Mutex<VecDeque<Arc<Picture>>>,
     ready: Condvar,
     dests: Mutex<Vec<Arc<Dest>>>,
     params: Mutex<Option<Arc<Streams>>>,
@@ -956,13 +1061,11 @@ struct Group {
     /// [`DestinationStatus::sound_left_out`] and [`DestinationStatus::sound_moved`].
     sound_left_out: AtomicU64,
     sound_moved: AtomicU32,
-    /// The application's GPU, when the output tapped has its pictures there (§E.27).
-    #[cfg(feature = "gpu")]
-    gpu: Arc<Mutex<Option<GpuLookup>>>,
     /// The output's HDR transfer, when it sends HDR (R.24).
     hdr: Arc<Mutex<Option<idn_open_protocol::color::Transfer>>>,
-    /// 8 bits (SDR) even for an HDR output: an H.264 stream over RTMP.
-    sdr_only: bool,
+    /// 8 bits (SDR) even for an HDR output: an H.264 stream over RTMP is among its
+    /// destinations.
+    sdr_only: AtomicBool,
 }
 
 const VIDEO_TB: (i32, i32) = (1, 90_000);

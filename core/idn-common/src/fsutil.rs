@@ -686,6 +686,30 @@ pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     put(path, data, true, true)
 }
 
+/// The private file at `path` written anew as `change` makes it of what it holds, whole or not
+/// at all. This user's own: as [`write_private`]. On Unix one that another account owns (root
+/// working on a service's folder) stays that account's, or is left as it was with an error
+/// ([`OwnedDir::rewrite`]).
+pub fn rewrite_private(path: &Path, change: impl FnOnce(&[u8]) -> Vec<u8>) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        // SAFETY: geteuid has no preconditions and can't fail.
+        if std::fs::metadata(path)?.uid() != unsafe { libc::geteuid() } {
+            let name = path.file_name().and_then(|n| n.to_str());
+            let (Some(dir), Some(name)) = (path.parent(), name) else {
+                return Err(io::Error::other(format!("{}: not a file", path.display())));
+            };
+            return OwnedDir::open(dir)
+                .and_then(|d| d.rewrite(name, change))
+                .map_err(|e| {
+                    io::Error::new(e.kind(), format!("{}: left as it was: {e}", path.display()))
+                });
+        }
+    }
+    write_private(path, &change(&std::fs::read(path)?))
+}
+
 /// The file at `path`, one only this user should have (a key). On Unix one of this user's
 /// that others may read or change (put back by a copy that keeps no modes) is made private
 /// again, mode 0600, which is logged. One that another account owns (a container's volume),
@@ -1161,6 +1185,63 @@ impl OwnedDir {
         std::os::unix::fs::fchown(&f, Some(self.owner.0), Some(self.owner.1))
     }
 
+    /// Writes `name`, a plain file that is there, anew as `change` makes it of what it holds: a
+    /// new file (mode 0600) given to the old one's owner and group, then renamed over it. An
+    /// error, the owner that can't be set among them, leaves the old one as it was.
+    pub fn rewrite(&self, name: &str, change: impl FnOnce(&[u8]) -> Vec<u8>) -> io::Result<()> {
+        self.rewrite_given(name, change, |f, (user, group)| {
+            std::os::unix::fs::fchown(f, Some(user), Some(group)).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("the new file can't be given to its owner (user {user}): {e}"),
+                )
+            })
+        })
+    }
+
+    /// [`rewrite`](Self::rewrite), `give` giving the new file to the old one's owner and group.
+    fn rewrite_given(
+        &self,
+        name: &str,
+        change: impl FnOnce(&[u8]) -> Vec<u8>,
+        give: impl FnOnce(&std::fs::File, (u32, u32)) -> io::Result<()>,
+    ) -> io::Result<()> {
+        use std::io::Read as _;
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::MetadataExt as _;
+        let mut old = self.at(name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
+        // (The owner of the very file read: what it holds is given to nobody else.)
+        let m = old.metadata()?;
+        if !m.is_file() {
+            return Err(io::Error::other(format!("{name}: not a plain file")));
+        }
+        let mut b = Vec::new();
+        old.read_to_end(&mut b)?;
+        let data = change(&b);
+        let tmp = temp_name(Path::new(name));
+        let tmp = tmp.to_string_lossy();
+        let mut f = self.at(&tmp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o600)?;
+        let done = (|| {
+            f.write_all(&data)?;
+            give(&f, (m.uid(), m.gid()))?;
+            f.sync_all()?;
+            let (from, to) = (Self::name(&tmp)?, Self::name(name)?);
+            let dir = self.dir.as_raw_fd();
+            // SAFETY: our folder's descriptor and two NUL-ended names.
+            if unsafe { libc::renameat(dir, from.as_ptr(), dir, to.as_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })();
+        if done.is_err() {
+            self.remove(&tmp);
+        } else {
+            // (The rename itself on disk too.)
+            let _ = self.dir.sync_all();
+        }
+        done
+    }
+
     /// Appends to `name` (made if missing, then the folder owner's; never through a link,
     /// nor one with other links, nor waiting on a FIFO).
     pub fn append(&self, name: &str) -> io::Result<std::fs::File> {
@@ -1412,6 +1493,60 @@ mod owned_tests {
         let _ = std::fs::remove_dir_all(&d);
         let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_file(d.with_extension("link"));
+    }
+
+    /// A file written anew is given to the old one's owner and group before it takes its
+    /// place; one that can't be given leaves the old one, and nothing beside it.
+    #[test]
+    fn a_file_written_anew_keeps_its_owner() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let d = crate::testing::TempDir::new("owned-rewrite");
+        let p = d.join("app.txt");
+        std::fs::write(&p, b"one\ntwo\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let was = std::fs::metadata(&p).unwrap();
+        let o = OwnedDir::open(&d).unwrap();
+        let alone = || std::fs::read_dir(&*d).unwrap().count() == 1;
+
+        let mut given = None;
+        o.rewrite_given(
+            "app.txt",
+            |b| {
+                assert_eq!(b, b"one\ntwo\n");
+                b"two\n".to_vec()
+            },
+            |f, to| {
+                let new = f.metadata()?;
+                assert_ne!(new.ino(), was.ino(), "the new file is given, not the old");
+                assert_eq!(std::fs::read(&p)?, b"one\ntwo\n", "not in its place yet");
+                given = Some(to);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(given, Some((was.uid(), was.gid())));
+        assert_eq!(std::fs::read(&p).unwrap(), b"two\n");
+        assert_eq!(std::fs::metadata(&p).unwrap().mode() & 0o777, 0o600);
+        assert!(alone());
+
+        let no = |_: &std::fs::File, _: (u32, u32)| -> std::io::Result<()> {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        };
+        let e = o.rewrite_given("app.txt", |_| Vec::new(), no).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&p).unwrap(), b"two\n");
+        assert!(alone(), "nothing left beside it");
+
+        // The caller's own, the real way: still the caller's.
+        o.rewrite("app.txt", |b| [b, b"three\n"].concat()).unwrap();
+        super::rewrite_private(&p, |b| [b, b"four\n"].concat()).unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"two\nthree\nfour\n");
+        let now = std::fs::metadata(&p).unwrap();
+        assert_eq!((now.uid(), now.gid()), (was.uid(), was.gid()));
+        assert_eq!(now.mode() & 0o777, 0o600);
+        // A link to a file elsewhere is not read.
+        std::os::unix::fs::symlink(&p, d.join("link.txt")).unwrap();
+        assert!(o.rewrite("link.txt", <[u8]>::to_vec).is_err());
     }
 
     /// A name that leads out of the folder is refused before anything is touched

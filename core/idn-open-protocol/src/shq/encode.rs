@@ -36,7 +36,7 @@ pub struct EncodeInput<'a> {
     /// The same picture with more than 8 bits (P216 convention), for high-precision
     /// sources (§3.9.5, §E.7). When set, coefficients come from these samples, DC keeps
     /// its 1/8-sample fraction, short DC is not used and the wrapper bit is set. `planes`
-    /// must still hold the 8-bit rounding (used for the legacy format).
+    /// must still have their sizes, and hold the 8-bit rounding for the legacy format.
     pub precise: Option<&'a [Plane16]>,
 }
 
@@ -69,7 +69,7 @@ impl Default for EncodeOptions {
 }
 
 /// The preconditions of [`encode`].
-fn check_input(inp: &EncodeInput) {
+fn check_input(inp: &EncodeInput, opt: &EncodeOptions) {
     let n = inp.fourcc.plane_count();
     assert_eq!(inp.planes.len(), n, "planes for {:?}", inp.fourcc);
     assert!(
@@ -82,9 +82,12 @@ fn check_input(inp: &EncodeInput) {
     let ok = |w: usize, h: usize, len: usize| {
         w > 0 && h > 0 && w.checked_mul(h).is_some_and(|a| len >= a)
     };
+    // (Coded from the precise planes, only the sizes of these are read.)
+    let by_size = inp.precise.is_some() && opt.new_format;
     for (i, p) in inp.planes.iter().enumerate() {
+        let len = if by_size { usize::MAX } else { p.data.len() };
         assert!(
-            ok(p.width, p.height, p.data.len()),
+            ok(p.width, p.height, len),
             "plane {i}: {} samples for {}x{}",
             p.data.len(),
             p.width,
@@ -125,9 +128,9 @@ fn parallel_map(n: usize, width: usize, f: &(dyn Fn(usize) -> Vec<u8> + Sync)) -
 /// If the input is malformed, checked here before any work: a size of 0 or above 65535
 /// (the header has 16 bits for each), the wrong number of planes (or too few precise
 /// planes) for the FourCC, or a plane that is empty or whose data is shorter than its
-/// width × height.
+/// width × height (the 8-bit planes' data isn't looked at where the precise ones are coded).
 pub fn encode(inp: &EncodeInput, opt: &EncodeOptions) -> Vec<u8> {
-    check_input(inp);
+    check_input(inp, opt);
     let (cols, rows) = mb_counts(inp.width, inp.height);
     if opt.new_format {
         let q = opt.quality.clamp(1, 99);

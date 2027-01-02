@@ -145,15 +145,29 @@ fn samples() -> Vec<(&'static str, Value)> {
         ("multiview", json!({"output": true})),
         ("publish_program", json!({"on": false})),
         ("clock", json!({"follow": "own", "frame_sync": false})),
+        ("mdns_fallback", json!({"on": false})),
+        (
+            "delay_memory",
+            json!({"whole": true, "held_mb": 3072, "delay_mb": 4096, "gpu_mb": 1024,
+                   "gpu_total_mb": 2048}),
+        ),
         (
             "compositor_chroma",
             json!({"setting": "420", "graphics_422": true, "hold_s": 2.5}),
+        ),
+        (
+            "compositor_mixing",
+            json!({"setting": "linear", "knee": 0.75, "peak_nits": 4000.0}),
         ),
         ("remove_input", json!({"id": 9})),
         ("rename_input", json!({"id": "Cam 1", "label": "Camera 1"})),
         (
             "input_delay",
             json!({"id": 1, "picture_ms": 40, "sound_ms": -20}),
+        ),
+        (
+            "input_fields",
+            json!({"id": 1, "deinterlace": "on", "order": "bottom"}),
         ),
         ("preview", json!({"id": "Camera 2"})),
         ("program", json!({"id": 1})),
@@ -222,7 +236,7 @@ fn samples() -> Vec<(&'static str, Value)> {
         (
             "recordings",
             json!({"recordings_place": "folder", "timecode": "utc", "iso_gives_way": true,
-                "iso_gives_way_after_s": 1.5, "iso_back_after_s": 30.0, "start_again": false,
+                "iso_gives_way_after_s": 1.5, "iso_back_after_s": 30.0, "own_encoder": true, "start_again": false,
                 "back_on_air": false}),
         ),
         (
@@ -307,6 +321,7 @@ fn typed_values_give_the_dispatchers_json() {
         denoise: None,
         net_wait: None,
         net_wait_ms: None,
+        net_safety_pct: None,
     };
     assert_eq!(c.body(), json!({"source": "program"}));
     // An input's own sound and a card are told apart by their keys.
@@ -320,6 +335,7 @@ fn typed_values_give_the_dispatchers_json() {
             denoise: None,
             net_wait: None,
             net_wait_ms: None,
+            net_safety_pct: None,
         }
     );
     assert!(Command::parse("no_such", &json!({})).is_err());

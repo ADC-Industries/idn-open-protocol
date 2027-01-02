@@ -9,15 +9,11 @@ impl LinkConn {
     pub fn media(&self, per_frame: bool) -> LinkMedia {
         let (queue, mut pictures, mut sound) = MediaQueue::new(SOUND_LIMIT);
         let deadline_us = Arc::new(AtomicU64::new(66_667));
-        let resets = Arc::new(AtomicU64::new(0));
+        let on_the_way = per_frame.then(|| Arc::new(OnTheWay::default()));
         let _g = crate::quic::runtime().enter();
-        if per_frame {
-            let (conn, backlog, deadline_us, resets) = (
-                self.0.clone(),
-                queue.backlog().clone(),
-                deadline_us.clone(),
-                resets.clone(),
-            );
+        if let Some(on_the_way) = on_the_way.clone() {
+            let (conn, backlog, deadline_us) =
+                (self.0.clone(), queue.backlog().clone(), deadline_us.clone());
             tokio::spawn(async move {
                 // Newer frames get higher priority, so a backlog never delays the current
                 // one (§E.13.2).
@@ -29,8 +25,8 @@ impl LinkConn {
                     // Never under four round trips: each lost packet costs a round trip
                     // to repair, and two frame periods is less than that on a WAN (at
                     // 30 ms RTT nearly every frame was abandoned).
-                    let deadline = Duration::from_micros(deadline_us.load(Ordering::Relaxed))
-                        .max(conn.rtt() * 4);
+                    let set = Duration::from_micros(deadline_us.load(Ordering::Relaxed));
+                    let deadline = on_the_way.deadline(set, Instant::now()).max(conn.rtt() * 4);
                     let end = tokio::time::Instant::now() + deadline;
                     let len = message_len(&m);
                     // Each frame's stream opened here, one after the other, so stream numbers
@@ -43,17 +39,18 @@ impl LinkConn {
                     let s = match tokio::time::timeout_at(end, conn.open_uni()).await {
                         Ok(Ok(s)) => s,
                         _ => {
-                            resets.fetch_add(1, Ordering::Relaxed);
                             backlog.done(Media::Pictures, len);
+                            on_the_way.gave_up(len, Instant::now());
                             continue;
                         }
                     };
-                    let (backlog, resets) = (backlog.clone(), resets.clone());
+                    let (backlog, on_the_way) = (backlog.clone(), on_the_way.clone());
                     tokio::spawn(async move {
-                        if !send_frame(s, priority, m, &backlog, end).await {
-                            resets.fetch_add(1, Ordering::Relaxed);
+                        if send_frame(s, priority, m, &backlog, end).await {
+                            on_the_way.arrived(len);
+                        } else {
+                            on_the_way.gave_up(len, Instant::now());
                         }
-                        backlog.done(Media::Pictures, len);
                     });
                 }
             });
@@ -74,10 +71,9 @@ impl LinkConn {
         LinkMedia {
             queue,
             conn: self.0.clone(),
-            rtt_floor: Mutex::new(RttFloor::new(Instant::now())),
-            pace: Mutex::new((0.0, Instant::now())),
+            skipping: Mutex::new(Skipping::new(Instant::now())),
             deadline_us,
-            resets,
+            on_the_way,
         }
     }
 
@@ -137,10 +133,13 @@ impl LinkRepairs {
 impl LinkMedia {
     /// Queues one media message (frame bytes); returns false if it was skipped. As on the
     /// other QUIC paths, new video is skipped while about two frames are waiting (at
-    /// least 512 kB), audio only far behind: drop frames, never stall.
-    pub fn send(&self, is_video: bool, frame_bytes: Vec<u8>) -> bool {
+    /// least 512 kB), audio only far behind: drop frames, never stall. With a stream for
+    /// each frame, also while about half a frame waits inside the connection.
+    pub fn send(&self, is_video: bool, frame_bytes: impl Into<bytes::Bytes>) -> bool {
+        let frame_bytes = frame_bytes.into();
         let kind = Media::of(is_video);
-        if !self.queue.backlog().takes(kind, message_len(&frame_bytes)) {
+        let len = message_len(&frame_bytes);
+        if !self.queue.backlog().takes(kind, len) {
             return false;
         }
         // A receiver behind on a saturated path shows as queueing delay: the round trip
@@ -154,30 +153,45 @@ impl LinkMedia {
         // whose queue held more than that). Skipping every frame while the delay
         // is above a line halved the frame rate the link had room for and left gaps of
         // 1.5 s, since the audio alone kept the delay near the line.
-        let rtt_us = self.conn.rtt().as_micros() as u64;
-        let min = self.rtt_floor.lock_ok().update(rtt_us, Instant::now());
-        let delay = queueing(rtt_us, min);
-        if is_video {
-            let allowed = self.deadline_us.load(Ordering::Relaxed).max(150_000);
-            let share = skip_share(delay, allowed);
-            let mut p = self.pace.lock_ok();
-            // A frame every half second at least while the delay is below twice the
-            // allowance, so a receiver behind still sees the picture move.
-            let overdue = p.1.elapsed() >= Duration::from_millis(500) && share < 1.0;
-            p.0 += share;
-            if p.0 >= 1.0 && !overdue {
-                p.0 -= 1.0;
-                return false;
-            }
-            p.0 = p.0.min(1.0);
-            p.1 = Instant::now();
+        // (Looked at for a picture only: the sound's thread waits for no lock of theirs.)
+        if !is_video {
+            return self.queue.send(kind, frame_bytes);
         }
-        self.queue.send(kind, frame_bytes)
+        let (stats, now) = (self.conn.stats(), Instant::now());
+        let window = stats.path.cwnd;
+        let out = self.on_the_way.as_ref();
+        let waiting = self.queue.backlog().waiting(Media::Pictures) > 0
+            || out.is_some_and(|o| o.waiting(window) > 0);
+        let goes = self.skipping.lock_ok().takes(
+            stats.path.rtt.as_micros() as u64,
+            stats.frame_rx.acks,
+            waiting,
+            out.is_none_or(|o| o.takes(len, window, now)),
+            self.deadline_us.load(Ordering::Relaxed).max(150_000),
+            now,
+        );
+        if !goes {
+            return false;
+        }
+        // (Counted first: its stream's task may be done with it at once.)
+        if let Some(o) = out {
+            o.add(len);
+        }
+        let queued = self.queue.send(kind, frame_bytes);
+        if let (Some(o), false) = (out, queued) {
+            o.not_sent(len);
+        }
+        queued
     }
 
     /// Why a media stream failed, once one has.
     pub fn failed(&self) -> Option<String> {
         self.queue.failed()
+    }
+
+    /// Bytes of sound queued and not yet handed to quinn.
+    pub(crate) fn sound_waiting(&self) -> u64 {
+        self.queue.backlog().waiting(Media::Sound)
     }
 
     /// Per-frame streams (§E.13.2): how long a frame may take before it is abandoned.
@@ -188,7 +202,7 @@ impl LinkMedia {
 
     /// Per-frame streams: frames abandoned at their deadline so far.
     pub fn abandoned(&self) -> u64 {
-        self.resets.load(Ordering::Relaxed)
+        self.on_the_way.as_ref().map_or(0, |o| o.given_up())
     }
 }
 

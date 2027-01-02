@@ -3,9 +3,10 @@
 use super::dns::{RData, TYPE_PTR, name, name_eq};
 use super::mdns::{MdnsQuerier, preferred_interface};
 use super::*;
+use crate::input::{FoundBy, MdnsFallback};
 use idn_common::backoff::Backoff;
 use idn_common::sync::LockOk as _;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -104,6 +105,13 @@ pub struct BrowserConfig {
     /// such a change: what was in it stays until the new way of looking has answered, and
     /// then up to 20 seconds more unless found there.
     pub secure: Option<crate::secure::SecureConfig>,
+    /// For a list someone picks a source from: while there is a Discovery Server and this is
+    /// on, the sources that only announce themselves on the local network (mDNS) are looked
+    /// for as well, and [`Browser::sources_found`] has them, marked as found there. Give it
+    /// the one the inputs that will receive them have
+    /// ([`InputConfig::mdns_fallback`](crate::input::InputConfig::mdns_fallback)): it can be
+    /// turned off and on while the browser runs. `None` (the default): not looked for.
+    pub mdns_fallback: Option<MdnsFallback>,
 }
 
 /// A live source list for applications. It keeps a current list ([`sources`]) and
@@ -112,7 +120,9 @@ pub struct BrowserConfig {
 /// [`sources`]: Browser::sources
 /// [`recv`]: Browser::recv
 pub struct Browser {
-    list: Arc<Mutex<BTreeMap<String, Source>>>,
+    /// The local network beside the Discovery Server's list, where it is asked for.
+    beside: Option<Arc<Beside>>,
+    list: Arc<Mutex<BTreeMap<String, Seen>>>,
     events: Arc<(
         Mutex<std::collections::VecDeque<SourceEvent>>,
         std::sync::Condvar,
@@ -121,21 +131,27 @@ pub struct Browser {
     _worker: idn_common::worker::Worker,
 }
 
-/// The browser for `cfg` this process shares: one per interface and Discovery Server (the
-/// program's own, or the one followed), started by the first that asks and ended with the last that holds it. The switcher, the
+/// The browser for `cfg` this process shares: one per interface, Discovery Server (the
+/// program's own, or the one followed) and [`BrowserConfig::mdns_fallback`], started by the first that asks and ended with the last that holds it. The switcher, the
 /// mixer, the routers, the listening page and the site link each started their own,
 /// browsing the same network several times over.
 pub fn shared(cfg: BrowserConfig) -> io::Result<Arc<Browser>> {
     // (The address followed by where it is kept: its browser holds it, so no other takes its
-    // place while that one lives.)
-    type Key = (Option<Ipv4Addr>, Option<String>, Option<usize>);
+    // place while that one lives. The fallback's switch likewise.)
+    type Key = (
+        Option<Ipv4Addr>,
+        Option<String>,
+        Option<usize>,
+        Option<usize>,
+    );
     static SHARED: Mutex<BTreeMap<Key, std::sync::Weak<Browser>>> = Mutex::new(BTreeMap::new());
     let own = cfg.discovery_server.clone();
     let followed = match own {
         Some(_) => None,
         None => node_address(cfg.secure.as_ref()).map(|a| Arc::as_ptr(&a) as usize),
     };
-    let key = (cfg.interface, own, followed);
+    let fallback = cfg.mdns_fallback.as_ref().map(MdnsFallback::id);
+    let key = (cfg.interface, own, followed, fallback);
     if let Some(b) = SHARED
         .lock_ok()
         .get(&key)
@@ -187,25 +203,141 @@ impl Publishing {
     }
 }
 
+/// A source that is shown.
+#[derive(Clone)]
+struct Seen {
+    source: Source,
+    /// The Discovery Server had it as it was last found; else it announced itself by mDNS.
+    listed: bool,
+}
+
+/// The names of the site's kept at most ([`BesideState::sites`]).
+const MAX_SITE_NAMES: usize = 16_384;
+
+/// How long after the local network couldn't be listened to beside the list it is tried again.
+const BESIDE_RETRY: Duration = Duration::from_secs(5);
+
+/// What only the local network has, beside the site's list ([`BrowserConfig::mdns_fallback`]).
+/// Kept apart from the list: nothing found here is ever in it.
+struct Beside {
+    fallback: MdnsFallback,
+    interface: Option<Ipv4Addr>,
+    state: Mutex<BesideState>,
+}
+
+#[derive(Default)]
+struct BesideState {
+    /// Listens by mDNS, while there is a list and the fallback is on.
+    network: Option<Arc<Browser>>,
+    /// When that was last tried, and whether it was said that it failed.
+    tried: Option<Instant>,
+    said: bool,
+    /// The list has answered: before that, nobody knows which names are the site's.
+    answered: bool,
+    /// The names the list has had, in lower case: one of them stays the site's, whoever else
+    /// announces it while its own source is off.
+    sites: BTreeSet<String>,
+}
+
+impl Beside {
+    fn new(fallback: MdnsFallback, interface: Option<Ipv4Addr>) -> Beside {
+        Beside {
+            fallback,
+            interface,
+            state: Mutex::default(),
+        }
+    }
+
+    /// Starts or ends listening on the network, as it is wanted now; `list`: there is a
+    /// Discovery Server (without one the browser itself listens there). Called by the
+    /// browser's thread alone, at every turn.
+    fn look(&self, list: bool) {
+        let mut s = self.state.lock_ok();
+        if !list || !self.fallback.is_on() {
+            let ended = s.network.take();
+            s.tried = None;
+            // (Waited for with the lock let go.)
+            drop(s);
+            drop(ended);
+            return;
+        }
+        if s.network.is_some() || s.tried.is_some_and(|t| t.elapsed() < BESIDE_RETRY) {
+            return;
+        }
+        s.tried = Some(Instant::now());
+        drop(s);
+        let opened = shared(BrowserConfig {
+            interface: self.interface,
+            ..Default::default()
+        });
+        let mut s = self.state.lock_ok();
+        match opened {
+            Ok(b) => (s.network, s.said) = (Some(b), false),
+            Err(e) => {
+                if !std::mem::replace(&mut s.said, true) {
+                    crate::log::log(&format!(
+                        "sources on the local network can't be looked for beside the site's: {e}; tried again"
+                    ));
+                }
+            }
+        }
+    }
+
+    /// The list answered, with the sources of these names (in lower case).
+    fn listed<'a>(&self, names: impl Iterator<Item = &'a String>) {
+        let mut s = self.state.lock_ok();
+        s.answered = true;
+        for n in names {
+            if s.sites.len() < MAX_SITE_NAMES && !s.sites.contains(n) {
+                s.sites.insert(n.clone());
+            }
+        }
+    }
+
+    /// Puts what only the local network has behind `all`.
+    fn add(&self, all: &mut Vec<(Source, FoundBy)>) {
+        let network = self.state.lock_ok().network.clone();
+        if let Some(b) = network {
+            self.add_of(all, b.sources());
+        }
+    }
+
+    /// [`add`](Self::add), of the sources `network` heard there.
+    fn add_of(&self, all: &mut Vec<(Source, FoundBy)>, network: Vec<Source>) {
+        let s = self.state.lock_ok();
+        if !s.answered || !self.fallback.is_on() {
+            return;
+        }
+        let have: BTreeSet<String> = all.iter().map(|(x, _)| x.name.to_lowercase()).collect();
+        let strangers = network.into_iter().filter(|x| {
+            let name = x.name.to_lowercase();
+            !have.contains(&name) && !s.sites.contains(&name)
+        });
+        all.extend(strangers.map(|x| (x, FoundBy::LocalNetwork)));
+    }
+}
+
 /// What the application sees, as the browser's thread keeps it.
 #[derive(Default)]
 struct Shown {
-    list: Arc<Mutex<BTreeMap<String, Source>>>,
+    list: Arc<Mutex<BTreeMap<String, Seen>>>,
     events: Arc<(
         Mutex<std::collections::VecDeque<SourceEvent>>,
         std::sync::Condvar,
     )>,
     /// The sources found the way they are looked for now.
-    found: BTreeMap<String, Source>,
+    found: BTreeMap<String, Seen>,
     /// Those from before the last change of that way, not found the new way yet: still
     /// shown, until `until` once the new way has answered. (The other programs of the site
     /// sign up at a new Discovery Server at their own pace.)
-    held: BTreeMap<String, Source>,
+    held: BTreeMap<String, Seen>,
     until: Option<Instant>,
+    /// What is told which names the list has.
+    beside: Option<Arc<Beside>>,
 }
 
 impl Shown {
-    /// The sources are looked for another way from now on.
+    /// The sources are looked for another way from now on, or the same way anew.
     fn switch(&mut self) {
         self.held = self.list.lock_ok().clone();
         self.found.clear();
@@ -226,9 +358,21 @@ impl Shown {
         }
     }
 
-    /// These are the sources found now.
-    fn publish(&mut self, now: impl Iterator<Item = Source>) {
-        self.found = now.map(|s| (s.name.to_lowercase(), s)).collect();
+    /// The local network looked at beside the Discovery Server's list, where that is asked
+    /// for; `list`: there is one. Called at every turn.
+    fn look_beside(&self, list: bool) {
+        if let Some(b) = &self.beside {
+            b.look(list);
+        }
+    }
+
+    /// These are the sources found now, in the Discovery Server's list (`listed`) or by mDNS.
+    fn publish(&mut self, now: impl Iterator<Item = Source>, listed: bool) {
+        let seen = |source: Source| (source.name.to_lowercase(), Seen { source, listed });
+        self.found = now.map(seen).collect();
+        if listed && let Some(b) = &self.beside {
+            b.listed(self.found.keys());
+        }
         // (Found: gone once it is no longer.)
         self.held.retain(|k, _| !self.found.contains_key(k));
         self.answered();
@@ -244,14 +388,16 @@ impl Shown {
         let mut ev = Vec::new();
         for (k, s) in &new {
             match l.get(k) {
-                None => ev.push(SourceEvent::Added(s.clone())),
-                Some(old) if old != s => ev.push(SourceEvent::Changed(s.clone())),
+                None => ev.push(SourceEvent::Added(s.source.clone())),
+                Some(old) if old.source != s.source => {
+                    ev.push(SourceEvent::Changed(s.source.clone()))
+                }
                 _ => {}
             }
         }
         for (k, s) in l.iter() {
             if !new.contains_key(k) {
-                ev.push(SourceEvent::Removed(s.clone()));
+                ev.push(SourceEvent::Removed(s.source.clone()));
             }
         }
         *l = new;
@@ -271,17 +417,25 @@ impl Browser {
     /// background, and the IDN Node's looked up again.)
     pub fn start(cfg: BrowserConfig) -> io::Result<Self> {
         let list = ListServer::of(cfg.discovery_server.as_deref(), cfg.secure.as_ref())?;
-        Self::on(cfg.interface, list)
+        Self::on(cfg.interface, list, cfg.mdns_fallback)
     }
 
-    /// [`Browser::start`] with the list it is to use.
-    pub(super) fn on(interface: Option<Ipv4Addr>, list: ListServer) -> io::Result<Self> {
+    /// [`Browser::start`] with the list it is to use, and [`BrowserConfig::mdns_fallback`].
+    pub(super) fn on(
+        interface: Option<Ipv4Addr>,
+        list: ListServer,
+        fallback: Option<MdnsFallback>,
+    ) -> io::Result<Self> {
         let mut follow = Follow::new(list);
         let mut there = follow.there();
         let mut querier = (!there)
             .then(|| MdnsQuerier::open(&BrowseOptions { interface }))
             .transpose()?;
-        let mut shown = Shown::default();
+        let beside = fallback.map(|f| Arc::new(Beside::new(f, interface)));
+        let mut shown = Shown {
+            beside: beside.clone(),
+            ..Shown::default()
+        };
         let (list, events) = (shown.list.clone(), shown.events.clone());
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
@@ -299,20 +453,58 @@ impl Browser {
             })
         };
         Ok(Browser {
+            beside,
             list,
             events,
             _worker: idn_common::worker::Worker::from_parts(stop, thread),
         })
     }
 
-    /// The sources currently visible, in no particular order.
+    /// The sources currently visible, in no particular order. With a Discovery Server these
+    /// are the site's alone ([`sources_found`](Self::sources_found) has the others too).
     pub fn sources(&self) -> Vec<Source> {
-        self.list.lock_ok().values().cloned().collect()
+        let list = self.list.lock_ok();
+        list.values().map(|s| s.source.clone()).collect()
     }
 
-    /// The source of that full name (in any case), if it is visible.
-    pub(crate) fn named(&self, full_name: &str) -> Option<Source> {
-        self.list.lock_ok().get(&full_name.to_lowercase()).cloned()
+    /// The sources to pick from, each with where it was found: those of
+    /// [`sources`](Self::sources), then, with [`BrowserConfig::mdns_fallback`] on, those the
+    /// site's list doesn't have and that only announce themselves on the local network
+    /// ([`FoundBy::LocalNetwork`]). A name the list has, or has had since the browser was
+    /// started, is the site's: whoever else announces it isn't here. Show where each was
+    /// found: one from the local network is not known to the site, and is received without
+    /// its encryption. ([`recv`](Self::recv) tells of changes in [`sources`](Self::sources)
+    /// only.)
+    pub fn sources_found(&self) -> Vec<(Source, FoundBy)> {
+        let by = |s: &Seen| match s.listed {
+            true => FoundBy::Site,
+            false => FoundBy::LocalNetwork,
+        };
+        let mut all: Vec<(Source, FoundBy)> = {
+            let list = self.list.lock_ok();
+            list.values().map(|s| (s.source.clone(), by(s))).collect()
+        };
+        if let Some(b) = &self.beside {
+            b.add(&mut all);
+        }
+        all
+    }
+
+    /// Whether the Discovery Server's list has answered since the browser was started: what
+    /// [`sources`](Self::sources) lacks then, the site doesn't have. Known only with
+    /// [`BrowserConfig::mdns_fallback`] given, on or off.
+    pub fn list_answered(&self) -> bool {
+        let beside = self.beside.as_ref();
+        beside.is_some_and(|b| b.state.lock_ok().answered)
+    }
+
+    /// The source of that full name (in any case), if it is visible, and whether the Discovery
+    /// Server's list had it as it was last found (else mDNS: one found so stays visible for a
+    /// while after a Discovery Server is there).
+    pub(crate) fn named(&self, full_name: &str) -> Option<(Source, bool)> {
+        let list = self.list.lock_ok();
+        let seen = list.get(&full_name.to_lowercase())?;
+        Some((seen.source.clone(), seen.listed))
     }
 
     /// The next change, waiting up to `timeout`; `None` if nothing changed meanwhile.
@@ -336,6 +528,7 @@ fn look_in_list(stop: &AtomicBool, follow: &mut Follow, shown: &mut Shown) {
     let mut current: BTreeMap<String, Source> = BTreeMap::new();
     while !stop.load(Ordering::Relaxed) && !follow.moved() {
         shown.turn();
+        shown.look_beside(true);
         // Short waits that notice `stop`: dropping the browser doesn't hang while the server
         // is unreachable.
         let watcher = follow
@@ -351,6 +544,7 @@ fn look_in_list(stop: &AtomicBool, follow: &mut Follow, shown: &mut Shown) {
                 return;
             }
             shown.turn();
+            shown.look_beside(true);
             match w.next_change() {
                 Ok(Some(ds::SourceChange::All(v))) => {
                     current = v.into_iter().map(|s| (s.name.to_lowercase(), s)).collect()
@@ -373,8 +567,13 @@ fn look_in_list(stop: &AtomicBool, follow: &mut Follow, shown: &mut Shown) {
                 Err(e) if crate::transport::is_poll_timeout(&e) => continue,
                 Err(_) => break,
             }
-            shown.publish(current.values().cloned());
+            shown.publish(current.values().cloned(), true);
         }
+        // The connection is lost, as when the server starts again at the same address: it has
+        // an empty list then, until the programs of the site have signed up again, each at its
+        // own pace. What was shown is held meanwhile, as over a move to another server.
+        shown.switch();
+        current.clear();
         follow.wait(stop, Duration::from_secs(1));
     }
 }
@@ -409,7 +608,7 @@ fn look_with_mdns(
             }
         }
     };
-    let mut watch = interface.is_none().then(ifaces::Watch::start);
+    let mut watch = ifaces::Watch::start();
     let mut cache = Cache::preferring(interface);
     let mut next_query = Instant::now();
     // At start 1 s apart, doubling (RFC 6762 §5.2), then every 5 s: a deliberate exception to
@@ -427,7 +626,8 @@ fn look_with_mdns(
         let now = Instant::now();
         let mut moved = false;
         shown.turn();
-        if watch.as_mut().is_some_and(ifaces::Watch::due) {
+        shown.look_beside(false);
+        if watch.due() {
             let had = q.ifaces.clone();
             if q.refresh() {
                 // A new network: query it at the start-up pace.
@@ -453,7 +653,8 @@ fn look_with_mdns(
         // say again what is known, and anyone can send them.
         let changed = cache.expire(EXPIRY) | cache.take_changed() | moved;
         if publishing.due(changed, now) {
-            shown.publish(cache.sources().into_iter().filter(|s| s.addr.is_some()));
+            let found = cache.sources().into_iter();
+            shown.publish(found.filter(|s| s.addr.is_some()), false);
         }
         if cache.limited() > limited.0
             && limited
@@ -588,16 +789,16 @@ mod tests {
     fn what_was_shown_is_held_over_a_change() {
         let names = |s: &Shown| s.list.lock_ok().keys().cloned().collect::<Vec<_>>();
         let mut s = Shown::default();
-        s.publish([source("A (x)"), source("B (x)")].into_iter());
+        s.publish([source("A (x)"), source("B (x)")].into_iter(), false);
         s.events.0.lock_ok().clear();
         s.switch();
         s.turn();
         assert_eq!(names(&s), ["a (x)", "b (x)"], "no answer yet");
-        s.publish([].into_iter());
+        s.publish([].into_iter(), true);
         assert_eq!(names(&s), ["a (x)", "b (x)"], "an empty answer");
-        s.publish([source("B (x)"), source("C (x)")].into_iter());
+        s.publish([source("B (x)"), source("C (x)")].into_iter(), true);
         assert_eq!(names(&s), ["a (x)", "b (x)", "c (x)"]);
-        s.publish([source("C (x)")].into_iter());
+        s.publish([source("C (x)")].into_iter(), true);
         assert_eq!(names(&s), ["a (x)", "c (x)"], "found, then gone");
         s.until = Some(Instant::now());
         s.turn();
@@ -611,5 +812,70 @@ mod tests {
                 SourceEvent::Removed(source("A (x)")),
             ]
         );
+    }
+
+    /// Beside the list's sources, those only on the local network are there to pick from, each
+    /// marked so: not before the list has answered, not with the fallback off, and never one
+    /// whose name the list has or has had.
+    #[test]
+    fn the_local_networks_sources_are_beside_the_sites() {
+        let fallback = MdnsFallback::new(true);
+        let beside = Arc::new(Beside::new(fallback.clone(), None));
+        let mut s = Shown {
+            beside: Some(beside.clone()),
+            ..Shown::default()
+        };
+        let network = || {
+            vec![
+                source("cam (1)"),
+                source("CAM (Old)"),
+                source("STRANGER (x)"),
+            ]
+        };
+        let found = || {
+            let mut all = vec![(source("CAM (1)"), FoundBy::Site)];
+            beside.add_of(&mut all, network());
+            let named = |(s, by): (Source, FoundBy)| format!("{} {}", s.name, by.name());
+            all.into_iter().map(named).collect::<Vec<_>>()
+        };
+        assert_eq!(found(), ["CAM (1) site"], "the list hasn't answered");
+        s.publish([source("CAM (1)"), source("CAM (Old)")].into_iter(), true);
+        // (The site's source is off.)
+        s.publish([source("CAM (1)")].into_iter(), true);
+        let both = ["CAM (1) site", "STRANGER (x) local_network"];
+        assert_eq!(found(), both);
+        // The list away for a moment.
+        s.switch();
+        assert_eq!(found(), both);
+        // The site's own list has none of it.
+        assert!(!s.list.lock_ok().contains_key("stranger (x)"));
+        fallback.set(false);
+        assert_eq!(found(), ["CAM (1) site"]);
+    }
+
+    /// A source found by mDNS and held once there is a Discovery Server isn't the list's, until
+    /// the list has it; the list's own stays the list's while it is held. That alone is no change
+    /// of the source.
+    #[test]
+    fn what_is_held_says_where_it_was_found() {
+        let listed = |s: &Shown| -> Vec<bool> {
+            let list = s.list.lock_ok();
+            list.values().map(|seen| seen.listed).collect()
+        };
+        let mut s = Shown::default();
+        s.publish([source("A (x)"), source("B (x)")].into_iter(), false);
+        s.switch();
+        assert_eq!(listed(&s), [false, false]);
+        s.publish([].into_iter(), true);
+        assert_eq!(listed(&s), [false, false], "held");
+        s.events.0.lock_ok().clear();
+        s.publish([source("B (x)")].into_iter(), true);
+        assert_eq!(listed(&s), [false, true]);
+        assert!(s.events.0.lock_ok().is_empty());
+        s.switch();
+        s.publish([source("A (x)")].into_iter(), false);
+        assert_eq!(listed(&s), [false, true], "held, of the list");
+        s.publish([source("B (x)")].into_iter(), false);
+        assert_eq!(listed(&s), [false], "the network's now");
     }
 }

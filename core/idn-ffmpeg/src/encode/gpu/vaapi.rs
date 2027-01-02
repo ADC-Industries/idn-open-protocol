@@ -3,8 +3,9 @@
 //! Y and interleaved CbCr planes imported into the application's Vulkan device as render
 //! targets (once per surface of the encoder's pool), and drawn from the picture's planar
 //! Y'CbCr, scaled to the encoder's size on the way (bilinear, averaged below half size;
-//! 4:2:2 or 4:2:0 in, NV12 out). Nothing comes to the CPU's memory: a 2160p recording read 17 MB back and wrote
-//! 12 MB into the surface each frame before, and converted it to NV12 on the CPU.
+//! 4:2:2 or 4:2:0 in, NV12 out, or P010 for an encoder of 10 bits). Nothing
+//! comes to the CPU's memory: a 2160p recording read 17 MB back and wrote 12 MB into the
+//! surface each frame before, and converted it to NV12 on the CPU.
 
 use crate::dmabuf::{Shape, import};
 use crate::ffi;
@@ -12,6 +13,7 @@ use crate::gpu_convert::err;
 use crate::surfaces::Surfaces;
 use ffmpeg_sys_next as ff;
 use idn_open_protocol::gpu::{self, Bind, GpuHandIn, GpuPicture};
+use idn_open_protocol::picture::Depth;
 use std::io;
 
 const DRAW_WGSL: &str = r#"
@@ -52,11 +54,50 @@ fn fs_c(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// As [`DRAW_WGSL`], for P010's planes: targets of whole numbers, no driver's rounding
+/// between.
+const DRAW10_WGSL: &str = r#"
+struct P { yoff: u32, yrow: u32, sw: u32, sh: u32, cboff: u32, croff: u32, crow: u32, scw: u32, sch: u32, dw: u32, dh: u32, wide: u32 };
+@group(0) @binding(0) var<storage, read> src: array<u32>;
+@group(0) @binding(1) var<uniform> p: P;
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((i << 1u) & 2u);
+    let y = f32(i & 2u);
+    return vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_y(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<u32> {
+    return vec4<u32>(luma(u32(pos.x), u32(pos.y)), 0u, 0u, 1u);
+}
+
+@fragment
+fn fs_c(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<u32> {
+    let x = u32(pos.x);
+    let y = u32(pos.y);
+    return vec4<u32>(chroma(p.cboff, x, y), chroma(p.croff, x, y), 0u, 1u);
+}
+"#;
+
+/// The textures a surface's Y and CbCr planes are imported as.
+fn plane_formats(surface: Depth) -> (wgpu::TextureFormat, wgpu::TextureFormat) {
+    use wgpu::TextureFormat as F;
+    match surface {
+        Depth::Eight => (F::R8Unorm, F::Rg8Unorm),
+        // (No optional feature of the device's, as R16Unorm would be.)
+        Depth::Sixteen => (F::R16Uint, F::Rg16Uint),
+    }
+}
+
 pub(crate) struct VaWriter {
     // (First: let go before the rest.)
     /// Each surface's Y and CbCr planes as render targets, by surface.
     surfaces: Surfaces<usize, (wgpu::Texture, wgpu::Texture)>,
     hand: GpuHandIn,
+    /// The encoder's surfaces: NV12 (8 bits), or P010.
+    surface: Depth,
     luma: wgpu::RenderPipeline,
     chroma: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
@@ -68,14 +109,19 @@ pub(crate) struct VaWriter {
 unsafe impl Send for VaWriter {}
 
 impl VaWriter {
-    /// On `hand`'s device, which must import DMA-BUF.
-    pub(crate) fn new(hand: &GpuHandIn) -> io::Result<VaWriter> {
+    /// On `hand`'s device, which must import DMA-BUF; for surfaces of NV12, or of P010
+    /// ([`Depth::Sixteen`]).
+    pub(crate) fn new(hand: &GpuHandIn, surface: Depth) -> io::Result<VaWriter> {
         if !idn_open_protocol::gpu::imports_dmabuf(&hand.device) {
             return Err(err("this device doesn't import DMA-BUF"));
         }
         let d = &hand.device;
         let label = "into the encoder";
-        let module = gpu::shader(d, label, super::shader(DRAW_WGSL));
+        let own = match surface {
+            Depth::Eight => DRAW_WGSL,
+            Depth::Sixteen => DRAW10_WGSL,
+        };
+        let module = gpu::shader(d, label, super::shader(own, surface));
         let layout = gpu::bind_layout(
             d,
             Some(label),
@@ -92,8 +138,9 @@ impl VaWriter {
             };
             gpu::render_pipeline(d, label, &module, &layout, fs, target)
         };
-        let luma = pipeline("fs_y", wgpu::TextureFormat::R8Unorm);
-        let chroma = pipeline("fs_c", wgpu::TextureFormat::Rg8Unorm);
+        let (y, c) = plane_formats(surface);
+        let luma = pipeline("fs_y", y);
+        let chroma = pipeline("fs_c", c);
         let params = d.create_buffer(&wgpu::BufferDescriptor {
             label: Some("into the encoder"),
             size: 48,
@@ -103,6 +150,7 @@ impl VaWriter {
         Ok(VaWriter {
             surfaces: Surfaces::new(),
             hand: hand.clone(),
+            surface,
             luma,
             chroma,
             layout,
@@ -110,8 +158,8 @@ impl VaWriter {
         })
     }
 
-    /// `pic` drawn into the encoder's surface `hw` (VA-API, NV12) of `size`, the GPU done
-    /// with it on return.
+    /// `pic` drawn into the encoder's surface `hw` (VA-API, NV12 or P010 as the writer is
+    /// for) of `size`, the GPU done with it on return.
     pub(crate) fn write(
         &mut self,
         hw: &ffi::Frame,
@@ -119,8 +167,8 @@ impl VaWriter {
         (dw, dh): (usize, usize),
     ) -> io::Result<()> {
         let (dw, dh) = (dw as u32, dh as u32);
-        let mut words = super::sample_params(pic, (dw, dh))?.to_vec();
-        words.push(0);
+        let mut words = super::sample_params(pic, (dw, dh), self.surface)?.to_vec();
+        words.push(super::wide(pic));
         // SAFETY: FFmpeg calls on a live surface; the DRM mapping lives until the GPU's
         // work on it is waited for.
         unsafe {
@@ -143,28 +191,19 @@ impl VaWriter {
             if ff::av_hwframe_map(m.0, f, flags) < 0 {
                 return Err(err("mapping an encoder surface as DMA-BUF"));
             }
-            let hand = &self.hand;
+            let (hand, of) = (&self.hand, self.surface);
             let (ty, tc) = self.surfaces.get(surface, || {
                 let d = &*((*m.0).data[0] as *const ff::AVDRMFrameDescriptor);
-                let (planes, shape) = crate::dmabuf::planes(d)?;
-                if shape != Shape::SemiPlanar || planes.len() < 2 {
-                    return Err(err(format!("an encoder surface laid out as {shape:?}")));
+                let (planes, shape, depth) = crate::dmabuf::planes(d)?;
+                if (shape, depth) != (Shape::SemiPlanar, of) || planes.len() < 2 {
+                    return Err(err(format!(
+                        "an encoder surface laid out as {shape:?}, {depth:?} bits a sample"
+                    )));
                 }
+                let (fy, fc) = plane_formats(of);
                 let (cw, ch) = (dw.div_ceil(2), dh.div_ceil(2));
-                let ty = import(
-                    hand,
-                    &planes[0],
-                    wgpu::TextureFormat::R8Unorm,
-                    (dw, dh),
-                    true,
-                )?;
-                let tc = import(
-                    hand,
-                    &planes[1],
-                    wgpu::TextureFormat::Rg8Unorm,
-                    (cw, ch),
-                    true,
-                )?;
+                let ty = import(hand, &planes[0], fy, (dw, dh), true)?;
+                let tc = import(hand, &planes[1], fc, (cw, ch), true)?;
                 Ok((ty, tc))
             })?;
             let bytes = super::param_bytes(&words);

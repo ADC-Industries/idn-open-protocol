@@ -48,6 +48,8 @@ struct Rx {
     /// how they met their moments.
     by_time: bool,
     timing: timing::Timing,
+    /// How old its pictures are as they are shown.
+    ages: timing::ShownAges,
 }
 
 impl Rx {
@@ -386,6 +388,7 @@ impl App {
             }),
             secure: base.secure.clone(),
             discovery_server: base.discovery_server.clone(),
+            mdns_fallback: base.mdns_fallback.clone(),
             gpu: self.renderer.as_ref().map(|r| r.hand_in()),
             gpu_software: self.renderer.as_ref().is_some_and(|r| r.software),
             gpu_errors: self.gpu_errors(),
@@ -410,6 +413,7 @@ impl App {
             with,
             by_time: lead.is_some(),
             timing: timing::Timing::default(),
+            ages: timing::ShownAges::default(),
         })
     }
 
@@ -677,6 +681,15 @@ impl App {
     /// wall's pictures by time (§D.8.7): the one due by the next refresh, if a new one is;
     /// while the refreshes aren't known, the newest whose moment has come.
     pub(crate) fn commands_picture(&mut self) -> Option<receive::Picture> {
+        self.commands_picture_for(None)
+    }
+
+    /// [`commands_picture`](Self::commands_picture) for the refresh a steered screen is to
+    /// make, with its period.
+    pub(crate) fn commands_picture_for(
+        &mut self,
+        steered: Option<(Instant, Duration)>,
+    ) -> Option<receive::Picture> {
         let ch = self.cmd.as_mut()?;
         if ch
             .next
@@ -688,10 +701,17 @@ impl App {
             old.stop();
         }
         ch.planned = None;
-        let rx = ch.shown.as_ref()?;
+        let rx = ch.shown.as_mut()?;
+        let now = Instant::now();
+        // When it is on the screen: the refresh it is drawn for, where that is known.
+        let mut shown = now;
         let p = match &self.paced {
             Some(c) if rx.by_time => {
-                let target = c.target(Instant::now());
+                rx.latest.on_grid(steered);
+                let target = match steered {
+                    Some((r, p)) => Target::Refresh(r, p),
+                    None => c.target(now),
+                };
                 let due = match target {
                     Target::Now(t) => Some((t, Duration::ZERO)),
                     Target::Refresh(r, p) => Some((r, p)),
@@ -700,13 +720,17 @@ impl App {
                 let got = rx.latest.take_due(due);
                 if let (Some((_, Some(at))), Target::Refresh(r, p)) = (&got, target) {
                     ch.planned = Some((*at, r, p));
+                    shown = r;
                 }
                 got.map(|(p, _)| p)
             }
             _ => rx.latest.take(),
         };
-        if p.is_some() {
+        if let Some(p) = &p {
             ch.shown_count += 1;
+            if let Some(came) = p.came {
+                rx.ages.note(now, shown, came);
+            }
         }
         p
     }
@@ -735,6 +759,23 @@ impl App {
                 .flatten()
                 .any(|r| r.by_time)
         })
+    }
+
+    /// Whether the feed shown has pictures shown by time, and how many a second it says it
+    /// has: what the screen's refreshes are steered for.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn commands_rate(&self) -> (bool, Option<f64>) {
+        let shown = self.cmd.as_ref().and_then(|ch| ch.shown.as_ref());
+        shown.filter(|r| r.by_time).map_or((false, None), |r| {
+            let seen = r.link.seen.lock_ok();
+            (seen.pictures > 0, seen.frame_rate)
+        })
+    }
+
+    /// How the screen's refreshes are to be put in step with the site clock.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn commands_genlock(&self) -> crate::proto::Genlock {
+        (self.cmd.as_ref()).map_or_else(Default::default, |ch| ch.settings.genlock)
     }
 
     /// When to draw next for pictures by time while the screen's refreshes aren't known:
@@ -779,7 +820,7 @@ impl App {
         let (still, mode, showing) = to_draw(ch, showing, now);
         let changed = set_renderer(ch, &mut self.renderer, still, mode, now);
         // The status: at once when it changes, else each second with the figures.
-        let status = status_now(
+        let mut status = status_now(
             ch,
             (state, showing),
             attempts,
@@ -788,6 +829,7 @@ impl App {
             &self.renderer,
             now,
         );
+        status.stats.genlock = Some(self.genlock.told(idn_open_protocol::ptp::mono_ns()));
         say_status(ch, status, now);
         if changed {
             self.redraw();

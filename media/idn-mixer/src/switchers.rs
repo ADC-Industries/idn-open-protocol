@@ -44,10 +44,12 @@ pub fn feeds_xml(feeds: &[(String, [usize; 2])]) -> String {
 
 /// How late the desk's own processing makes each channel of an output, ms, in their order,
 /// as the metadata that output sends (idn-switcher.md §S.28): a switcher holds that sound
-/// back so much less.
-pub fn late_xml(ms: impl Iterator<Item = f64>) -> String {
+/// back so much less. `last`: what the desk's last stage adds to each of them, ms, and is not
+/// in `ms`. The numbers the sound goes out with have that already, so only a receiver that
+/// can't play by them takes it off too.
+pub fn late_xml(ms: impl Iterator<Item = f64>, last: f64) -> String {
     let ms: Vec<String> = ms.map(|v| v.to_string()).collect();
-    format!("<idn_late ms=\"{}\"/>", ms.join(","))
+    format!("<idn_late ms=\"{}\" last=\"{last}\"/>", ms.join(","))
 }
 
 /// How long an output may be gone before its inputs, unused, are given back.
@@ -206,8 +208,8 @@ mod tests {
             x,
             "<idn_feeds feeds=\"PC (Switcher)=36,37&#10;PC (A&amp;B)=0,1\"/>"
         );
-        let x = late_xml([0.0, 20.0, 5.33].into_iter());
-        assert_eq!(x, "<idn_late ms=\"0,20,5.33\"/>");
+        let x = late_xml([0.0, 20.0, 5.33].into_iter(), 1.0);
+        assert_eq!(x, "<idn_late ms=\"0,20,5.33\" last=\"1\"/>");
     }
 
     #[test]

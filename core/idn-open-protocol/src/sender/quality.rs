@@ -23,6 +23,38 @@ impl Regions {
     }
 }
 
+/// How far apart the qualities `adapt/1` gives receivers are by default
+/// (`IDN_QUALITY_STEP`): what one second of trouble takes off.
+const QUALITY_STEP: u8 = 4;
+
+/// The largest `IDN_QUALITY_STEP`.
+const QUALITY_STEP_MAX: u8 = 20;
+
+/// The step between the qualities of [`shared_quality`]: `IDN_QUALITY_STEP` (1-20; 1: any
+/// quality), else [`QUALITY_STEP`]; read once per process.
+fn quality_step() -> u8 {
+    static STEP: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *STEP.get_or_init(|| {
+        quality_step_from(idn_common::switches::value("IDN_QUALITY_STEP").as_deref())
+    })
+}
+
+/// [`quality_step`] from the setting's text, if any.
+pub(super) fn quality_step_from(v: Option<&str>) -> u8 {
+    v.and_then(|v| v.trim().parse::<u8>().ok())
+        .map_or(QUALITY_STEP, |n| n.clamp(1, QUALITY_STEP_MAX))
+}
+
+/// The quality a receiver that may have `q` is sent: the next lower of a few the output's
+/// receivers have in common, `step` apart from `max` down to `floor`. Receivers on their way
+/// down or up at their own moments were each at a quality of their own, and each picture
+/// was encoded for each of them.
+pub(super) fn shared_quality(q: u8, max: u8, floor: u8, step: u8) -> u8 {
+    let below = max.saturating_sub(q).div_ceil(step.max(1));
+    max.saturating_sub(below.saturating_mul(step.max(1)))
+        .max(floor.min(q))
+}
+
 impl Adapt {
     pub(super) fn new(quality: u8, floor: u8) -> Self {
         let max = quality as f64;
@@ -38,6 +70,17 @@ impl Adapt {
 
     pub(super) fn quality(&self) -> u8 {
         self.q.round() as u8
+    }
+
+    /// [`quality`](Self::quality) as its pictures are encoded: one other receivers have too.
+    pub(super) fn shared(&self) -> u8 {
+        let whole = |q: f64| q.round() as u8;
+        shared_quality(
+            self.quality(),
+            whole(self.max),
+            whole(self.floor),
+            quality_step(),
+        )
     }
 
     /// Once a second: trouble since the last look lowers quality, a clean spell raises it.

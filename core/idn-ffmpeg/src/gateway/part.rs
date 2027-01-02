@@ -124,7 +124,14 @@ impl Part {
             // sound not come) carries on from the other's time (from
             // i64::MIN, and the sound after the pause was lost).
             let at = |i: usize| (self.last[i] != i64::MIN).then(|| self.last[i] + self.dur[i]);
-            let (v, a) = (at(0), at(1));
+            let (mut v, a) = (at(0), at(1));
+            // Pictures still to come when it was resumed are lost: the last one stands
+            // until the sound's end, or all after it would come that much early.
+            if let (Some(shown), Some(end)) = (v, self.sound_end())
+                && end - shown > PAUSE_SLACK
+            {
+                v = Some(end);
+            }
             let rate = self.rate;
             self.resume = Some((
                 v.or(a.map(|a| a * 90_000 / rate)).unwrap_or(0),
@@ -135,6 +142,28 @@ impl Part {
             self.recent_audio.clear();
             self.passed = 0;
         }
+    }
+
+    /// The sound's end in the pictures' time (90 kHz), once both have been written.
+    fn sound_end(&self) -> Option<i64> {
+        self.base?;
+        (self.last[0] != i64::MIN && self.last[1] != i64::MIN)
+            .then(|| (self.last[1] + self.dur[1]) * 90_000 / self.rate)
+    }
+
+    /// The pictures written end a picture or more before the sound does: an encoder gives
+    /// them out later than the sound.
+    pub(super) fn pictures_behind(&self) -> bool {
+        self.sound_end()
+            .is_some_and(|end| self.last[0] + 2 * self.dur[0] <= end)
+    }
+
+    /// `p` is a picture of a time whose sound is written.
+    pub(super) fn owes(&self, p: &Pkt) -> bool {
+        let Some((base, _)) = self.base.filter(|_| p.video) else {
+            return false;
+        };
+        self.sound_end().is_some_and(|end| p.pts - base < end)
     }
 
     fn held_max(&self) -> usize {
@@ -290,6 +319,9 @@ impl Part {
         Ok(())
     }
 }
+
+/// How far (90 kHz) the pictures may end before the sound at a pause: a fifth of a second.
+const PAUSE_SLACK: i64 = 18_000;
 
 /// Keyframes a part passes over, at most, waiting for one whose sound packet has come.
 const MAX_PASSED: u32 = 3;
@@ -553,5 +585,48 @@ mod tests {
             .expect("sound after the pause");
         assert_eq!(first_a.1, (last_v + 3_000) * 48_000 / 90_000);
         assert!(first_v.1 >= last_v + 3_000 && first_v.1 < last_v + 3_000 + 3_000);
+    }
+
+    /// A pause with the encoder ten pictures behind the sound: those are still the part's,
+    /// what comes later isn't, and resumed before they came, the sound and the pictures go on
+    /// together all the same.
+    #[test]
+    fn a_pause_waits_for_the_pictures_in_the_encoder() {
+        let mut part = Part::new(0, 48_000);
+        let mut w = Written::default();
+        let mut wait = Vec::new();
+        for p in program(1) {
+            // The last ten pictures haven't come.
+            if p.video && p.pts >= 20 * 3_000 {
+                wait.push(p);
+                continue;
+            }
+            part.take(p, true, SplitAt::default(), true, &mut w)
+                .unwrap();
+        }
+        assert!(part.pictures_behind());
+        assert!(wait.iter().all(|p| part.owes(p)));
+        assert!(!part.owes(&pkt(true, 2 * 90_000, true)));
+        assert!(!part.owes(&pkt(false, 0, true)), "sound is never late");
+        let end = part.sound_end().unwrap();
+        for p in wait {
+            part.take(p, true, SplitAt::default(), true, &mut w)
+                .unwrap();
+        }
+        assert!(!part.pictures_behind());
+
+        // The same, resumed at once.
+        let mut part = Part::new(0, 48_000);
+        for p in program(1) {
+            if !p.video || p.pts < 20 * 3_000 {
+                part.take(p, true, SplitAt::default(), true, &mut w)
+                    .unwrap();
+            }
+        }
+        part.pause();
+        let (v, a) = part.resume.unwrap();
+        assert_eq!(v, end);
+        assert_eq!(v, a * 90_000 / 48_000);
+        assert!(!part.pictures_behind() && !part.owes(&pkt(true, 0, true)));
     }
 }

@@ -212,7 +212,7 @@ fn bytes(p: &Picture) -> usize {
         Kind::Rgba(v) => v.len(),
         Kind::Planes { y, cb, cr, .. } => y.len() + cb.len() + cr.len(),
         // (Not in this memory; never read from a file.)
-        Kind::Gpu { .. } | Kind::GpuRgba(_) => 0,
+        Kind::Gpu { .. } | Kind::GpuRgba(_) | Kind::GpuRgb10(_) => 0,
     }
 }
 
@@ -248,6 +248,7 @@ pub fn decode(bytes: &[u8]) -> Result<Picture, String> {
         width: w as u32,
         height: h as u32,
         kind: Kind::Rgba(rgba),
+        came: None,
     })
 }
 
@@ -370,6 +371,7 @@ pub fn test_pattern(width: u32, height: u32) -> Picture {
         width: w as u32,
         height: h as u32,
         kind: Kind::Rgba(out),
+        came: None,
     }
 }
 

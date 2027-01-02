@@ -3,6 +3,7 @@
 
 use super::*;
 pub use idn_sound::delay::NetWait;
+use idn_sound::safety::Safety;
 
 /// What can go wrong.
 #[derive(Debug, Clone, PartialEq)]
@@ -206,6 +207,11 @@ pub struct Config {
     /// nothing is said); or a fixed time, never more or less. No frame is counted in, and
     /// more than 1 s counts as 1 s. What comes later is covered and counted late.
     pub net_wait: NetWait,
+    /// How much of the wait for the network (the frame itself is not counted) is waited on
+    /// top, percent (0 to 50; 5 if nothing is said), and never less than 0.3 ms: a packet a
+    /// little later than was learned is still heard. 0: the 0.3 ms alone. With a fixed
+    /// [`Config::net_wait`] it is those alone, and a ceiling holds for both together.
+    pub net_safety_pct: u32,
     /// The desk's UDP port to use instead of the description's (a port forwarded).
     pub udp_port: Option<u16>,
     /// How long [`Receiver::connect`] may take in all: the name looked up, the flow's
@@ -229,6 +235,7 @@ impl std::fmt::Debug for Config {
             multicast_interface,
             buffer_ms,
             net_wait,
+            net_safety_pct,
             udp_port,
             connect_timeout,
         } = self;
@@ -244,6 +251,7 @@ impl std::fmt::Debug for Config {
             .field("multicast_interface", multicast_interface)
             .field("buffer_ms", buffer_ms)
             .field("net_wait", net_wait)
+            .field("net_safety_pct", net_safety_pct)
             .field("udp_port", udp_port)
             .field("connect_timeout", connect_timeout)
             .finish()
@@ -264,6 +272,7 @@ impl Default for Config {
             multicast_interface: None,
             buffer_ms: 15.0,
             net_wait: NetWait::Ceiling(95_000_000),
+            net_safety_pct: Safety::USUAL_PCT,
             udp_port: None,
             connect_timeout: Duration::from_secs(5),
         }
@@ -274,7 +283,7 @@ impl Config {
     /// From JSON (the C ABI's): `desk`, `token`, `mix`, `transport` (`auto`, `unicast`,
     /// `multicast`), `ca_sha256`, `machine`, `plain`, `buffer_ms`, `net_wait`
     /// (`auto`, `ceiling`, `fixed`) and `net_wait_ms` (its figure: 0 to 1000),
-    /// `multicast_wait_ms`, `multicast_interface`, `udp_port`, `connect_timeout_ms`. A
+    /// `net_safety_pct` (0 to 50), `multicast_wait_ms`, `multicast_interface`, `udp_port`, `connect_timeout_ms`. A
     /// certificate to pin comes beside it ([`Trust::Certificate`]).
     pub fn from_json(v: &Value) -> Result<Config, Error> {
         let d = Config::default();
@@ -337,6 +346,14 @@ impl Config {
                         .ok_or_else(|| bad("net_wait_ms"))?,
                 };
                 NetWait::of(mode, ms).map_err(Error::Config)?
+            },
+            net_safety_pct: match &v["net_safety_pct"] {
+                Value::Null => d.net_safety_pct,
+                x => x
+                    .as_u64()
+                    .and_then(|pct| u32::try_from(pct).ok())
+                    .filter(|pct| *pct <= Safety::MOST_PCT)
+                    .ok_or_else(|| bad("net_safety_pct"))?,
             },
             udp_port: match &v["udp_port"] {
                 Value::Null => None,

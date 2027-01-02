@@ -11,6 +11,7 @@ use super::{
     Cmd, Control, Play, PlayerConfig, PlayerState, PlayerStatus, limit_reads, wait_stopped,
 };
 use crate::ffi::Demuxer;
+use crate::places::Places;
 use crate::{DecoderChoice, Ffmpeg, steps};
 use idn_common::backoff::Backoff;
 use idn_common::sync::LockOk as _;
@@ -47,6 +48,8 @@ pub struct Skipped {
     pub id: u64,
     pub path: String,
     pub error: String,
+    /// Which skip of the list's it was, counted from 1: the same item skipped again is another.
+    pub number: u64,
 }
 
 /// A file a list doesn't open, and why ([`ListConfig::refused`]).
@@ -213,7 +216,7 @@ impl ListPlayer {
             stop: Arc::default(),
             opening: Mutex::default(),
         });
-        let (o, c, first) = (out.clone(), ctl.clone(), items.clone());
+        let (o, c, first) = (Onto::new(out.clone()), ctl.clone(), items.clone());
         let opens: Opens = Box::new(opens);
         let thread = std::thread::Builder::new()
             .name("idn-list-player".into())
@@ -415,17 +418,34 @@ impl Playing {
     }
 }
 
-/// Starts `item` on `out`; `own_colour`: described as its file's colours and bits are;
+/// A list's output, and where its sound has got to on the sound clock's timeline: the next
+/// item's goes on from there.
+pub(super) struct Onto {
+    out: Arc<Output>,
+    places: Arc<Mutex<Places>>,
+}
+
+impl Onto {
+    pub(super) fn new(out: Arc<Output>) -> Onto {
+        Onto {
+            out,
+            places: Arc::default(),
+        }
+    }
+}
+
+/// Starts `item` on `onto`; `own_colour`: described as its file's colours and bits are;
 /// `ten_bit`: in 10 bits when it has them; `stop` ends the wait for an address.
 pub(super) fn start(
     item: &ListItem,
-    out: &Arc<Output>,
+    onto: &Onto,
     ff: &Arc<Ffmpeg>,
     paused: bool,
     own_colour: bool,
     ten_bit: bool,
     stop: Arc<AtomicBool>,
 ) -> io::Result<Playing> {
+    let out = &onto.out;
     let mut demux = Demuxer::open_until(&item.path, stop)?;
     limit_reads(&mut demux);
     let video = demux.streams.iter().position(|s| s.video);
@@ -463,11 +483,13 @@ pub(super) fn start(
         ..Default::default()
     };
     let (o, c, f) = (out.clone(), ctl.clone(), ff.clone());
+    let places = onto.places.clone();
     let thread = std::thread::Builder::new()
         .name("idn-list-item".into())
         .spawn(move || {
             let _on = steps::enter(c.stop.clone());
             let mut p = Play::new(demux, video, audio, None, o, c.clone(), cfg, f);
+            p.places = places;
             p.describe = own_colour;
             if let Err(e) = p.run() {
                 c.status.lock_ok().state = PlayerState::Failed(e.to_string());
@@ -539,7 +561,7 @@ impl EndHeld {
 }
 
 fn run(
-    out: &Arc<Output>,
+    onto: &Onto,
     ctl: &ListCtl,
     mut items: Vec<ListItem>,
     ff: &Arc<Ffmpeg>,
@@ -577,11 +599,14 @@ fn run(
     };
     let mut ended = false;
     let mut end_held = EndHeld::default();
+    let skips = std::cell::Cell::new(0u64);
     let skip = |item: &ListItem, error: String| {
+        skips.set(skips.get() + 1);
         ctl.status.lock_ok().skipped = Some(Skipped {
             id: item.id.unwrap_or(0),
             path: item.path.clone(),
             error,
+            number: skips.get(),
         });
     };
     while !ctl.stop.load(Ordering::Relaxed) {
@@ -611,7 +636,15 @@ fn run(
                         let ff = soft
                             .filter(|_| cfg.software.contains(&item.path))
                             .unwrap_or(ff);
-                        start(item, out, ff, paused, own_colour, cfg.ten_bit, stop.clone())
+                        start(
+                            item,
+                            onto,
+                            ff,
+                            paused,
+                            own_colour,
+                            cfg.ten_bit,
+                            stop.clone(),
+                        )
                     }
                 });
                 *ctl.opening.lock_ok() = None;

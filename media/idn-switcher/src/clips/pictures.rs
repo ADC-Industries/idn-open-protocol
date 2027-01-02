@@ -5,7 +5,8 @@
 //! The program ended, never done with a file it has read or answering nonsense is the file's
 //! fault, by the same rule and in the same list as a clip that ends its player ([`BadClip`]).
 //! A file it can read but says is no good (not a picture, too large) is refused, and marks
-//! nothing; nor does one whose disk, share or server is slow.
+//! nothing; nor does one whose disk, share or server is slow. Which of the two takes long, the
+//! program says itself, of a picture at an address too.
 
 use super::*;
 use idn_common::supervisor::spawn_owned;
@@ -16,6 +17,7 @@ use idn_ffmpeg::player::{
 use std::io::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::{Child, Command as Program, ExitStatus, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 
 /// How long a program that was killed is waited for: one its disk holds is left to end by
@@ -23,6 +25,12 @@ use std::sync::mpsc::{RecvTimeoutError, channel};
 const KILLED_WAIT: Duration = Duration::from_secs(2);
 /// How often one that ends is looked at.
 const ENDS_EVERY: Duration = Duration::from_millis(5);
+/// How often a picture's decoding is given its own time: from memory, and from its file read
+/// again.
+const DECODED_MOST: u32 = 2;
+/// Pictures read in this process that may be under way with nobody waiting for them: past that
+/// none more is begun there until one is done.
+const LEFT_MOST: usize = 8;
 /// A failure is told for this long at least after its file was last asked for (a slideshow
 /// asks every few seconds).
 const TOLD_LEAST: Duration = Duration::from_secs(10);
@@ -62,6 +70,16 @@ impl PictureFailure {
     }
 }
 
+/// A picture read in this process that took too long, or that nobody waited for any more:
+/// nothing can end it there, so it is left to end by itself, and its file isn't begun again
+/// meanwhile (whoever asks for it waits for that).
+pub(super) struct Left {
+    path: String,
+    /// The file as it was then: another of the name is begun.
+    stamp: Option<FileStamp>,
+    done: Arc<AtomicBool>,
+}
+
 /// What came of one try.
 enum Try {
     Read(ReadPicture),
@@ -71,7 +89,7 @@ enum Try {
     CantRun(String),
     /// The file ended the program.
     Ended(String),
-    /// It took too long, the file read and in memory.
+    /// It took too long, what is needed of the file being read.
     Late(String),
     /// It took too long, and the file wasn't read yet: nothing against it.
     Slow(String),
@@ -91,7 +109,8 @@ fn shown_name(path: &str) -> String {
 impl Clips {
     /// Reads the picture at `path`, a file or an address, by a program of its own. Waits at
     /// most as long as the setting says ([`PictureBounds::within`]) for each try, once for its
-    /// file to be read and once more for it to be decoded, or until
+    /// file to be read and once more for it to be decoded (twice, where what was read has to be
+    /// read again), or until
     /// `gone` says that nobody waits for it any more. `asked`: someone asks for it now, so
     /// one marked bad is tried anew.
     pub fn picture(
@@ -244,7 +263,7 @@ impl Clips {
 
     fn try_picture(&self, ask: &PictureAsk, gone: &dyn Fn() -> bool) -> Try {
         if self.in_process {
-            return try_here(ask);
+            return self.try_here(ask, gone, read_picture);
         }
         let exe = self.exe();
         let mut c = Program::new(&exe);
@@ -279,7 +298,7 @@ impl Clips {
         }
         let within = self.pictures.within;
         let mut begun = Instant::now();
-        let mut read = false;
+        let mut decoded = 0;
         let answer = loop {
             let left = within.saturating_sub(begun.elapsed());
             match answers.recv_timeout(left.min(STILL_WANTED)) {
@@ -290,8 +309,9 @@ impl Clips {
                 Err(RecvTimeoutError::Timeout) => {}
             }
             // (Decoding has its own time, however long the reading took.)
-            if !read && stage.read.load(Ordering::Acquire) {
-                (read, begun) = (true, Instant::now());
+            let times = stage.begun.load(Ordering::Acquire).min(DECODED_MOST);
+            if times > decoded {
+                (decoded, begun) = (times, Instant::now());
             }
             let late = begun.elapsed() >= within;
             if late || gone() {
@@ -301,7 +321,7 @@ impl Clips {
                     Try::Gone
                 } else if !stage.here.load(Ordering::Acquire) {
                     Try::CantRun("it doesn't start".into())
-                } else if read && !stage.again.load(Ordering::Acquire) {
+                } else if stage.decodes.load(Ordering::Acquire) {
                     Try::Late(format!("the picture wasn't decoded within {within} s"))
                 } else {
                     Try::Slow(format!("the picture's file wasn't read within {within} s"))
@@ -328,14 +348,86 @@ impl Clips {
             false => Try::CantRun(why),
         }
     }
-}
 
-/// Reads it in this process: what panics on the way is stopped here, what crashes isn't.
-fn try_here(ask: &PictureAsk) -> Try {
-    match catch_unwind(AssertUnwindSafe(|| read_picture(ask))) {
-        Ok(Ok(p)) => Try::Read(p),
-        Ok(Err(e)) => Try::Refused(hide_paths(&e.to_string(), &[(0, ask.path.clone())])),
-        Err(_) => Try::Ended("reading it failed inside the switcher".into()),
+    /// Why the picture at `path`, its file as `stamp` says, isn't begun in this process now:
+    /// those left there ([`Left`]) that haven't ended.
+    fn left_in_the_way(&self, path: &str, stamp: Option<&FileStamp>) -> Option<&'static str> {
+        let mut left = self.pictures_left.lock_ok();
+        left.retain(|l| !l.done.load(Ordering::Acquire));
+        if left
+            .iter()
+            .any(|l| l.path == path && l.stamp.as_ref() == stamp)
+        {
+            return Some("reading it the last time hasn't ended yet");
+        }
+        (left.len() >= LEFT_MOST).then_some("too many other pictures are still being read")
+    }
+
+    /// Reads it in this process, by `read`: what panics on the way is stopped here, what crashes
+    /// isn't, and one that takes too long is waited for no longer ([`Left`]). Whether its file
+    /// or its decoding was slow isn't known here, so that is nothing against it.
+    fn try_here(
+        &self,
+        ask: &PictureAsk,
+        gone: &dyn Fn() -> bool,
+        read: impl FnOnce(&PictureAsk) -> std::io::Result<ReadPicture> + Send + 'static,
+    ) -> Try {
+        let (within, asked) = (self.pictures.within, Instant::now());
+        // (One left is waited for like the file itself: whoever asked first may have given up
+        // long before its server was late.)
+        let stamp = loop {
+            let stamp = stamp_of(&ask.path);
+            let Some(why) = self.left_in_the_way(&ask.path, stamp.as_ref()) else {
+                break stamp;
+            };
+            let left = within.saturating_sub(asked.elapsed());
+            if left.is_zero() {
+                return Try::Slow(why.into());
+            }
+            if gone() {
+                return Try::Gone;
+            }
+            std::thread::sleep(left.min(STILL_WANTED));
+        };
+        let done = Arc::new(AtomicBool::new(false));
+        let (tell, answers) = channel();
+        let (asked, over) = (ask.clone(), done.clone());
+        let reads = std::thread::Builder::new()
+            .name("idn-picture".into())
+            .spawn(move || {
+                let r = catch_unwind(AssertUnwindSafe(|| read(&asked)));
+                over.store(true, Ordering::Release);
+                let _ = tell.send(r);
+            });
+        if let Err(e) = reads {
+            return Try::CantRun(e.to_string());
+        }
+        let begun = Instant::now();
+        loop {
+            let left = within.saturating_sub(begun.elapsed());
+            match answers.recv_timeout(left.min(STILL_WANTED)) {
+                Ok(Ok(Ok(p))) => return Try::Read(p),
+                Ok(Ok(Err(e))) => {
+                    let paths = [(0, ask.path.clone())];
+                    return Try::Refused(hide_paths(&e.to_string(), &paths));
+                }
+                Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => {
+                    return Try::Ended("reading it failed inside the switcher".into());
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            let late = begun.elapsed() >= within;
+            if late || gone() {
+                let path = ask.path.clone();
+                let left = Left { path, stamp, done };
+                self.pictures_left.lock_ok().push(left);
+                let within = within.as_secs_f32();
+                return match late {
+                    true => Try::Slow(format!("the picture wasn't read within {within} s")),
+                    false => Try::Gone,
+                };
+            }
+        }
     }
 }
 
@@ -515,6 +607,135 @@ mod tests {
         assert!(e.contains("wasn't decoded within 2 s"), "{e}");
         assert_eq!(runs(&dir), 2, "one try");
         assert_eq!(clips.picture_failures(Instant::now())[0].deaths, 1);
+    }
+
+    /// What comes from a server and is never done decoding counts against the picture, and it is
+    /// given up; so does a picture that is decoded a second time, but not while it is read
+    /// again.
+    #[test]
+    fn a_picture_never_decoded_is_told_from_a_slow_server() {
+        let dir = TempDir::new("idn-sw-pic-address");
+        let hangs = "while read -r l; do :; done";
+        let read_line = "echo 'picture {\"is\":\"read\"}'";
+        let again = "echo 'picture {\"is\":\"again\"}'";
+        let within = |clips: &mut Arc<Clips>| {
+            let c = Arc::get_mut(clips).unwrap();
+            // (Time enough to say that it is there.)
+            c.pictures.within = Duration::from_secs(2);
+        };
+        // (No server is asked: the program stands in for one that has the bytes.)
+        let url = "http://me:secret@host/a.png";
+        let mut slow = clips(&dir, &asked(&dir, hangs), 2);
+        within(&mut slow);
+        let e = read(&slow, url, false).err().expect("not read");
+        assert!(e.contains("wasn't read within"), "{e}");
+        assert!(slow.bad.lock_ok().files.is_empty());
+        let twice = format!("{read_line}\n{again}\n{read_line}\n{hangs}");
+        let mut never = clips(&dir, &asked(&dir, &twice), 2);
+        within(&mut never);
+        for _ in 0..2 {
+            assert!(!never.is_bad(url));
+            assert!(read(&never, url, false).is_err());
+        }
+        assert!(never.is_bad(url), "given up");
+        let before = runs(&dir);
+        assert!(read(&never, url, false).is_err());
+        assert_eq!(runs(&dir), before, "not tried again");
+        let reads = format!("{read_line}\n{again}\n{hangs}");
+        let mut again = clips(&dir, &asked(&dir, &reads), 2);
+        within(&mut again);
+        let e = read(&again, url, false).err().expect("not read");
+        assert!(e.contains("wasn't read within"), "{e}");
+        assert!(!again.any_bad());
+    }
+
+    /// A picture read in the switcher itself whose reading never ends is waited for as long as
+    /// the setting says; its file isn't begun again while that goes on, others are, up to a
+    /// number of them.
+    #[test]
+    fn a_picture_never_done_here_is_left() {
+        let bounds = PictureBounds {
+            within: Duration::from_millis(100),
+            ..Default::default()
+        };
+        let clips = Clips::new(true, true, BadClip::default(), bounds);
+        let ask = |n: usize| PictureAsk {
+            path: format!("http://host/{n}.png"),
+            form: PictureForm::Rgba,
+            limits: PictureLimits {
+                pixels: 1,
+                bytes: 1,
+            },
+        };
+        let (go, wait) = channel::<()>();
+        let wait = Arc::new(Mutex::new(wait));
+        let hangs = |n: usize| {
+            let wait = wait.clone();
+            clips.try_here(&ask(n), &|| false, move |_| {
+                let _ = wait.lock_ok().recv();
+                Err(std::io::Error::other("no"))
+            })
+        };
+        let slow = |t: Try, why: &str| match t {
+            Try::Slow(e) => assert!(e.contains(why), "{e}"),
+            _ => panic!("not slow"),
+        };
+        slow(hangs(0), "wasn't read within 0.1 s");
+        slow(hangs(0), "hasn't ended yet");
+        for n in 1..LEFT_MOST {
+            slow(hangs(n), "wasn't read within");
+        }
+        slow(hangs(LEFT_MOST), "too many");
+        // They end after all: it is read again.
+        drop(go);
+        let ended = || {
+            let left = clips.pictures_left.lock_ok();
+            left.iter().all(|l| l.done.load(Ordering::Acquire))
+        };
+        assert!(idn_common::testing::wait_until(
+            Duration::from_secs(10),
+            ended
+        ));
+        let again = clips.try_here(&ask(0), &|| false, |_| Err(std::io::Error::other("no")));
+        assert!(matches!(again, Try::Refused(e) if e == "no"));
+    }
+
+    /// A picture read in the switcher itself that nobody waited for any more, its server not
+    /// late yet, is no failure for the next who asks: that one waits until it has ended, then
+    /// reads it, and can give up meanwhile too.
+    #[test]
+    fn a_picture_given_up_here_is_waited_for_by_the_next() {
+        let bounds = PictureBounds {
+            within: Duration::from_secs(60),
+            ..Default::default()
+        };
+        let clips = Clips::new(true, true, BadClip::default(), bounds);
+        let ask = PictureAsk {
+            path: "http://host/a.png".into(),
+            form: PictureForm::Rgba,
+            limits: PictureLimits {
+                pixels: 1,
+                bytes: 1,
+            },
+        };
+        let (go, wait) = channel::<()>();
+        let first = clips.try_here(&ask, &|| true, move |_| {
+            let _ = wait.recv();
+            Err(std::io::Error::other("first"))
+        });
+        assert!(matches!(first, Try::Gone));
+        let second = clips.try_here(&ask, &|| true, |_| Err(std::io::Error::other("second")));
+        assert!(matches!(second, Try::Gone));
+        assert_eq!(clips.pictures_left.lock_ok().len(), 1, "not begun");
+        // (The first ends once the third waits for it.)
+        let go = Mutex::new(Some(go));
+        let waits = || {
+            drop(go.lock_ok().take());
+            false
+        };
+        let third = clips.try_here(&ask, &waits, |_| Err(std::io::Error::other("third")));
+        assert!(matches!(third, Try::Refused(e) if e == "third"));
+        assert!(go.lock_ok().is_none(), "it waited");
     }
 
     /// A program that isn't there, or knows nothing of pictures, is no fault of the file's.

@@ -3,6 +3,8 @@
 
 use super::*;
 use idn_open_protocol::codec::KeyframesFailed;
+#[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
+use idn_open_protocol::picture::Depth;
 
 impl Ffmpeg {
     /// A decoder for `codec`, on the GPU where asked for and it decodes the codec.
@@ -57,6 +59,8 @@ impl Ffmpeg {
             keyframes_failed: KeyframesFailed::default(),
             gpu_refused: false,
             thin: self.picture_rate.and_then(Thin::new),
+            wake: None,
+            deep: false,
             #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
             gpu: None,
             #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
@@ -167,6 +171,19 @@ impl DecoderFactory for Ffmpeg {
         ))
     }
 
+    /// In software, whatever the GPU does: a video its decoder doesn't take goes there by
+    /// itself.
+    fn decodes_ten_bits(&self, codec: Codec) -> bool {
+        self.decoders.contains(&codec)
+            && match ten_bits(codec) {
+                TenBits::Software => true,
+                TenBits::Gpu => {
+                    self.hw_decode.is_some() && self.decoding() != DecoderChoice::Software
+                }
+                TenBits::No => false,
+            }
+    }
+
     fn decodes_aac(&self) -> bool {
         // SAFETY: a lookup in FFmpeg's codec table; only the pointer's nullness is used.
         unsafe { !ff::avcodec_find_decoder(ff::AVCodecID::AV_CODEC_ID_AAC).is_null() }
@@ -174,6 +191,39 @@ impl DecoderFactory for Ffmpeg {
 
     fn open_aac(&self, config: &[u8]) -> io::Result<Box<dyn AudioDecoder>> {
         open_aac(config)
+    }
+}
+
+/// Where this FFmpeg's decoder for a codec decodes video of 10 bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TenBits {
+    /// In software, and on a GPU that can.
+    Software,
+    /// On a GPU alone: it has no software of its own.
+    Gpu,
+    No,
+}
+
+/// [`TenBits`] of the decoder FFmpeg names `name`.
+fn ten_bits_of(name: Option<&str>) -> TenBits {
+    match name {
+        Some("h264" | "hevc" | "libdav1d" | "libaom-av1" | "libgav1") => TenBits::Software,
+        // (AV1's main profile has 10 bits: a GPU that decodes it takes them.)
+        Some("av1") => TenBits::Gpu,
+        _ => TenBits::No,
+    }
+}
+
+/// [`TenBits`] of the decoder opened for `codec`, looked up once.
+fn ten_bits(codec: Codec) -> TenBits {
+    static KNOWN: std::sync::OnceLock<[TenBits; 3]> = std::sync::OnceLock::new();
+    let [h264, hevc, av1] = *KNOWN.get_or_init(|| {
+        [Codec::H264, Codec::Hevc, Codec::Av1].map(|c| ten_bits_of(ffi::decoder_name(codec_id(c))))
+    });
+    match codec {
+        Codec::H264 => h264,
+        Codec::Hevc => hevc,
+        Codec::Av1 => av1,
     }
 }
 
@@ -306,6 +356,10 @@ pub(super) struct FfDecoder {
     pub(super) sw: ffi::Frame,
     /// With [`Ffmpeg::with_picture_rate`]: the pictures handed over.
     pub(super) thin: Option<Thin>,
+    /// Told when a download is done ([`VideoDecoder::wake_by`]).
+    wake: Option<Wake>,
+    /// Pictures above 8 bits keep their depth ([`VideoDecoder::keep_depth`]).
+    deep: bool,
     /// Opened with the application's GPU ([`DecoderFactory::open_gpu`]): VA-API pictures
     /// kept there (§E.27), and the last one for [`VideoDecoder::take_gpu`].
     #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
@@ -319,6 +373,15 @@ pub(super) struct FfDecoder {
 }
 
 impl FfDecoder {
+    /// Download helpers for this decoder, which wake whoever waits for its pictures.
+    fn new_downloads(&self) -> io::Result<NetDownloads> {
+        let d = start_downloads(self.codec)?;
+        if let Some(wake) = &self.wake {
+            d.wake_by(wake.clone());
+        }
+        Ok(d)
+    }
+
     /// From now (a keyframe) on, `way`'s decoder.
     fn switch_to(&mut self, way: Way) -> io::Result<()> {
         if (way == Way::Gpu) == self.dec.hardware {
@@ -347,7 +410,7 @@ impl FfDecoder {
                 #[cfg(not(all(feature = "gpu", any(target_os = "linux", windows))))]
                 let on_gpu = false;
                 if !on_gpu {
-                    self.downloads = Some(start_downloads(self.codec)?);
+                    self.downloads = Some(self.new_downloads()?);
                 }
                 idn_open_protocol::log::log(&line_moved(self.codec.name(), way, Some(name)));
             }
@@ -507,6 +570,7 @@ impl VideoDecoder for FfDecoder {
         // A picture not wanted: decoded (the next ones refer to it), nothing more.
         let frame = frame.filter(|(_, t)| self.thin.as_mut().is_none_or(|th| th.keep(*t)));
         let size = frame.as_ref().map(|(f, _)| f.size());
+        let deep = self.deep;
         // Kept on the application's GPU (§E.27): converted there, here, and handed over
         // with the planes' sizes only. Should that fail, downloaded from then on.
         #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
@@ -514,22 +578,24 @@ impl VideoDecoder for FfDecoder {
             && let Some(g) = self.gpu.as_mut()
             && let Some((f, pts)) = &frame
         {
-            match g.picture(f) {
+            let most = if deep { Depth::Sixteen } else { Depth::Eight };
+            match g.picture(f, most) {
                 Ok(pic) => {
                     let (w, h) = (pic.planes[0].width as usize, pic.planes[0].height as usize);
                     let (full_range, matrix) = colour_of(f);
                     // (4:2:0 or 4:2:2, as decoded.)
-                    let planes = crate::gpu_planes::plane_sizes(&pic);
-                    self.last_gpu = Some(pic);
-                    self.measure(size, t0.elapsed().as_secs_f64(), c0);
-                    return Ok(Some(Decoded {
+                    let d = Decoded {
                         width: w,
                         height: h,
-                        planes,
+                        planes: crate::gpu_planes::plane_sizes(&pic),
                         full_range,
                         matrix,
-                        pts: Some(*pts),
-                    }));
+                        ..Default::default()
+                    };
+                    let d = finished(d, f, *pts);
+                    self.last_gpu = Some(pic.with_color(colours(&d)));
+                    self.measure(size, t0.elapsed().as_secs_f64(), c0);
+                    return Ok(Some(d));
                 }
                 Err(e) => {
                     idn_open_protocol::log::log(&format!(
@@ -537,17 +603,15 @@ impl VideoDecoder for FfDecoder {
                         self.codec.name()
                     ));
                     self.gpu = None;
-                    self.downloads = Some(start_downloads(self.codec)?);
+                    self.downloads = Some(self.new_downloads()?);
                 }
             }
         }
         let Some(dl) = self.downloads.as_mut().filter(|_| self.dec.hardware) else {
             // In system memory already: converted here.
             let r = match frame {
-                Some((f, pts)) => ffi::picture_of(&f, &self.sw, from_ffmpeg)?.map(|mut d| {
-                    d.pts = Some(pts);
-                    Some(d)
-                }),
+                Some((f, pts)) => ffi::picture_of(&f, &self.sw, |p| from_ffmpeg_at(p, deep))?
+                    .map(|d| Some(finished(d, &f, pts))),
                 None => Ok(None),
             };
             self.measure(size, t0.elapsed().as_secs_f64(), c0);
@@ -556,7 +620,7 @@ impl VideoDecoder for FfDecoder {
         let secs = t0.elapsed().as_secs_f64();
         dl.add_decode(secs);
         if let Some((f, pts)) = frame {
-            dl.submit(pts, f, ())?;
+            dl.submit(pts, f, deep)?;
         }
         dl.log_timing();
         // Hand over the oldest finished picture; decoding waits only when the helpers
@@ -577,6 +641,22 @@ impl VideoDecoder for FfDecoder {
             Some(dl) => dl.next(false).map(|d| d.result).transpose(),
             None => Ok(None),
         }
+    }
+
+    /// Pictures become ready without new input in the downloads only: their helpers call
+    /// `wake`. (Decoded in software, or kept on the GPU, each comes out of
+    /// [`decode`](Self::decode).)
+    fn wake_by(&mut self, wake: Wake) -> bool {
+        if let Some(d) = &self.downloads {
+            d.wake_by(wake.clone());
+        }
+        self.wake = Some(wake);
+        true
+    }
+
+    fn keep_depth(&mut self, wanted: bool) -> bool {
+        self.deep = wanted;
+        true
     }
 
     #[cfg(feature = "gpu")]
@@ -654,15 +734,21 @@ impl ToGpu {
         }
     }
 
+    /// `f` on the application's GPU; one above 8 bits in samples of `most`. (Windows refuses
+    /// those: they go through memory.)
     pub(super) fn picture(
         &mut self,
         f: &ffi::Frame,
+        most: Depth,
     ) -> io::Result<idn_open_protocol::gpu::GpuPicture> {
         match self {
             #[cfg(target_os = "linux")]
-            ToGpu::Va(g) => g.picture(f),
+            ToGpu::Va(g) => g.picture_at(f, most),
             #[cfg(windows)]
-            ToGpu::D3d12(g) => g.picture(f),
+            ToGpu::D3d12(g) => {
+                let _ = most;
+                g.picture(f)
+            }
         }
     }
 }
@@ -678,6 +764,32 @@ pub(super) fn colour_of(f: &ffi::Frame) -> (Option<bool>, Option<&'static str>) 
         )
     };
     ffi::ycbcr_colour(range, space, format)
+}
+
+/// The colours a decoded picture says it has, BT.709 in limited range where it says nothing.
+pub(crate) fn colours(d: &Decoded) -> idn_open_protocol::color::ColorConfig {
+    use idn_open_protocol::color::{ColorConfig, Matrix};
+    let usual = ColorConfig::default();
+    ColorConfig {
+        matrix: d.matrix.and_then(Matrix::from_name).unwrap_or(usual.matrix),
+        limited: d.full_range != Some(true),
+        transfer: d.transfer.unwrap_or(usual.transfer),
+        primaries: d.primaries.unwrap_or(usual.primaries),
+        ..usual
+    }
+}
+
+/// `d`, made of the frame `f`, as the picture of time `pts`, with the transfer and primaries
+/// the frame says.
+fn finished(d: Decoded, f: &ffi::Frame, pts: i64) -> Decoded {
+    let said = f.description();
+    let (transfer, primaries) = ffi::light_of(said.trc, said.primaries);
+    Decoded {
+        transfer,
+        primaries,
+        pts: Some(pts),
+        ..d
+    }
 }
 
 /// Interleaved pairs (`src`: a b a b …) into `a` and `b`. 16 pairs a step with SSE2
@@ -707,8 +819,8 @@ pub(crate) fn split_pairs(src: &[u8], a: &mut [u8], b: &mut [u8]) {
 }
 
 /// A network decoder's GPU downloads: keyed by the picture's pts, each made a
-/// [`Decoded`] by [`from_ffmpeg`].
-pub(super) type NetDownloads = Downloads<(), Decoded>;
+/// [`Decoded`] by [`from_ffmpeg_at`], which each job says the depth for.
+pub(super) type NetDownloads = Downloads<bool, Decoded>;
 
 /// The download helpers of a network decoder of `codec` ([`download_depth`] of them):
 /// each picture read from the GPU (mapped where the driver offers it) and converted,
@@ -717,21 +829,18 @@ pub(super) fn start_downloads(codec: Codec) -> io::Result<NetDownloads> {
     let what = format!("{} decoder (GPU)", codec.name());
     Downloads::start(codec.name(), what, download_depth(), || {
         let sw = ffi::Frame::new()?;
-        Ok(move |frame: ffi::Frame, pts: i64, _: ()| {
+        Ok(move |frame: ffi::Frame, pts: i64, deep: bool| {
             let mut t = Timing::default();
             let t0 = std::time::Instant::now();
             let r = ffi::picture_of(&frame, &sw, |p| {
                 t.download = t0.elapsed().as_secs_f64();
                 let t1 = std::time::Instant::now();
-                let d = from_ffmpeg(p);
+                let d = from_ffmpeg_at(p, deep);
                 t.convert = t1.elapsed().as_secs_f64();
                 d
             })
             .and_then(|d| d)
-            .map(|mut d| {
-                d.pts = Some(pts);
-                d
-            });
+            .map(|d| finished(d, &frame, pts));
             drop(frame); // the surface goes back to the decoder's pool
             (r, t)
         })
@@ -750,8 +859,33 @@ pub(super) fn from_ffmpeg(p: ffi::Picture) -> io::Result<Decoded> {
         full_range,
         matrix,
         pts: None,
+        ..Default::default()
     })
 }
+
+/// As [`from_ffmpeg`]; with `deep`, a picture above 8 bits in 16 bits a sample instead
+/// ([`ffi::planes16_of`]): [`Decoded::precise`], `planes` having their sizes alone.
+pub(super) fn from_ffmpeg_at(p: ffi::Picture, deep: bool) -> io::Result<Decoded> {
+    if !deep {
+        return from_ffmpeg(p);
+    }
+    let Some((layout, planes)) = ffi::planes16_of(&p)? else {
+        return from_ffmpeg(p);
+    };
+    let (full_range, matrix) = ffi::ycbcr_colour(p.color_range, p.colorspace, p.format);
+    Ok(Decoded {
+        width: p.width,
+        height: p.height,
+        planes: idn_open_protocol::picture::sizes_only(&layout.plane_sizes(p.width, p.height)),
+        full_range,
+        matrix,
+        precise: Some(planes.into()),
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
+mod ten_bit_tests;
 
 #[cfg(test)]
 mod decoding_tests {

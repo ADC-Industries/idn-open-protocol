@@ -1,13 +1,16 @@
 //! App data on Voice's connection, the application's side: a request of a person's
 //! session numbered and handed to the event stream's reader as a live notice
-//! (`voice.data`), the application's answer handed back, and sessions told as they start,
-//! resume and end (`voice.session`). Live only: neither notice goes into the journal, the
-//! audit, the broker or a log line, and nothing is kept but who waits for an answer. At
-//! most once: a reader that falls behind or goes away loses what it hadn't read.
+//! (`voice.data`), the application's answer handed back, sessions told as they start,
+//! resume and end (`voice.session`), and what became of each push (`voice.data_delivered`).
+//! Live only: no such notice goes into the journal, the audit, the broker or a log line, and
+//! nothing is kept here but who waits for an answer. At most once: a reader that falls behind
+//! or goes away loses what it hadn't read.
 
 use super::*;
 use idn_common::code::{Code, Refusal};
-use idn_voice::data::{DataAnswer, DataFrom, DataHost, DataReply, DataRequest, SessionEvent};
+use idn_voice::data::{
+    DataAnswer, DataDelivery, DataFrom, DataHost, DataPushed, DataReply, DataRequest, SessionEvent,
+};
 use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
@@ -75,6 +78,30 @@ pub(crate) struct SessionNotice {
     pub name: String,
 }
 
+/// `voice.data_delivered`'s body, and one of [`SiteManager::data_state`]'s as the API tells it
+/// (the napi binding's `VoiceDeliveredBody`, held to its index.d.ts by `crate::dts`).
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct DeliveryNotice {
+    /// [`DataPushed::push`].
+    pub push: u64,
+    pub key: String,
+    /// The session it was handed to or kept for.
+    pub session: u64,
+    /// `delivered`, `not_in_time` or `no_ack`; asked for, `waiting` too.
+    pub state: &'static str,
+}
+
+impl From<DataDelivery> for DeliveryNotice {
+    fn from(d: DataDelivery) -> DeliveryNotice {
+        DeliveryNotice {
+            push: d.push,
+            key: d.key,
+            session: d.session,
+            state: d.state.word(),
+        }
+    }
+}
+
 /// The endpoint as the program Voice hands app data to, holding it weakly (Voice is held
 /// by it).
 struct AppData(WeakSiteManager);
@@ -94,6 +121,12 @@ impl DataHost for AppData {
     fn session(&self, what: SessionEvent, who: DataFrom) {
         if let Some(sm) = self.0.upgrade() {
             sm.session_notice(what, who);
+        }
+    }
+
+    fn delivered(&self, d: DataDelivery) {
+        if let Some(sm) = self.0.upgrade() {
+            sm.delivery_notice(d);
         }
     }
 }
@@ -126,13 +159,28 @@ impl SiteManager {
         self.data_answer(request, status, payload, most)
     }
 
-    /// `payload` pushed under `topic` to every session of the people `keys` connected now;
-    /// how many it was handed to. At most once: nothing is kept for the others. Refused as
-    /// Voice refuses it (`turned_off`, `too_large`, `bad_request`), or `not_running`
-    /// without Voice (a whole Site Manager's:
+    /// `payload` pushed under `topic` to every session of the people `keys` connected now: how
+    /// many it was handed to, its id, and how many apps away now it is kept for. At most once.
+    /// Kept until the app acknowledges it, Voice's `data_keep_s` at most, where its client
+    /// does; what became of it comes as `voice.data_delivered` notices, or asked for
+    /// ([`data_state`](Self::data_state)). Refused as Voice refuses it (`turned_off`,
+    /// `too_large`, `bad_request`), or `not_running` without Voice (a whole Site Manager's:
     /// [`Handle::send_data`](crate::host::Handle::send_data)).
-    pub fn send_data(&self, keys: &[String], topic: &str, payload: &str) -> Result<usize, Refusal> {
+    pub fn send_data(
+        &self,
+        keys: &[String],
+        topic: &str,
+        payload: &str,
+    ) -> Result<DataPushed, Refusal> {
         crate::voice::send_data(self.own_voice(), keys, topic, payload)
+    }
+
+    /// What became of push `push` ([`DataPushed::push`]) for each session it was for, those
+    /// still waiting too. `not_found`: no such push, or longer ago than Voice's
+    /// `data_state_s`; `not_running` without Voice (a whole Site Manager's:
+    /// [`Handle::data_state`](crate::host::Handle::data_state)).
+    pub fn data_state(&self, push: u64) -> Result<Vec<DataDelivery>, Refusal> {
+        crate::voice::data_state(self.own_voice(), push)
     }
 
     /// Voice's sessions now, those waiting to resume too: for an application that starts,
@@ -239,6 +287,16 @@ impl SiteManager {
         };
         let body = serde_json::to_value(notice).unwrap_or_default();
         self.live_notice("voice.session".into(), body);
+    }
+
+    /// (A push to many people makes as many of these. Past half the notices' room they are
+    /// left out, so they never push Voice's others out of it: the state can be asked for.)
+    fn delivery_notice(&self, d: DataDelivery) {
+        let room = (self.0.cfg.inbox.voice_notices / 2).max(1);
+        if self.0.sidecar.voice.unread() < room {
+            let body = serde_json::to_value(DeliveryNotice::from(d)).unwrap_or_default();
+            self.live_notice("voice.data_delivered".into(), body);
+        }
     }
 
     /// Voice has stopped: nobody waits for an answer any more.
@@ -403,6 +461,8 @@ mod tests {
         assert!(!e.text.contains(SECRET));
         let e = sm.voice_sessions().err().map(|e| e.code);
         assert_eq!(e, Some(Code::NotRunning));
+        let e = sm.data_state(1).err().map(|e| e.code);
+        assert_eq!(e, Some(Code::NotRunning));
         sm.shutdown().await;
     }
 
@@ -446,6 +506,32 @@ mod tests {
         sm.shutdown().await;
         assert!(sm.0.sidecar.data.waiting.lock_ok().is_empty());
         assert!(!in_files(d.path(), SECRET));
+    }
+
+    /// What became of a push reaches the reader as it is; many at once leave half the room to
+    /// Voice's other notices.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_became_of_a_push_is_told() {
+        use idn_voice::data::PushState;
+        let d = idn_common::testing::TempDir::new("idn-sm-app-data-delivered");
+        let sm = site(d.path(), 16).await;
+        let (_, mut pump) = sm.event_pump(None, None, None).await.unwrap();
+        for push in 1..=20 {
+            sm.delivery_notice(DataDelivery {
+                push,
+                key: "person:ann".into(),
+                session: 7,
+                state: PushState::NotInTime,
+            });
+        }
+        let got = of_voice(pump.due().await.unwrap().0);
+        assert_eq!(got.len(), 8);
+        assert_eq!(
+            got[0],
+            json!({"msg": "voice", "type": "voice.data_delivered", "body": {
+                "push": 1, "key": "person:ann", "session": 7, "state": "not_in_time"}})
+        );
+        sm.shutdown().await;
     }
 
     #[test]

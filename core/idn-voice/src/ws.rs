@@ -6,6 +6,7 @@
 
 use crate::Voice;
 use crate::hub::Who;
+use crate::pushes::DataAcks;
 use crate::session::{Reader, Writer};
 use axum::extract::ws::WebSocket;
 use futures_util::StreamExt;
@@ -14,14 +15,15 @@ use std::net::IpAddr;
 /// A connection's life: hello, commands and sound until it closes or is silent for the
 /// site's `idle_timeout_s` (30 s). A handset's (§V.13) may come back to its session with
 /// `resume`, a token from a `hello`, and `have`, its last `seq` from each talker; its
-/// session waits for that when the link goes.
-pub async fn session(
+/// session waits for that when the link goes. `acks`: what its client said of app data.
+pub(crate) async fn session(
     voice: Voice,
     socket: WebSocket,
     who: Who,
     peer: IpAddr,
     resume: Option<String>,
     have: Option<String>,
+    acks: DataAcks,
 ) {
     let (tx, rx) = socket.split();
     crate::session::run(
@@ -31,13 +33,14 @@ pub async fn session(
         peer,
         resume,
         have,
+        acks,
     )
     .await
 }
 
 /// A connection that signs in by its first message (`GET /ws?auth=first`: a browser can't
 /// set a header on a WebSocket, and a credential never goes in a URL): `{"t": "auth",
-/// "credential", "resume", "have"}` within the link's deadline, taken as the link's `auth`
+/// "credential", "resume", "have", "data_ack", "data_from"}` within the link's deadline, taken as the link's `auth`
 /// frame is. Anything else first, or nothing in time: `{"t": "error", "what": "auth"}`,
 /// then the socket closed. `https`: whether a credential that crosses HTTPS only may be
 /// taken on it. `waiting` (its place among the connections not yet signed in) is let go
@@ -74,7 +77,7 @@ pub async fn signing_in(
             drop(waiting);
             let mut who: Who = s.who;
             who.client = Some(client);
-            session(voice, socket, who, peer, s.resume, s.have).await
+            session(voice, socket, who, peer, s.resume, s.have, s.acks).await
         }
         Err(why) => {
             // Told, then closed; the client closes once it has read it (a while at most).

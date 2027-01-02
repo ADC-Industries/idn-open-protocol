@@ -2,6 +2,7 @@
 //! doesn't answer.
 
 use super::*;
+use std::collections::BTreeSet;
 
 /// Sources remembered at most: past it, the one reached longest ago goes.
 const KEPT: usize = 512;
@@ -22,6 +23,8 @@ pub(super) struct Reached {
 struct Known {
     by_name: BTreeMap<(String, String), (u64, Reached)>,
     reached: u64,
+    /// The names each list was seen to have, for as long as the program runs.
+    the_sites: BTreeSet<(String, String)>,
 }
 
 static KNOWN: Mutex<Known> = Mutex::new(Known::new());
@@ -31,6 +34,7 @@ impl Known {
         Known {
             by_name: BTreeMap::new(),
             reached: 0,
+            the_sites: BTreeSet::new(),
         }
     }
 
@@ -67,6 +71,16 @@ pub(super) fn last(list: &str, source: &str) -> Option<Reached> {
 /// `list` has no such source any more, or another one is at its address.
 pub(super) fn forget(list: &str, source: &str) {
     KNOWN.lock_ok().by_name.remove(&key(list, source));
+}
+
+/// `list` has `source` (only names an input looked for are noted, so they stay few).
+pub(super) fn note_the_sites(list: &str, source: &str) {
+    KNOWN.lock_ok().the_sites.insert(key(list, source));
+}
+
+/// Whether `list` had `source` at any time since this program started.
+pub(super) fn is_the_sites(list: &str, source: &str) -> bool {
+    KNOWN.lock_ok().the_sites.contains(&key(list, source))
 }
 
 #[cfg(test)]

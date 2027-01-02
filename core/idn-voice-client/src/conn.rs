@@ -4,7 +4,7 @@
 //!
 //! - **WebSocket**: `GET …/ws` with `Authorization: Bearer CREDENTIAL` (TLS with the pin;
 //!   plain only to loopback, or with `allow_plain` where the site allows plain handsets),
-//!   `?resume=TOKEN&have=…` to come back.
+//!   `?resume=TOKEN&have=…` to come back, and `data_ack=1&data_from=TOKEN` for app data.
 //! - **QUIC** (the link, `idn-voice/1`): one bidirectional stream; the first frame a JSON
 //!   `auth` with the credential, `resume` and `have`. The site's name as the TLS server
 //!   name when known (on a UDP port several sites share it picks the site's Voice). QUIC
@@ -20,7 +20,7 @@
 //! Either way the server's first message is `hello` (or `bye`/`error` and the end).
 
 use crate::config::{Config, ResumeState, parse_url, split_host_port};
-use crate::data::{Outgoing, QUEUE, ToSend};
+use crate::data::{Acks, Outgoing, QUEUE, ToSend, next_of};
 use crate::event::Transport;
 use crate::framing::{KIND_JSON, KIND_SOUND, MAX_FROM_SERVER, read_frame, write_frame};
 use crate::tls;
@@ -66,6 +66,8 @@ pub(crate) struct Conn {
     pub rx: mpsc::Receiver<Wire>,
     /// App data to the server (what comes is in `rx`).
     pub data: mpsc::Sender<ToSend>,
+    /// The pushes of app data to acknowledge on it.
+    pub acks: Arc<Acks>,
     /// The server is the pinned one: QUIC (its pin is required), or TLS whose leaf
     /// certificate matched `cert_sha256` (not a public authority's, not plain).
     pub pinned: bool,
@@ -166,15 +168,34 @@ fn lost(conn: &quinn::Connection, e: impl std::fmt::Display) -> Refused {
     }
 }
 
-/// `TALKER:SEQ,…` and the token as a query, percent-encoded.
-fn query(resume: Option<&ResumeState>) -> String {
-    let Some(r) = resume.filter(|r| !r.token.is_empty()) else {
-        return String::new();
-    };
+/// What a new connection goes on with.
+#[derive(Default)]
+pub(crate) struct Back {
+    /// The session to resume.
+    pub resume: Option<ResumeState>,
+    /// The stream of app data pushes it had ([`crate::data::Had::token`]).
+    pub data_from: Option<String>,
+}
+
+impl Back {
+    fn resume(&self) -> Option<&ResumeState> {
+        self.resume.as_ref().filter(|r| !r.token.is_empty())
+    }
+}
+
+/// `TALKER:SEQ,…` and the tokens as a query, percent-encoded; and that pushes of app data
+/// are acknowledged here.
+fn query(back: &Back) -> String {
     let enc = |s: &str| idn_common::text::percent_encode(s, ":,");
-    let mut q = format!("?resume={}", enc(&r.token));
-    if !r.have.is_empty() {
-        q += &format!("&have={}", enc(&r.have));
+    let mut q = String::from("?data_ack=1");
+    if let Some(t) = &back.data_from {
+        q += &format!("&data_from={}", enc(t));
+    }
+    if let Some(r) = back.resume() {
+        q += &format!("&resume={}", enc(&r.token));
+        if !r.have.is_empty() {
+            q += &format!("&have={}", enc(&r.have));
+        }
     }
     q
 }
@@ -225,11 +246,11 @@ fn first(text: &str) -> Result<Value, Refused> {
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
-/// The WebSocket at `url` (one of the configuration's), with `resume`.
+/// The WebSocket at `url` (one of the configuration's), going on with `back`.
 pub(crate) async fn websocket(
     cfg: &Config,
     url: &str,
-    resume: Option<&ResumeState>,
+    back: &Back,
 ) -> Result<(Conn, Value), Refused> {
     let u = parse_url(url).ok_or_else(|| other(format!("not an address: {url}")))?;
     // The credential never in the clear on the network ([`Config::allow_plain`]): not
@@ -265,7 +286,7 @@ pub(crate) async fn websocket(
     } else {
         Box::new(tcp)
     };
-    let mut req = format!("{url}{}", query(resume))
+    let mut req = format!("{url}{}", query(back))
         .into_client_request()
         .map_err(other)?;
     let h = req.headers_mut();
@@ -333,7 +354,8 @@ pub(crate) async fn websocket(
         }
     });
     let (data, data_rx) = mpsc::channel(QUEUE);
-    let mut data_out = Outgoing::new(data_rx);
+    let acks = Arc::new(Acks::default());
+    let mut data_out = Outgoing::new(data_rx, acks.clone());
     let writer = tokio::spawn(async move {
         loop {
             let m = tokio::select! {
@@ -358,6 +380,7 @@ pub(crate) async fn websocket(
             tx,
             rx,
             data,
+            acks,
             pinned,
             quic: None,
             tasks: vec![reader, writer],
@@ -434,13 +457,13 @@ impl LinkTarget {
     }
 }
 
-/// QUIC to one of the link's addresses (in order), signed in with `resume`.
+/// QUIC to one of the link's addresses (in order), going on with `back`.
 pub(crate) async fn quic(
     cfg: &Config,
     to: &LinkTarget,
     endpoints: &std::sync::Mutex<Endpoints>,
     times: LinkTimes,
-    resume: Option<&ResumeState>,
+    back: &Back,
 ) -> Result<(Conn, Value), Refused> {
     use crate::LockOk as _;
     let mut last = Refused::Other("no link address".into());
@@ -466,7 +489,7 @@ pub(crate) async fn quic(
                 Ok(e) => {
                     match tokio::time::timeout(
                         each,
-                        quic_one(cfg, &e, addr, &host, to, times, resume),
+                        quic_one(cfg, &e, addr, &host, to, times, back),
                     )
                     .await
                     {
@@ -501,7 +524,7 @@ async fn quic_one(
     host: &str,
     to: &LinkTarget,
     times: LinkTimes,
-    resume: Option<&ResumeState>,
+    back: &Back,
 ) -> Result<(Conn, Value), Refused> {
     let tls = tls::link_config(to.pin).map_err(other)?;
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(other)?;
@@ -531,8 +554,11 @@ async fn quic_one(
         .await
         .map_err(ended)?;
     let (mut send, mut recv) = conn.open_bi().await.map_err(ended)?;
-    let mut auth = json!({"t": "auth", "credential": cfg.credential});
-    if let Some(r) = resume.filter(|r| !r.token.is_empty()) {
+    let mut auth = json!({"t": "auth", "credential": cfg.credential, "data_ack": 1});
+    if let Some(t) = &back.data_from {
+        auth["data_from"] = json!(t);
+    }
+    if let Some(r) = back.resume() {
         auth["resume"] = json!(r.token);
         if !r.have.is_empty() {
             auth["have"] = json!(r.have);
@@ -561,9 +587,10 @@ async fn quic_one(
     let (stream_done, mut stream_ended) = tokio::sync::oneshot::channel::<()>();
     // (Its ways into both channels weak: the stream's reader and `flush` end them.)
     let (data, data_rx) = mpsc::channel(QUEUE);
+    let acks = Arc::new(Acks::default());
     let data_task = tokio::spawn(app_data(
         conn.clone(),
-        data_rx,
+        (data_rx, acks.clone()),
         tx.downgrade(),
         in_tx.downgrade(),
     ));
@@ -624,6 +651,7 @@ async fn quic_one(
             tx,
             rx,
             data,
+            acks,
             pinned: true,
             quic: Some(conn),
             // (The writer second: `flush` waits on it.)
@@ -639,7 +667,7 @@ async fn quic_one(
 /// there, it still goes once.)
 async fn app_data(
     conn: quinn::Connection,
-    mut out: mpsc::Receiver<ToSend>,
+    (mut out, acks): (mpsc::Receiver<ToSend>, Arc<Acks>),
     commands: mpsc::WeakSender<Wire>,
     incoming: mpsc::WeakSender<Wire>,
 ) {
@@ -668,7 +696,7 @@ async fn app_data(
             if write_frame(&mut send, KIND_JSON, first).await.is_err() {
                 return;
             }
-            while let Some((m, _)) = out.recv().await {
+            while let Some((m, _)) = next_of(&mut out, &acks).await {
                 let m = left.insert(m);
                 if write_frame(&mut send, KIND_JSON, m.as_bytes())
                     .await
@@ -687,7 +715,7 @@ async fn app_data(
     loop {
         let next = match left.take() {
             Some(m) => Some(m),
-            None => out.recv().await.map(|(m, _)| m),
+            None => next_of(&mut out, &acks).await.map(|(m, _)| m),
         };
         let (Some(m), Some(tx)) = (next, commands.upgrade()) else {
             return;
@@ -769,7 +797,7 @@ mod tests {
         data.send((long.clone(), 0)).await.unwrap();
         let task = tokio::spawn(app_data(
             conn.clone(),
-            data_rx,
+            (data_rx, Arc::default()),
             commands.downgrade(),
             incoming.downgrade(),
         ));
@@ -821,7 +849,7 @@ mod tests {
             idle: Duration::from_secs(30),
             connect: Duration::from_secs(3),
         };
-        let r = quic(&cfg, &to, &endpoints, times, None).await;
+        let r = quic(&cfg, &to, &endpoints, times, &Back::default()).await;
         assert!(
             matches!(r, Err(Refused::Busy { again_in: None, .. })),
             "{:?}",
@@ -832,7 +860,7 @@ mod tests {
             Some("00112233445566778899aabbccddeeff.site.idn")
         );
         // Another close: an ordinary failure.
-        let r = quic(&cfg, &to, &endpoints, times, None).await;
+        let r = quic(&cfg, &to, &endpoints, times, &Back::default()).await;
         assert!(matches!(r, Err(Refused::Other(_))), "{:?}", r.err());
         assert!(named.recv().await.is_some());
         // The test of what counts as busy, as the site link's.
@@ -856,17 +884,23 @@ mod tests {
 
     #[test]
     fn the_resume_goes_in_the_query_encoded() {
-        assert_eq!(query(None), "");
-        let r = ResumeState {
-            token: "a b/c".into(),
-            have: "17:204,22:9".into(),
+        assert_eq!(query(&Back::default()), "?data_ack=1");
+        let back = |token: &str, have: &str, data_from: Option<&str>| Back {
+            resume: Some(ResumeState {
+                token: token.into(),
+                have: have.into(),
+            }),
+            data_from: data_from.map(str::to_owned),
         };
-        assert_eq!(query(Some(&r)), "?resume=a%20b%2Fc&have=17:204,22:9");
-        let r = ResumeState {
-            token: "t".into(),
-            have: String::new(),
-        };
-        assert_eq!(query(Some(&r)), "?resume=t");
+        assert_eq!(
+            query(&back("a b/c", "17:204,22:9", None)),
+            "?data_ack=1&resume=a%20b%2Fc&have=17:204,22:9"
+        );
+        assert_eq!(
+            query(&back("t", "", Some("d/1"))),
+            "?data_ack=1&data_from=d%2F1&resume=t"
+        );
+        assert_eq!(query(&back("", "1:2", None)), "?data_ack=1");
         let mut c = Config::new("x");
         assert!(user_agent(&c).starts_with("idn-voice-client/"));
         c.app = "Fleet".into();

@@ -368,51 +368,246 @@ pub fn items_from_json(v: &Value) -> Result<Vec<Item>, String> {
         .collect()
 }
 
-/// A filter made ready to run: its tables built, its files read.
+/// A filter made ready to run: its tables built, its files read. With each table what it is
+/// made from: 16-bit pictures are filtered by the same values, not rounded to 8 bits
+/// ([`Chain::gpu_steps16`]).
 enum Step {
     /// By `cb << 8 | cr`: the coverage, and the chroma with the spill taken out.
-    ChromaKey(Vec<[u8; 3]>),
+    ChromaKey(ChromaKeying, Vec<[u8; 3]>),
     /// Coverage by (Y/4, Cb/4, Cr/4).
-    ColourKey(Vec<u8>),
+    ColourKey(ColourKeying, Vec<u8>),
     /// Coverage by luma sample.
-    LumaKey(Box<[u8; 256]>),
+    LumaKey(LumaKeying, Box<[u8; 256]>),
     Correct {
+        how: Correction,
         luma: Box<[u8; 256]>,
         /// (Cb, Cr) → (Cb′, Cr′), by `cb << 8 | cr`.
         chroma: Vec<[u8; 2]>,
         opacity: u32,
     },
-    /// (Y, Cb/4, Cr/4) → (Y′, Cb′, Cr′).
-    Lut(Vec<[u8; 3]>),
+    /// (Y, Cb/4, Cr/4) → (Y′, Cb′, Cr′), and the LUT with the amount of it.
+    Lut(Vec<[u8; 3]>, Cube, f32),
     Sharpen(f32),
-    Mask {
-        picture: Arc<Frame>,
-        invert: bool,
-        /// Its coverage at the size last asked for.
-        scaled: Mutex<Option<ScaledMask>>,
-    },
+    Mask(Mask),
     Scroll(f32, f32),
 }
 
-/// A mask's coverage at a size: width, height, samples.
-type ScaledMask = (usize, usize, Arc<Vec<u8>>);
+/// A chroma key's sums.
+#[derive(Clone, Copy)]
+struct ChromaKeying {
+    /// The key's Cb and Cr.
+    key: (f32, f32),
+    similarity: f32,
+    smooth: f32,
+    spill: f32,
+}
+
+impl ChromaKeying {
+    /// The coverage (0–255) at the chroma (`b`, `c`), and that chroma with the spill taken
+    /// out, in 8-bit levels, not rounded.
+    fn at(&self, b: f32, c: f32) -> [f32; 3] {
+        let (kb, kr) = self.key;
+        let d = ((b - kb).powi(2) + (c - kr).powi(2)).sqrt() / 224.0;
+        // Chroma near the key taken towards grey.
+        let s = ramp(d, self.similarity, self.spill);
+        [
+            ramp(d, self.similarity, self.smooth) * 255.0,
+            128.0 + (b - 128.0) * s,
+            128.0 + (c - 128.0) * s,
+        ]
+    }
+}
+
+/// A colour key's sums.
+#[derive(Clone, Copy)]
+struct ColourKeying {
+    key: (f32, f32, f32),
+    similarity: f32,
+    smooth: f32,
+}
+
+impl ColourKeying {
+    /// The coverage (0–255, not rounded) of cell `i` of its table (Y/4 << 12 | Cb/4 << 6 |
+    /// Cr/4), taken in the cell's middle.
+    fn at(&self, i: usize) -> f32 {
+        let at = |k: usize| ((i >> k) & 63) as f32 * 4.0 + 1.5;
+        let (dy, db, dc) = (
+            (at(12) - self.key.0) / 219.0 * 0.5,
+            (at(6) - self.key.1) / 224.0,
+            (at(0) - self.key.2) / 224.0,
+        );
+        let d = (dy * dy + db * db + dc * dc).sqrt();
+        ramp(d, self.similarity, self.smooth) * 255.0
+    }
+}
+
+/// A luma key's sums.
+#[derive(Clone, Copy)]
+struct LumaKeying {
+    min: f32,
+    min_smooth: f32,
+    max: f32,
+    max_smooth: f32,
+}
+
+impl LumaKeying {
+    /// The coverage (0–255, not rounded) at luma level `v`.
+    fn at(&self, v: f32) -> f32 {
+        let l = ((v - 16.0) / 219.0).clamp(0.0, 1.0);
+        let up = ramp(l, self.min, self.min_smooth);
+        // Transparent only above `max` (white stays at `max` 1).
+        let down = if self.max_smooth <= 0.0 {
+            if l > self.max { 0.0 } else { 1.0 }
+        } else {
+            1.0 - ramp(l, self.max - self.max_smooth, self.max_smooth)
+        };
+        up * down * 255.0
+    }
+}
+
+/// A colour correction's sums (its opacity apart).
+#[derive(Clone, Copy)]
+struct Correction {
+    brightness: f32,
+    contrast: f32,
+    gamma: f32,
+    saturation: f32,
+    /// The hue's turn: its sine and cosine.
+    turn: (f32, f32),
+}
+
+impl Correction {
+    /// Luma level `v` corrected, neither rounded nor held to the legal levels.
+    fn luma(&self, v: f32) -> f32 {
+        let c = self.contrast;
+        let k = 1.0 + c * if c > 0.0 { 2.0 } else { 1.0 };
+        let l = ((v - 16.0) / 219.0).clamp(0.0, 1.0).powf(self.gamma);
+        let l = (l - 0.5) * k + 0.5 + self.brightness;
+        16.0 + 219.0 * l
+    }
+
+    /// The same of a chroma pair.
+    fn chroma(&self, b: f32, c: f32) -> [f32; 2] {
+        let (sin, cos) = self.turn;
+        let (x, y) = (b - 128.0, c - 128.0);
+        [
+            128.0 + (x * cos - y * sin) * self.saturation,
+            128.0 + (x * sin + y * cos) * self.saturation,
+        ]
+    }
+}
+
+/// A picture as a mask.
+struct Mask {
+    picture: Arc<Frame>,
+    invert: bool,
+    /// Its coverage at the size last asked for.
+    scaled: Mutex<Option<ScaledMask>>,
+}
+
+/// A mask's coverage at a size.
+struct ScaledMask {
+    size: (usize, usize),
+    /// The picture's, not inverted.
+    cover: Arc<Vec<u8>>,
+    /// As the GPU takes it: inverted where the mask is, four samples to a word (made when
+    /// first asked for).
+    words: Option<Arc<Vec<u32>>>,
+}
+
+impl Mask {
+    /// Its coverage at `w` × `h`: the one kept, or made now and kept.
+    fn at<'a>(&self, kept: &'a mut Option<ScaledMask>, w: usize, h: usize) -> &'a mut ScaledMask {
+        if kept.as_ref().is_none_or(|m| m.size != (w, h)) {
+            let p = self.picture.scaled((0.0, 0.0, 1.0, 1.0), w, h);
+            let cover: Vec<u8> = match &p.a {
+                Some(a) => a.clone(),
+                None => p
+                    .y()
+                    .iter()
+                    .map(|&y| ((y.clamp(16, 235) as u32 - 16) * 255 / 219) as u8)
+                    .collect(),
+            };
+            *kept = Some(ScaledMask {
+                size: (w, h),
+                cover: Arc::new(cover),
+                words: None,
+            });
+        }
+        kept.as_mut().expect("made above")
+    }
+
+    /// Its coverage of each pixel of a `w` × `h` picture, not inverted.
+    fn cover(&self, w: usize, h: usize) -> Arc<Vec<u8>> {
+        let mut kept = self.scaled.lock_ok();
+        self.at(&mut kept, w, h).cover.clone()
+    }
+
+    /// The same for the GPU ([`ScaledMask::words`]).
+    fn words(&self, w: usize, h: usize) -> Arc<Vec<u32>> {
+        let mut kept = self.scaled.lock_ok();
+        let m = self.at(&mut kept, w, h);
+        if let Some(words) = &m.words {
+            return words.clone();
+        }
+        let flip = if self.invert { 255 } else { 0 };
+        let words: Vec<u32> = m
+            .cover
+            .chunks(4)
+            .map(|four| {
+                let sample = |(k, &v): (usize, &u8)| u32::from(v ^ flip) << (8 * k);
+                four.iter().enumerate().map(sample).sum()
+            })
+            .collect();
+        let words = Arc::new(words);
+        m.words = Some(words.clone());
+        words
+    }
+}
 
 /// An input's filters, ready to run on its pictures.
 pub struct Chain {
     items: Vec<Item>,
     steps: Vec<Step>,
-    /// Its steps as the GPU runs them, made on first use (`None`: one runs only here).
-    gpu: std::sync::OnceLock<Option<Arc<Vec<GpuStep>>>>,
+    /// Its steps as the GPU runs them, made on first use: on 8-bit pictures, and on 16-bit
+    /// ones. (A mask's coverage and how far a scroll has come are put in for each picture.)
+    gpu: std::sync::OnceLock<Vec<GpuStep>>,
+    gpu16: std::sync::OnceLock<Vec<GpuStep>>,
 }
 
-/// A step as the GPU runs it (`gpu_filter.wgsl`): what it does, its opacity (a
-/// correction's), and its table packed a value to a word.
+/// A step as the GPU runs it (`gpu_filter.wgsl`, and `gpu_filter16.wgsl` on 16-bit
+/// pictures): what it does, its opacity (a correction's), how far it moves the picture (a
+/// scroll) and its table, packed as that shader reads it.
 #[derive(Clone)]
 pub struct GpuStep {
-    /// 0 correct, 1 LUT, 2 chroma key, 3 colour key, 4 luma key, 5 sharpen.
+    /// 0 correct, 1 LUT, 2 chroma key, 3 colour key, 4 luma key, 5 sharpen, 6 mask,
+    /// 7 scroll.
     pub op: u32,
     pub opacity: u32,
+    /// Pixels to the right (even) and rows down.
+    pub shift: [u32; 2],
     pub table: Arc<Vec<u32>>,
+}
+
+impl GpuStep {
+    fn new(op: u32, opacity: u32, table: Vec<u32>) -> GpuStep {
+        GpuStep {
+            op,
+            opacity,
+            shift: [0, 0],
+            table: Arc::new(table),
+        }
+    }
+
+    /// Whether a picture has alpha after it that had none.
+    pub fn gives_alpha(&self) -> bool {
+        matches!(self.op, 2..=4 | 6) || (self.op == 0 && self.opacity < 255)
+    }
+}
+
+/// An 8-bit level (with its fraction) as a sample of a 16-bit picture.
+fn word16(v: f32) -> u32 {
+    (v * 256.0).round().clamp(0.0, 65535.0) as u32
 }
 
 /// Reads a picture file (the switcher's picture loader).
@@ -433,41 +628,32 @@ impl Chain {
                     smoothness,
                     spill,
                 } => {
-                    let (kb, kr) = (colour.1 as f32, colour.2 as f32);
-                    let (smooth, spill) = (smoothness.max(1e-3), spill.max(1e-3));
+                    let how = ChromaKeying {
+                        key: (colour.1 as f32, colour.2 as f32),
+                        similarity: *similarity,
+                        smooth: smoothness.max(1e-3),
+                        spill: spill.max(1e-3),
+                    };
                     let mut t = vec![[0u8; 3]; 65536];
                     for (i, o) in t.iter_mut().enumerate() {
-                        let (b, c) = ((i >> 8) as f32, (i & 255) as f32);
-                        let d = ((b - kb).powi(2) + (c - kr).powi(2)).sqrt() / 224.0;
-                        // Chroma near the key taken towards grey.
-                        let s = ramp(d, *similarity, spill);
-                        *o = [
-                            (ramp(d, *similarity, smooth) * 255.0).round() as u8,
-                            (128.0 + (b - 128.0) * s).round() as u8,
-                            (128.0 + (c - 128.0) * s).round() as u8,
-                        ];
+                        *o = how
+                            .at((i >> 8) as f32, (i & 255) as f32)
+                            .map(|v| v.round() as u8);
                     }
-                    Step::ChromaKey(t)
+                    Step::ChromaKey(how, t)
                 }
                 Filter::ColourKey {
                     colour,
                     similarity,
                     smoothness,
                 } => {
-                    let key = (colour.0 as f32, colour.1 as f32, colour.2 as f32);
-                    let smooth = smoothness.max(1e-3);
-                    let mut t = vec![0u8; 64 * 64 * 64];
-                    for (i, o) in t.iter_mut().enumerate() {
-                        let at = |k: usize| ((i >> k) & 63) as f32 * 4.0 + 1.5;
-                        let (dy, db, dc) = (
-                            (at(12) - key.0) / 219.0 * 0.5,
-                            (at(6) - key.1) / 224.0,
-                            (at(0) - key.2) / 224.0,
-                        );
-                        let d = (dy * dy + db * db + dc * dc).sqrt();
-                        *o = (ramp(d, *similarity, smooth) * 255.0).round() as u8;
-                    }
-                    Step::ColourKey(t)
+                    let how = ColourKeying {
+                        key: (colour.0 as f32, colour.1 as f32, colour.2 as f32),
+                        similarity: *similarity,
+                        smooth: smoothness.max(1e-3),
+                    };
+                    let t = (0..64 * 64 * 64).map(|i| how.at(i).round() as u8);
+                    Step::ColourKey(how, t.collect())
                 }
                 Filter::LumaKey {
                     min,
@@ -475,19 +661,17 @@ impl Chain {
                     max,
                     max_smooth,
                 } => {
+                    let how = LumaKeying {
+                        min: *min,
+                        min_smooth: *min_smooth,
+                        max: *max,
+                        max_smooth: *max_smooth,
+                    };
                     let mut t = Box::new([0u8; 256]);
                     for (v, o) in t.iter_mut().enumerate() {
-                        let l = ((v as f32 - 16.0) / 219.0).clamp(0.0, 1.0);
-                        let up = ramp(l, *min, *min_smooth);
-                        // Transparent only above `max` (white stays at `max` 1).
-                        let down = if *max_smooth <= 0.0 {
-                            if l > *max { 0.0 } else { 1.0 }
-                        } else {
-                            1.0 - ramp(l, max - max_smooth, *max_smooth)
-                        };
-                        *o = (up * down * 255.0).round() as u8;
+                        *o = how.at(v as f32).round() as u8;
                     }
-                    Step::LumaKey(t)
+                    Step::LumaKey(how, t)
                 }
                 Filter::Correct {
                     brightness,
@@ -497,22 +681,25 @@ impl Chain {
                     hue,
                     opacity,
                 } => {
+                    let how = Correction {
+                        brightness: *brightness,
+                        contrast: *contrast,
+                        gamma: *gamma,
+                        saturation: *saturation,
+                        turn: hue.to_radians().sin_cos(),
+                    };
                     let mut luma = Box::new([0u8; 256]);
-                    let k = 1.0 + contrast * if *contrast > 0.0 { 2.0 } else { 1.0 };
                     for (v, o) in luma.iter_mut().enumerate() {
-                        let l = ((v as f32 - 16.0) / 219.0).clamp(0.0, 1.0).powf(*gamma);
-                        let l = (l - 0.5) * k + 0.5 + brightness;
-                        *o = (16.0 + 219.0 * l).round().clamp(16.0, 235.0) as u8;
+                        *o = how.luma(v as f32).round().clamp(16.0, 235.0) as u8;
                     }
-                    let (s, c) = hue.to_radians().sin_cos();
                     let mut chroma = vec![[128u8; 2]; 65536];
                     for (i, o) in chroma.iter_mut().enumerate() {
-                        let (x, y) = ((i >> 8) as f32 - 128.0, (i & 255) as f32 - 128.0);
-                        let (x, y) = ((x * c - y * s) * saturation, (x * s + y * c) * saturation);
-                        let q = |v: f32| (128.0 + v).round().clamp(16.0, 240.0) as u8;
-                        *o = [q(x), q(y)];
+                        *o = how
+                            .chroma((i >> 8) as f32, (i & 255) as f32)
+                            .map(|v| v.round().clamp(16.0, 240.0) as u8);
                     }
                     Step::Correct {
+                        how,
                         luma,
                         chroma,
                         opacity: (opacity * 255.0).round() as u32,
@@ -526,20 +713,22 @@ impl Chain {
                             .and_then(|b| {
                                 String::from_utf8(b).map_err(|_| format!("{file}: not text"))
                             })?;
-                    let table = crate::guard::guarded("reading the table", || {
-                        Ok(Cube::parse(&text)?.ycc_table(*amount))
+                    let read = crate::guard::guarded("reading the table", || {
+                        let cube = Cube::parse(&text)?;
+                        Ok((cube.ycc_table(*amount), cube))
                     });
-                    Step::Lut(table.map_err(|e| format!("{file}: {e}"))?)
+                    let (table, cube) = read.map_err(|e| format!("{file}: {e}"))?;
+                    Step::Lut(table, cube, *amount)
                 }
                 Filter::Sharpen { amount } => Step::Sharpen(amount * 2.0),
                 Filter::Mask { file, invert } => {
                     let load = load.ok_or("no picture loader for the mask")?;
                     let picture = load(file).map_err(|e| format!("{file}: {e}"))?;
-                    Step::Mask {
+                    Step::Mask(Mask {
                         picture: Arc::new(picture.pixels()),
                         invert: *invert,
                         scaled: Mutex::new(None),
-                    }
+                    })
                 }
                 Filter::Scroll { x, y } => Step::Scroll(*x, *y),
             });
@@ -548,6 +737,7 @@ impl Chain {
             items,
             steps,
             gpu: std::sync::OnceLock::new(),
+            gpu16: std::sync::OnceLock::new(),
         })
     }
 
@@ -562,46 +752,104 @@ impl Chain {
         &self.items
     }
 
-    /// Its steps for the GPU, when every one runs there (correction, LUT, the keys, a
-    /// sharpen); `None` with a mask or scroll, which run here only.
-    pub fn gpu_steps(&self) -> Option<Arc<Vec<GpuStep>>> {
-        self.gpu
-            .get_or_init(|| {
-                let step = |op: u32, opacity: u32, table: Vec<u32>| {
-                    Some(GpuStep {
-                        op,
+    /// Its steps for the GPU on an 8-bit picture of `w` × `h` at `t` seconds (for a scroll):
+    /// the tables [`apply`](Self::apply) works by.
+    pub fn gpu_steps(&self, (w, h): (usize, usize), t: f64) -> Vec<GpuStep> {
+        let three = |v: &[u8; 3]| v[0] as u32 | (v[1] as u32) << 8 | (v[2] as u32) << 16;
+        let fixed = self.gpu.get_or_init(|| {
+            self.steps
+                .iter()
+                .map(|s| match s {
+                    Step::Correct {
+                        luma,
+                        chroma,
                         opacity,
-                        table: Arc::new(table),
-                    })
-                };
-                let three = |v: &[u8; 3]| v[0] as u32 | (v[1] as u32) << 8 | (v[2] as u32) << 16;
-                self.steps
-                    .iter()
-                    .map(|s| match s {
-                        Step::Correct {
-                            luma,
-                            chroma,
-                            opacity,
-                        } => step(
-                            0,
-                            *opacity,
-                            luma.iter()
-                                .map(|&v| v as u32)
-                                .chain(chroma.iter().map(|c| c[0] as u32 | (c[1] as u32) << 8))
-                                .collect(),
-                        ),
-                        Step::Lut(t) => step(1, 255, t.iter().map(three).collect()),
-                        Step::ChromaKey(t) => step(2, 255, t.iter().map(three).collect()),
-                        Step::ColourKey(t) => step(3, 255, t.iter().map(|&v| v as u32).collect()),
-                        Step::LumaKey(t) => step(4, 255, t.iter().map(|&v| v as u32).collect()),
-                        // The amount × 256, as `sharpen` takes it.
-                        Step::Sharpen(k) => step(5, 255, vec![(k * 256.0) as i32 as u32]),
-                        Step::Mask { .. } | Step::Scroll(..) => None,
-                    })
-                    .collect::<Option<Vec<_>>>()
-                    .map(Arc::new)
-            })
-            .clone()
+                        ..
+                    } => GpuStep::new(
+                        0,
+                        *opacity,
+                        luma.iter()
+                            .map(|&v| v as u32)
+                            .chain(chroma.iter().map(|c| c[0] as u32 | (c[1] as u32) << 8))
+                            .collect(),
+                    ),
+                    Step::Lut(t, ..) => GpuStep::new(1, 255, t.iter().map(three).collect()),
+                    Step::ChromaKey(_, t) => GpuStep::new(2, 255, t.iter().map(three).collect()),
+                    Step::ColourKey(_, t) => {
+                        GpuStep::new(3, 255, t.iter().map(|&v| v as u32).collect())
+                    }
+                    Step::LumaKey(_, t) => {
+                        GpuStep::new(4, 255, t.iter().map(|&v| v as u32).collect())
+                    }
+                    Step::Sharpen(_) | Step::Mask(_) | Step::Scroll(..) => s.gpu_any_depth(),
+                })
+                .collect()
+        });
+        self.steps_at(fixed, (w, h), t)
+    }
+
+    /// Its steps for the GPU on a 16-bit picture: the same filters by the same sums on the
+    /// same code values, their tables' values with their fractions (the shader goes between
+    /// two of them for a sample between two 8-bit ones).
+    pub fn gpu_steps16(&self, (w, h): (usize, usize), t: f64) -> Vec<GpuStep> {
+        let two = |v: [u32; 2]| v[0] | v[1] << 16;
+        // By `cb << 8 | cr`.
+        let by_chroma = |i: usize| ((i >> 8) as f32, (i & 255) as f32);
+        let fixed = self.gpu16.get_or_init(|| {
+            self.steps
+                .iter()
+                .map(|s| match s {
+                    Step::Correct { how, opacity, .. } => {
+                        let luma = (0..256).map(|v| word16(how.luma(v as f32).clamp(16.0, 235.0)));
+                        let chroma = (0..65536).map(|i| {
+                            let (b, c) = by_chroma(i);
+                            two(how.chroma(b, c).map(|v| word16(v.clamp(16.0, 240.0))))
+                        });
+                        GpuStep::new(0, *opacity, luma.chain(chroma).collect())
+                    }
+                    Step::Lut(_, cube, amount) => GpuStep::new(1, 255, cube.ycc_table16(*amount)),
+                    // The chromas, then the coverages.
+                    Step::ChromaKey(how, _) => {
+                        let mut t = vec![0u32; 2 * 65536];
+                        let (chromas, covers) = t.split_at_mut(65536);
+                        for (i, (o, cover)) in chromas.iter_mut().zip(covers).enumerate() {
+                            let (b, c) = by_chroma(i);
+                            let [k, nb, nc] = how.at(b, c).map(word16);
+                            *o = two([nb, nc]);
+                            *cover = k;
+                        }
+                        GpuStep::new(2, 255, t)
+                    }
+                    Step::ColourKey(how, _) => {
+                        let cells = (0..64 * 64 * 64).map(|i| word16(how.at(i)));
+                        GpuStep::new(3, 255, cells.collect())
+                    }
+                    Step::LumaKey(how, _) => {
+                        let levels = (0..256).map(|v| word16(how.at(v as f32)));
+                        GpuStep::new(4, 255, levels.collect())
+                    }
+                    Step::Sharpen(_) | Step::Mask(_) | Step::Scroll(..) => s.gpu_any_depth(),
+                })
+                .collect()
+        });
+        self.steps_at(fixed, (w, h), t)
+    }
+
+    /// `fixed` for a picture of `w` × `h` at `t`: a mask at that size, a scroll as far as it
+    /// has come.
+    fn steps_at(&self, fixed: &[GpuStep], (w, h): (usize, usize), t: f64) -> Vec<GpuStep> {
+        let mut out = fixed.to_vec();
+        for (g, s) in out.iter_mut().zip(&self.steps) {
+            match s {
+                Step::Mask(m) => g.table = m.words(w, h),
+                Step::Scroll(x, y) => {
+                    let (dx, dy) = shift(*x as f64 * t, *y as f64 * t, w, h);
+                    g.shift = [dx as u32, dy as u32];
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     /// Nothing to do (no filter on).
@@ -625,22 +873,23 @@ impl Chain {
         let across_rows = self
             .steps
             .iter()
-            .any(|s| matches!(s, Step::ChromaKey(_) | Step::Lut(_) | Step::Scroll(..)));
+            .any(|s| matches!(s, Step::ChromaKey(..) | Step::Lut(..) | Step::Scroll(..)));
         if f.sampling == Sampling::S420 && across_rows && !f.deferred() {
             return self.apply(&f.clone().into_422(), t).into_420();
         }
         let mut f = copy(f);
         for s in &self.steps {
             match s {
-                Step::ChromaKey(t) => chroma_key(&mut f, t),
-                Step::ColourKey(t) => key_by(&mut f, |y, b, c| {
+                Step::ChromaKey(_, t) => chroma_key(&mut f, t),
+                Step::ColourKey(_, t) => key_by(&mut f, |y, b, c| {
                     t[(y as usize >> 2) << 12 | (b as usize >> 2) << 6 | c as usize >> 2]
                 }),
-                Step::LumaKey(t) => key_by(&mut f, |y, _, _| t[y as usize]),
+                Step::LumaKey(_, t) => key_by(&mut f, |y, _, _| t[y as usize]),
                 Step::Correct {
                     luma,
                     chroma,
                     opacity,
+                    ..
                 } => {
                     par_rows(&mut f, |r| {
                         for v in r.y.iter_mut() {
@@ -660,36 +909,11 @@ impl Chain {
                         }
                     }
                 }
-                Step::Lut(table) => lut(&mut f, table),
+                Step::Lut(table, ..) => lut(&mut f, table),
                 Step::Sharpen(k) => sharpen(&mut f, *k),
-                Step::Mask {
-                    picture,
-                    invert,
-                    scaled,
-                } => {
-                    let m = {
-                        let mut c = scaled.lock_ok();
-                        match c.as_ref() {
-                            Some((w, h, m)) if (*w, *h) == (f.width, f.height) => m.clone(),
-                            _ => {
-                                let p = picture.scaled((0.0, 0.0, 1.0, 1.0), f.width, f.height);
-                                let m: Vec<u8> = match &p.a {
-                                    Some(a) => a.clone(),
-                                    None => p
-                                        .y()
-                                        .iter()
-                                        .map(|&y| {
-                                            ((y.clamp(16, 235) as u32 - 16) * 255 / 219) as u8
-                                        })
-                                        .collect(),
-                                };
-                                let m = Arc::new(m);
-                                *c = Some((f.width, f.height, m.clone()));
-                                m
-                            }
-                        }
-                    };
-                    let inv = *invert;
+                Step::Mask(mask) => {
+                    let m = mask.cover(f.width, f.height);
+                    let inv = mask.invert;
                     let a = f.a.get_or_insert_with(|| filled(f.width * f.height, 255));
                     for (v, &k) in a.iter_mut().zip(m.iter()) {
                         let k = if inv { 255 - k } else { k } as u32;
@@ -700,6 +924,20 @@ impl Chain {
             }
         }
         f
+    }
+}
+
+impl Step {
+    /// A step the GPU runs the same way on 8-bit and 16-bit pictures (its picture's size and
+    /// time are put in by [`Chain::steps_at`]).
+    fn gpu_any_depth(&self) -> GpuStep {
+        match self {
+            // The amount × 256, as `sharpen` takes it.
+            Step::Sharpen(k) => GpuStep::new(5, 255, vec![(k * 256.0) as i32 as u32]),
+            Step::Mask(_) => GpuStep::new(6, 255, vec![0]),
+            Step::Scroll(..) => GpuStep::new(7, 255, vec![0]),
+            _ => unreachable!("a step with tables for each depth"),
+        }
     }
 }
 
@@ -960,15 +1198,23 @@ fn sharpen(f: &mut Frame, k: f32) {
     .recycle();
 }
 
-/// Moved round by `fx`, `fy` frames (wrapping), an even number of pixels across.
+/// How far `fx`, `fy` frames (wrapping) move a `w` × `h` picture: pixels to the right (an
+/// even number) and rows down.
+fn shift(fx: f64, fy: f64, w: usize, h: usize) -> (usize, usize) {
+    (
+        ((fx.rem_euclid(1.0) * w as f64) as usize / 2 * 2) % w.max(1),
+        (fy.rem_euclid(1.0) * h as f64) as usize % h.max(1),
+    )
+}
+
+/// Moved round by `fx`, `fy` frames ([`shift`]).
 fn scroll(f: &mut Frame, fx: f64, fy: f64) {
     let (w, h) = (f.width, f.height);
     if w == 0 || h == 0 {
         return;
     }
     let cw = Frame::chroma_width(w);
-    let dx = ((fx.rem_euclid(1.0) * w as f64) as usize / 2 * 2) % w.max(1);
-    let dy = (fy.rem_euclid(1.0) * h as f64) as usize % h;
+    let (dx, dy) = shift(fx, fy, w, h);
     // A plane moved (into new memory; none: it doesn't move).
     let moved = |p: &[u8], pw: usize, sx: usize| -> Option<Vec<u8>> {
         if sx == 0 && dy == 0 {
@@ -1158,6 +1404,33 @@ impl Cube {
         });
         t
     }
+
+    /// The same table for 16-bit pictures, its values not rounded to 8 bits on the way: two
+    /// words an entry, Y′ | Cb′ << 16 and Cr′.
+    fn ycc_table16(&self, amount: f32) -> Vec<u32> {
+        let ycc = idn_open_protocol::color::ColorConfig::default();
+        let mut t = vec![0u32; 2 * 256 * 64 * 64];
+        let rows_each = 256 / 8;
+        crate::par::scope(|s| {
+            for (band, out) in t.chunks_mut(2 * rows_each * 4096).enumerate() {
+                s.spawn(move || {
+                    for (i, o) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                        let from = [
+                            (band * rows_each + i / 4096) as f32,
+                            ((i / 64) % 64) as f32 * 4.0 + 1.5,
+                            (i % 64) as f32 * 4.0 + 1.5,
+                        ];
+                        let rgb = crate::frame::ycc_to_rgb(from[0], from[1], from[2])
+                            .map(|v| v.clamp(0.0, 1.0));
+                        let to = ycc.rgb_to_ycbcr(self.map(rgb).map(|v| v.clamp(0.0, 1.0)));
+                        let mix = |k: usize| word16(from[k] + (to[k] - from[k]) * amount);
+                        *o = [mix(0) | mix(1) << 16, mix(2)];
+                    }
+                });
+            }
+        });
+        t
+    }
 }
 
 #[cfg(test)]
@@ -1330,6 +1603,94 @@ mod tests {
         }
         let f = chain(json!([{"type": "sharpen", "amount": 1.0}])).apply(&e, 0.0);
         assert!(f.y()[4 * 16 + 7] < 100 && f.y()[4 * 16 + 8] > 150);
+    }
+
+    /// The tables for 16-bit pictures are the 8-bit ones with their fractions: each value
+    /// within the rounding of its 8-bit one (a LUT's was rounded three times on its way).
+    #[test]
+    fn tables_for_16_bits_are_the_8_bit_ones_unrounded() {
+        let dir = idn_common::testing::TempDir::new("idn-lut-16");
+        let mut cube = String::from("LUT_3D_SIZE 2\n");
+        for i in 0..8 {
+            let (r, g, b) = ((i & 1) as f32, (i >> 1 & 1) as f32, (i >> 2) as f32);
+            cube += &format!("{} {} {}\n", 1.0 - r, 0.2 + 0.6 * g, b * 0.9);
+        }
+        let file = dir.join("some.cube");
+        std::fs::write(&file, cube).unwrap();
+        let c = chain(json!([
+            {"type": "correct", "gamma": 1.4, "contrast": 0.3, "saturation": 1.3, "hue": 20},
+            {"type": "lut", "file": file, "amount": 0.7},
+            {"type": "chroma_key", "similarity": 0.3, "smoothness": 0.2},
+            {"type": "colour_key", "colour": "#3060a0", "smoothness": 0.2},
+            {"type": "luma_key", "min": 0.2, "min_smooth": 0.3, "max": 0.9},
+        ]));
+        let (eight, sixteen) = (c.gpu_steps((8, 8), 0.0), c.gpu_steps16((8, 8), 0.0));
+        assert_eq!((eight.len(), sixteen.len()), (5, 5));
+        // Each word's values, in 8-bit levels.
+        let bytes = |t: &[u32], n: usize| -> Vec<Vec<f64>> {
+            t.iter()
+                .map(|v| (0..n).map(|k| f64::from(v >> (8 * k) & 255)).collect())
+                .collect()
+        };
+        let level = |v: u32| f64::from(v) / 256.0;
+        let two = |v: &u32| vec![level(v & 0xffff), level(v >> 16)];
+        let near = |a: &[Vec<f64>], b: &[Vec<f64>], by: f64, what: &str| {
+            assert_eq!(a.len(), b.len(), "{what}");
+            for (i, (p, q)) in a.iter().zip(b).enumerate() {
+                assert_eq!(p.len(), q.len(), "{what}");
+                let far = p.iter().zip(q).any(|(x, y)| (x - y).abs() > by);
+                assert!(!far, "{what} {i}: {p:?} for {q:?}");
+            }
+        };
+        let half = 0.502;
+        let (e, s) = (&eight[0].table, &sixteen[0].table);
+        let luma: Vec<_> = s[..256].iter().map(|&v| vec![level(v)]).collect();
+        near(&luma, &bytes(&e[..256], 1), half, "corrected luma");
+        let chroma: Vec<_> = s[256..].iter().map(two).collect();
+        near(&chroma, &bytes(&e[256..], 2), half, "corrected chroma");
+        let lut: Vec<_> = (sixteen[1].table.as_chunks::<2>().0.iter())
+            .map(|[a, b]| vec![level(a & 0xffff), level(a >> 16), level(*b)])
+            .collect();
+        near(&lut, &bytes(&eight[1].table, 3), 1.6, "LUT");
+        let (chromas, covers) = sixteen[2].table.split_at(65536);
+        let keyed: Vec<_> = (covers.iter().zip(chromas))
+            .map(|(&k, c)| vec![level(k), level(c & 0xffff), level(c >> 16)])
+            .collect();
+        near(&keyed, &bytes(&eight[2].table, 3), half, "chroma key");
+        for (k, what) in [(3, "colour key"), (4, "luma key")] {
+            let cover: Vec<_> = (sixteen[k].table.iter()).map(|&v| vec![level(v)]).collect();
+            near(&cover, &bytes(&eight[k].table, 1), half, what);
+        }
+    }
+
+    /// A mask and a scroll as the GPU gets them: the coverage at the picture's size (made
+    /// once for it), turned over where the mask is, and the pixels moved by then.
+    #[test]
+    fn a_mask_and_a_scroll_for_the_gpu() {
+        let mut m = Frame::black(6, 1);
+        m.a = Some(vec![0, 1, 2, 3, 254, 255]);
+        let load = move |_: &str| Ok(m.clone());
+        let of = |invert: bool| {
+            let v = json!([{"type": "mask", "file": "m.png", "invert": invert},
+                           {"type": "scroll", "x": 0.5, "y": -0.25}]);
+            Chain::new(items_from_json(&v).unwrap(), Some(&load)).unwrap()
+        };
+        let c = of(false);
+        let at = |t| c.gpu_steps((6, 1), t);
+        assert_eq!(at(0.0)[0].table[..], [0x0302_0100, 0xfffe]);
+        assert!(Arc::ptr_eq(&at(0.0)[0].table, &at(1.0)[0].table));
+        assert!(Arc::ptr_eq(
+            &at(0.0)[0].table,
+            &c.gpu_steps16((6, 1), 0.0)[0].table
+        ));
+        assert_eq!(
+            of(true).gpu_steps((6, 1), 0.0)[0].table[..],
+            [0xfcfd_feff, 0x0001]
+        );
+        assert_eq!(c.gpu_steps((100, 8), 0.0)[0].table.len(), 200);
+        let moved = |t| c.gpu_steps((100, 8), t)[1].shift;
+        assert_eq!((moved(0.0), moved(1.0)), ([0, 0], [50, 6]));
+        assert!(at(0.0)[0].gives_alpha() && !at(0.0)[1].gives_alpha());
     }
 
     #[test]

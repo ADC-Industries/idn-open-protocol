@@ -111,14 +111,7 @@ impl NodeCore {
             Some(TrustState::Denied) | Some(TrustState::Revoked) => {
                 self.drop_trial_site("it refused this machine")
             }
-            // Waiting for its approval (or this machine's confirmation of its code): fine.
-            Some(TrustState::Pending { .. })
-            | Some(TrustState::ConfirmCode { .. })
-            | Some(TrustState::WaitingForPairing)
-            | Some(TrustState::CodeNeeded)
-            | Some(TrustState::CodeAccepted)
-            | Some(TrustState::WrongCode { .. })
-            | Some(TrustState::CodeExpired) => {
+            Some(s) if waits_for_a_person(&s) => {
                 if let Some(x) = self.trial_site.lock_ok().as_mut() {
                     x.failing_since = None;
                 }
@@ -148,5 +141,40 @@ impl NodeCore {
             t.name, t.server
         ));
         self.rebuild_member();
+    }
+}
+
+/// The site being asked has answered, and a person is to do something next: approve this
+/// machine there, or confirm or type a code here. (Given up and found again, a site that takes
+/// no codes would be asked for approval by itself.)
+fn waits_for_a_person(s: &TrustState) -> bool {
+    match s {
+        TrustState::Pending { .. }
+        | TrustState::ConfirmCode { .. }
+        | TrustState::WaitingForPairing
+        | TrustState::CodeNeeded
+        | TrustState::CodeAccepted
+        | TrustState::WrongCode { .. }
+        | TrustState::CodeExpired => true,
+        TrustState::Error(why) => why == idn_open_protocol::trust::CODE_NOT_TAKEN,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A site that takes no codes is kept as the one being asked, as one with a wrong code
+    /// is; one that can't be reached is given up in time.
+    #[test]
+    fn a_site_that_takes_no_codes_is_not_searched_for_anew() {
+        let error = |why: &str| TrustState::Error(why.into());
+        assert!(waits_for_a_person(&error(
+            idn_open_protocol::trust::CODE_NOT_TAKEN
+        )));
+        assert!(waits_for_a_person(&TrustState::WrongCode { left: 2 }));
+        assert!(!waits_for_a_person(&error("no route")));
+        assert!(!waits_for_a_person(&TrustState::NoAuthority));
     }
 }

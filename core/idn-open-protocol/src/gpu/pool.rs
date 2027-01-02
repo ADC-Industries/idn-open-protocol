@@ -191,7 +191,7 @@ const SIZE_KEPT_CALLS: u64 = 8;
 /// of the size asked for that is free, else a new one; `keep` of each size kept for reuse,
 /// any more (a receiver holding many) made and let go. A size not asked for in 8 calls
 /// lets its buffers go (a new picture size); sizes asked for in turn (one shrink for
-/// receivers of two sizes) keep theirs.
+/// receivers of two sizes) keep theirs. Asked for on another device, it lets all go.
 pub struct Buffers {
     label: &'static str,
     usage: wgpu::BufferUsages,
@@ -199,6 +199,8 @@ pub struct Buffers {
     /// Each with the call its size was last asked for in.
     list: Vec<(Arc<wgpu::Buffer>, u64)>,
     calls: u64,
+    /// The key of the device they are on ([`device_key`](super::device_key)).
+    device: Option<u64>,
 }
 
 impl Buffers {
@@ -210,11 +212,17 @@ impl Buffers {
             keep,
             list: Vec::new(),
             calls: 0,
+            device: None,
         }
     }
 
     /// A buffer of `size` bytes no one else holds.
     pub fn get(&mut self, device: &wgpu::Device, size: u64) -> Arc<wgpu::Buffer> {
+        let on = super::device_key(device);
+        if self.device != on {
+            self.list.clear();
+            self.device = on;
+        }
         self.calls += 1;
         let now = self.calls;
         for (b, asked) in &mut self.list {
@@ -241,6 +249,11 @@ impl Buffers {
             self.list.push((b.clone(), now));
         }
         b
+    }
+
+    /// Lets go of those it keeps; the ones handed out stay with who has them.
+    pub fn let_go(&mut self) {
+        self.list.clear();
     }
 }
 
@@ -404,5 +417,27 @@ mod tests {
             p.get(&hand.device, 512);
         }
         assert!(p.list.iter().all(|(b, _)| b.size() == 512));
+    }
+
+    /// A buffer of one device is never handed out for another.
+    #[test]
+    fn buffers_of_another_device_are_let_go() {
+        let open = || open_device("test", true);
+        let (Some(one), Some(two)) = (open(), open()) else {
+            idn_common::testing::skip("gpu", "no GPU here");
+            return;
+        };
+        if super::super::device_key(&one.device).is_none() {
+            idn_common::testing::skip("gpu", "its devices can't be told apart");
+            return;
+        }
+        let mut p = Buffers::new("test", wgpu::BufferUsages::COPY_SRC, 2);
+        let first = Arc::downgrade(&p.get(&one.device, 256));
+        assert!(first.upgrade().is_some(), "kept");
+        p.get(&two.device, 256);
+        assert!(first.upgrade().is_none());
+        assert_eq!(p.list.len(), 1);
+        p.let_go();
+        assert!(p.list.is_empty());
     }
 }

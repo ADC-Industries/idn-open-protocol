@@ -1,4 +1,4 @@
-//! Pictures and sound between programs on one machine (`machine/1`, §E.26): an output's
+//! Pictures and sound between programs on one machine (`machine/2`, §E.26): an output's
 //! pictures and sound go to its receivers on this machine through rings of shared memory,
 //! not encoded, encrypted or sent; the connection carries only setup and control.
 
@@ -276,8 +276,10 @@ fn a_high_precision_source_goes_through_the_ring() {
                     planes: eight.clone(),
                     timestamp: None,
                     timecode: None,
+                    own_clock: false,
                     audio: None,
                     coded: None,
+                    color: None,
                 },
                 sixteen.clone(),
             )
@@ -321,4 +323,71 @@ fn a_high_precision_source_goes_through_the_ring() {
         assert_eq!(st.machine_readers, wants.len(), "{st:?}");
         assert_eq!(st.shq_encodes, encodes, "encoded for {wants:?}");
     }
+}
+
+/// Pictures through this machine's shared memory for `input` until `n` of `size` came in a
+/// row, `send` called for each: their count, and the sound blocks that came meanwhile.
+fn take_size(input: &Input, size: (usize, usize), n: usize, send: &dyn Fn()) -> (usize, usize) {
+    let (mut run, mut sound) = (0, 0);
+    let end = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < end && run < n {
+        send();
+        while let Some(ev) = input.recv(Duration::from_millis(1)) {
+            match ev {
+                InputEvent::Video(v) => {
+                    let as_asked =
+                        v.via == "machine" && (v.picture.width, v.picture.height) == size;
+                    run = if as_asked { run + 1 } else { 0 };
+                }
+                InputEvent::Audio(a) if a.via == "machine" => sound += 1,
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    (run, sound)
+}
+
+/// A receiver on this machine that asks for a smaller picture (a multiview tile) gets it
+/// through shared memory, scaled and not encoded; asked for the full one and back, it goes
+/// on there, its sound too.
+#[test]
+fn a_smaller_picture_comes_through_shared_memory() {
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let out = Output::new(&publisher, OutputConfig::new("Tiles")).unwrap();
+    let small = |name: &str| {
+        Input::open(InputConfig {
+            receiver_name: name.into(),
+            max_size: Some((320, 180)),
+            ..InputConfig::new(&format!("127.0.0.1:{}", out.port()))
+        })
+        .unwrap()
+    };
+    let input = small("Tile");
+    let px: Arc<[u8]> = vec![128u8; 640 * 360 * 4].into();
+    let send = || {
+        let _ = out.send(VideoFrame::rgba(640, 360, px.clone(), AlphaMode::Opaque));
+        let _ = out.send_audio(
+            AudioBlock::new(48000, vec![vec![0.25; 960]; 2]),
+            AudioOptions::default(),
+        );
+    };
+    let (pictures, sound) = take_size(&input, (320, 180), 20, &send);
+    assert!(pictures >= 20 && sound > 5, "{pictures} pictures, {sound}");
+    let st = out.stats();
+    assert_eq!((st.machine_readers, st.small_readers), (1, 1), "{st:?}");
+    let encodes = st.shq_encodes;
+    // The full picture and the smaller one again: no picture is encoded in between.
+    input.set_max_size(None);
+    let (pictures, sound) = take_size(&input, (640, 360), 20, &send);
+    assert!(pictures >= 20 && sound > 5, "{pictures} pictures, {sound}");
+    assert_eq!(out.stats().small_readers, 0);
+    input.set_max_size(Some((320, 180)));
+    let (pictures, sound) = take_size(&input, (320, 180), 20, &send);
+    assert!(pictures >= 20 && sound > 5, "{pictures} pictures, {sound}");
+    assert_eq!(out.stats().shq_encodes, encodes, "encoded for nobody");
 }

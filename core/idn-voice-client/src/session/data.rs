@@ -1,10 +1,11 @@
 //! App data in the session: the app's requests to the site's program waiting for their
 //! answers, and what the program pushes. At most once: a request is handed to the
-//! connection it was made on and to no other, and ends with it.
+//! connection it was made on and to no other, and ends with it; a push is acknowledged once
+//! the app has had it, and one that comes again (the server didn't hear that) is dropped.
 
 use super::state::Shared;
 use crate::LockOk as _;
-use crate::data::{DataAnswer, Joiner, Payload, ToSend, id_ok, join, topic_ok};
+use crate::data::{Acks, DataAnswer, Had, Joiner, Payload, ToSend, id_ok, join, topic_ok};
 use crate::event::Event;
 use crate::framing::MAX_FRAME;
 use idn_common::code::{Code, Refusal};
@@ -13,6 +14,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -23,16 +25,17 @@ pub(crate) type Done = Box<dyn FnOnce(Result<DataAnswer, Refusal>) + Send>;
 /// Where a connection takes app data.
 pub(crate) struct DataLink {
     pub out: mpsc::Sender<ToSend>,
+    acks: Arc<Acks>,
     /// The longest message it takes, bytes (a frame of IDN's link; the WebSocket's pieces
     /// have none).
     most: usize,
 }
 
 impl DataLink {
-    pub fn new(out: mpsc::Sender<ToSend>, quic: bool) -> DataLink {
+    pub fn new(out: mpsc::Sender<ToSend>, acks: Arc<Acks>, quic: bool) -> DataLink {
         // (A frame's length counts its kind byte.)
         let most = if quic { MAX_FRAME - 1 } else { usize::MAX };
-        DataLink { out, most }
+        DataLink { out, acks, most }
     }
 }
 
@@ -83,6 +86,8 @@ pub(crate) struct AppData {
     link: Option<DataLink>,
     waiting: HashMap<Id, Pending>,
     joiner: Joiner,
+    /// The pushes the app has had.
+    had: Had,
     /// The last request's number, the id of one the app gave none. It begins anywhere below
     /// 2^52 each time the app starts (so the program never takes a new request for an older
     /// one tried again), and stays a whole number in any JSON reader.
@@ -97,6 +102,7 @@ impl Default for AppData {
             link: None,
             waiting: HashMap::new(),
             joiner: Joiner::default(),
+            had: Had::default(),
             serial: RandomState::new().build_hasher().finish() >> 12,
         }
     }
@@ -245,6 +251,16 @@ impl Shared {
         }
     }
 
+    /// The stream of pushes a `hello` names (`first`: its connection's first).
+    pub(super) fn data_stream(&self, token: Option<&str>, first: bool) {
+        self.data.lock_ok().had.stream(token, first);
+    }
+
+    /// The stream of pushes the app is on, for the next connection to go on with.
+    pub(super) fn data_from(&self) -> Option<String> {
+        self.data.lock_ok().had.token().map(str::to_owned)
+    }
+
     pub fn data_on(&self) -> bool {
         self.data.lock_ok().on
     }
@@ -269,9 +285,21 @@ impl Shared {
                 }
             }
             Some("data") => {
-                if let (Some(topic), Some(payload)) = (text(&v["topic"]), text(&v["payload"])) {
+                // (Numbered: one the server keeps until it is acknowledged.)
+                let seq = v["seq"].as_u64();
+                let fresh = seq.is_none_or(|n| self.data.lock_ok().had.fresh(n));
+                if let (true, Some(topic), Some(payload)) =
+                    (fresh, text(&v["topic"]), text(&v["payload"]))
+                {
                     let payload = Payload::from(payload);
                     self.emit(Event::Data { topic, payload });
+                }
+                // (Closed meanwhile: the app may not have had it.)
+                if let Some(n) = seq
+                    && !self.closed.load(Ordering::SeqCst)
+                    && let Some(link) = &self.data.lock_ok().link
+                {
+                    link.acks.add(n);
                 }
             }
             _ => {}
@@ -314,7 +342,7 @@ mod tests {
             watch::channel(false).0,
         ));
         let (tx, rx) = mpsc::channel(crate::data::QUEUE);
-        sh.data_link(Some(DataLink::new(tx, quic)));
+        sh.data_link(Some(DataLink::new(tx, Arc::default(), quic)));
         sh.on_json(&json!({"t": "hello", "link": link}).to_string(), true);
         events.lock_ok().clear();
         (sh, rx, events)
@@ -400,7 +428,7 @@ mod tests {
         assert_eq!(code(away).await, Code::MachineOffline);
         // The next connection gets nothing of either.
         let (tx, mut next) = mpsc::channel(4);
-        sh.data_link(Some(DataLink::new(tx, true)));
+        sh.data_link(Some(DataLink::new(tx, Arc::default(), true)));
         assert!(next.try_recv().is_err());
         assert_eq!(sh.outbox.lock_ok().waiting(), 0);
     }
@@ -448,5 +476,60 @@ mod tests {
             payload: "grüße".to_owned().into(),
         };
         assert_eq!(*events.lock_ok(), [want.clone(), want]);
+    }
+
+    /// Each numbered push is an event once and acknowledged each time it comes; on the next
+    /// connection too, which the stream's name is told. One without a number is neither held
+    /// against another nor acknowledged.
+    #[tokio::test]
+    async fn a_push_that_comes_again_is_acknowledged_and_no_event() {
+        let (sh, _out, events) = session(false, json!({}));
+        let told = || -> Value {
+            let m = sh.data.lock_ok().link.as_ref().unwrap().acks.take();
+            serde_json::from_str(&m.unwrap()).unwrap()
+        };
+        let hello = |from: &str| {
+            let v = json!({"t": "hello", "data_from": from, "link": {}});
+            sh.on_json(&v.to_string(), true);
+            events.lock_ok().clear();
+        };
+        let push = |seq: Value, payload: &str| {
+            let v = json!({"t": "data", "seq": seq, "topic": "t", "payload": payload});
+            sh.on_json(&v.to_string(), false);
+        };
+        let had = || -> Vec<String> {
+            let all = std::mem::take(&mut *events.lock_ok());
+            all.into_iter()
+                .map(|e| match e {
+                    Event::Data { payload, .. } => payload.into_string(),
+                    e => panic!("{e:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(sh.data_from(), None);
+        hello("one");
+        assert_eq!(sh.back().0.data_from.as_deref(), Some("one"));
+        push(json!(1), "a");
+        push(json!(2), "b");
+        push(json!(1), "a");
+        push(Value::Null, "plain");
+        push(Value::Null, "plain");
+        assert_eq!(had(), ["a", "b", "plain", "plain"]);
+        assert_eq!(told(), json!({"t": "data_ack", "seq": [1, 2, 1]}));
+        // The link lost with the last word on it: both come again, and one more.
+        sh.data_link(None);
+        push(json!(2), "b");
+        let (tx, _next) = mpsc::channel(4);
+        sh.data_link(Some(DataLink::new(tx, Arc::default(), true)));
+        hello("one");
+        for (n, p) in [(1, "a"), (2, "b"), (3, "c")] {
+            push(json!(n), p);
+        }
+        assert_eq!(had(), ["c"]);
+        assert_eq!(told(), json!({"t": "data_ack", "seq": [1, 2, 3]}));
+        // Another stream (the server doesn't know the last one any more): from its start.
+        hello("two");
+        push(json!(1), "new");
+        assert_eq!(had(), ["new"]);
     }
 }

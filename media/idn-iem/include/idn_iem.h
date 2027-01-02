@@ -64,6 +64,7 @@ typedef void (*IdnIemEventCallback)(void *user, const char *json);
  *               "transport": "auto"|"unicast"|"multicast",
  *               "buffer_ms": 15,
  *               "net_wait": "auto"|"ceiling"|"fixed", "net_wait_ms": 95,
+ *               "net_safety_pct": 5,
  *               "multicast_wait_ms": 1500, "multicast_interface": "192.168.1.30",
  *               "udp_port": 29224, "connect_timeout_ms": 5000,
  *               "ca_sha256": "AB:CD:...", "machine": "ab12...", "plain": false}

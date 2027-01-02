@@ -9,7 +9,7 @@ mod switchers;
 pub(super) use clock::{Behind, Held, HeldAt, SlowBlocks, SlowCounts, WorstLate, run};
 use routing::*;
 pub(super) use routing::{
-    feed_outputs, outputs_late_ms, say_late, send_feeds, send_routes, update_routed,
+    ToldLate, feed_outputs, outputs_late_ms, say_late, send_feeds, send_routes, update_routed,
 };
 use switchers::*;
 pub(super) use switchers::{watch_switcher, watch_switcher_outputs};
@@ -87,7 +87,7 @@ pub(super) struct Watched {
     /// A rate to run at already said in the log (run by hand: said once).
     rate_said: u32,
     /// How late the outputs were last said to be, and when.
-    late_said: Option<(Instant, Vec<f64>)>,
+    late_said: Option<(Instant, ToldLate)>,
     /// The files not read at the start, tried again.
     unread: late_settings::Tries,
     saved: SavedDesk,

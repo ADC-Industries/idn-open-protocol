@@ -218,6 +218,7 @@ impl VideoDecoder for MockDecoder {
             full_range: self.full,
             matrix: None,
             pts: None,
+            ..Default::default()
         }))
     }
 }
@@ -866,7 +867,10 @@ fn pictures_only_on_the_gpu_are_encoded_from_there() {
     );
     out.use_gpu(Some(hand.clone()));
     let (w, h) = (320u32, 180u32);
-    let (planes, bytes) = idn_open_protocol::gpu::slot_layout(&[(w, h), (w / 2, h), (w / 2, h)]);
+    let (planes, bytes) = idn_open_protocol::gpu::slot_layout(
+        &[(w, h), (w / 2, h), (w / 2, h)],
+        idn_open_protocol::picture::Depth::Eight,
+    );
     let buffer = hand.device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: bytes,
@@ -896,8 +900,10 @@ fn pictures_only_on_the_gpu_are_encoded_from_there() {
                 planes: Arc::new(sizes),
                 timestamp: None,
                 timecode: None,
+                own_clock: false,
                 audio: None,
                 coded: None,
+                color: None,
             };
             let _ = o.send_planes_gpu_sizes(f, &buffer, &pl);
             std::thread::sleep(Duration::from_millis(40));

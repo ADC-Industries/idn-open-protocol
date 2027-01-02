@@ -29,6 +29,7 @@ fn config() -> PlayerConfig {
         receiver_name: "TEST (Display)".into(),
         codecs: vec![Codec::Hevc, Codec::H264],
         discovery_server: None,
+        mdns_fallback: true.into(),
         secure: None,
         folders: vec![],
         surface: (1920, 1080),

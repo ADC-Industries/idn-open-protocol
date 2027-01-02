@@ -21,12 +21,13 @@
 //! While there is a sound clock the blocks are cut by it ([`Places`]): each begins at a sample
 //! of its timeline, is sent when that sample's time comes, and says its number.
 
+use crate::places::{Places, RATE};
 use idn_open_protocol::api::{
     AudioBlock, AudioOptions, Output, OutputConfig, Publisher, PublisherConfig, timestamp_at,
 };
-use idn_open_protocol::node::clock::{SoundClock, sound_clock};
+use idn_open_protocol::node::clock::sound_clock;
 use idn_open_protocol::ptp::mono_ns;
-use idn_sound::time::{Account, Clock, Ns, SampleNo, length_ns, sample_at, start_of};
+use idn_sound::time::{Account, Clock, Ns};
 use idn_voice_audio::feed::{Event, Feed};
 use idn_voice_audio::message::{
     ClientMessage, DEFAULT_LIMITS, Frames, JitterLimits, ServerMessage, TalkerEntry,
@@ -77,8 +78,6 @@ impl Ticks {
     }
 }
 
-/// Samples a second of the source.
-const RATE: u32 = 48_000;
 /// Talkers played at once; past it the one quiet longest is let go.
 const MAX_TALKERS: usize = 64;
 
@@ -168,38 +167,6 @@ impl Desk {
         // (Heard as it is sent: what a receiver adds is that receiver's to say.)
         self.speaker.pull(&mut [&mut l[..], &mut r[..]], due, 0);
         (l, r)
-    }
-}
-
-/// How far the clock may lie from the count of samples before the count is set anew, ns.
-const PLACE_OFF_NS: Ns = 1_000_000;
-
-/// Where each block lies on the sound clock's timeline: right after the one before, while
-/// the clock agrees.
-#[derive(Default)]
-struct Places {
-    /// The clock counted on, and the next block's first sample.
-    next: Option<(Clock, SampleNo)>,
-}
-
-impl Places {
-    /// The number of the first of `n` samples due at `due` (steady time), and when the
-    /// block after them is due.
-    fn take(&mut self, due: i64, n: usize, c: &SoundClock) -> (SampleNo, i64) {
-        let site = c.mapping.site(due);
-        let place = self
-            .next
-            .filter(|(clock, next)| {
-                clock.same_as(&c.clock) && (start_of(*next, RATE) - site).abs() <= PLACE_OFF_NS
-            })
-            .map_or_else(
-                // (The nearest.)
-                || sample_at(site + Ns::from(length_ns(1, RATE) / 2), RATE),
-                |(_, next)| next,
-            );
-        let next = place + n as i64;
-        self.next = Some((c.clock, next));
-        (place, c.mapping.mono(start_of(next, RATE)))
     }
 }
 
@@ -503,41 +470,6 @@ mod tests {
             t.took(ms(8), ms(8));
         }
         assert!(t.wait(ms(10)).unwrap() <= ms(9), "one at least");
-    }
-
-    /// Blocks follow each other on the clock's timeline without a sample between them, also
-    /// while the clock is steered; after a stall, or on another clock, the place is found
-    /// anew.
-    #[test]
-    fn blocks_are_numbered_by_the_clock() {
-        let clock = |ahead: Ns, rate: f64, id: u64| SoundClock {
-            mapping: idn_open_protocol::ptp::Mapping {
-                mono_ns: 0,
-                site_ns: 1_000_000_000_000 + ahead,
-                rate,
-            },
-            clock: Clock::Site(id),
-        };
-        let mut p = Places::default();
-        let (first, mut due) = p.take(0, 480, &clock(0, 1.0, 7));
-        assert_eq!(first, 48_000_000);
-        assert_eq!(due, 10_000_000);
-        // A clock 100 parts in a million fast: a second of its samples in a little less.
-        let c = clock(0, 1.0001, 7);
-        for k in 1..100 {
-            let (n, next) = p.take(due, 480, &c);
-            assert_eq!(n, first + k * 480);
-            due = next;
-        }
-        assert!((due - 999_900_010).abs() < 1_000, "{due}");
-        // Steered by a tenth of a millisecond: no number is left out.
-        let (n, _) = p.take(due, 480, &clock(100_000, 1.0001, 7));
-        assert_eq!(n, first + 48_000);
-        // Half a second later than it should be, and on another clock.
-        let (n, _) = p.take(due + 510_000_000, 480, &c);
-        assert!((n - (first + 72_480)).abs() <= 3, "{n}");
-        let (n, _) = p.take(due, 480, &clock(5_000_000_000, 1.0001, 8));
-        assert!((n - (first + 288_000)).abs() <= 1, "{n}");
     }
 
     /// A talker is heard on both sides by the time of the blocks, a lost packet is covered by

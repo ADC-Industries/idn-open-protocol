@@ -48,6 +48,7 @@ pub(in crate::engine) fn watch_switcher(sh: &Arc<Shared>) {
                     receiver_name: sh.cfg.name.clone(),
                     secure: late_node::secure(sh),
                     discovery_server: sh.cfg.discovery_server.clone(),
+                    mdns_fallback: sh.mdns_fallback.clone(),
                     receive_video: false,
                     audio_channels: Some(Vec::new()),
                     kind: Some(idn_open_protocol::node::routing::ReceiverKind::Desk),
@@ -87,6 +88,7 @@ pub(in crate::engine) fn watch_switcher(sh: &Arc<Shared>) {
                     drop(asks::tell(sh, Ask::OnAir(Some(names))));
                     let now = AfvStatus {
                         connected: true,
+                        found_by: input.found_by().map(|f| f.name()),
                         program,
                         on_air,
                         inputs,
@@ -136,6 +138,7 @@ pub(in crate::engine) fn watch_switcher_outputs(sh: &Arc<Shared>) {
             interface: None,
             discovery_server: sh.cfg.discovery_server.clone(),
             secure: late_node::secure(sh),
+            mdns_fallback: Some(sh.mdns_fallback.clone()),
         })
     };
     // Opened without the Node's, which hadn't answered.
@@ -166,22 +169,32 @@ pub(in crate::engine) fn watch_switcher_outputs(sh: &Arc<Shared>) {
                 Err(e) => idn_open_protocol::log::log(&format!("mixer: switchers' outputs: {e}")),
             }
         }
-        let all = browser.sources();
+        // (Those only the local network has as well: one may be routed, and is then no source
+        // that isn't there.)
+        let found = browser.sources_found();
         // Every source's name, for a lost route's cause (§M.27), and for which routes are
         // from a switcher: once the network has been browsed for a while (before, the
         // routed channels wait).
         if started.elapsed() >= LISTING_SETTLE {
-            *sh.listed.lock_ok() = Some(all.iter().map(|s| s.name.clone()).collect());
+            *sh.listed.lock_ok() = Some(found.iter().map(|(s, _)| s.name.clone()).collect());
         }
-        let sources: Vec<idn_open_protocol::discovery::Source> = all
-            .into_iter()
-            .filter(|s| s.offers(ROLE.split('/').next().unwrap_or(ROLE)))
-            .collect();
+        let is_switcher = |s: &idn_open_protocol::discovery::Source| {
+            s.offers(ROLE.split('/').next().unwrap_or(ROLE))
+        };
+        // (Brought onto the desk by itself: only what the site's list has, where there is one.)
+        let mut sources = browser.sources();
+        sources.retain(is_switcher);
         let here: std::collections::BTreeSet<String> =
             sources.iter().map(|s| s.name.clone()).collect();
         // The feeds (§M.18), to every switcher listening, each time round.
         send_feeds(sh);
-        *sh.switchers_here.lock_ok() = here.clone();
+        // (A switcher only the local network has: no ordinary source either, once routed.)
+        *sh.switchers_here.lock_ok() = found
+            .iter()
+            .filter(|(s, _)| is_switcher(s))
+            .map(|(s, _)| s.name.clone())
+            .chain(here.iter().cloned())
+            .collect();
         let Some(rx) = sh.receiver.lock_ok().clone() else {
             continue;
         };

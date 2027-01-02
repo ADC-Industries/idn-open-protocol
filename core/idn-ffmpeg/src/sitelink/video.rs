@@ -102,7 +102,11 @@ impl FarVideo {
             ff.open(v.codec)
         };
         match opened {
-            Ok(d) => self.decoder = Some((v.codec, d)),
+            Ok(mut d) => {
+                // (More than 8 bits as they come; a decoder that can't gives 8.)
+                d.keep_depth(true);
+                self.decoder = Some((v.codec, d));
+            }
             Err(e) => {
                 got.said.push(Said::Cant {
                     why: format!("no {} decoder here: {e}", v.codec.name()),

@@ -217,8 +217,10 @@ fn an_interlaced_idn_source_goes_out_whole() {
             planes: planes.clone(),
             timestamp: None,
             timecode: None,
+            own_clock: false,
             audio: None,
             coded: None,
+            color: None,
         });
         while let Some(e) = rx.recv(Duration::from_millis(30)) {
             let Event::Video(p) = e else { continue };

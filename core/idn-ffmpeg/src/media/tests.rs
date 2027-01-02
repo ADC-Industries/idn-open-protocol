@@ -149,6 +149,97 @@ fn pictures_for_the_callers_timeline() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A file whose pictures start after its sound: its first picture at every time before it,
+/// with no seek for each call, in each play and after a seek there; from its own time on, each
+/// picture at its time. An in point with a picture before it is as ever.
+#[test]
+fn a_first_picture_after_the_files_start() {
+    let d = dir("late-first");
+    let path = d.join("late.mkv");
+    if !make(
+        &path,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=d=2:r=48000",
+            "-itsoffset",
+            "0.1",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=64x36:r=25:d=2,geq=lum='N*4':cb=128:cr=128",
+            "-map",
+            "0:a",
+            "-map",
+            "1:v",
+            "-c:a",
+            "pcm_s16le",
+            "-c:v",
+            "libx264",
+            "-qp",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "10",
+            "-bf",
+            "2",
+        ],
+    ) {
+        return;
+    }
+    let ff = crate::Ffmpeg::probe();
+    let ms = Duration::from_millis;
+    let open = |in_point: Duration, loops: u32| {
+        let cfg = VideoReaderConfig {
+            in_point,
+            loops: Some(loops),
+            format: Some(PixelFormat::I420),
+            decoder: Some(crate::DecoderChoice::Software),
+            ..Default::default()
+        };
+        VideoReader::open(&path, &ff, cfg).unwrap()
+    };
+    let r = open(Duration::ZERO, 2);
+    let wait = |r: &VideoReader, t: Duration| {
+        r.frame_at_wait(t, Duration::from_secs(10))
+            .unwrap_or_else(|| panic!("a picture at {t:?} ({:?})", r.error()))
+    };
+    let first = wait(&r, Duration::ZERO);
+    // (100 ms, on the 25 a second the file is made at: 80 to 120.)
+    let starts = first.time;
+    assert!(starts >= ms(80) && number(&first) == 0, "{starts:?}");
+    // The very same picture: a seek would have decoded it again.
+    for t in [
+        ms(0),
+        ms(20),
+        ms(60),
+        starts - ms(1),
+        starts,
+        starts + ms(39),
+    ] {
+        let f = r.frame_at(t).unwrap_or_else(|| panic!("none at {t:?}"));
+        assert!(std::sync::Arc::ptr_eq(&f, &first), "{t:?}");
+    }
+    assert_eq!(number(&wait(&r, starts + ms(41))), 1);
+    assert_eq!(number(&wait(&r, starts + ms(410))), 10);
+    // Back before it: sought, the same picture.
+    assert_eq!(number(&wait(&r, ms(20))), 0);
+    // The second play, read on into and sought.
+    let second = r.length().unwrap() / 2;
+    let of = |f: std::sync::Arc<VideoFrame>| (number(&f), f.play, f.time);
+    assert_eq!(of(wait(&r, second - ms(10))).1, 0);
+    assert_eq!(of(wait(&r, second + ms(20))), (0, 1, second + starts));
+    assert_eq!(of(wait(&r, second + starts + ms(410))).0, 10);
+    assert_eq!(of(wait(&r, second + ms(20))), (0, 1, second + starts));
+    // An in point before the first picture, and one inside the pictures.
+    assert_eq!(number(&wait(&open(ms(50), 1), Duration::ZERO)), 0);
+    let inside = open(starts + ms(410), 1);
+    assert_eq!(number(&wait(&inside, Duration::ZERO)), 10);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The machine's own choice of decoder (the GPU where it decodes H.264): the same
 /// pictures, downloaded.
 #[test]

@@ -21,6 +21,8 @@ pub struct Seen {
     /// How late each output is for the desk's own processing, samples
     /// ([`Desk::outputs_late`]).
     pub outputs_late: Vec<usize>,
+    /// How much of that is the last stage's, alike for all ([`Desk::last_delay`]).
+    pub last_delay: usize,
     /// The banks at rest ([`Desk::resting_banks`]).
     pub resting_banks: usize,
     /// [`Desk::inputs_silent`] and [`Desk::outputs_silent`].
@@ -69,6 +71,7 @@ impl Desk {
         self.learning_into(&mut seen.learning);
         self.sleeping_into(&mut seen.sleeping);
         self.outputs_late(&mut seen.outputs_late);
+        seen.last_delay = self.last_delay();
         seen.resting_banks = self.resting_banks();
         seen.inputs_silent = self.inputs_silent();
         seen.outputs_silent = self.outputs_silent();

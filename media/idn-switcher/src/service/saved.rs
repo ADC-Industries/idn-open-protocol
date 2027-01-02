@@ -84,6 +84,21 @@ pub(super) fn is_made(x: &Value, made: &[Value]) -> bool {
     })
 }
 
+/// `p` with what `v`, as [`Service::save_mixing`] wrote it, says; a part of it that can't be
+/// stays as it is.
+pub(super) fn mixing_saved(v: &Value, p: crate::mixing::MixingPrefs) -> crate::mixing::MixingPrefs {
+    let part = |k: &str| v[k].as_f64().map(|x| x as f32);
+    let mut p = p
+        .with_shoulder(part("knee"), part("peak_nits"))
+        .unwrap_or(p);
+    if let Some(s) = v["setting"].as_str()
+        && let Ok(s) = crate::mixing::MixingSetting::parse(s)
+    {
+        p.setting = s;
+    }
+    p
+}
+
 impl Service {
     /// Keeps the scenes in the state directory (`scenes.json`), each item's input named by
     /// its uid so they come back after a restart (§S.12).
@@ -349,7 +364,10 @@ impl Service {
             SCREENS_FILE => self.save_screens(),
             MONITOR_FILE => self.save_monitor(),
             CHROMA_FILE => self.save_chroma(),
+            MIXING_FILE => self.save_mixing(),
             CLOCK_FILE => self.save_clock(),
+            DELAY_MEMORY_FILE => self.save_delay_memory(),
+            NETWORK_FILE => self.save_network(),
             RECORDINGS_FILE => self.save_recordings(),
             TIMERS_FILE => self.save_timers(),
             SHOW_FILE => {
@@ -684,6 +702,7 @@ impl Service {
                 while let Ok(()) | Err(Timeout) = asked.recv_timeout(RETRY_EVERY) {
                     // (Asked several times: tried once.)
                     while asked.try_recv().is_ok() {}
+                    Self::begin_changes(service);
                     Self::retry_unrestored(service);
                     rounds.done();
                 }
@@ -1139,6 +1158,28 @@ impl Service {
         }
     }
 
+    /// Keeps how the compositor mixes in the state directory (`mixing.json`).
+    pub(super) fn save_mixing(&self) {
+        let saving = self.store.saving();
+        let p = self.sw.compositor_mixing();
+        let v = json!({
+            "setting": p.setting.name(),
+            "knee": p.shoulder.knee,
+            "peak_nits": p.peak_nits(),
+        });
+        saving.keep(MIXING_FILE, &v);
+    }
+
+    /// Gives the compositor how it mixes, `v`, as saved. (At the start it is given with the
+    /// engine's settings: [`mixing_saved`].)
+    pub(super) fn give_mixing(&self, v: &Value) {
+        let p = mixing_saved(v, self.sw.compositor_mixing());
+        let (knee, peak) = (p.shoulder.knee, p.peak_nits());
+        if let Err(e) = (self.sw).set_compositor_mixing(Some(p.setting), Some(knee), Some(peak)) {
+            idn_open_protocol::log::log(&format!("switcher: the compositor's mixing: {e}"));
+        }
+    }
+
     /// Keeps the frame clock's setting in the state directory (`clock.json`).
     pub(super) fn save_clock(&self) {
         let saving = self.store.saving();
@@ -1163,6 +1204,59 @@ impl Service {
         let _ = self
             .sw
             .set_frame_sync(v["frame_sync"].as_bool().unwrap_or(true));
+    }
+
+    /// Keeps what is set of the memory for delayed pictures in the state directory
+    /// (`delay-memory.json`); null: as the switcher is started.
+    pub(super) fn save_delay_memory(&self) {
+        let saving = self.store.saving();
+        let m = self.sw.delay_memory();
+        let v = json!({
+            "whole": m.whole,
+            "held_mb": m.held_mb,
+            "delay_mb": m.delay_mb,
+            "gpu_mb": m.gpu_mb,
+            "gpu_total_mb": m.gpu_total_mb,
+        });
+        saving.keep(DELAY_MEMORY_FILE, &v);
+    }
+
+    /// Brings it back.
+    pub(super) fn restore_delay_memory(&self) {
+        if let Some(v) = self.store.value(DELAY_MEMORY_FILE) {
+            self.give_delay_memory(&v);
+        }
+    }
+
+    /// Gives the switcher `v` of it, as saved.
+    pub(super) fn give_delay_memory(&self, v: &Value) {
+        let mb = |k: &str| v[k].as_u64().and_then(|n| u32::try_from(n).ok());
+        self.sw.take_delay_memory(crate::DelayMemory {
+            whole: v["whole"].as_bool(),
+            held_mb: mb("held_mb"),
+            delay_mb: mb("delay_mb"),
+            gpu_mb: mb("gpu_mb"),
+            gpu_total_mb: mb("gpu_total_mb"),
+        });
+    }
+
+    /// Keeps how sources are found in the state directory (`network.json`).
+    pub(super) fn save_network(&self) {
+        let saving = self.store.saving();
+        let v = json!({"mdns_fallback": self.sw.mdns_fallback_set()});
+        saving.keep(NETWORK_FILE, &v);
+    }
+
+    /// Brings back how sources are found.
+    pub(super) fn restore_network(&self) {
+        if let Some(v) = self.store.value(NETWORK_FILE) {
+            self.give_network(&v);
+        }
+    }
+
+    /// Sets how sources are found to `v`, as saved.
+    pub(super) fn give_network(&self, v: &Value) {
+        let _ = self.sw.mdns_fallback(v["mdns_fallback"].as_bool());
     }
 
     /// Keeps the timers' names and modes in the state directory (`timers.json`).

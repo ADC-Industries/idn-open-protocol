@@ -66,6 +66,44 @@ export function cutPieces(text, max) {
   return pieces;
 }
 
+/** Pushes acknowledged in one message at most. */
+export const DATA_ACKS_EACH = 256;
+/** How far back pushes are told apart by their numbers; the server keeps fewer. */
+const HAD = 1024;
+
+/** The pushes the application has had, by their numbers in the stream `hello` names. */
+export class PushesHad {
+  constructor() {
+    /** The stream's name (`data_from`), told at the next connection; null: none. */
+    this.from = null;
+    this._top = 0;
+    this._seqs = new Set();
+  }
+
+  /**
+   * A `hello` names the stream `from`; one that isn't the connection's `first` may leave it
+   * out, which changes nothing.
+   */
+  stream(from, first) {
+    const name = typeof from === 'string' ? from : null;
+    if ((!first && name === null) || name === this.from) return;
+    this.from = name;
+    this._top = 0;
+    this._seqs.clear();
+  }
+
+  /** Whether push `seq` is new to the application; it is had from now on. */
+  fresh(seq) {
+    if (seq <= this._top - HAD || this._seqs.has(seq)) return false;
+    this._seqs.add(seq);
+    if (seq > this._top) {
+      this._top = seq;
+      for (const s of this._seqs) if (s <= seq - HAD) this._seqs.delete(s);
+    }
+    return true;
+  }
+}
+
 /** Joins one connection's incoming `data_part` pieces. */
 export class PieceJoiner {
   constructor() {

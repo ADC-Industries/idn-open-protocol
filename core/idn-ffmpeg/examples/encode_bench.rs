@@ -42,6 +42,7 @@ fn main() -> std::io::Result<()> {
                         frame_rate: (30, 1),
                         bitrate: 6_000_000,
                         keyframe_interval: 60,
+                        ..Default::default()
                     })
                     .expect("encoder");
                 let p = |w: usize, h: usize, v: u8| Plane {

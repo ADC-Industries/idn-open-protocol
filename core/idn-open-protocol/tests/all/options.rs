@@ -172,11 +172,15 @@ fn apply_site_fills_what_the_site_sets_and_local_values_win() {
 
     s.set(&OptionScope::Site, "adapt.loss_pct", "2.5", "")
         .unwrap();
+    s.set(&OptionScope::Site, "networks.mode", "both", "")
+        .unwrap();
 
     let mut out = OutputConfig::new("Program");
     assert_eq!(out.loss_pct, 0.5);
     out.apply_site(&s.for_output("d1", "Program"));
     assert_eq!(out.loss_pct, 2.5);
+    let both = idn_open_protocol::roads::Networks::both();
+    assert_eq!(out.networks, Some(both));
     assert_eq!(out.quality, 80);
     assert!(out.frame_streams);
     let mc = out.multicast.as_ref().expect("multicast turned on");

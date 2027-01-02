@@ -1,6 +1,9 @@
 //! How old the inputs' pictures are as they are shown, and which input's age the program's
 //! sound is placed by.
 
+/// So many of them are looked at.
+const LAGS: usize = 15;
+
 /// How long after an input's pictures were taken they are shown, one for each of its last 15
 /// pictures, by the first frame that shows it.
 ///
@@ -31,9 +34,14 @@ impl Lags {
             return;
         }
         self.last.push_back(lag);
-        if self.last.len() > 15 {
+        if self.last.len() > LAGS {
             self.last.pop_front();
         }
+    }
+
+    /// Whether there are as many as are looked at.
+    pub(super) fn full(&self) -> bool {
+        self.last.len() == LAGS
     }
 
     /// Their median, 100 ns.

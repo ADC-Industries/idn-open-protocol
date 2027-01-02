@@ -28,7 +28,7 @@ mod android;
 use idn_common::sync::LockOk as _;
 use idn_display_proto::proto::{FromChild, ScreenInfo, Status, ToChild};
 use idn_open_protocol::codec::Codec;
-use idn_open_protocol::input::{Input, InputConfig};
+use idn_open_protocol::input::{Input, InputConfig, MdnsFallback};
 use idn_open_protocol::xml::Element;
 use player::{Out, Player, PlayerConfig};
 use serde::Deserialize;
@@ -90,6 +90,12 @@ pub struct Config {
     /// out: as `IDN_DISPLAY_SCREEN_MS` says (0).
     #[serde(default)]
     pub screen_ms: Option<f64>,
+    /// Whether a source whose name the site's Discovery Server doesn't have is looked for on
+    /// the local network (mDNS) as well
+    /// ([`idn_open_protocol::input::InputConfig::mdns_fallback`]). Left out: as
+    /// `IDN_MDNS_FALLBACK` says (on).
+    #[serde(default)]
+    pub mdns_fallback: Option<bool>,
 }
 
 fn lan_port() -> u16 {
@@ -137,6 +143,13 @@ impl Config {
                 .ok()
         });
         engine::settings(self.refresh_hz, screen_ms)
+    }
+
+    /// Whether names the site doesn't have are looked for on the local network too.
+    fn mdns_fallback(&self) -> MdnsFallback {
+        self.mdns_fallback
+            .map(MdnsFallback::new)
+            .unwrap_or_default()
     }
 
     /// This receiver's name as sources see it: the device's name in capitals, `(Display)`.
@@ -294,6 +307,7 @@ impl Display {
             receiver_name: config.receiver_name(),
             codecs: config.codecs(),
             discovery_server: config.discovery_server.clone(),
+            mdns_fallback: config.mdns_fallback(),
             secure: None,
             folders: vec![cache.clone(), config.state_dir.clone()],
             surface: (config.width, config.height),

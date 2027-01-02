@@ -24,8 +24,10 @@ impl Console {
     ///   names without the machine's name, channels from 0.
     /// - `desk`: `{receiver, transmitter}`, the desk's own among them. `desk.receiver` is
     ///   the `receiver` a `route` command takes for the desk's inputs.
-    /// - `network`: `[{name, channels}]`, the network's sources by their full names,
+    /// - `network`: `[{name, channels, found_by}]`, the network's sources by their full names,
     ///   `HOST (name)`, as a route's `tx` takes them (`channels` null when not known).
+    ///   `found_by`: `site` (its list has the source) or `local_network` (mDNS; in a site, as the
+    ///   list doesn't have the name, and only while `mdns_fallback` is on).
     pub fn routing(&self) -> Result<Value, String> {
         let node = self.node()?;
         let status = node.status().map_err(|e| format!("the IDN Node: {e}"))?;
@@ -61,11 +63,19 @@ impl Console {
                 discovery_server: self.shared.cfg.discovery_server.clone(),
                 // (With the site's Discovery Server: its sources are listed there only.)
                 secure: late_node::secure(&self.shared),
+                mdns_fallback: Some(self.shared.mdns_fallback.clone()),
             })
             .map(|b| {
-                b.sources()
+                b.sources_found()
                     .into_iter()
-                    .map(|x| json!({"channels": counts.get(&x.name), "name": x.name}))
+                    .map(|(x, by)| {
+                        // (The site's count is of the site's source, not of another by its name.)
+                        let channels = match by {
+                            FoundBy::Site => counts.get(&x.name),
+                            FoundBy::LocalNetwork => None,
+                        };
+                        json!({"channels": channels, "found_by": by.name(), "name": x.name})
+                    })
                     .collect()
             })
             .unwrap_or_default();

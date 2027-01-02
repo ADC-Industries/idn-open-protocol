@@ -1,8 +1,8 @@
 //! A picture on the application's GPU handed to a Vulkan Video encoder (FFmpeg's
 //! `*_vulkan`) without coming to this memory (route 2):
-//! drawn as NV12 into a buffer of the application's Vulkan device whose memory FFmpeg's
-//! Vulkan device imports (an opaque descriptor; the same GPU), then copied there into
-//! the encoder's input image on one of FFmpeg's own queues, with its frame's timeline
+//! drawn as NV12, or P010 for an encoder of 10 bits, into a buffer of the application's
+//! Vulkan device whose memory FFmpeg's Vulkan device imports (an opaque descriptor; the
+//! same GPU), then copied there into the encoder's input image on one of FFmpeg's own queues, with its frame's timeline
 //! semaphore, layout and locks kept as FFmpeg's own uploads keep them. (FFmpeg's encoder
 //! images can't be exported as DMA-BUF to be drawn into, as VA-API's surfaces are.)
 //!
@@ -14,7 +14,8 @@ use crate::ffi;
 use crate::gpu_convert::err;
 use ffmpeg_sys_next as ff;
 use idn_open_protocol::gpu::ash::{self, vk};
-use idn_open_protocol::gpu::{GpuHandIn, GpuPicture};
+use idn_open_protocol::gpu::{ExportedBuffer, GpuHandIn, GpuPicture};
+use idn_open_protocol::picture::Depth;
 use std::ffi::{c_char, c_int, c_void};
 use std::io;
 use std::os::fd::IntoRawFd;
@@ -86,10 +87,11 @@ pub(crate) fn layout_known() -> bool {
     unsafe { ff::avutil_version() >> 16 == 60 }
 }
 
-/// The NV12 buffer, ours and as FFmpeg's device sees it, with what copies from it there.
+/// The NV12 or P010 buffer, ours and as FFmpeg's device sees it, with what copies from it
+/// there.
 struct Shared {
     key: (u32, u32, u32, usize),
-    ours: wgpu::Buffer,
+    ours: ExportedBuffer,
     dev: ash::Device,
     buf: vk::Buffer,
     mem: vk::DeviceMemory,
@@ -122,6 +124,8 @@ impl Drop for Shared {
 
 pub(crate) struct VkWriter {
     hand: GpuHandIn,
+    /// The encoder's frames: NV12 (8 bits), or P010.
+    surface: Depth,
     draw: Nv12Draw,
     shared: Option<Shared>,
 }
@@ -131,7 +135,8 @@ pub(crate) struct VkWriter {
 unsafe impl Send for VkWriter {}
 
 impl VkWriter {
-    pub(crate) fn new(hand: &GpuHandIn) -> io::Result<VkWriter> {
+    /// For frames of NV12, or of P010 ([`Depth::Sixteen`]).
+    pub(crate) fn new(hand: &GpuHandIn, surface: Depth) -> io::Result<VkWriter> {
         if !layout_known() {
             return Err(err(
                 "this FFmpeg's Vulkan structures aren't the ones known here",
@@ -139,7 +144,8 @@ impl VkWriter {
         }
         Ok(VkWriter {
             hand: hand.clone(),
-            draw: Nv12Draw::new(hand),
+            surface,
+            draw: Nv12Draw::new(hand, surface),
             shared: None,
         })
     }
@@ -157,7 +163,7 @@ impl VkWriter {
         self.shared = None;
         let (_, dh, pitch, _) = key;
         let size = nv12_size(dh, pitch);
-        let (ours, fd, alloc) = idn_open_protocol::gpu::exportable_buffer(&self.hand, size)?;
+        let (ours, memory) = idn_open_protocol::gpu::exportable_buffer(&self.hand, size)?;
         let e = |m: String| err(format!("FFmpeg's Vulkan device: {m}"));
         // SAFETY: `dc` is FFmpeg's live Vulkan device context (the caller's contract), its `hwctx`
         // laid out as `DeviceCtx` for libavutil 60 (checked in `new`); each object made here is
@@ -208,23 +214,19 @@ impl VkWriter {
                 )
                 .map_err(|r| e(r.to_string()))?;
             let req = dev.get_buffer_memory_requirements(buf);
-            let props = instance.get_physical_device_memory_properties(hw.phys_dev);
-            let Some(kind) = (0..props.memory_type_count).find(|&i| {
-                req.memory_type_bits & (1 << i) != 0
-                    && props.memory_types[i as usize]
-                        .property_flags
-                        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-            }) else {
+            // (Imported as what it was allocated as: the same type and size.)
+            let kind = memory.memory_type;
+            if kind >= 32 || req.memory_type_bits & (1 << kind) == 0 || memory.size < req.size {
                 dev.destroy_buffer(buf, None);
-                return Err(e("no memory type to import into".into()));
-            };
-            let raw = fd.into_raw_fd();
+                return Err(e("our memory doesn't fit its buffer".into()));
+            }
+            let raw = memory.fd.into_raw_fd();
             let mut import = vk::ImportMemoryFdInfoKHR::default()
                 .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD)
                 .fd(raw);
             let mem = match dev.allocate_memory(
                 &vk::MemoryAllocateInfo::default()
-                    .allocation_size(alloc)
+                    .allocation_size(memory.size)
                     .memory_type_index(kind)
                     .push_next(&mut import),
                 None,
@@ -289,8 +291,8 @@ impl VkWriter {
         Ok(self.shared.as_ref().expect("made"))
     }
 
-    /// `pic` into the encoder's Vulkan frame `hw` (NV12) of `size`, both GPUs done with
-    /// it on return.
+    /// `pic` into the encoder's Vulkan frame `hw` (NV12 or P010 as the writer is for)
+    /// of `size`, both GPUs done with it on return.
     pub(crate) fn write(
         &mut self,
         hw: &ffi::Frame,
@@ -298,7 +300,9 @@ impl VkWriter {
         (dw, dh): (usize, usize),
     ) -> io::Result<()> {
         let (dw, dh) = (dw as u32, dh as u32);
-        let pitch = nv12_pitch(dw);
+        let pitch = nv12_pitch(dw, self.surface);
+        // The rows' length as the image copies take it: in luma samples.
+        let row = pitch / self.surface.bytes();
         // SAFETY: FFmpeg's frame and its contexts, live while `hw` is; FFmpeg's Vulkan
         // objects used with its queue and frame locked, and its frame's state kept up to
         // date for its encoder (layout, access, semaphore value).
@@ -316,12 +320,13 @@ impl VkWriter {
             let s = self.shared((dw, dh, pitch, dc as usize), dc)?;
             let (dev, cmd, family, queue, fence, buf) =
                 (s.dev.clone(), s.cmd, s.family, s.queue, s.fence, s.buf);
-            self.draw.draw(
-                pic,
-                &self.shared.as_ref().expect("made").ours,
-                (dw, dh),
-                nv12_at(dh, pitch),
-            )?;
+            // Drawn on the application's device, then handed over to FFmpeg's, which takes it
+            // below: without that it may see what the buffer held before.
+            let ours = &self.shared.as_ref().expect("made").ours;
+            let over = ours.hand_over(&self.hand)?;
+            let at = nv12_at(dh, pitch);
+            self.draw
+                .draw_then(pic, &ours.buffer, (dw, dh), at, Some(over))?;
             let vkf = (*f).data[0] as *mut VkFrame;
             let vfc = &*((*fc).hwctx as *const FramesCtx);
             let hwd = &*((*dc).hwctx as *const DeviceCtx);
@@ -363,13 +368,23 @@ impl VkWriter {
                             })
                     })
                     .collect();
+                // The other half of the hand-over ([`ExportedBuffer::hand_over`]). Not handed
+                // back after the copy: the next picture is drawn over all that is copied.
+                let taken = vk::BufferMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+                    .dst_queue_family_index(family)
+                    .buffer(buf)
+                    .offset(0)
+                    .size(vk::WHOLE_SIZE);
                 dev.cmd_pipeline_barrier(
                     cmd,
                     vk::PipelineStageFlags::ALL_COMMANDS,
                     vk::PipelineStageFlags::TRANSFER,
                     vk::DependencyFlags::empty(),
                     &[],
-                    &[],
+                    &[taken],
                     &barriers,
                 );
                 // Y, then CbCr: two planes of one image, or two images.
@@ -398,14 +413,14 @@ impl VkWriter {
                         buf,
                         (*vkf).img[0],
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        &[region(0, pitch, vk::ImageAspectFlags::COLOR, dw, dh)],
+                        &[region(0, row, vk::ImageAspectFlags::COLOR, dw, dh)],
                     );
                     dev.cmd_copy_buffer_to_image(
                         cmd,
                         buf,
                         (*vkf).img[1],
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        &[region(cy, pitch / 2, vk::ImageAspectFlags::COLOR, cw, ch)],
+                        &[region(cy, row / 2, vk::ImageAspectFlags::COLOR, cw, ch)],
                     );
                 } else {
                     dev.cmd_copy_buffer_to_image(
@@ -414,8 +429,8 @@ impl VkWriter {
                         (*vkf).img[0],
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                         &[
-                            region(0, pitch, vk::ImageAspectFlags::PLANE_0, dw, dh),
-                            region(cy, pitch / 2, vk::ImageAspectFlags::PLANE_1, cw, ch),
+                            region(0, row, vk::ImageAspectFlags::PLANE_0, dw, dh),
+                            region(cy, row / 2, vk::ImageAspectFlags::PLANE_1, cw, ch),
                         ],
                     );
                 }

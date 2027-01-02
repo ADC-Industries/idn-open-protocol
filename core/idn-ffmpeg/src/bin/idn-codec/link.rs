@@ -17,6 +17,7 @@ pub(super) fn link(mut args: idn_open_protocol::cli::Args) {
     );
     let mut sec = idn_open_protocol::cli::SecureArgs::default();
     let mut site_server = None::<String>;
+    let mut bits = None::<idn_ffmpeg::gateway::Bits>;
     let mut sound = None::<idn_ffmpeg::sitelink::SoundCoding>;
     let mut campus = Some(idn_open_protocol::discovery::ds::DEFAULT_PORT);
     // Sources straight from their machines at a remote end (idn-link.md §L.4.6).
@@ -31,8 +32,15 @@ pub(super) fn link(mut args: idn_open_protocol::cli::Args) {
             "--mbps" => mbps = Some(args.value("--mbps")),
             "--codec" => {
                 let c: String = args.value("--codec");
-                codec = Some(
-                    Codec::from_name(&c).unwrap_or_else(|| args.fail("--codec h264|hevc|av1")),
+                codec = (c != "auto").then(|| {
+                    Codec::from_name(&c).unwrap_or_else(|| args.fail("--codec auto|h264|hevc|av1"))
+                });
+            }
+            "--bits" => {
+                let b: String = args.value("--bits");
+                bits = Some(
+                    idn_ffmpeg::gateway::Bits::from_name(&b)
+                        .unwrap_or_else(|| args.fail("--bits auto|8|10")),
                 );
             }
             "--discovery-server" => server = Some(args.value("--discovery-server")),
@@ -102,6 +110,14 @@ pub(super) fn link(mut args: idn_open_protocol::cli::Args) {
             .filter(|n| (1..=1024).contains(n))
             .unwrap_or_else(|| args.fail("IDN_SITE_LINK_SOURCES: a number of sources, 1 to 1024"));
     }
+    if let Some(v) = idn_common::switches::value("IDN_SITE_LINK_SLEW_PPM") {
+        s.times.slew_ppm = v
+            .trim()
+            .parse()
+            .ok()
+            .filter(|n| (10..=10_000).contains(n))
+            .unwrap_or_else(|| args.fail("IDN_SITE_LINK_SLEW_PPM: 10 to 10000"));
+    }
     if let Some(l) = limit {
         s.limit_mbps = l;
     }
@@ -115,18 +131,21 @@ pub(super) fn link(mut args: idn_open_protocol::cli::Args) {
     if let Some(m) = mbps {
         s.mbps_1080p = m;
     }
-    if let Some(c) = codec {
-        s.codec = c;
+    s.codec = codec;
+    if let Some(b) = bits {
+        s.bits = b;
     }
     let ff = Arc::new(Ffmpeg::probe());
-    if !EncoderFactory::codecs(&*ff).contains(&s.codec) {
-        match ff.cpu_h264().filter(|_| s.codec == Codec::H264) {
+    let least = s.codec.unwrap_or(Codec::H264);
+    let here = EncoderFactory::codecs(&*ff);
+    if here.is_empty() || s.codec.is_some_and(|c| !here.contains(&c)) {
+        match ff.cpu_h264().filter(|_| least == Codec::H264) {
             Some(b) => idn_common::err_line!(
                 "idn link: no GPU H.264 encoder here: the CPU's ({b:?}) sends this side's sources"
             ),
             None => idn_common::err_line!(
                 "idn link: no {} encoder here: this side can receive the far side's sources but not send its own (NDI|HX sources still cross)",
-                s.codec.name()
+                least.name()
             ),
         }
     }

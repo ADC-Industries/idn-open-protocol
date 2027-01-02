@@ -11,9 +11,19 @@ impl Gpu {
         }
     }
 
+    /// Whether an HDR program is composed in its 16 bits here (it was asked for, and its
+    /// pictures fit the GPU's buffers, as of the last frame): only then can its picture be taken
+    /// on the GPU where it is mixed on its coded samples.
+    pub fn hdr_pass_runs(&self) -> bool {
+        self.hdr.as_ref().is_some_and(|h| h.fits)
+    }
+
     /// Where the program's planes are in its buffers, its chroma as `sampling` lays it out
     /// (4:2:0: half the rows, Cr straight after them).
-    fn program_planes_at(&self, sampling: Sampling) -> [idn_open_protocol::gpu::PlaneAt; 3] {
+    pub(super) fn program_planes_at(
+        &self,
+        sampling: Sampling,
+    ) -> [idn_open_protocol::gpu::PlaneAt; 3] {
         use idn_open_protocol::gpu::PlaneAt;
         let (w, h) = self.size;
         let (ys, cs) = Gpu::strides(w);
@@ -40,13 +50,8 @@ impl Gpu {
     /// needs 4:2:2; the GPU encoders and this process's inputs take 4:2:0 planes).
     pub fn program_on_gpu(&self) -> Option<(&wgpu::Buffer, [idn_open_protocol::gpu::PlaneAt; 3])> {
         let i = self.last_out?;
-        // On one memory, still mapped for `read_into`: not for the GPU (and nothing takes
-        // it there: `ring_only` isn't so while it is shared).
-        if self.unified && self.mapped.get().is_some() {
-            return None;
-        }
         let buffer = if self.unified {
-            &self.readback[i].buffer
+            (self.went_in.as_ref()).unwrap_or(&self.readback[i].buffer)
         } else {
             &self.share.as_ref()?[i]
         };
@@ -74,10 +79,8 @@ impl Gpu {
         let last = self.last_out.map(|i| (i, self.last_sampling));
         let shared = |i: usize| -> Option<wgpu::Buffer> {
             if self.unified {
-                self.mapped
-                    .get()
-                    .is_none()
-                    .then(|| self.readback[i].buffer.clone())
+                let b = (self.went_in.as_ref()).unwrap_or(&self.readback[i].buffer);
+                Some(b.clone())
             } else {
                 self.share.as_ref().map(|s| s[i].clone())
             }
@@ -102,76 +105,45 @@ impl Gpu {
             (cw as u32, ch as u32),
             (cw as u32, ch as u32),
         ];
-        let pic = GpuPicture {
-            buffer: Arc::new(buffer),
-            planes: planes.to_vec(),
-        };
+        let pic = GpuPicture::eight(Arc::new(buffer), planes.to_vec());
         let small = shrink.run(&hand, &pic, &sizes)?;
         Some((small, hand))
     }
 
-    /// Whether the frame just read out waits for [`read_into`](Self::read_into)
-    /// ([`ring_only`](Self::ring_only)).
-    pub fn read_pending(&self) -> bool {
-        self.mapped.get().is_some()
+    /// Whether the multiview has the program from
+    /// [`program_small_on_gpu`](Self::program_small_on_gpu) while its samples aren't here: on
+    /// one memory always, else while it is shared.
+    pub fn small_without_samples(&self) -> bool {
+        self.unified || self.share_program
     }
 
-    /// The frame just read out, still mapped, copied into `planes` (Y, Cb, Cr, rows
-    /// packed: an output's shared memory, laid out as the frame's chroma), then unmapped;
-    /// false if there is none or the planes aren't its size.
-    pub fn read_into(&self, planes: &mut [&mut [u8]]) -> bool {
-        let Some((i, sampling)) = self.mapped.take() else {
-            return false;
+    /// Frame `p`, done on the GPU, left for its receivers to read: its buffer goes with it, and
+    /// another takes its place here.
+    pub(super) fn leave_to_read(&mut self, p: &Pending) {
+        let here = &mut self.readback[p.index];
+        let (buffer, device) = (here.buffer.clone(), &self.device);
+        let (bytes, unified) = (buffer.size(), self.unified);
+        // (Mapped again by nobody before its next turn: the two are only changed over.)
+        let with_frame = Mapped {
+            buffer: buffer.clone(),
+            ready: here.ready.clone(),
+            failed: here.failed.clone(),
         };
-        let t0 = std::time::Instant::now();
-        let (w, h) = self.size;
-        let (ys, cs) = Gpu::strides(w);
-        let cw = Frame::chroma_width(w);
-        let ch = sampling.chroma_height(h);
-        let rb = &self.readback[i];
-        let ok = planes.len() == 3
-            && planes[0].len() == w * h
-            && planes[1].len() == cw * ch
-            && planes[2].len() == cw * ch;
-        if ok && let Ok(data) = rb.buffer.slice(..).get_mapped_range() {
-            use idn_open_protocol::mem::copy_uncached;
-            let (yb, cb) = (ys * 4, cs * 4);
-            let starts = [0, ys * h * 4, (ys * h + cs * ch) * 4];
-            for (k, width, stride, rows) in [(0, w, yb, h), (1, cw, cb, ch), (2, cw, cb, ch)] {
-                let plane = &mut *planes[k];
-                if stride == width {
-                    copy_uncached(plane, &data[starts[k]..starts[k] + width * rows]);
-                } else {
-                    for r in 0..rows {
-                        let at = starts[k] + r * stride;
-                        copy_uncached(
-                            &mut plane[r * width..(r + 1) * width],
-                            &data[at..at + width],
-                        );
-                    }
-                }
-            }
-        }
-        rb.buffer.unmap();
-        rb.ready.store(false, Ordering::Release);
-        self.late_read
-            .set(self.late_read.get() + t0.elapsed().as_secs_f64() * 1000.0);
-        ok
+        let (lent, next) = (self.places).lend(with_frame, || Gpu::down(device, bytes, unified));
+        *here = next;
+        self.went_in = unified.then_some(buffer);
+        self.to_read = Some(Arc::new(ReadLater {
+            lent,
+            device: self.device.clone(),
+            wait: self.read_wait,
+            size: p.size,
+            sampling: p.sampling,
+        }));
     }
 
-    /// The time (ms) [`read_into`](Self::read_into) took since the last look, then 0: a
-    /// read after the frame's [`timing`](Self::timing) was taken, for the frame clock to
-    /// add to its `read`.
-    pub fn take_late_read(&self) -> f64 {
-        self.late_read.take()
-    }
-
-    /// A frame left for [`read_into`](Self::read_into) and not taken: unmapped (its turn
-    /// on the GPU comes again).
-    pub fn release_read(&self) {
-        if let Some((i, _)) = self.mapped.take() {
-            self.readback[i].buffer.unmap();
-            self.readback[i].ready.store(false, Ordering::Release);
-        }
+    /// What reads the frame that just came out, once: for one left to its receivers
+    /// ([`read_later`](Self::read_later)).
+    pub fn take_read_later(&mut self) -> Option<Arc<ReadLater>> {
+        self.to_read.take()
     }
 }

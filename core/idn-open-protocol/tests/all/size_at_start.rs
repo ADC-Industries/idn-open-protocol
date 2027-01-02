@@ -42,8 +42,10 @@ fn a_size_changed_at_the_start_is_sent() {
                     planes: Arc::new(vec![plane(w, 120), plane(w / 2, 128), plane(w / 2, 128)]),
                     timestamp: None,
                     timecode: None,
+                    own_clock: false,
                     audio: None,
                     coded: None,
+                    color: None,
                 });
                 std::thread::sleep(Duration::from_millis(20));
             }

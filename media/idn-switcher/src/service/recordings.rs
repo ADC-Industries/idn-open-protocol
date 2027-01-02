@@ -528,7 +528,7 @@ impl Service {
 
     /// Where recordings go from the next one on, and how they are made:
     /// {"recordings_place": "library"|"folder", "timecode": "time_of_day"|"utc",
-    /// "iso_gives_way", "iso_gives_way_after_s", "iso_back_after_s", "start_again",
+    /// "iso_gives_way", "iso_gives_way_after_s", "iso_back_after_s", "own_encoder", "start_again",
     /// "back_on_air"}, each if given. One under way stays where it is.
     pub(super) fn cmd_recordings(&self, v: &Value) -> Result<Value, String> {
         let own_only = match &v["recordings_place"] {
@@ -590,6 +590,7 @@ const SETTINGS: &[&str] = &[
     "iso_gives_way",
     "iso_gives_way_after_s",
     "iso_back_after_s",
+    "own_encoder",
     "start_again",
     "back_on_air",
 ];
@@ -605,6 +606,10 @@ fn settings_in(mut set: RecordingSettings, v: &Value) -> Result<RecordingSetting
     if !v["iso_gives_way"].is_null() {
         let on = v["iso_gives_way"].as_bool();
         set.iso_gives_way = on.ok_or("iso_gives_way: true or false")?;
+    }
+    if !v["own_encoder"].is_null() {
+        let own = v["own_encoder"].as_bool();
+        set.own_encoder = Some(own.ok_or("own_encoder: true or false")?);
     }
     if !v["start_again"].is_null() {
         let on = v["start_again"].as_bool();

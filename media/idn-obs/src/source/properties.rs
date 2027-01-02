@@ -3,7 +3,8 @@
 use super::*;
 use idn_plugin_kit::NetSettings;
 use idn_plugin_kit::keys::{
-    ADDRESS, CODEC, DECODER, HDR, LOW_BANDWIDTH, PARALLEL, RECEIVER, SDR_WHITE, SHQ, SOURCE, TIMING,
+    ADDRESS, CODEC, DECODER, HDR, LOW_BANDWIDTH, MDNS_FALLBACK, PARALLEL, RECEIVER, SDR_WHITE, SHQ,
+    SOURCE, TIMING,
 };
 use std::ffi::CString;
 use std::time::Duration;
@@ -86,6 +87,12 @@ fn page(net: &NetSettings) -> *mut ffi::obs_properties_t {
             props,
             LOW_BANDWIDTH.as_ptr(),
             c"Low bandwidth (preview quality)".as_ptr(),
+        );
+        ffi::obs_properties_add_bool(
+            props,
+            MDNS_FALLBACK.as_ptr(),
+            c"Look on the local network for a source the site doesn't know (received unencrypted)"
+                .as_ptr(),
         );
         let timing = ffi::obs_properties_add_list(
             props,

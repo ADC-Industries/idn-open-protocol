@@ -78,3 +78,11 @@ IDN's changes to this copy are listed below as they are made.
     `preferred` is set when its priority1 is below 128: a clock set by hand to lead is
     followed by v1 equipment, which compares the preferred flag first (before, never
     preferred: such a clock and a Dante-compatible leader both led).
+16. **A step drops the measurements under way** (`FilterUpdate::stepped`, set by both filters;
+    `port/slave.rs`, `handle_time_measurement`): once the clock is stepped, a Sync waiting for
+    its Follow_Up, a Delay_Req waiting for its Delay_Resp and the last Sync's offset are
+    forgotten, v1 and v2 alike. Their times are from before the step: completed after it, they
+    measured the whole starting difference again and the clock was stepped by it twice. A
+    follower that had started ahead of its leader was then behind it by as much, and the Kalman
+    filter, its own time at the leader's, refused every measurement until the clock had run that
+    long.

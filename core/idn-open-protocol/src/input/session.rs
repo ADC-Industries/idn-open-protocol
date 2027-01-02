@@ -30,6 +30,8 @@ pub(super) struct Session {
     /// The multicast groups joined, replaced by each announcement (each one used to add
     /// another endpoint, so frames arrived several times).
     pub(super) multicast: Option<Endpoint>,
+    /// How it goes with them since.
+    pub(super) mc_joined: Option<multicast::Joined>,
     /// The multicast announcement, to rejoin for another quality.
     pub(super) mc_announcement: Option<String>,
     /// Encrypted multicast keys from this session's link (§E.17.2).
@@ -46,11 +48,14 @@ pub(super) struct Session {
     pub(super) link_peer_key: Option<String>,
     /// The source's rings of shared memory, when it is on this machine (§E.26).
     pub(super) machine: Option<MachineIn>,
+    /// Those of the smaller picture asked for: the ones its pictures come from, and while
+    /// that changes, the newest offered.
+    pub(super) small: Vec<MachineIn>,
     /// The connection's round trip as last measured (`stats/1`): it goes with every block
     /// of sound ([`AudioIn::trip`]).
     pub(super) trip: Option<Trip>,
     /// Counters at its start: x_idn_stats is per connection (§E.5).
-    pub(super) report_base: [u64; 7],
+    pub(super) report_base: [u64; 8],
     /// The audio channels its stream request asked for (§E.21.1): a change made before the
     /// sender's extensions were known is sent once they are.
     pub(super) channels_requested: Option<Vec<u16>>,
@@ -63,11 +68,15 @@ pub(super) struct Session {
     /// another way that is older goes (switching to this machine's ring, a picture still on
     /// its way over the connection came after a newer one from the ring).
     pub(super) delivered: Option<(i64, &'static str)>,
+    /// Since when such pictures have gone with none handed over ([`OVERTAKEN`]).
+    pub(super) overtaken: Option<Instant>,
     /// An interlaced frame's first field, until its second comes (whole frames, not
     /// [`InputConfig::raw_fields`]).
     pub(super) first_field: Option<FirstField>,
     /// The newest picture that arrived while both decoding threads were busy ([`Ahead`]).
     pub(super) ahead_next: Option<(Frame, VideoHeader, &'static str, Instant)>,
+    /// The second road to a source that sends over two networks at once.
+    pub(super) roads: roads::Roads,
     /// The source: goes on where the session only moves to the link.
     pub(super) source: Source,
 }
@@ -183,6 +192,11 @@ impl Quiet {
         }
     }
 
+    /// The link hasn't been heard since the source was spoken to in this silence.
+    pub(super) fn silent(&self) -> bool {
+        self.said.is_some()
+    }
+
     /// The source's port has just answered for the run the session is with.
     pub(super) fn answered(&mut self) {
         self.lives = self.said.is_some();
@@ -263,6 +277,7 @@ impl Session {
             fallback_reported: false,
             quic_peer: None,
             multicast: None,
+            mc_joined: None,
             mc_announcement: None,
             mc_keys: None,
             mc_seq: Default::default(),
@@ -271,16 +286,37 @@ impl Session {
             link_late_seen: 0,
             link_peer_key: None,
             machine: None,
+            small: Vec::new(),
             trip: None,
-            report_base: [0; 7],
+            report_base: [0; 8],
             channels_requested: None,
             size_requested: None,
             every_requested: None,
             delivered: None,
+            overtaken: None,
             first_field: None,
             ahead_next: None,
+            roads: roads::Roads::new(),
             source: Source::new(rate),
         }
+    }
+
+    /// The rings taken `epoch`-th, while they are had.
+    pub(super) fn rings(&self, epoch: u64) -> Option<&MachineIn> {
+        let mut all = self.machine.iter().chain(&self.small);
+        all.find(|m| m.epoch == epoch)
+    }
+
+    /// As [`rings`](Self::rings), to change.
+    pub(super) fn rings_mut(&mut self, epoch: u64) -> Option<&mut MachineIn> {
+        let mut all = self.machine.iter_mut().chain(&mut self.small);
+        all.find(|m| m.epoch == epoch)
+    }
+
+    /// The rings `e` (a message of the source's) is about, by their generation.
+    pub(super) fn rings_named(&self, e: &control::Element) -> Option<&MachineIn> {
+        let mut all = self.machine.iter().chain(&self.small);
+        all.find(|m| Some(m.generation.as_str()) == e.attr("gen"))
     }
 
     /// What stays of this session as it ends, until the next one starts: what the loss is
@@ -304,6 +340,29 @@ impl Session {
     }
 }
 
+/// What a decoder says of a compressed picture's colours, as [`crate::codec::Decoded`] has
+/// them, and whether it has more than 8 bits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct DecColor {
+    pub(super) full_range: Option<bool>,
+    pub(super) matrix: Option<&'static str>,
+    pub(super) transfer: Option<crate::color::Transfer>,
+    pub(super) primaries: Option<crate::color::Primaries>,
+    /// Its samples have 16 bits.
+    pub(super) deep: bool,
+}
+
+impl DecColor {
+    /// Its transfer and primaries in the network's words: BT.709 SDR's where it says none.
+    pub(super) fn words(&self) -> crate::ext::ColorInfo {
+        crate::ext::ColorInfo::from_config(&ColorConfig {
+            transfer: self.transfer.unwrap_or_default(),
+            primaries: self.primaries.unwrap_or_default(),
+            ..Default::default()
+        })
+    }
+}
+
 /// The source received: its pictures and sound on their way through the decoders. Replaced
 /// as its session ends and as a route names another ([`Worker::forget_source`]).
 pub(super) struct Source {
@@ -313,10 +372,10 @@ pub(super) struct Source {
     pub(super) decoding: crate::codec::Decoding,
     /// Headers of access units given to the decoder, until their pictures come out.
     pub(super) codec_meta: VecDeque<(i64, VideoHeader, &'static str, Instant)>,
-    /// Range and matrix the decoder reported for the compressed picture about to be
-    /// shown (taken by `show`), and the last pair logged.
-    pub(super) dec_color: Option<(Option<bool>, Option<&'static str>)>,
-    pub(super) dec_color_logged: Option<(Option<bool>, Option<&'static str>)>,
+    /// What the decoder reported of the compressed picture about to be shown (taken by
+    /// `show`), and the last report logged.
+    pub(super) dec_color: Option<DecColor>,
+    pub(super) dec_color_logged: Option<DecColor>,
     /// A keyframe is needed first (a new decoder starts on one).
     pub(super) hx_need_key: bool,
     /// Why the input is waiting for a keyframe; logged with the first request it sends.
@@ -396,6 +455,12 @@ impl Worker {
         if let Some(l) = &self.session.link {
             l.ended.store(true, Ordering::Release);
         }
+        if let Some(conn) = self.session.roads.end()
+            && let Some(c) = self.conns.remove(&conn)
+        {
+            let _ = c.shutdown(std::net::Shutdown::Both);
+        }
+        *self.queue.roads.lock_ok() = None;
         // Said to the next one, for its resume (§E.4).
         if let Some(i) = self.session.peer_instance.take() {
             self.finding.resume_from = Some(i);

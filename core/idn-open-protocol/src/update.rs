@@ -46,6 +46,10 @@ fn load(path: &Path) -> Option<Value> {
     }
 }
 
+/// What a machine's refusal of a release says when it has that version, after the product and
+/// the version: the Site Manager tells by it that there is nothing to do there.
+pub const INSTALLED_ALREADY: &str = "is the version installed here already";
+
 /// The updates folder in a Node's state.
 pub fn dir(state: &Path) -> PathBuf {
     state.join("updates")

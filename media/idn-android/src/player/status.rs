@@ -56,6 +56,7 @@ impl Run {
             self.stats.reconnects = st.reconnects as u64;
             self.stats.encrypted = st.encrypted;
             self.stats.site_trust = st.site_trust;
+            self.stats.found_by = st.found_by.map(|f| f.name().to_owned());
             self.stats.transport = st
                 .via
                 .iter()

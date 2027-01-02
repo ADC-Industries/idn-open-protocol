@@ -20,6 +20,10 @@ const MAX_OPS: usize = 2 * crate::scene::MAX_ITEMS;
 const OP_BYTES: usize = 176;
 const WORKGROUP: u32 = 8;
 
+/// Buffers of scenes left on the GPU that are kept for the next ones, for each size: a few
+/// scenes a frame, each held while the frames that show it are under way.
+const KEPT: usize = 12;
+
 /// What an operation draws.
 enum Paint {
     Picture(Arc<Frame>),
@@ -50,7 +54,7 @@ pub struct SceneGpu {
     /// The sources, each at its own place; what is held where (kept while the same
     /// picture is drawn again).
     pics: wgpu::Buffer,
-    held: Vec<(Arc<Frame>, usize, usize)>,
+    held: Vec<(Arc<Frame>, usize)>,
     /// The most one buffer may hold on this device.
     limit: usize,
     /// The scene's planes and their mappable copy, for each size drawn lately (the
@@ -111,7 +115,7 @@ impl SceneGpu {
             kept: idn_open_protocol::gpu::Buffers::new(
                 "scene kept",
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                4,
+                KEPT,
             ),
             errors,
             timing: (0.0, 0.0, 0.0),
@@ -122,8 +126,9 @@ impl SceneGpu {
     /// does; `pic(id)` gives an input's newest picture. `opaque` (as
     /// [`crate::scene::opaque`] says): its alpha, 255 everywhere, not read back (a quarter
     /// of what comes back) and the picture without one. `keep`: not read back at all, the
-    /// picture kept on the GPU (its Y, Cb and Cr; no alpha), for an output that sends it
-    /// from there. `Err` says why it couldn't (the caller draws it on the CPU).
+    /// picture kept on the GPU (its Y, Cb and Cr, and its alpha unless `opaque`), for what
+    /// takes it from there; nothing is waited for then. `Err` says why it couldn't (the
+    /// caller draws it on the CPU).
     pub fn render(
         &mut self,
         w: usize,
@@ -264,14 +269,15 @@ impl SceneGpu {
                 width: width as u32,
                 height: h as u32,
             };
-            let picture = GpuPicture {
-                buffer,
-                planes: vec![
-                    plane(0, ys, w),
-                    plane(ys * h * 4, cs, cw),
-                    plane((ys + cs) * h * 4, cs, cw),
-                ],
-            };
+            let mut planes = vec![
+                plane(0, ys, w),
+                plane(ys * h * 4, cs, cw),
+                plane((ys + cs) * h * 4, cs, cw),
+            ];
+            if !opaque {
+                planes.push(plane((ys + 2 * cs) * h * 4, ys, w));
+            }
+            let picture = GpuPicture::eight(buffer, planes);
             let hand = GpuHandIn {
                 device: self.device.clone(),
                 queue: self.queue.clone(),
@@ -359,35 +365,19 @@ impl SceneGpu {
         self.ways.fit(sources, "scene")?;
         self.ways.clear();
         // Kept: the held pictures drawn again; the rest of the buffer is free.
-        let mut placed: Vec<(usize, usize)> = Vec::new();
-        let mut at: Vec<Option<usize>> = sources
-            .iter()
-            .map(|p| {
-                let h = self.held.iter().find(|h| Arc::ptr_eq(&h.0, p))?;
-                placed.push((h.1, h.2));
-                Some(h.1)
-            })
+        let held: Vec<Option<usize>> = (sources.iter())
+            .map(|p| Some(self.held.iter().find(|h| Arc::ptr_eq(&h.0, p))?.1))
             .collect();
-        let mut fresh = Vec::new();
-        for (k, p) in sources.iter().enumerate() {
-            if at[k].is_some() {
-                continue;
-            }
-            let size = round4(layout_of(p, false).1);
-            // The first gap big enough between the pictures placed.
-            placed.sort_unstable();
-            let mut base = 0;
-            for &(b, s) in &placed {
-                if base + size <= b {
-                    break;
-                }
-                base = base.max(b + s);
-            }
-            placed.push((base, size));
-            at[k] = Some(base);
-            fresh.push(k);
+        let sizes: Vec<usize> = (sources.iter())
+            .map(|p| round4(layout_of(p, false).1))
+            .collect();
+        let mut fresh: Vec<usize> = (0..sources.len()).filter(|&k| held[k].is_none()).collect();
+        let (mut at, mut end) = placed(&held, &sizes);
+        if end > self.limit && fresh.len() < sources.len() {
+            // (The gaps between those are what is too much: all go up anew.)
+            fresh = (0..sources.len()).collect();
+            (at, end) = placed(&vec![None; sources.len()], &sizes);
         }
-        let end = placed.iter().map(|&(b, s)| b + s).max().unwrap_or(4).max(4);
         if end > self.limit {
             // Too large: this scene alone drawn on the CPU, the GPU kept for the others
             // (it drew every scene on the CPU from then on).
@@ -409,29 +399,67 @@ impl SceneGpu {
             fresh = (0..sources.len()).collect();
         }
         for k in fresh {
-            let base = at[k].expect("placed");
-            let p = &sources[k];
+            let (base, p) = (at[k], &sources[k]);
             let (offs, size) = layout_of(p, false);
             if let Way::Planes(read) = self.ways.add(p, base, (offs, size), false) {
-                let p = read.as_ref().unwrap_or(p);
-                write_planes(&self.queue, &self.pics, base, offs, p);
+                let from = std::time::Instant::now();
+                write_planes(
+                    &self.queue,
+                    &self.pics,
+                    base,
+                    offs,
+                    read.as_ref().unwrap_or(p),
+                );
+                p.went_up(from.elapsed());
             }
         }
         self.held = sources
             .iter()
             .zip(&at)
-            .map(|(p, a)| (p.clone(), a.expect("placed"), round4(layout_of(p, false).1)))
+            .map(|(p, a)| (p.clone(), *a))
             .collect();
         Ok(sources
             .iter()
             .zip(&at)
-            .map(|(p, a)| {
-                layout_of(p, false)
-                    .0
-                    .map(|o| (a.expect("placed") + o) as u32)
-            })
+            .map(|(p, a)| layout_of(p, false).0.map(|o| (a + o) as u32))
             .collect())
     }
+
+    /// The most a scene's pictures may take together, bytes.
+    pub(crate) fn most(&self) -> usize {
+        self.limit
+    }
+
+    /// What picture `p` takes of that; `None`: one drawn here with its alpha, `w` × `h`.
+    pub(crate) fn takes_up(&self, p: Option<&Frame>, (w, h): (usize, usize)) -> usize {
+        let drawn = || 2 * round4(w * h) + 2 * round4(Frame::chroma_width(w) * h);
+        round4(p.map_or_else(drawn, |p| layout_of(p, false).1))
+    }
+}
+
+/// Where pictures of `sizes` go in one buffer, those `held` staying where they are: each other
+/// in the first gap that is big enough; and where the last ends.
+fn placed(held: &[Option<usize>], sizes: &[usize]) -> (Vec<usize>, usize) {
+    let mut taken: Vec<(usize, usize)> = (held.iter().zip(sizes))
+        .filter_map(|(at, size)| Some(((*at)?, *size)))
+        .collect();
+    let place = |(at, &size): (&Option<usize>, &usize)| {
+        at.unwrap_or_else(|| {
+            taken.sort_unstable();
+            let mut base = 0;
+            for &(b, s) in &taken {
+                if base + size <= b {
+                    break;
+                }
+                base = base.max(b + s);
+            }
+            taken.push((base, size));
+            base
+        })
+    };
+    let at: Vec<usize> = held.iter().zip(sizes).map(place).collect();
+    let end = at.iter().zip(sizes).map(|(b, s)| b + s).max();
+    (at, end.unwrap_or(4).max(4))
 }
 
 /// The scene's operations, bottom to top, as `scene::render` draws them: each visible
@@ -653,6 +681,22 @@ mod tests {
             rect,
             ..Default::default()
         }
+    }
+
+    /// Pictures go where there is room: those held stay, others into the first gap that is big
+    /// enough, else behind the last; and no two overlap.
+    #[test]
+    fn pictures_are_placed_in_the_gaps() {
+        assert_eq!(placed(&[], &[]), (vec![], 4));
+        assert_eq!(placed(&[None, None], &[8, 4]), (vec![0, 8], 12));
+        // 8 to 24 is free between the two held.
+        let held = [Some(24), None, Some(0), None, None];
+        let sizes = [8, 12, 8, 4, 16];
+        assert_eq!(placed(&held, &sizes), (vec![24, 8, 0, 20, 32], 48));
+        // With gaps left by others it ends later than the pictures take: they go up anew then.
+        let sizes = [8, 40];
+        assert_eq!(placed(&[Some(32), None], &sizes).1, 80);
+        assert_eq!(placed(&[None, None], &sizes).1, 48);
     }
 
     /// Scenes drawn on the GPU as the CPU draws them: upright items (whole and the same

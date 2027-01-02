@@ -165,7 +165,7 @@ pub(super) fn hand_on(
     pool: &idn_open_protocol::api::SamplePool,
     spare: &SyncSender<Vec<Vec<f32>>>,
     audio: Vec<Vec<f32>>,
-    stamp: i64,
+    goes: Goes,
     block: usize,
 ) {
     // (Never waited for: held only as another output takes its place.)
@@ -178,13 +178,7 @@ pub(super) fn hand_on(
     let shared = audio.into_iter().map(|c| pool.share(c)).collect();
     let _ = o.send_audio(
         AudioBlock::shared(sh.rate, shared),
-        AudioOptions {
-            paced_by_site: sh.paced_by_site.load(Ordering::Relaxed),
-            // When the block was due, as the desk's own output: this thread's lateness was
-            // measured as the source's.
-            timestamp: Some(stamp),
-            ..AudioOptions::default()
-        },
+        goes.options(sh.paced_by_site.load(Ordering::Relaxed)),
     );
     // (Empty, with room for a block: the tap fills them.)
     let next = (0..n)
@@ -200,6 +194,47 @@ pub(super) fn hand_on(
 #[cfg(test)]
 mod out_tests {
     use super::*;
+    use idn_open_protocol::api::AudioOptions;
+
+    /// A block for the wired listeners goes out with the times it was tapped with: its
+    /// stamp, and its sample numbers.
+    #[test]
+    fn a_wired_block_keeps_its_times() {
+        use idn_open_protocol::input::{Input, InputConfig, InputEvent};
+        use idn_sound::time::{Account, Clock};
+        let c = Console::start(ConsoleConfig {
+            name: "IEM numbers test".into(),
+            channels: 4,
+            inputs: 4,
+            mdns: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+        let sh = &c.shared;
+        let publisher = sh.iem.publisher.lock_ok().clone();
+        let output = Output::new(&publisher, OutputConfig::new("IEM numbers")).unwrap();
+        let input = Input::open(InputConfig::new(&format!("127.0.0.1:{}", output.port()))).unwrap();
+        let out = OutMaker {
+            out: Arc::new(Mutex::new(Some(Arc::new(output)))),
+            ask: None,
+            thread: None,
+        };
+        let pool = idn_open_protocol::api::SamplePool::new(8);
+        let (spare, _back) = std::sync::mpsc::sync_channel(4);
+        let goes = Goes {
+            stamp: 17_000_000_000_000_000,
+            account: Some(Account::taken(48_000, sh.rate, Clock::Site(7)).after(1_333_333)),
+        };
+        let mut came = None;
+        idn_common::testing::wait_for("a block", Duration::from_secs(20), || {
+            hand_on(sh, &out, &pool, &spare, vec![vec![0.1; 64]], goes, 64);
+            if let Some(InputEvent::Audio(a)) = input.recv(Duration::from_millis(10)) {
+                came = Some((a.header.timestamp, a.account));
+            }
+            came.is_some()
+        });
+        assert_eq!(came, Some((goes.stamp, goes.account)));
+    }
 
     /// Another list of channels, or other names: the IDN output stays, and a receiver of
     /// it gets the new list's sound over the connection it has. No channel: it goes.

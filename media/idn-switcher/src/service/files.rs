@@ -509,6 +509,7 @@ mod tests {
             std::fs::write(d.join(f), b"x").unwrap();
         }
         let media = MediaFiles {
+            #[cfg(feature = "ffmpeg")]
             clips: Arc::default(),
             node: NodeCell::default(),
             late: std::sync::atomic::AtomicBool::new(false),
@@ -519,6 +520,7 @@ mod tests {
             trying: Arc::default(),
             asking: Arc::default(),
             opening: Arc::default(),
+            titles_read: Default::default(),
             held: Default::default(),
         };
         let v = json!({"folder": d.path()});

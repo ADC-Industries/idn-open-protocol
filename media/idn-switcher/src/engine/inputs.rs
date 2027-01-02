@@ -1,7 +1,11 @@
-//! The switcher's inputs: receiving, their pictures made the input's (filters, delay),
+//! The switcher's inputs: receiving, their pictures made the input's (filters, when each is
+//! due),
 //! fitted, cameras followed and moved.
 
 use super::*;
+use crate::frame::{Original, Samples};
+use crate::way_back::WayBack;
+use idn_open_protocol::color::Transfer;
 
 /// Whether a network input is to receive now (§S.3): in use within the last
 /// [`SwitcherConfig::idle_after`] (the frame clock marks it), or kept active.
@@ -101,13 +105,21 @@ pub(super) fn connection(slot: &Arc<Slot>, shared: &std::sync::Weak<Shared>) {
                 continue;
             }
         }
+        // (Before what they are set for is read.)
         slot.link.reopen.store(false, Ordering::Relaxed);
+        slot.link.reopen_unseen.store(false, Ordering::Relaxed);
         let mut cfg = base.clone();
         // The site's encryption, from a Node reached since it was added.
         if takes_site(&cfg)
             && let Some(sh) = shared.upgrade()
         {
             (cfg.secure, cfg.discovery_server) = sh.site();
+        }
+        // One of the switcher's own players that runs without the Node for now.
+        if (shared.upgrade())
+            .is_some_and(|sh| sh.routing.unencrypted.lock_ok().contains(&cfg.source))
+        {
+            cfg.secure = None;
         }
         // The compositor's GPU as it is now (it may have failed since the input was added).
         #[cfg(feature = "gpu")]
@@ -119,6 +131,12 @@ pub(super) fn connection(slot: &Arc<Slot>, shared: &std::sync::Weak<Shared>) {
                     .clone()
                     .filter(|_| idn_common::switches::on("IDN_SWITCHER_GPU_INPUTS"))
             });
+        }
+        // All its source's bits, while the program's mix takes them (§S.9).
+        let deep = (shared.upgrade()).is_some_and(|sh| mixing_choice::asks_deep(&sh));
+        slot.link.asked_deep.store(deep, Ordering::Relaxed);
+        if deep {
+            (cfg.precise, cfg.precise_coefficients) = (true, true);
         }
         let input = match Input::open(cfg) {
             Ok(i) => {
@@ -155,12 +173,19 @@ pub(super) fn connection(slot: &Arc<Slot>, shared: &std::sync::Weak<Shared>) {
         slot.link.active.store(false, Ordering::Relaxed);
         slot.status.running.store(false, Ordering::Relaxed);
         slot.status.connected.store(false, Ordering::Relaxed);
+        // One of the switcher's own players, taken again at once: its last picture stays until
+        // the next comes, as when it ends and is started again.
+        if base.source.starts_with("127.0.0.1:")
+            && !slot.link.stop.load(Ordering::Relaxed)
+            && wanted_now(slot, idle_after)
+        {
+            continue;
+        }
         // (Its pictures held back too: they played on for the hold, and the last stayed
         // as a frozen picture of a disconnected input.)
-        slot.pics.held.lock_ok().clear();
-        slot.pics.holding.store(false, Ordering::Relaxed);
-        *slot.pics.latest.lock_ok() = None;
-        *slot.pics.raw.lock_ok() = None;
+        let mut gone = Gone::new();
+        slot.pics.store.lock_ok().clear(Instant::now(), &mut gone);
+        drop(gone);
         *slot.pics.fitted.lock_ok() = None;
         *slot.pics.fitted_420.lock_ok() = None;
         *slot.pics.tile.lock_ok() = None;
@@ -168,12 +193,30 @@ pub(super) fn connection(slot: &Arc<Slot>, shared: &std::sync::Weak<Shared>) {
         // Its chroma unknown again: a gone 4:2:2 source no longer holds the compositor
         // in 4:2:2 (§S.2a).
         slot.status.chroma_in.store(0, Ordering::Relaxed);
-        slot.pics.seq.fetch_add(1, Ordering::Relaxed);
+        *slot.status.colours.lock_ok() = None;
+        slot.status.woven.store(false, Ordering::Relaxed);
         if let Some(sh) = shared.upgrade() {
             let mut s = sh.state.lock_ok();
             bump(&mut s, &sh.changed);
         }
     }
+}
+
+/// Whether its connection is to be made again now: asked for at once, or at a moment nobody
+/// sees ([`SlotLink::reopen_unseen`]).
+fn reopens(slot: &Slot) -> bool {
+    slot.link.reopen.load(Ordering::Relaxed)
+        || slot.link.reopen_unseen.load(Ordering::Relaxed)
+            && unseen(
+                slot.status.connected.load(Ordering::Relaxed),
+                *slot.link.told.lock_ok(),
+            )
+}
+
+/// Whether nobody sees an input's connection made again: there is none (`connected`), or it is
+/// off the program, as its source was `told` last (`None`: not yet, so it isn't known).
+fn unseen(connected: bool, told: Option<Told>) -> bool {
+    !connected || told.is_some_and(|(program, _, _)| !program)
 }
 
 /// Whether a connection made with `cfg` takes the site's encryption once it is known: added
@@ -256,7 +299,10 @@ pub(super) fn on_grid(was: Option<i128>, t: i128, fps: (u64, u64)) -> bool {
 /// The lag is the least that every picture reaches with a quarter of a frame to spare:
 /// raised at once when one needs more (that one may be late for its frame, once), and
 /// brought down when for two stretches of [`SYNC_STRETCH`] pictures a lag lower would
-/// have done with half a frame to spare. (Placed by when the first pictures came;
+/// have done with half a frame to spare, or for a longer while with the quarter it needs
+/// ([`SwitcherConfig::frame_sync_back`]): pictures that always come between a quarter and
+/// half a frame early stayed a frame later for good after one disturbance. Where it is
+/// raised again soon after, both wait for twice as long. (Placed by when the first pictures came;
 /// a file source's pictures came at other moments after each loop, and
 /// a hold chosen once put them right on the frames' moments, 160 repeats in 10 minutes
 /// against none without it.)
@@ -280,6 +326,11 @@ pub(super) struct FrameSync {
     /// quarter frame to spare) in this stretch and the one before; pictures in this one.
     need: (i128, i128),
     seen: u32,
+    /// How many pictures in a row must do with a lower lag before it is brought down, those
+    /// that did, and the lag they needed.
+    back: WayBack,
+    calm: u32,
+    calm_lag: i64,
     /// For a test: site time is the time since this.
     #[cfg(test)]
     fake_site: Option<Instant>,
@@ -289,6 +340,16 @@ pub(super) struct FrameSync {
 const SYNC_STRETCH: u32 = 150;
 
 impl FrameSync {
+    /// How long until the way back ([`SwitcherConfig::frame_sync_back`]), in pictures at the
+    /// program's rate.
+    fn set_back(&mut self, (first, most): (Duration, Duration)) {
+        let pictures = |d: Duration| {
+            let n = d.as_millis() * u128::from(self.fps.0) / (u128::from(self.fps.1.max(1)) * 1000);
+            u32::try_from(n).unwrap_or(u32::MAX)
+        };
+        self.back.limits(pictures(first), pictures(most));
+    }
+
     /// A picture of site time `t` (ns) that came at site time `came`: the site time of
     /// the frame it is shown in, and the lag when this picture changed it.
     pub(super) fn place(&mut self, t: i128, came: i128) -> (i128, Option<i64>) {
@@ -318,8 +379,19 @@ impl FrameSync {
         }
         let frames_up = |x: i128| (x * num + d - 1).div_euclid(d) as i64;
         let need = came - due(n) + period / 4;
-        let was = self.lag;
-        let mut lag = was.unwrap_or_else(|| frames_up(need)).max(frames_up(need));
+        let (was, needs) = (self.lag, frames_up(need));
+        let mut lag = was.unwrap_or(needs).max(needs);
+        if was.is_some_and(|w| needs > w) {
+            self.back.trouble();
+        } else {
+            self.back.goes_well();
+        }
+        (self.calm, self.calm_lag) = match (needs < lag, self.calm) {
+            (false, _) => (0, 0),
+            (true, 0) => (1, needs),
+            (true, n) => (n.saturating_add(1), self.calm_lag.max(needs)),
+        };
+        let asked = self.back.asked();
         self.need.0 = if self.seen == 0 {
             need
         } else {
@@ -328,10 +400,17 @@ impl FrameSync {
         self.seen += 1;
         if self.seen >= SYNC_STRETCH {
             // (Not from the first stretch alone: a start's pictures come as they can.)
-            if self.need.1 != 0 {
+            if self.need.1 != 0 && (!self.back.asks_more() || self.calm >= asked) {
                 lag = lag.min(frames_up(self.need.0.max(self.need.1) + period / 4));
             }
             (self.need, self.seen) = ((0, self.need.0), 0);
+        }
+        if asked > 0 && self.calm >= asked {
+            lag = lag.min(self.calm_lag);
+        }
+        if was.is_some_and(|w| lag < w) {
+            self.back.back();
+            (self.calm, self.calm_lag) = (0, 0);
         }
         self.lag = Some(lag);
         (due(n + lag as i128), (was != Some(lag)).then_some(lag))
@@ -343,6 +422,11 @@ impl FrameSync {
     /// For a test: the program's rate.
     pub(super) fn set_fps_for_test(&mut self, fps: (u64, u64)) {
         self.fps = fps;
+    }
+
+    /// For a test: the switcher's setting, at the rate set before.
+    pub(super) fn set_back_for_test(&mut self, back: (Duration, Duration)) {
+        self.set_back(back);
     }
 }
 
@@ -367,9 +451,10 @@ fn sync_note(
     was: Option<i128>,
     site: Option<(i128, (u64, u64))>,
 ) {
-    let asked = shared
-        .upgrade()
-        .is_some_and(|sh| sh.clock.frame_sync.load(Ordering::Relaxed));
+    let (asked, back) = shared.upgrade().map_or_else(Default::default, |sh| {
+        let asked = sh.clock.frame_sync.load(Ordering::Relaxed);
+        (asked, sh.cfg.frame_sync_back)
+    });
     let (Some((t, fps)), true) = (site, asked) else {
         if slot.pics.sync.lock_ok().on {
             sync_off(
@@ -385,6 +470,7 @@ fn sync_note(
     };
     let mut s = slot.pics.sync.lock_ok();
     s.fps = fps;
+    s.set_back(back);
     s.stamp_to_site = t - stamp as i128 * 100;
     match was.map(|w| whole_frames_apart(w, t, fps)) {
         Some(true) => {
@@ -430,9 +516,9 @@ pub(super) fn sync_works(slot: &Slot) -> bool {
 /// at `now`, become the input's: half a frame before the frame it is placed in is due.
 /// With a picture delay (`hold_ms`) it is placed as one that came that much later, so the
 /// delay is kept and the picture still shown in a frame of its own. `None` while it is
-/// off or site time isn't known: as it comes. How long the synchroniser holds it beyond
-/// its delay is kept for the state (`sync_us`).
-fn sync_hold(slot: &Slot, stamp: i64, now: Instant, hold_ms: u32) -> Option<Instant> {
+/// off or site time isn't known: as it comes. With it, how long the synchroniser holds it
+/// beyond its delay, µs, which is kept for the state too (`sync_us`: of the last that came).
+fn sync_hold(slot: &Slot, stamp: i64, now: Instant, hold_ms: u32) -> Option<(Instant, u32)> {
     let mut s = slot.pics.sync.lock_ok();
     if !s.on {
         return None;
@@ -468,9 +554,8 @@ fn sync_hold(slot: &Slot, stamp: i64, now: Instant, hold_ms: u32) -> Option<Inst
         return None;
     }
     drop(s);
-    slot.pics
-        .sync_us
-        .store((ahead.max(0) / 1000) as u32, Ordering::Relaxed);
+    let waits = (ahead.max(0) / 1000) as u32;
+    slot.pics.sync_us.store(waits, Ordering::Relaxed);
     if let Some(lag) = changed {
         idn_open_protocol::log::log(&format!(
             "switcher: input {}: frame synchroniser: its pictures are shown {lag} frame(s) \
@@ -479,7 +564,7 @@ fn sync_hold(slot: &Slot, stamp: i64, now: Instant, hold_ms: u32) -> Option<Inst
         ));
     }
     let wait = (ahead + delay - period / 2).max(0) as u64;
-    Some(now + Duration::from_nanos(wait))
+    Some((now + Duration::from_nanos(wait), waits))
 }
 
 /// For a test: an input's frame synchroniser on at `fps`, site time being the time
@@ -517,6 +602,7 @@ fn receive(
             .name("idn-switcher-pi".into())
             .spawn(move || {
                 let (m, cv) = &*mailbox;
+                let mut maker = Maker::default();
                 loop {
                     let next = {
                         let mut g = m.lock_ok();
@@ -530,17 +616,19 @@ fn receive(
                             None => return,
                         }
                     };
-                    let mut f = Frame::from_owned_as(next.0, keep_420(&shared));
-                    f.hdr16 = next.2;
-                    store(&slot, Arc::new(f), Some(next.1));
+                    make_ready(&slot, &shared, &mut maker, next);
                 }
             })
     };
-    // Coefficients reconstructed on the GPU here (a too-large picture by the compositor
-    // alone). Once the GPU fails, no more coefficients are asked for: the input decodes
-    // its pictures itself.
     #[cfg(feature = "gpu")]
-    let mut recon: Option<idn_shq_gpu::OrCpu> = None;
+    let mut shq = ShqOnGpu::default();
+    // Pictures there in other colours made the program's there.
+    #[cfg(feature = "gpu")]
+    let mut recolour = RecolourOnGpu::default();
+    // Without a picture thread they are made ready here.
+    let mut maker_here = Maker::default();
+    // The colours last noted for the state.
+    let mut colours = None;
     let maker = match maker {
         Ok(t) => Some(t),
         Err(e) => {
@@ -556,7 +644,7 @@ fn receive(
     sync_off(slot, "a new connection");
     slot.sound.came_to.store(0, Ordering::Relaxed);
     let mut away = Away::default();
-    while !slot.link.stop.load(Ordering::Relaxed) && !slot.link.reopen.load(Ordering::Relaxed) {
+    while !slot.link.stop.load(Ordering::Relaxed) && !reopens(slot) {
         // (Asked while it is in use too: it may go out of use just after they are back.)
         let kept = away.keeps(node_up(shared), input.list_answers(), Instant::now())
             && slot.status.connected.load(Ordering::Relaxed);
@@ -570,9 +658,13 @@ fn receive(
                 // others passed over, so every switcher of the site shows the same one.
                 let was = grid_last.take();
                 let site = grid_time(shared, &v.header);
+                // (Of a rate that never settles beside the program's, all are taken: the
+                // rule for other rates spreads them over the frames.)
+                let rate = (v.header.frame_rate_n, v.header.frame_rate_d);
+                let by_rule = shared.upgrade().is_some_and(|sh| rule_alone(&sh, rate));
                 if let Some((t, fps)) = site {
                     grid_last = Some(t);
-                    if grid_pick && !on_grid(was, t, fps) {
+                    if grid_pick && !by_rule && !on_grid(was, t, fps) {
                         slot.status.arrived.fetch_add(1, Ordering::Relaxed);
                         slot.status.off_grid.fetch_add(1, Ordering::Relaxed);
                         continue;
@@ -580,7 +672,9 @@ fn receive(
                 }
                 // At the program's rate, both on the site's time: its frame synchroniser
                 // (§S.2, frame synchroniser).
-                sync_note(slot, shared, v.header.timestamp, was, site);
+                let on_site = site.filter(|_| !by_rule);
+                sync_note(slot, shared, v.header.timestamp, was, on_site);
+                rate_note(slot, shared, rate);
                 // (Taken apart on the GPU's way.)
                 #[cfg(feature = "gpu")]
                 let mut v = v;
@@ -598,6 +692,24 @@ fn receive(
                 // What decoded it, for its `decode` state (it said `cpu` while VA-API
                 // decoded and the picture was downloaded, lab).
                 *slot.status.decoder.lock_ok() = v.decoder;
+                // Two fields to be made one picture, or other colours than the program's:
+                // the picture thread's work (colours of a picture on the GPU: done there).
+                let woven = v.header.interlaced();
+                slot.status.woven.store(woven, Ordering::Relaxed);
+                let fields = slot.pics.fields.lock_ok().top_first(woven);
+                let program = shared.upgrade().map(|sh| sh.cfg.hdr).unwrap_or_default();
+                let convert = other_colours(&v.rgb, program);
+                let c = (v.rgb.matrix, v.rgb.limited, v.rgb.transfer, v.rgb.primaries);
+                let deep = v.color.bits > 8 || v.rgb.transfer != Transfer::Sdr;
+                if colours != Some((c, convert, deep)) {
+                    colours = Some((c, convert, deep));
+                    note_colours(slot, &v.rgb, convert);
+                    slot.link.comes_deep.store(deep, Ordering::Relaxed);
+                    if let Some(sh) = shared.upgrade() {
+                        mixing_choice::ask_input(&sh, slot);
+                    }
+                }
+                let from = convert.then_some(v.rgb);
                 // Kept on the GPU (§E.27): its sizes here, its planes there; nothing for the
                 // picture thread to do.
                 #[cfg(feature = "gpu")]
@@ -613,10 +725,21 @@ fn receive(
                         continue;
                     };
                     slot.status.decode_path.store(2, Ordering::Relaxed);
-                    let mut f = Frame::on_gpu(g, hand, slot.pics.reads.clone());
-                    // (In the HDR program's transfer: copied up, not lifted as SDR.)
-                    f.hdr16 = hdr_marker(&v, shared);
-                    store(slot, Arc::new(f), Some(v.header.timestamp));
+                    let keep = shared
+                        .upgrade()
+                        .is_some_and(|sh| mixing_choice::mixes_light(&sh));
+                    let stamp = v.header.timestamp;
+                    let what = (v.rgb, keep, fields, from);
+                    if let Some(came) = from_gpu(slot, &mut recolour, (g, hand), stamp, what) {
+                        hand_on(
+                            slot,
+                            shared,
+                            &mailbox,
+                            maker.is_some(),
+                            &mut maker_here,
+                            came,
+                        );
+                    }
                     continue;
                 }
                 // A camera as coefficients (no alpha): reconstructed on the GPU once, here,
@@ -624,57 +747,48 @@ fn receive(
                 // (a mix's virtual shot of it) each packed and reconstructed it again every
                 // frame, 13 MB of a 4K camera's words written twice.
                 #[cfg(feature = "gpu")]
-                if let Some(c) = v
-                    .picture
-                    .coefficients
-                    .as_ref()
-                    .filter(|c| c.planes.len() == 3)
-                    && !recon.as_ref().is_some_and(idn_shq_gpu::OrCpu::failed)
-                    && let Some(hand) = shared
-                        .upgrade()
-                        .and_then(|sh| sh.comp.gpu_hand.lock_ok().clone())
+                if fields.is_none()
+                    && let Some((g, hand)) = shq.picture(&v, slot, input, shared)
                 {
-                    let r = recon.get_or_insert_with(|| idn_shq_gpu::OrCpu::adopt(&hand));
-                    let done = r.reconstruct_gpu(c);
-                    // Said as every receiver says it (`idn_shq_gpu::Note`). The GPU gone:
-                    // no more coefficients asked for, the input's own decoder makes the
-                    // samples from now on (on all the CPU's cores), as the display's and
-                    // the OBS plugin's receivers do.
-                    if let Some(n) = r.take_note() {
-                        idn_open_protocol::log::log(&format!(
-                            "switcher: input {}: {}",
-                            slot.id,
-                            n.line()
-                        ));
-                        if n.gpu_gone() {
-                            input.set_coefficients(false);
-                        }
+                    slot.status.decode_path.store(3, Ordering::Relaxed);
+                    let keep = shared
+                        .upgrade()
+                        .is_some_and(|sh| mixing_choice::mixes_light(&sh));
+                    let stamp = v.header.timestamp;
+                    let what = (v.rgb, keep, None, from);
+                    if let Some(came) = from_gpu(slot, &mut recolour, (g, hand), stamp, what) {
+                        hand_on(
+                            slot,
+                            shared,
+                            &mailbox,
+                            maker.is_some(),
+                            &mut maker_here,
+                            came,
+                        );
                     }
-                    if let Some(g) = done {
-                        slot.status.decode_path.store(3, Ordering::Relaxed);
-                        let mut f = Frame::on_gpu(g, hand, slot.pics.reads.clone());
-                        f.hdr16 = hdr_marker(&v, shared);
-                        store(slot, Arc::new(f), Some(v.header.timestamp));
-                        continue;
-                    }
+                    continue;
                 }
                 slot.status.decode_path.store(1, Ordering::Relaxed);
-                if maker.is_some() {
-                    // (An HDR source's full-precision planes go with it: R.24 stage 2.)
-                    let mut v = v;
-                    let hdr16 = hdr16_of_video(&mut v, shared);
-                    let (m, cv) = &*mailbox;
-                    m.lock_ok().0 = Some((v.picture, v.header.timestamp, hdr16));
-                    cv.notify_one();
-                } else {
-                    // An HDR source on an HDR program (R.24 stage 2): its full-precision
-                    // planes kept beside the picture, for the compositor's HDR pass.
-                    let mut v = v;
-                    let hdr16 = hdr16_of_video(&mut v, shared);
-                    let mut f = Frame::from_owned_as(v.picture, keep_420(shared));
-                    f.hdr16 = hdr16;
-                    store(slot, Arc::new(f), Some(v.header.timestamp));
-                }
+                // (Its full-precision planes go with it, for the compositor: an HDR program's
+                // pass, R.24 stage 2, and the mix in linear light.)
+                let mut v = v;
+                let original = original_of_video(&mut v, shared);
+                let came = Came {
+                    what: What::Picture(v.picture),
+                    stamp: v.header.timestamp,
+                    color: colours_kept(&v.rgb),
+                    original,
+                    fields,
+                    recolour: from,
+                };
+                hand_on(
+                    slot,
+                    shared,
+                    &mailbox,
+                    maker.is_some(),
+                    &mut maker_here,
+                    came,
+                );
             }
             Some(InputEvent::Audio(a)) => {
                 // (A stream's three or more channels as two: everything below plays, or
@@ -708,9 +822,11 @@ fn receive(
             // two are heard.
             Some(InputEvent::Metadata { xml, .. }) if xml.contains("idn_late") => {
                 if let Some(late) = parse_late(&xml) {
-                    let ms = late.iter().take(2).copied().fold(0.0, f32::max);
-                    let us = (ms * 1000.0).round() as u32;
-                    slot.sound.desk_late_us.store(us, Ordering::Relaxed);
+                    let us = |ms: f32| (ms * 1000.0).round() as u32;
+                    let ms = late.channels.iter().take(2).copied().fold(0.0, f32::max);
+                    let sound = &slot.sound;
+                    sound.desk_late_us.store(us(ms), Ordering::Relaxed);
+                    sound.desk_last_us.store(us(late.last), Ordering::Relaxed);
                 }
             }
             // The source's capabilities: whether it takes PTZ commands.
@@ -744,6 +860,7 @@ fn receive(
                 // within 2 s; kept, the old figure stayed taken off another's sound).
                 if matches!(st, ConnectionState::Lost(_) | ConnectionState::Connected(_)) {
                     slot.sound.desk_late_us.store(0, Ordering::Relaxed);
+                    slot.sound.desk_last_us.store(0, Ordering::Relaxed);
                 }
                 // Lost, it may have been switched off and on, as VISCA over UDP can't tell: a
                 // PTZ camera's preset is sent again.
@@ -771,6 +888,251 @@ fn receive(
     if let Some(t) = maker {
         let _ = t.join();
     }
+}
+
+/// An input's SpeedHQ made into pictures on the compositor's GPU, or by the input's own
+/// decoder where that measures better on this machine and while the GPU is away
+/// ([`idn_shq_gpu::Decode`]).
+#[cfg(feature = "gpu")]
+#[derive(Default)]
+struct ShqOnGpu {
+    /// On the compositor's GPU as it was at the last picture, and that device's key.
+    decode: Option<(Option<u64>, idn_shq_gpu::Decode)>,
+}
+
+#[cfg(feature = "gpu")]
+impl ShqOnGpu {
+    /// `v`, as it came or decoded by the input: made on the GPU (and the GPU it is on), if
+    /// that is how. Told after each picture, the input gives coefficients or samples from
+    /// then on.
+    fn picture(
+        &mut self,
+        v: &idn_open_protocol::input::VideoIn,
+        slot: &Slot,
+        input: &Input,
+        shared: &std::sync::Weak<Shared>,
+    ) -> Option<(
+        idn_open_protocol::gpu::GpuPicture,
+        idn_open_protocol::gpu::GpuHandIn,
+    )> {
+        // (One with alpha is the compositor's.)
+        let came = idn_shq_gpu::Came::of(v)?;
+        let c = v.picture.coefficients.as_ref();
+        if c.map_or(v.picture.planes.len(), |c| c.planes.len()) != 3 || !gpu_pictures() {
+            return None;
+        }
+        // None while the compositor has none: the way in use stays as it is.
+        let hand = shared.upgrade()?.comp.gpu_hand.lock_ok().clone()?;
+        let key = idn_open_protocol::gpu::device_key(&hand.device);
+        // The first picture, or the first after the compositor's GPU came back as another
+        // device: from coefficients again, whatever the input was told on the one before.
+        if self.decode.as_ref().is_none_or(|(k, _)| *k != key) {
+            input.set_coefficients(true);
+            self.decode = Some((key, idn_shq_gpu::Decode::adopt(&hand)));
+        }
+        let (_, decode) = self.decode.as_mut()?;
+        let made = c.and_then(|c| decode.make(c));
+        let told = decode.after(&came);
+        for line in &told.lines {
+            idn_open_protocol::log::log(&format!("switcher: input {}: {line}", slot.id));
+        }
+        if let Some(on) = told.coefficients {
+            input.set_coefficients(on);
+        }
+        made.map(|g| (g, hand))
+    }
+}
+
+/// A picture to the thread that makes it the input's (`thread`: there is one), the newest
+/// kept; else made so here.
+fn hand_on(
+    slot: &Slot,
+    shared: &std::sync::Weak<Shared>,
+    mailbox: &Mailbox,
+    thread: bool,
+    here: &mut Maker,
+    came: Came,
+) {
+    if thread {
+        mailbox.0.lock_ok().0 = Some(came);
+        mailbox.1.notify_one();
+    } else {
+        make_ready(slot, shared, here, came);
+    }
+}
+
+/// A picture that came made the input's: its fields, its colours, then as every picture
+/// ([`store`]).
+fn make_ready(slot: &Slot, shared: &std::sync::Weak<Shared>, maker: &mut Maker, came: Came) {
+    let stamp = came.stamp;
+    if came.fields.is_some() {
+        slot.status.deinterlaced.fetch_add(1, Ordering::Relaxed);
+    }
+    let f = maker.make(came, keep_420(shared));
+    store(slot, Arc::new(f), Some(stamp));
+}
+
+/// An input's pictures in other colours made the program's on the compositor's GPU, or by
+/// the picture thread on the CPU while that fails there: tried again after a while, as
+/// every step on the GPU ([`idn_common::backoff::Retry`]).
+#[cfg(feature = "gpu")]
+#[derive(Default)]
+struct RecolourOnGpu {
+    gpu: Option<idn_open_protocol::gpu::GpuRecolor>,
+    /// Since the first failure on this device.
+    failed: Option<idn_common::backoff::Retry>,
+    /// Rounds pictures of 16 bits in the program's colours to 8, and its device's key.
+    narrow: Option<(Option<u64>, idn_open_protocol::gpu::PlaneNarrow)>,
+}
+
+#[cfg(feature = "gpu")]
+impl RecolourOnGpu {
+    /// `g`, of 16 bits a sample on `hand`'s GPU, rounded to 8 there as the CPU rounds them;
+    /// `None`: it can't be (what needs its 8 bits rounds it, or reads it back).
+    fn eight(
+        &mut self,
+        hand: &idn_open_protocol::gpu::GpuHandIn,
+        g: &idn_open_protocol::gpu::GpuPicture,
+    ) -> Option<idn_open_protocol::gpu::GpuPicture> {
+        use idn_open_protocol::gpu::{PlaneNarrow, device_key};
+        let key = device_key(&hand.device);
+        // (Another device than the last picture's.)
+        self.narrow.take_if(|(k, _)| *k != key);
+        let (_, narrow) = self
+            .narrow
+            .get_or_insert_with(|| (key, PlaneNarrow::new(&hand.device)));
+        narrow.run(hand, g).ok()
+    }
+
+    /// `g`, on `hand`'s GPU in the colours `from`, made BT.709 there; `None`: this one is
+    /// the CPU's.
+    fn picture(
+        &mut self,
+        slot: &Slot,
+        hand: &idn_open_protocol::gpu::GpuHandIn,
+        g: &idn_open_protocol::gpu::GpuPicture,
+        from: &idn_open_protocol::color::ColorConfig,
+    ) -> Option<idn_open_protocol::gpu::GpuPicture> {
+        use idn_open_protocol::gpu::GpuRecolor;
+        use std::io::ErrorKind as K;
+        // (Another device hasn't failed.)
+        if self.gpu.as_ref().is_some_and(|r| !r.is_for(hand)) {
+            *self = RecolourOnGpu::default();
+        }
+        let now = Instant::now();
+        let mut again = false;
+        if let Some(r) = self.failed.as_mut().filter(|r| r.off()) {
+            if !r.due(now) {
+                return None;
+            }
+            again = true;
+        }
+        let made = self
+            .gpu
+            .get_or_insert_with(|| GpuRecolor::new(hand))
+            .to_bt709(g, from);
+        let line = match made {
+            Ok(made) => {
+                if again {
+                    idn_open_protocol::log::log(&format!(
+                        "switcher: input {}: its colours made the program's on the GPU again",
+                        slot.id
+                    ));
+                }
+                return Some(made);
+            }
+            // That picture alone (its layout, its size), the GPU kept for the others.
+            Err(e) if matches!(e.kind(), K::Unsupported | K::InvalidInput | K::FileTooLarge) => {
+                return None;
+            }
+            Err(e) => {
+                let r = self
+                    .failed
+                    .get_or_insert_with(idn_common::backoff::Retry::of_gpu);
+                match r.failed(now) {
+                    Some(w) => {
+                        format!("the GPU tried again in {} s ({e})", w.as_secs_f64().round())
+                    }
+                    None => format!("from now on ({e})"),
+                }
+            }
+        };
+        idn_open_protocol::log::log(&format!(
+            "switcher: input {}: its colours made the program's on the CPU, {line}",
+            slot.id
+        ));
+        None
+    }
+}
+
+/// A picture on the compositor's GPU: the input's at once, its colours made the program's
+/// there when `from` says they are others, and its samples 8 bits. With more than that (16 bits,
+/// or HDR) it is kept beside them as it came in its colours `rgb`, while the program's mix takes
+/// that (`keep`). Handed back for the picture thread (which reads it back) when it has two
+/// fields to be made one, or the GPU couldn't convert it.
+#[cfg(feature = "gpu")]
+#[allow(clippy::type_complexity)]
+fn from_gpu(
+    slot: &Slot,
+    recolour: &mut RecolourOnGpu,
+    (g, hand): (
+        idn_open_protocol::gpu::GpuPicture,
+        idn_open_protocol::gpu::GpuHandIn,
+    ),
+    stamp: i64,
+    (rgb, keep, fields, from): (
+        idn_open_protocol::color::ColorConfig,
+        bool,
+        Option<bool>,
+        Option<idn_open_protocol::color::ColorConfig>,
+    ),
+) -> Option<Came> {
+    use idn_open_protocol::picture::Depth;
+    let sixteen = g.desc.depth == Depth::Sixteen;
+    let more = sixteen || rgb.transfer != Transfer::Sdr;
+    let original = (keep && more && fields.is_none())
+        .then(|| {
+            let frame = Frame::on_gpu(g.clone(), hand.clone(), slot.pics.reads.clone());
+            frame.gpu.clone()
+        })
+        .flatten()
+        .map(|g| {
+            Arc::new(Original {
+                color: rgb,
+                samples: Samples::OnGpu(g),
+            })
+        });
+    let mut left = from;
+    let mut color = colours_kept(&rgb);
+    let mut g = g;
+    match (&from, fields) {
+        (Some(from), None) => {
+            if let Some(made) = recolour.picture(slot, &hand, &g, from) {
+                (g, left) = (made, None);
+                color = Default::default();
+            }
+        }
+        (None, None) if sixteen => {
+            if let Some(made) = recolour.eight(&hand, &g) {
+                g = made;
+            }
+        }
+        _ => {}
+    }
+    let mut f = Frame::on_gpu(g, hand, slot.pics.reads.clone());
+    if fields.is_none() && left.is_none() {
+        (f.color, f.original) = (color, original);
+        store(slot, Arc::new(f), Some(stamp));
+        return None;
+    }
+    Some(Came {
+        what: What::Frame(f),
+        stamp,
+        color,
+        original,
+        fields,
+        recolour: left,
+    })
 }
 
 /// An arriving picture's chroma (§S.2a), as its source sent it: by the codec its header
@@ -806,55 +1168,39 @@ pub(super) fn native_of(v: &idn_open_protocol::input::VideoIn) -> crate::chroma:
     Native::of_fourcc(p.fourcc)
 }
 
-/// For a picture with no samples here (on the GPU): an empty [`crate::frame::Hdr16`]
-/// when it is in the HDR program's transfer (copied up as it is, not lifted as SDR).
-#[cfg(feature = "gpu")]
-fn hdr_marker(
-    v: &idn_open_protocol::input::VideoIn,
-    shared: &std::sync::Weak<Shared>,
-) -> Option<Arc<crate::frame::Hdr16>> {
-    use idn_open_protocol::color::Transfer;
-    let want = shared.upgrade()?.cfg.hdr;
-    (want != Transfer::Sdr && Transfer::from_name(&v.color.transfer) == want).then(|| {
-        Arc::new(crate::frame::Hdr16 {
-            transfer: want,
-            y: Vec::new(),
-            cb: Vec::new(),
-            cr: Vec::new(),
-        })
-    })
+/// The colours of a picture's 8-bit samples that came in the colours `rgb` and aren't
+/// converted: an HDR source's own (taken up as they are by an HDR program in its transfer);
+/// else the program's, as they are taken to be.
+fn colours_kept(
+    rgb: &idn_open_protocol::color::ColorConfig,
+) -> idn_open_protocol::color::ColorConfig {
+    match rgb.transfer {
+        Transfer::Sdr => Default::default(),
+        _ => *rgb,
+    }
 }
 
-/// A picture's 16-bit planes when the program is HDR in the same transfer as the source
-/// says it is, and the input decoded it precisely (4:2:2): `None` otherwise (lifted from
-/// its 8-bit planes instead).
-fn hdr16_of_video(
+/// A picture's 16-bit planes (4:2:2), where the input decoded it precisely and the program
+/// takes them: any above 8 bits or HDR, mixed in linear light; else an HDR program those of a
+/// source in its own transfer. `None` otherwise (its 8-bit planes are taken).
+fn original_of_video(
     v: &mut idn_open_protocol::input::VideoIn,
     shared: &std::sync::Weak<Shared>,
-) -> Option<Arc<crate::frame::Hdr16>> {
-    use idn_open_protocol::color::Transfer;
-    let want = shared.upgrade()?.cfg.hdr;
-    if want == Transfer::Sdr || Transfer::from_name(&v.color.transfer) != want {
+) -> Option<Arc<Original>> {
+    let sh = shared.upgrade()?;
+    let transfer = v.rgb.transfer;
+    let taken = match mixing_choice::mixes_light(&sh) {
+        true => v.color.bits > 8 || transfer != Transfer::Sdr,
+        false => transfer != Transfer::Sdr && transfer == sh.cfg.hdr,
+    };
+    if !taken {
         return None;
     }
     let (w, h) = (v.picture.width, v.picture.height);
     let cw = w.div_ceil(2);
-    // Without 16-bit planes (decoded as coefficients for the GPU, an 8-bit codec/1
-    // source): its 8-bit samples are already in the program's space, so they are copied
-    // up, not lifted as SDR (an empty Hdr16 says so).
-    let marker = || {
-        Some(Arc::new(crate::frame::Hdr16 {
-            transfer: want,
-            y: Vec::new(),
-            cb: Vec::new(),
-            cr: Vec::new(),
-        }))
-    };
-    let Some(p) = v.picture.precise.take() else {
-        return marker();
-    };
+    let p = v.picture.precise.take()?;
     if p.len() < 3 || p[0].data.len() != w * h {
-        return marker();
+        return None;
     }
     let mut it = p.into_iter();
     let (y, cb, cr) = (it.next()?.data, it.next()?.data, it.next()?.data);
@@ -870,24 +1216,20 @@ fn hdr16_of_video(
             None
         }
     };
-    match (rows(cb), rows(cr)) {
-        (Some(cb), Some(cr)) => Some(Arc::new(crate::frame::Hdr16 {
-            transfer: want,
-            y,
-            cb,
-            cr,
-        })),
-        _ => marker(),
-    }
+    Some(Arc::new(Original {
+        color: v.rgb,
+        samples: Samples::Here([y, rows(cb)?, rows(cr)?]),
+    }))
 }
 
 /// A new picture for an input: shown through its filters (made on the thread that brings
 /// it: an input's own, in parallel with the others), at once or after its hold. With a
-/// timestamp, it is kept with the picture (`shown`).
+/// timestamp, it is kept with the picture.
 pub(super) fn store(slot: &Slot, mut f: Arc<Frame>, ts: Option<i64>) {
     let now = Instant::now();
+    let hold = hold_of(slot);
     // To be held a while: its memory no more than it uses (a lab check).
-    let keeping = picture_hold_ms(slot) > 0;
+    let keeping = !hold.is_zero() || slot.pics.store.lock_ok().is_asked();
     if keeping && let Some(m) = Arc::get_mut(&mut f) {
         m.fit_memory();
     }
@@ -895,7 +1237,10 @@ pub(super) fn store(slot: &Slot, mut f: Arc<Frame>, ts: Option<i64>) {
     let chain = slot.pics.filters.lock_ok().clone();
     let f = match chain {
         Some(c) if !c.is_empty() => {
-            let mut g = filtered(slot, &c, &f);
+            // (One that moves: as it is in the frame that shows this picture.)
+            let sync = Duration::from_micros(slot.pics.sync_us.load(Ordering::Relaxed).into());
+            let at = slot.pics.store.lock_ok().frame_from(now + hold + sync);
+            let mut g = filtered(slot, &c, &f, at);
             if keeping {
                 g.fit_memory();
             }
@@ -903,62 +1248,158 @@ pub(super) fn store(slot: &Slot, mut f: Arc<Frame>, ts: Option<i64>) {
         }
         _ => f,
     };
-    slot.status.arrived.fetch_add(1, Ordering::Relaxed);
-    let hold = picture_hold_ms(slot);
-    // (Its frame synchroniser's moment for it, for a received picture: its hold counted
-    // in.)
-    let not_before = ts.and_then(|ts| sync_hold(slot, ts, now, hold));
-    let mut held = slot.pics.held.lock_ok();
-    if hold == 0 && not_before.is_none() && held.is_empty() {
-        drop(held);
-        slot.pics.reached_ms.store(0, Ordering::Relaxed);
-        show(slot, f, raw, ts);
+    comes(slot, (f, raw), ts, now, Instant::now());
+}
+
+/// A picture of an input made here ahead of the frame it is for (a scene's, a virtual shot's;
+/// `frame`: when that is due, and the time to the next), of the pictures with the times
+/// `inside`: shown in that frame, through the input's filters as they are then. Given back: the
+/// picture as those made it.
+pub(super) fn store_for(
+    slot: &Slot,
+    mut f: Arc<Frame>,
+    frame: (Instant, Duration),
+    inside: Option<Arc<Inside>>,
+) -> Arc<Frame> {
+    let hold = hold_of(slot);
+    let keeping = !hold.is_zero() || slot.pics.store.lock_ok().is_asked();
+    if keeping && let Some(m) = Arc::get_mut(&mut f) {
+        m.fit_memory();
+    }
+    let raw = f.clone();
+    let chain = slot.pics.filters.lock_ok().clone();
+    let f = match chain {
+        Some(c) if !c.is_empty() => Arc::new(filtered(slot, &c, &f, frame.0 + hold)),
+        _ => f,
+    };
+    let new = New {
+        inside,
+        ..New::for_frame(Some(f.clone()), Some(raw), frame)
+    };
+    let mut gone = Gone::new();
+    put(slot, new, Instant::now(), &mut gone);
+    let mut kept = slot.pics.store.lock_ok();
+    kept.let_go(slot.pics.limits.delay(), &mut gone);
+    drop(kept);
+    #[cfg(feature = "gpu")]
+    room_for_more(slot);
+    f
+}
+
+/// An input's filters were set anew: they run on the picture shown at once (a still has no
+/// next one), then, on a thread of its own, on those that wait, the soonest due first, each in
+/// its place. (The picture shown was stored again, as one that came just now: behind newer
+/// ones that waited, or after the input's delay, it was shown once more, and a newer one was
+/// left out.)
+pub(super) fn refilter(slot: &Arc<Slot>) {
+    let chain = slot.pics.filters.lock_ok().clone();
+    let mut gone = Gone::new();
+    let those = {
+        let mut kept = slot.pics.store.lock_ok();
+        kept.those_to_filter(Instant::now(), hold_of(slot), &mut gone)
+    };
+    let mut those = those.into_iter();
+    let Some(first) = those.next() else { return };
+    if !refilter_one(slot, &chain, first) || those.as_slice().is_empty() {
         return;
     }
-    // Held back (its delays, §S.28): shown its hold after it came. At most `HELD_MOST`
-    // wait, and at most `held_most` of memory, here and on the GPU: the oldest go
-    // at once, and the hold is said to be cut short.
-    held.push_back(Held {
-        came: now,
-        shown: f,
-        raw,
-        ts,
-        not_before,
-    });
-    slot.pics.holding.store(true, Ordering::Relaxed);
-    let mut over = held.len().saturating_sub(HELD_MOST);
-    let by_count = over > 0;
-    let most = slot.pics.held_most;
-    let mut bytes: usize = held.iter().map(Held::bytes).sum();
-    while bytes > most && over + 1 < held.len() {
-        bytes -= held[over].bytes();
-        over += 1;
+    let slot = slot.clone();
+    let run = move || {
+        for one in those {
+            if !refilter_one(&slot, &chain, one) {
+                return;
+            }
+        }
+    };
+    if let Err(e) = std::thread::Builder::new()
+        .name("idn-switcher-refilter".into())
+        .spawn(run)
+    {
+        idn_open_protocol::log::log(&format!("switcher: no thread for filters set anew ({e})"));
     }
-    // (Only pictures sent on before their time cut it: one due anyway doesn't.)
-    let early = held
-        .get(over.saturating_sub(1))
-        .is_some_and(|h| h.came + Duration::from_millis(u64::from(hold)) > now);
-    release(slot, &mut held, now, over);
-    drop(held);
-    if over > 0 && early {
-        cut_short(
-            slot,
-            now,
-            if by_count {
-                CutBy::Pictures
-            } else {
-                CutBy::Memory
-            },
-        );
+}
+
+/// One of the pictures of [`refilter`] (its number, as it came, when it is shown) through
+/// `chain`. False: the filters were set to others meanwhile.
+fn refilter_one(
+    slot: &Slot,
+    chain: &Option<Arc<crate::filter::Chain>>,
+    (seq, raw, at): (u64, Arc<Frame>, Instant),
+) -> bool {
+    let made = match chain {
+        Some(c) if !c.is_empty() => Arc::new(filtered(slot, c, &raw, at)),
+        _ => raw,
+    };
+    let mut gone = Gone::new();
+    let mut kept = slot.pics.store.lock_ok();
+    // (Asked with the store locked, as for a picture made ahead.)
+    let still = match (&*slot.pics.filters.lock_ok(), chain) {
+        (Some(set), Some(chain)) => Arc::ptr_eq(set, chain),
+        (None, None) => true,
+        _ => false,
+    };
+    if still {
+        kept.refilter(seq, made, Instant::now(), &mut gone);
+    }
+    still
+}
+
+/// A picture that came at `came` (`shown`: as its filters, done at `there`, made it; `raw`: as
+/// it came; its timestamp) given the moment it is due, and kept until then.
+pub(super) fn comes(
+    slot: &Slot,
+    (shown, raw): (Arc<Frame>, Arc<Frame>),
+    ts: Option<i64>,
+    came: Instant,
+    there: Instant,
+) {
+    let placed = ts.and_then(|ts| placed(slot, ts, came));
+    let new = New {
+        there,
+        not_before: placed.map(|(at, _)| at),
+        ts,
+        wait_us: placed.map_or(0, |(_, us)| us),
+        ..New::plain(Some(shown), Some(raw), came)
+    };
+    let mut gone = Gone::new();
+    put(slot, new, came, &mut gone);
+    let mut kept = slot.pics.store.lock_ok();
+    kept.let_go(slot.pics.limits.delay(), &mut gone);
+    drop(kept);
+    #[cfg(feature = "gpu")]
+    room_for_more(slot);
+}
+
+/// The moment a received picture stamped `ts` that came at `came` is due (its hold counted
+/// in), and how long that is beyond its hold, µs: its frame synchroniser's, else that of the
+/// rule for other rates. `None`: neither places it.
+pub(super) fn placed(slot: &Slot, ts: i64, came: Instant) -> Option<(Instant, u32)> {
+    let hold = picture_hold_ms(slot);
+    if slot.pics.sync.lock_ok().on {
+        sync_hold(slot, ts, came, hold)
+    } else {
+        rate_hold(slot, ts, came, hold).map(|at| (at, 0))
+    }
+}
+
+/// `new` into an input's store `now`; a hold it cuts short is said.
+pub(super) fn put(slot: &Slot, new: New, now: Instant, gone: &mut Gone) {
+    slot.status.arrived.fetch_add(1, Ordering::Relaxed);
+    let (hold, most) = (hold_of(slot), slot.pics.limits.held());
+    let cut = slot.pics.store.lock_ok().put(new, now, hold, most, gone);
+    if let Some(by) = cut {
+        cut_short(slot, now, by);
     }
 }
 
 /// What cuts an input's hold short: the most pictures held (`HELD_MOST`), or the most
-/// memory ([`SwitcherConfig::held_mb`]).
+/// memory ([`SwitcherConfig::held_mb`]); a delay input's delay, the memory set for that
+/// ([`SwitcherConfig::delay_mb`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CutBy {
     Pictures,
     Memory,
+    DelayMemory,
 }
 
 impl CutBy {
@@ -967,6 +1408,7 @@ impl CutBy {
         match self {
             CutBy::Pictures => "pictures",
             CutBy::Memory => "memory",
+            CutBy::DelayMemory => "delay_memory",
         }
     }
 }
@@ -984,7 +1426,7 @@ const CUT_OVER_AFTER: Duration = Duration::from_secs(2);
 
 /// An input's hold cut short now: said once in the log as it starts (not each picture),
 /// and in the state while it lasts.
-fn cut_short(slot: &Slot, now: Instant, by: CutBy) {
+pub(super) fn cut_short(slot: &Slot, now: Instant, by: CutBy) {
     let mut cut = slot.pics.cut.lock_ok();
     if let Some(c) = cut.as_mut() {
         (c.last, c.by) = (now, by);
@@ -999,14 +1441,15 @@ fn cut_short(slot: &Slot, now: Instant, by: CutBy) {
     drop(cut);
     let most = match by {
         CutBy::Pictures => format!("{HELD_MOST} pictures"),
-        CutBy::Memory => format!("{} MiB, `held_mb`", slot.pics.held_most >> 20),
+        CutBy::Memory => format!("{} MiB, `held_mb`", slot.pics.limits.held() >> 20),
+        CutBy::DelayMemory => format!("{} MiB, `delay_mb`", slot.pics.limits.delay() >> 20),
     };
     idn_open_protocol::log::log(&format!(
         "switcher: input {}: its picture delay is cut short, {} ms of {} ms: its held \
          pictures reach the most an input may hold ({most})",
         slot.id,
-        slot.pics.reached_ms.load(Ordering::Relaxed),
-        picture_hold_ms(slot),
+        reached_ms(slot),
+        asked_ms(slot),
     ));
 }
 
@@ -1026,7 +1469,7 @@ pub(super) fn cut_over(slot: &Slot, now: Instant) {
         "switcher: input {}: its picture delay is no longer cut short ({} ms; it was for \
          {:.0} s)",
         slot.id,
-        picture_hold_ms(slot),
+        asked_ms(slot),
         lasted.as_secs_f64(),
     ));
 }
@@ -1039,43 +1482,45 @@ pub(super) fn cut_by(slot: &Slot) -> Option<CutBy> {
     slot.pics.cut.lock_ok().as_ref().map(|c| c.by)
 }
 
-/// A picture held back: when it came, the picture as shown (through its filters), as it
-/// came, and its timestamp.
-pub(super) struct Held {
-    came: Instant,
-    shown: Arc<Frame>,
-    raw: Arc<Frame>,
-    ts: Option<i64>,
-    /// Not the input's picture before this, whatever its hold (its frame synchroniser's
-    /// moment for it).
-    not_before: Option<Instant>,
-}
-
-impl Held {
-    /// Its memory, bytes: the picture as shown, and as it came when its filters made
-    /// another of it.
-    fn bytes(&self) -> usize {
-        self.shown.bytes()
-            + if Arc::ptr_eq(&self.shown, &self.raw) {
-                0
-            } else {
-                self.raw.bytes()
-            }
+/// The memory an input's delays as they are set need, bytes: its picture delay's, for every
+/// picture that comes, and its longest delay input's, for those the frames (`fps` a second)
+/// show. None while no picture comes.
+pub(super) fn delays_need(slot: &Slot, fps: f64) -> usize {
+    let longest = slot.pics.store.lock_ok().longest_ask();
+    let hold = hold_of(slot);
+    if (longest, hold) == Default::default() {
+        return 0;
     }
+    let Some(newest) = newest_now(slot) else {
+        return 0;
+    };
+    let comes = f64::from(slot.status.fps.load(Ordering::Relaxed)) / 100.0;
+    let shown = newest.pic.bytes_here();
+    let same = Arc::ptr_eq(&newest.pic, &newest.raw);
+    let both = shown + if same { 0 } else { newest.raw.bytes_here() };
+    need_of((shown, both), comes, fps, (hold, longest))
 }
 
-/// The memory an input's held pictures may take at most, bytes: `set` MiB
-/// ([`SwitcherConfig::held_mb`]), else `IDN_SWITCHER_HELD_MB`'s, 64 to 65536; else 2048.
-pub(super) fn held_bytes_most(set: Option<u32>) -> usize {
-    let mb = set.map(|n| n as usize).or_else(|| {
-        let v = idn_common::switches::value("IDN_SWITCHER_HELD_MB")?;
-        v.trim().parse::<usize>().ok()
-    });
-    mb.map_or(2048, |n| n.clamp(64, 65_536)) << 20
+/// [`delays_need`] of a source of `comes` pictures a second, each of them `shown` bytes as it is
+/// shown and `both` with the picture as it came.
+fn need_of(
+    (shown, both): (usize, usize),
+    comes: f64,
+    fps: f64,
+    (hold, longest): (Duration, Duration),
+) -> usize {
+    let held = hold.as_secs_f64() * comes * both as f64;
+    let late = longest.as_secs_f64() * comes.min(fps) * shown as f64;
+    (held + late) as usize
 }
 
-/// Pictures held back at most, per input (2.5 s at 120 a second).
-pub(super) const HELD_MOST: usize = 300;
+/// What of the `need` bytes of an input's delays this machine hasn't got free, bytes: `free`
+/// now, `held` of it here already.
+pub(super) fn need_short(need: usize, held: usize, free: Option<u64>) -> Option<usize> {
+    let more = need.saturating_sub(held) as u64;
+    let short = more.saturating_sub(free?);
+    (short > 0).then_some(short as usize)
+}
 
 /// The most a picture delay may be, and the least and most a sound delay, ms (§S.28).
 pub(super) const PICTURE_DELAY_MOST: u32 = 2000;
@@ -1087,6 +1532,27 @@ pub(super) fn picture_hold_ms(slot: &Slot) -> u32 {
     slot.pics.hold_ms.load(Ordering::Relaxed)
 }
 
+/// The same as a time.
+pub(super) fn hold_of(slot: &Slot) -> Duration {
+    Duration::from_millis(picture_hold_ms(slot).into())
+}
+
+/// How much later than its source an input's pictures are asked to be, ms: its hold, and a
+/// delay input's delay with it.
+pub(super) fn asked_ms(slot: &Slot) -> u32 {
+    let by = match slot.source() {
+        Source::Delay { by_ms, .. } => *by_ms,
+        _ => 0,
+    };
+    by + picture_hold_ms(slot)
+}
+
+/// How much of that the picture shown last had.
+pub(super) fn reached_ms(slot: &Slot) -> u32 {
+    let held = slot.pics.store.lock_ok().reached().as_millis() as u32;
+    held + slot.pics.behind_ms.load(Ordering::Relaxed)
+}
+
 /// An input's picture delay and sound delay as asked (§S.28), ms.
 pub(super) fn delays_of(slot: &Slot) -> (u32, i32) {
     (
@@ -1096,226 +1562,53 @@ pub(super) fn delays_of(slot: &Slot) -> (u32, i32) {
 }
 
 /// An input's own sound against its delays (its picture delay, and its sound delay above
-/// zero): held back by them less what its source, a desk, says it is late.
+/// zero): held back by them less what its source, a desk, says it is late (its last stage
+/// too, where the sound is placed by when it arrives).
 pub(super) fn input_lined_up(slot: &Slot) -> LinedUp {
+    let sound = &slot.sound;
+    let mut late_us = sound.desk_late_us.load(Ordering::Relaxed);
+    let last_us = sound.desk_last_us.load(Ordering::Relaxed);
+    if last_us > 0 && sound.tap.lock_ok().as_ref().is_some_and(|t| t.by_arrival()) {
+        late_us += last_us;
+    }
     LinedUp::of(
-        slot.sound.audio_offset_ms.load(Ordering::Relaxed),
-        slot.sound.desk_late_us.load(Ordering::Relaxed) as f32 / 1000.0,
+        sound.audio_offset_ms.load(Ordering::Relaxed),
+        late_us as f32 / 1000.0,
     )
 }
 
-/// The pictures an input holds back now, and their memory in bytes (here and on the GPU).
+/// The pictures an input keeps now beside the one shown (held back, or for the delay inputs
+/// of it), and their memory in bytes (here and on the GPU).
 pub(super) fn held_now(slot: &Slot) -> (usize, usize) {
-    let held = slot.pics.held.lock_ok();
-    (held.len(), held.iter().map(Held::bytes).sum())
+    slot.pics.store.lock_ok().held()
 }
 
-/// A picture shown: the input's newest from here on (`raw`: as it came, for its moving
-/// filters and its still).
-fn show(slot: &Slot, f: Arc<Frame>, raw: Arc<Frame>, ts: Option<i64>) {
-    *slot.pics.raw.lock_ok() = Some((raw, Instant::now()));
-    let mut latest = slot.pics.latest.lock_ok();
-    if let Some(ts) = ts {
-        slot.sound.picture_ts.store(ts, Ordering::Relaxed);
-    }
-    *latest = Some(f);
-    drop(latest);
-    slot.pics.seq.fetch_add(1, Ordering::Relaxed);
-}
-
-/// The held pictures whose time has come (and the first `at_least`, come or not): the
-/// newest of them shown, those before it passed over (they would have been shown and
-/// replaced between two looks). A picture's time is its hold after it came, the hold as
-/// it is now: a delay made shorter is in force at once (the pictures waited out the old
-/// one while the sound already had the new). Its timestamp is that
-/// much later too (the sound is placed by the picture shown as by one that came then).
-fn release(
-    slot: &Slot,
-    held: &mut std::collections::VecDeque<Held>,
-    now: Instant,
-    at_least: usize,
-) {
-    let hold = picture_hold_ms(slot);
-    let wait = Duration::from_millis(u64::from(hold));
-    // (One its frame synchroniser placed: at the moment that gave it, its hold counted
-    // in there.)
-    let due = held
-        .iter()
-        .take_while(|h| h.not_before.unwrap_or(h.came + wait) <= now)
-        .count()
-        .max(at_least);
-    if let Some(h) = held.drain(..due.min(held.len())).next_back() {
-        let waited = stamped_wait(now.saturating_duration_since(h.came), wait);
-        slot.pics
-            .reached_ms
-            .store(waited.as_millis() as u32, Ordering::Relaxed);
-        let waited = waited.as_micros() as i64 * 10;
-        show(slot, h.shown, h.raw, h.ts.map(|t| t + waited));
-    }
-    if held.is_empty() {
-        slot.pics.holding.store(false, Ordering::Relaxed);
-    }
-}
-
-/// What a held picture's time is moved by when it is shown after `all`, its input's hold
-/// being `wait`: what it waited, and no more than the hold. One sent on early has waited
-/// less. One the frame synchroniser placed has waited longer, up to a frame: that wait is
-/// not a delay that was asked for, and the picture's age has it, by which its sound is placed:
-/// a time moved by it put the program's sound that much too early for whoever lines sound and
-/// pictures up by their times.
-fn stamped_wait(all: Duration, wait: Duration) -> Duration {
-    all.min(wait)
-}
-
-/// The inputs' held pictures whose time has come, shown: by the frame clock before each
-/// frame (a picture is due between two of its source's, and a source that stopped sends
-/// no next one to show its last).
-pub(super) fn release_held(inputs: &BTreeMap<u32, Arc<Slot>>) {
-    let now = Instant::now();
-    for slot in inputs.values() {
-        if slot.pics.holding.load(Ordering::Relaxed) {
-            release(slot, &mut slot.pics.held.lock_ok(), now, 0);
-        }
-        // A hold cut short that no longer is (said once).
-        if slot.pics.cut_short.load(Ordering::Relaxed) {
-            cut_over(slot, now);
-        }
-    }
-}
-
-/// A delay input's worker: keep the source input's recent pictures and hand this input the
-/// one from `by_ms` ago, so it shows the source late. Video only. Memory is the delay in
-/// frames times a picture, so a long delay on a big picture costs real RAM.
-pub(super) fn delay_worker(slot: &Arc<Slot>, shared: &std::sync::Weak<Shared>) {
-    let (src_id, by) = match slot.source() {
-        Source::Delay { input, by_ms } => (*input, Duration::from_millis(*by_ms as u64)),
-        _ => return,
-    };
-    let period = match shared.upgrade() {
-        Some(sh) => {
-            let (num, den) = (sh.cfg.fps.0.max(1) as u64, sh.cfg.fps.1.max(1) as u64);
-            Duration::from_nanos(1_000_000_000 * den / num)
-        }
-        None => return,
-    };
-    // The source's recent pictures, oldest first, each with when it was taken here.
-    let mut ring: std::collections::VecDeque<(Instant, Arc<Frame>)> =
-        std::collections::VecDeque::new();
-    let cap = (by.as_secs_f64() / period.as_secs_f64()).ceil() as usize + 8;
-    let mut last_seq = u64::MAX;
-    while !slot.link.stop.load(Ordering::Relaxed) {
-        let now = Instant::now();
-        let Some(sh) = shared.upgrade() else {
-            return;
-        };
-        match sh.inputs.lock_ok().get(&src_id).cloned() {
-            Some(src) => {
-                // Take the source's newest picture when it changes.
-                let seq = src.pics.seq.load(Ordering::Relaxed);
-                if seq != last_seq {
-                    last_seq = seq;
-                    if let Some(f) = src.pics.latest.lock_ok().clone() {
-                        ring.push_back((now, f));
-                        while ring.len() > cap {
-                            ring.pop_front();
-                        }
-                    }
-                }
-                // Show the newest picture at least `by` old; drop the ones it passes.
-                let mut out = None;
-                while let Some((t, _)) = ring.front() {
-                    if now.saturating_duration_since(*t) >= by {
-                        out = ring.pop_front().map(|(_, f)| f);
-                    } else {
-                        break;
-                    }
-                }
-                if let Some(f) = out {
-                    store(slot, f, None);
-                    if !slot.status.connected.swap(true, Ordering::Relaxed) {
-                        let mut s = sh.state.lock_ok();
-                        bump(&mut s, &sh.changed);
-                    }
-                }
-            }
-            // The source went away: stop following it.
-            None => slot.status.connected.store(false, Ordering::Relaxed),
-        }
-        drop(sh);
-        let elapsed = now.elapsed();
-        if elapsed < period {
-            std::thread::sleep(period - elapsed);
-        }
-    }
-}
-
-/// Filters that move (a scroll) on an input whose pictures don't (a still, a title, a
-/// paused file): its last picture filtered again each frame.
-pub(super) fn filters_tick(sh: &Arc<Shared>) {
-    let (num, den) = (sh.cfg.fps.0.max(1) as u64, sh.cfg.fps.1.max(1) as u64);
-    let period = Duration::from_nanos(1_000_000_000 * den / num);
-    // No input with moving filters at the last look: looked at again a few times a second
-    // rather than each frame (a scroll added starts within a quarter second).
-    let mut idle = false;
-    while !sh.stop.load(Ordering::Relaxed) {
-        std::thread::sleep(if idle {
-            period.max(Duration::from_millis(250))
-        } else {
-            period
-        });
-        idle = true;
-        let slots: Vec<Arc<Slot>> = sh.inputs.lock_ok().values().cloned().collect();
-        for slot in slots {
-            let Some(chain) = slot.pics.filters.lock_ok().clone().filter(|c| c.animated()) else {
-                continue;
-            };
-            idle = false;
-            let raw = slot.pics.raw.lock_ok().clone();
-            if let Some((f, at)) = raw.filter(|(_, at)| at.elapsed() >= period) {
-                let out = Arc::new(chain.apply(&f, filter_time()));
-                // Unless a new picture came meanwhile.
-                if slot
-                    .pics
-                    .raw
-                    .lock_ok()
-                    .as_ref()
-                    .is_some_and(|(_, a)| *a == at)
-                {
-                    *slot.pics.latest.lock_ok() = Some(out);
-                    slot.pics.seq.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-    }
-}
-
-/// The program size version of an input's newest picture (cached until a new one): 4:2:2 (a
-/// 4:2:0 picture kept so for the CPU compositor, §S.2a, is written up for those that take
-/// this).
-pub(super) fn fitted(slot: &Slot, w: usize, h: usize) -> Option<Arc<Frame>> {
-    fitted_as(slot, w, h, crate::frame::Sampling::S422)
+/// The program size version of an input's picture for a frame (kept with the input until it
+/// is asked for another): 4:2:2 (a 4:2:0 picture kept so for the CPU compositor, §S.2a, is
+/// written up for those that take this).
+pub(super) fn fitted(p: &Picked, w: usize, h: usize) -> Option<Arc<Frame>> {
+    fitted_as(p, w, h, crate::frame::Sampling::S422)
 }
 
 /// As [`fitted`], its chroma laid out as `s`: 4:2:0 for the CPU compositor working in
 /// 4:2:0 (§S.2a), cached apart from the 4:2:2 one. A picture already so (a 4:2:0 picture
 /// kept so, a scene drawn so) is taken as it is.
 pub(super) fn fitted_as(
-    slot: &Slot,
+    p: &Picked,
     w: usize,
     h: usize,
     s: crate::frame::Sampling,
 ) -> Option<Arc<Frame>> {
-    let seq = slot.pics.seq.load(Ordering::Relaxed);
+    let raw = p.pic.clone()?;
     let mut cache = match s {
-        crate::frame::Sampling::S422 => slot.pics.fitted.lock_ok(),
-        crate::frame::Sampling::S420 => slot.pics.fitted_420.lock_ok(),
+        crate::frame::Sampling::S422 => p.slot.pics.fitted.lock_ok(),
+        crate::frame::Sampling::S420 => p.slot.pics.fitted_420.lock_ok(),
     };
     if let Some((n, f)) = cache.as_ref()
-        && *n == seq
+        && *n == p.seq
     {
         return Some(f.clone());
     }
-    let raw = shown(slot)?;
     let f = if (raw.width, raw.height) == (w, h) {
         // Coefficients (asked for while there was to be a GPU) as samples: the CPU's
         // compositing found no planes in them, so mixes, keys and fade to black did
@@ -1328,19 +1621,19 @@ pub(super) fn fitted_as(
     } else {
         Arc::new(raw.fitted_as(w, h, s))
     };
-    *cache = Some((seq, f.clone()));
+    *cache = Some((p.seq, f.clone()));
     Some(f)
 }
 
-/// A preset input's or a virtual shot's worker (§S.21): the camera's pictures as they are,
-/// or the part of them the shot looks at (cut and scaled again when the picture or the
-/// view changes).
+/// A virtual shot's worker (§S.21): the part of the camera's picture the shot looks at, made
+/// ahead of the frame it is for (cut and scaled again when the picture or the view changes);
+/// none while the camera has none. Where the GPU cuts it for a frame it takes the camera's
+/// picture of that frame, not this.
 pub(super) fn follow_worker(slot: &Arc<Slot>, shared: &std::sync::Weak<Shared>) {
-    let src_id = match slot.source() {
-        Source::Ptz { camera, .. } => *camera,
-        Source::Virtual { input, .. } => *input,
-        _ => return,
+    let Source::Virtual { input, .. } = slot.source() else {
+        return;
     };
+    let src_id = *input;
     let Some((w, h, period)) = shared.upgrade().map(|sh| {
         let (num, den) = (sh.cfg.fps.0.max(1) as u64, sh.cfg.fps.1.max(1) as u64);
         (
@@ -1358,6 +1651,8 @@ pub(super) fn follow_worker(slot: &Arc<Slot>, shared: &std::sync::Weak<Shared>) 
     // How long a picture takes to make (smoothed): a 4K camera's, cut and scaled on the
     // CPU, took longer than half a period.
     let mut making = Duration::ZERO;
+    // The camera has no picture, and the shot none any more.
+    let mut dark = false;
     while !slot.link.stop.load(Ordering::Relaxed) {
         let Some(sh) = shared.upgrade() else {
             return;
@@ -1367,7 +1662,7 @@ pub(super) fn follow_worker(slot: &Arc<Slot>, shared: &std::sync::Weak<Shared>) 
         // drifted against the frames, which then took a picture twice and skipped the
         // next (a move stood still a frame, then jumped twice as far).
         let clock = *sh.clock.frame_clock.lock_ok();
-        let lead = (making + making / 4 + Duration::from_millis(2)).clamp(period / 2, period * 2);
+        let lead = lead_for(making, period);
         let (due, wake, frame) = next_frame(clock, period, lead, Instant::now());
         drop(sh);
         std::thread::sleep(wake.saturating_duration_since(Instant::now()));
@@ -1375,11 +1670,27 @@ pub(super) fn follow_worker(slot: &Arc<Slot>, shared: &std::sync::Weak<Shared>) 
             return;
         };
         let src = sh.inputs.lock_ok().get(&src_id).cloned();
+        // The camera's picture of that frame, as far as it is there yet.
+        let its = src.as_ref().and_then(|src| {
+            let hold = hold_of(src);
+            src.pics.store.lock_ok().at(due, hold)
+        });
+        if its.as_ref().is_some_and(|d| d.frame.is_some()) {
+            dark = false;
+        } else if !std::mem::replace(&mut dark, true) {
+            let mut gone = Gone::new();
+            let mut kept = slot.pics.store.lock_ok();
+            kept.clear(Instant::now(), &mut gone);
+            drop(kept);
+            last_seq = u64::MAX;
+        }
         match src {
             Some(src) => {
-                let seq = src.pics.seq.load(Ordering::Relaxed);
+                let seq = its.as_ref().map_or(0, |d| d.seq);
                 let run = sh.cams.views.lock_ok().get(&slot.id).copied();
-                let latest = src.pics.latest.lock_ok().clone();
+                let inside =
+                    (its.as_ref()).and_then(|d| made_of(src_id, d.time, d.inside.as_ref()));
+                let latest = its.and_then(|d| d.frame);
                 let view = run
                     .zip(latest.as_ref())
                     .map(|(r, f)| r.now_on(f.width, f.height, w, h, due));
@@ -1389,8 +1700,10 @@ pub(super) fn follow_worker(slot: &Arc<Slot>, shared: &std::sync::Weak<Shared>) 
                 // for the multiview's tile, or once a second with no multiview shown (the
                 // API's thumbnail: rebuilding the 4K camera's pixels a frame in four was a
                 // sixth of a core for nothing).
+                let cut_there = sh.comp.views_on_gpu.load(Ordering::Relaxed)
+                    && !sh.comp.too_large.load(Ordering::Relaxed);
                 let small = view.is_some()
-                    && sh.comp.views_on_gpu.load(Ordering::Relaxed)
+                    && small_will_do(cut_there, latest.as_deref())
                     && !wanted_whole(&sh, slot);
                 let multiview = multiview_wanted(&sh);
                 let skip = small
@@ -1425,7 +1738,7 @@ pub(super) fn follow_worker(slot: &Arc<Slot>, shared: &std::sync::Weak<Shared>) 
                         Some(v) => Arc::new(f.scaled(v.crop(f.width, f.height, w, h), w, h)),
                         None => f,
                     };
-                    store(slot, out, None);
+                    store_for(slot, out, (due, period), inside);
                     making = (making * 3 + t_make.elapsed()) / 4;
                 }
                 let up = src.status.connected.load(Ordering::Relaxed);
@@ -1437,6 +1750,17 @@ pub(super) fn follow_worker(slot: &Arc<Slot>, shared: &std::sync::Weak<Shared>) 
             None => slot.status.connected.store(false, Ordering::Relaxed),
         }
     }
+}
+
+/// Whether a bus can do without a virtual shot's own picture: the GPU cuts shots out of their
+/// cameras' pictures (`cut_there`), and takes this one's. (One too large for it is cut out here,
+/// whole and for every frame: the small one, made now and then, was shown in its place.)
+fn small_will_do(cut_there: bool, camera: Option<&Frame>) -> bool {
+    #[cfg(feature = "gpu")]
+    let taken = camera.is_none_or(crate::gpu::Gpu::fits);
+    #[cfg(not(feature = "gpu"))]
+    let taken = camera.is_none();
+    cut_there && taken
 }
 
 /// Forgets the preset a camera was last sent to: it may not be there (or no longer), and
@@ -1590,6 +1914,17 @@ pub(super) fn recall_for(sh: &Arc<Shared>, id: u32, on_air: &[u32], to_program: 
 mod tests {
     use super::*;
 
+    /// An input is connected anew for its encryption while it is off the program or has no
+    /// connection, and not before that is known.
+    #[test]
+    fn a_connection_is_made_again_unseen() {
+        let told = |program| Some((program, true, None));
+        assert!(!unseen(true, told(true)));
+        assert!(!unseen(true, None));
+        assert!(unseen(true, told(false)));
+        assert!(unseen(false, told(true)));
+    }
+
     /// An unused input is kept while the Node or the site's list is away and for a few
     /// seconds after, then let go as ever; with both there, or none, it isn't kept.
     #[test]
@@ -1625,5 +1960,143 @@ mod tests {
         assert!(away.keeps(there, gone, at(100)));
         assert!(away.keeps(there, there, at(104)));
         assert!(!away.keeps(there, there, at(105)));
+    }
+
+    /// A virtual shot of a camera whose pictures are too large for the GPU is made whole here, as
+    /// it is where the GPU cuts none out.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn a_shot_of_too_large_a_picture_is_made_whole() {
+        // (Sizes only: no samples.)
+        let of = |w, h| {
+            let mut f = Frame::empty();
+            f.clear_planes(w, h, crate::frame::Sampling::S420);
+            f
+        };
+        let (hd, huge) = (of(1920, 1080), of(16_384, 8_640));
+        assert!(crate::gpu::Gpu::fits(&hd) && !crate::gpu::Gpu::fits(&huge));
+        assert!(small_will_do(true, Some(&hd)) && small_will_do(true, None));
+        assert!(!small_will_do(true, Some(&huge)) && !small_will_do(false, Some(&hd)));
+    }
+
+    /// What delays need: a picture delay every picture that comes, as it came and as shown; a
+    /// delay input only those the frames show; and what of it a machine is short of.
+    #[test]
+    fn a_delay_says_the_memory_it_needs() {
+        let s = Duration::from_secs;
+        let of = |comes, hold, longest| need_of((100, 250), comes, 60.0, (s(hold), s(longest)));
+        assert_eq!(of(60.0, 0, 30), 180_000);
+        assert_eq!(of(120.0, 0, 30), 180_000, "those the frames show");
+        assert_eq!(of(25.0, 2, 0), 12_500);
+        assert_eq!(of(50.0, 2, 4), 45_000);
+        assert_eq!(of(0.0, 2, 4), 0);
+        assert_eq!(need_short(1000, 200, Some(700)), Some(100));
+        assert_eq!(need_short(1000, 200, Some(800)), None);
+        assert_eq!(need_short(1000, 2000, Some(0)), None);
+        assert_eq!(need_short(1000, 200, None), None, "not known");
+    }
+
+    /// A picture on the GPU: one of 8 bits in the program's colours stays the one that came; one
+    /// of 16 is rounded there as the CPU rounds it, with its 16 beside it while the program's mix
+    /// takes them, and not otherwise.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn a_picture_on_the_gpu_keeps_its_bits_beside_eight() {
+        use idn_open_protocol::gpu::{GpuPicture, slot_layout};
+        use idn_open_protocol::picture::{Depth, PictureDesc};
+        use idn_open_protocol::shq::Plane16;
+        let _one = crate::GPU_TESTS.lock_ok();
+        let (w, h) = (64usize, 36usize);
+        let hand = match crate::gpu::Gpu::new(w, h) {
+            Ok(g) => g.hand_in(),
+            Err(e) => return idn_common::testing::skip("gpu", e),
+        };
+        let sw = Switcher::start(SwitcherConfig {
+            name: "GpuDepth".into(),
+            width: w,
+            height: h,
+            mdns: Some(false),
+            gpu: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let id = sw.add_input("Cam", Source::Colour(Ycc::BLACK)).unwrap();
+        let slot = sw.slot(id).unwrap();
+        // All its samples `v`.
+        let picture = |desc: PictureDesc, v: u16| {
+            let (planes, bytes) = slot_layout(&desc.plane_sizes(), desc.depth);
+            let buffer = hand.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("test"),
+                size: bytes,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let data = v.to_le_bytes().repeat(bytes as usize / 2);
+            hand.queue.write_buffer(&buffer, 0, &data);
+            GpuPicture::new(Arc::new(buffer), planes, desc)
+        };
+        let rgb = idn_open_protocol::color::ColorConfig::default();
+        let mut recolour = RecolourOnGpu::default();
+        let mut taken = |g: &GpuPicture, keep| {
+            let what = (rgb, keep, None, None);
+            let left = from_gpu(&slot, &mut recolour, (g.clone(), hand.clone()), 0, what);
+            assert!(left.is_none(), "nothing for the picture thread");
+            newest_now(&slot).expect("shown").pic
+        };
+        let of = |f: &Frame| f.gpu.as_ref().expect("on the GPU").picture.clone();
+        let eight = picture(PictureDesc::eight(Fourcc::Shq2, w as u32, h as u32), 0x5A5A);
+        for keep in [false, true] {
+            let f = taken(&eight, keep);
+            assert!(Arc::ptr_eq(&of(&f).buffer, &eight.buffer) && f.original.is_none());
+        }
+        let v = 402 << 6;
+        let sixteen = picture(
+            PictureDesc::sixteen(Fourcc::Shq0, w as u32, h as u32, 10),
+            v,
+        );
+        let rounded = Plane16 {
+            width: 1,
+            height: 1,
+            data: vec![v],
+        }
+        .to_8bit()
+        .data[0];
+        for keep in [false, true] {
+            let f = taken(&sixteen, keep);
+            assert_eq!(of(&f).desc.depth, Depth::Eight);
+            assert!(f.pixels().y().iter().all(|s| *s == rounded));
+            assert_eq!(f.original.is_some(), keep);
+            if let Some(Samples::OnGpu(g)) = f.original.as_ref().map(|o| &o.samples) {
+                assert!(Arc::ptr_eq(&g.picture.buffer, &sixteen.buffer));
+            }
+            // Read into this memory for a long delay, it has all it had.
+            assert!(f.bytes_on_gpu() > w * h);
+            let down = idn_open_protocol::gpu::ReadBuffers::looking();
+            let here = f.brought_down(&down).expect("read");
+            assert!(here.bytes_on_gpu() == 0 && here.y().iter().all(|s| *s == rounded));
+            // And as the compositor's GPU is given up while it can be read still.
+            let kept = super::super::gpu_again::here(&f, false).expect("read");
+            assert!(kept.bytes_on_gpu() == 0 && kept.original.is_some() == keep);
+            match here.original.as_ref().map(|o| &o.samples) {
+                Some(Samples::Here(planes)) => {
+                    assert!(keep && planes.iter().flatten().all(|s| *s == v));
+                    assert_eq!(
+                        planes.each_ref().map(Vec::len),
+                        [w * h, w * h / 2, w * h / 2]
+                    );
+                }
+                _ => assert!(!keep),
+            }
+        }
+        // One of 16 bits itself: the same, read once.
+        let f = Frame::on_gpu(sixteen, hand.clone(), slot.pics.reads.clone());
+        let down = idn_open_protocol::gpu::ReadBuffers::looking();
+        let here = f.brought_down(&down).expect("read");
+        let planes = |f: &Frame| [f.y().to_vec(), f.cb().to_vec(), f.cr().to_vec()];
+        assert!(here.bytes_on_gpu() == 0 && planes(&here) == planes(&f.pixels()));
+        let deep = f.original_here().expect("read").expect("16 bits");
+        assert!(here.original.as_ref() == Some(&deep));
     }
 }

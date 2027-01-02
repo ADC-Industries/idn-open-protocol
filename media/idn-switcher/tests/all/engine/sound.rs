@@ -193,11 +193,13 @@ fn tones(publisher: &Publisher, name: &str, amps: [f32; 2]) -> (Arc<Output>, Arc
                 planes: Arc::new(f.into_planes()),
                 timestamp: Some(begun + i64::from(n) * 333_330),
                 timecode: None,
+                own_clock: false,
                 audio: Some(idn_open_protocol::api::AudioBlock::new(
                     48_000,
                     wave.to_vec(),
                 )),
                 coded: None,
+                color: None,
             });
             n += 1;
             // On a steady 30 a second, not 33 ms after each send.

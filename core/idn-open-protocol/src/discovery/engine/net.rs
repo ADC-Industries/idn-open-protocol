@@ -50,21 +50,22 @@ impl Interfaces {
 
     /// These interfaces, `all` giving every multicast-capable one.
     fn of(&self, all: fn() -> Vec<Interface>) -> Vec<Interface> {
-        let fixed = |addr: Ipv4Addr| {
+        let fixed = |addr: Ipv4Addr, index: u32| {
             vec![Interface {
                 name: String::new(),
                 addr,
                 netmask: Ipv4Addr::BROADCAST,
                 loopback: addr.is_loopback(),
+                index,
             }]
         };
         match *self {
-            Interfaces::One(a) => fixed(a),
+            Interfaces::One(a) => fixed(a, ifaces::index_of(&all(), a)),
             Interfaces::All { main } => {
                 let v = all();
                 match main {
                     _ if !v.is_empty() => v,
-                    Some(a) => fixed(a),
+                    Some(a) => fixed(a, 0),
                     None => Vec::new(),
                 }
             }
@@ -128,6 +129,21 @@ pub fn socket(iface: Ipv4Addr, own_groups_only: bool) -> io::Result<UdpSocket> {
     Ok(s.into())
 }
 
+/// Leaves the mDNS group on the interface with the number `index` (0: not known, by its
+/// address `addr`). By the number a card that is gone is left too: its address may be that of
+/// the one in its place by now, and the system only takes so many groups for a socket.
+pub(in crate::discovery) fn leave_group(
+    sock: &UdpSocket,
+    addr: Ipv4Addr,
+    index: u32,
+) -> io::Result<()> {
+    if index == 0 {
+        return sock.leave_multicast_v4(&MDNS_GROUP, &addr);
+    }
+    let on = socket2::InterfaceIndexOrAddress::Index(index);
+    socket2::SockRef::from(sock).leave_multicast_v4_n(&MDNS_GROUP, &on)
+}
+
 /// Where a responder answers: its socket and interfaces.
 pub(super) struct Net {
     /// The socket on the mDNS port.
@@ -163,23 +179,34 @@ impl Net {
 
     /// Joins the interfaces that came up and leaves those gone; returns the new ones.
     pub(super) fn rescan(&self) -> Vec<Ipv4Addr> {
-        let now = self.wanted();
+        self.take(self.wanted())
+    }
+
+    /// [`rescan`](Self::rescan), with the interfaces wanted `now`. A card that went away and
+    /// came back with its address counts as gone and as new: it is in no group.
+    pub(super) fn take(&self, mut now: Vec<Interface>) -> Vec<Ipv4Addr> {
         let mut cur = self.ifaces.lock_ok();
         // The ones gone first: an interface's new address can't join the group while its old
         // one is still in.
-        for c in cur.iter().filter(|c| !now.iter().any(|n| n.addr == c.addr)) {
-            let _ = self.sock.leave_multicast_v4(&MDNS_GROUP, &c.addr);
+        for c in cur.iter().filter(|c| !now.iter().any(|n| n.is_same(c))) {
+            let _ = leave_group(&self.sock, c.addr, c.index);
         }
-        let added: Vec<Ipv4Addr> = now
-            .iter()
-            .map(|i| i.addr)
-            .filter(|a| !cur.iter().any(|c| c.addr == *a))
-            .filter(|a| self.sock.join_multicast_v4(&MDNS_GROUP, a).is_ok())
-            .collect();
-        *cur = now
-            .into_iter()
-            .filter(|n| added.contains(&n.addr) || cur.iter().any(|c| c.addr == n.addr))
-            .collect();
+        let mut added = Vec::new();
+        now.retain_mut(|n| {
+            if let Some(c) = cur.iter().find(|c| n.is_same(c)) {
+                // (Away or not known at this look: still the card that was joined.)
+                if n.index == 0 {
+                    n.index = c.index;
+                }
+                return true;
+            }
+            let joined = self.sock.join_multicast_v4(&MDNS_GROUP, &n.addr).is_ok();
+            if joined {
+                added.push(n.addr);
+            }
+            joined
+        });
+        *cur = now;
         added
     }
 
@@ -248,5 +275,39 @@ impl Net {
         for i in self.addrs() {
             self.multicast(i, vec![d.to_vec()]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A card that went away and came back with its address is joined again and told as new,
+    /// so that it is announced on; one whose number isn't known at a look is left as it is.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_card_that_came_back_is_joined_again() {
+        let addr = Ipv4Addr::LOCALHOST;
+        // SAFETY: a NUL-terminated name.
+        let lo = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
+        let card = |index| {
+            vec![Interface {
+                name: "lo".into(),
+                addr,
+                netmask: Ipv4Addr::BROADCAST,
+                loopback: true,
+                index,
+            }]
+        };
+        let net = Net::new(socket(addr, true).unwrap(), Interfaces::One(addr));
+        if net.take(card(lo)).is_empty() {
+            idn_common::testing::skip("network", "no multicast on the loopback interface here");
+            return;
+        }
+        assert!(net.take(card(lo)).is_empty());
+        assert!(net.take(card(0)).is_empty());
+        // (The system refuses a group joined twice: the old one was left.)
+        assert_eq!(net.take(card(lo + 1)), [addr]);
+        assert_eq!(net.addrs(), [addr]);
     }
 }

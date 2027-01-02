@@ -65,21 +65,297 @@ fn queueing_delay_is_the_round_trip_above_its_floor() {
     assert_eq!(super::queueing(200, 300), 0);
 }
 
-/// The floor rises again with the path's base delay: it only ever fell,
-/// so a connection migrated to a slower path counted all of its new delay as queueing.
+/// The floor rises again with the path's base delay (one that only falls counts all of a
+/// slower path's new delay as queueing), once the pictures held back have shown that the
+/// round trip doesn't come down without them.
 #[test]
 fn the_round_trip_floor_follows_a_slower_path() {
+    use super::Floor;
     let t0 = Instant::now();
-    let at = |s: u64| t0 + Duration::from_secs(s);
-    let mut f = super::RttFloor::new(t0);
-    assert_eq!(f.update(1_000, t0), 1_000);
-    // Queueing or a slower path: not told apart yet.
-    assert_eq!(f.update(320_000, at(1)), 1_000);
-    // The last window's floor still counts.
-    assert_eq!(f.update(320_000, at(12)), 1_000);
-    assert_eq!(f.update(320_000, at(22)), 320_000);
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    // (The round trip, the acknowledgements so far, when; always 150 ms allowed.)
+    let update = |f: &mut super::RttFloor, rtt_us: u64, acks: u64, ms: u64| {
+        f.update(rtt_us, acks, false, 150_000, at(ms))
+    };
+    let risen = || {
+        let mut f = super::RttFloor::new(t0);
+        assert_eq!(update(&mut f, 1_000, 1, 0), Floor::At(1_000));
+        // Queueing or a slower path: not told apart yet.
+        assert_eq!(update(&mut f, 320_000, 100, 1_000), Floor::At(1_000));
+        // The last window's floor still counts.
+        assert_eq!(update(&mut f, 320_000, 200, 12_000), Floor::At(1_000));
+        f.went(true); // (skipped for the delay)
+        // It would rise now: looked into first.
+        assert_eq!(update(&mut f, 320_000, 300, 22_000), Floor::Hold);
+        assert_eq!(update(&mut f, 320_000, 310, 22_400), Floor::Hold);
+        f
+    };
+    // It stands still with the pictures held back: the path's own.
+    let mut f = risen();
+    assert_eq!(update(&mut f, 320_000, 330, 22_900), Floor::At(320_000));
     // Lower again: at once.
-    assert_eq!(f.update(2_000, at(23)), 2_000);
+    assert_eq!(update(&mut f, 2_000, 340, 23_000), Floor::At(2_000));
+    // It comes down: it was queueing.
+    let mut f = risen();
+    assert_eq!(update(&mut f, 200_000, 330, 22_900), Floor::Hold);
+    assert_eq!(update(&mut f, 30_000, 350, 23_100), Floor::At(1_000));
+    // Nothing else is sent, so nothing was measured: a picture to do it with.
+    let mut f = risen();
+    assert_eq!(update(&mut f, 320_000, 310, 22_900), Floor::Probe);
+    assert_eq!(update(&mut f, 320_000, 310, 23_000), Floor::Hold);
+    // No acknowledgements counted yet, as the next picture comes only after the longest hold:
+    // that one goes, and the one after it finds them.
+    let mut f = risen();
+    assert_eq!(update(&mut f, 320_000, 310, 28_000), Floor::Probe);
+    assert_eq!(update(&mut f, 320_000, 500, 34_000), Floor::At(320_000));
+    // A picture for the first time in a long while: no others can be waiting.
+    let mut f = super::RttFloor::new(t0);
+    assert_eq!(update(&mut f, 1_000, 1, 0), Floor::At(1_000));
+    assert_eq!(update(&mut f, 320_000, 2, 30_000), Floor::At(320_000));
+}
+
+/// A path and the media for it, on made-up time (µs).
+struct MadeUpPath {
+    /// Bytes a second.
+    rate: u64,
+    /// The round trip with nothing waiting, by the time.
+    base: fn(u64) -> u64,
+    /// The bytes of a sound message, 50 a second (0: no sound).
+    sound: u64,
+    /// The bytes of a picture, and how many come a minute.
+    picture: u64,
+    per_minute: u64,
+}
+
+impl MadeUpPath {
+    /// One with room for everything, whose round trip is `base`, with sound and pictures.
+    fn with_room(base: fn(u64) -> u64) -> MadeUpPath {
+        MadeUpPath {
+            rate: 6_250_000,
+            base,
+            sound: 3_750,
+            picture: 30_000,
+            per_minute: 1_800,
+        }
+    }
+}
+
+/// For each ten seconds of `secs` on the path: how long a packet waited at most (ms), and
+/// how many pictures were taken.
+fn on_the_path(path: &MadeUpPath, secs: u64) -> Vec<(u64, u32)> {
+    const PACKET: u64 = 1200;
+    let t0 = Instant::now();
+    let mut skipping = super::Skipping::new(t0);
+    let mut out = vec![(0u64, 0u32); secs.div_ceil(10) as usize];
+    // When the path is free again, and the acknowledgements on their way: when each is
+    // there, and the round trip it shows.
+    let mut free = 0u64;
+    let mut coming = std::collections::VecDeque::<(u64, u64)>::new();
+    let (mut smoothed, mut acks) = ((path.base)(0), 0u64);
+    let mut pictures = 0u64;
+    for ms in 0..secs * 1000 {
+        let now = ms * 1000;
+        while let Some(&(at, trip)) = coming.front()
+            && at <= now
+        {
+            coming.pop_front();
+            acks += 1;
+            smoothed = (7 * smoothed + trip) / 8;
+        }
+        let mut send = |bytes: u64| {
+            let packets = bytes.div_ceil(PACKET);
+            for n in 1..=packets {
+                let len = PACKET.min(bytes - (n - 1) * PACKET);
+                free = free.max(now) + len * 1_000_000 / path.rate;
+                // Every second packet is acknowledged, and the last.
+                if n % 2 == 0 || n == packets {
+                    let at = free + (path.base)(now);
+                    coming.push_back((at, at - now));
+                }
+            }
+        };
+        if ms % 20 == 0 && path.sound > 0 {
+            send(path.sound);
+        }
+        let ten = &mut out[(ms / 10_000) as usize];
+        if now >= pictures * 60_000_000 / path.per_minute {
+            pictures += 1;
+            let at = t0 + Duration::from_micros(now);
+            if skipping.takes(smoothed, acks, false, true, 150_000, at) {
+                send(path.picture);
+                ten.1 += 1;
+            }
+        }
+        ten.0 = ten.0.max(free.saturating_sub(now) / 1000);
+    }
+    out
+}
+
+/// On a link too slow for the pictures the delay stays where the skipping settles. The
+/// standing queue was taken for the path's own round trip after a window or two, the
+/// skipping stopped, and the delay grew by the same again each time.
+#[test]
+fn the_delay_stays_bounded_on_a_path_too_slow_for_the_pictures() {
+    let base: fn(u64) -> u64 = |_| 10_000;
+    let cases = [
+        // A little too slow: 6 Mbit/s, for 1.5 of sound and 7.2 of pictures.
+        (750_000, 3_750, 30_000, 400, 150),
+        // Far too slow: 4 Mbit/s, for 3 of sound and 20 of pictures. (One picture takes
+        // 0.7 s here beside the sound.)
+        (500_000, 7_700, 83_000, 2_500, 1),
+    ];
+    for (rate, sound, picture, most_ms, pictures) in cases {
+        let path = MadeUpPath {
+            rate,
+            base,
+            sound,
+            picture,
+            per_minute: 1_800,
+        };
+        let tens = on_the_path(&path, 180);
+        assert!(
+            tens.iter().all(|t| t.0 < most_ms && t.1 >= pictures),
+            "{rate} bytes/s: (longest wait in ms, pictures taken) of each 10 s: {tens:?}"
+        );
+    }
+}
+
+/// A path that really became slower, with room for everything, gets its new floor: within a few
+/// seconds all pictures go again (they all waited for the end of the ten seconds first). With
+/// sound to measure it by, and without.
+#[test]
+fn a_path_that_became_slower_gets_all_its_pictures_again() {
+    for (sound, picture) in [(3_750, 30_000), (0, 30_000), (0, 2_000)] {
+        let path = MadeUpPath {
+            sound,
+            picture,
+            ..MadeUpPath::with_room(|now| if now < 31_000_000 { 10_000 } else { 400_000 })
+        };
+        let tens = on_the_path(&path, 100);
+        let all = |t: &(u64, u32)| t.1 >= 299;
+        assert!(
+            tens[..3].iter().all(all) && tens[4..].iter().all(all),
+            "sound of {sound}, pictures of {picture} bytes: {tens:?}"
+        );
+        // (Its delay counts as queueing first. Without sound there is less to measure by.)
+        let least = if sound > 0 { 230 } else { 100 };
+        assert!(
+            (least..290).contains(&tens[3].1),
+            "sound of {sound}, pictures of {picture} bytes: {tens:?}"
+        );
+    }
+}
+
+/// A path whose delay rises by less than is allowed loses no picture, also not to find out
+/// whether that is queueing. By a little more, a few are skipped, but not for good.
+#[test]
+fn a_rise_of_the_delay_that_costs_nothing_holds_no_picture() {
+    let path = MadeUpPath::with_room(|now| if now < 33_000_000 { 10_000 } else { 105_000 });
+    let tens = on_the_path(&path, 120);
+    assert!(tens.iter().all(|t| t.1 >= 299), "{tens:?}");
+    let path = MadeUpPath::with_room(|now| if now < 33_000_000 { 10_000 } else { 170_000 });
+    let tens = on_the_path(&path, 180);
+    assert!(tens[4].1 < 295, "some are skipped: {tens:?}");
+    assert!(tens[10..].iter().all(|t| t.1 >= 299), "{tens:?}");
+}
+
+/// A longer path whose round trip sways by some tens of ms is known for one as soon as
+/// another: the pictures aren't held back for seconds.
+#[test]
+fn a_swaying_round_trip_holds_the_pictures_no_longer() {
+    let path = MadeUpPath::with_room(|now| {
+        if now < 31_000_000 {
+            return 10_000;
+        }
+        let sway = (now as f64 / 1e6 * std::f64::consts::TAU).sin();
+        410_000 + (30_000.0 * (1.0 + sway)) as u64
+    });
+    let tens = on_the_path(&path, 80);
+    assert!(tens[3].1 > 220, "held for over two seconds: {tens:?}");
+    assert!(tens[4..].iter().all(|t| t.1 >= 299), "{tens:?}");
+}
+
+/// A source with a picture only every few seconds gets a slower path's floor too. (The
+/// acknowledgements are looked at with each picture: the longest hold was over before any
+/// were counted, and it began again for ever, without a picture.)
+#[test]
+fn a_picture_every_few_seconds_gets_through_a_path_that_became_slower() {
+    let path = MadeUpPath {
+        per_minute: 10,
+        ..MadeUpPath::with_room(|now| if now < 30_000_000 { 10_000 } else { 410_000 })
+    };
+    let tens = on_the_path(&path, 120);
+    let taken: u32 = tens[7..].iter().map(|t| t.1).sum();
+    assert_eq!(taken, 8, "all of the last 50 s: {tens:?}");
+}
+
+/// A new picture waits for what the connection holds over its window: half a picture may
+/// wait, and none for a second after one was given up; then pictures get more time as well.
+#[test]
+fn a_new_picture_cuts_off_none_that_is_being_sent() {
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    let set = Duration::from_millis(80);
+    let o = super::OnTheWay::default();
+    assert!(o.takes(100_000, 15_000, t0), "nothing else there");
+    o.add(100_000);
+    assert!(!o.takes(100_000, 15_000, t0) && !o.takes(100_000, 50_000, t0));
+    assert!(o.takes(100_000, 50_001, t0) && o.takes(100_000, 100_000, t0));
+    assert_eq!(o.deadline(set, t0), set);
+    o.add(100_000);
+    o.gave_up(100_000, at(80));
+    assert_eq!((o.given_up(), o.waiting(60_000)), (1, 40_000));
+    // (So it stays while none arrives, and for the rest of the second after that.)
+    assert!(!o.takes(100_000, 60_000, at(5_000)) && o.takes(100_000, 100_000, at(5_000)));
+    assert_eq!(o.deadline(set, at(5_000)), 4 * set);
+    o.arrived(100_000);
+    o.add(100_000);
+    assert!(!o.takes(100_000, 60_000, at(1_000)) && o.takes(100_000, 100_000, at(1_000)));
+    assert_eq!(o.deadline(set, at(1_000)), 4 * set);
+    assert!(o.takes(100_000, 60_000, at(1_080)));
+    assert_eq!(o.deadline(set, at(1_080)), set);
+    // However large the window: the connection takes no more than it may hold.
+    o.add(4 << 20);
+    assert!(!o.takes(100_000, 1 << 30, at(2_000)));
+}
+
+/// On a path far too slow for the pictures each one given up gives the next twice the time, up
+/// to a most, until one has arrived.
+#[test]
+fn a_picture_gets_more_time_the_more_were_given_up() {
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    let set = Duration::from_millis(80);
+    let o = super::OnTheWay::default();
+    let mut now = 0;
+    let mut times = Vec::new();
+    for _ in 0..7 {
+        let time = o.deadline(set, at(now));
+        times.push(time.as_millis());
+        now += time.as_millis() as u64;
+        o.add(100_000);
+        o.gave_up(100_000, at(now));
+    }
+    assert_eq!(times, [80, 320, 640, 1_280, 2_000, 2_000, 2_000]);
+    // One that never went changes nothing; one that arrived does.
+    o.add(100_000);
+    o.not_sent(100_000);
+    assert_eq!(o.deadline(set, at(now)), Duration::from_secs(2));
+    o.add(100_000);
+    o.arrived(100_000);
+    assert_eq!(o.deadline(set, at(now)), 4 * set);
+    // Four times was too little a moment ago: twice that at once.
+    o.add(100_000);
+    o.gave_up(100_000, at(now + 320));
+    assert_eq!(o.deadline(set, at(now + 320)), 8 * set);
+    o.add(100_000);
+    o.arrived(100_000);
+    assert_eq!(o.deadline(set, at(now + 1_320)), set);
+    // A longer time set is never cut short.
+    let long = Duration::from_secs(3);
+    o.add(100_000);
+    o.gave_up(100_000, at(now + 5_000));
+    assert_eq!(o.deadline(long, at(now + 5_000)), long);
 }
 
 /// Skipping grows with the delay instead of switching on at a line.
@@ -363,6 +639,77 @@ fn per_frame_streams_abandon_a_late_frame_and_deliver_the_rest() {
         "the late frame never arrives (or comes in time, first), the others in order"
     );
     assert_eq!(media.abandoned(), abandoned);
+}
+
+/// With a stream for each picture, a long path with room to spare takes every large picture
+/// once the connection has found out how much it holds. (Held to two of them until the
+/// receiver had acknowledged them, every third was skipped for good: six are on their way at
+/// a time here.)
+#[test]
+fn large_pictures_are_not_skipped_for_the_length_of_the_path() {
+    let (s, rx) = server(None);
+    let (snk, got) = sink();
+    let port = crate::carrier::testing::long_relay_from(s.port(), Duration::from_millis(200));
+    let mut c = dial(port, None, snk).unwrap();
+    c.control.write_all(b"x").unwrap();
+    let a = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let media = a.conn.media(true);
+    let frame = {
+        let mut f = Frame::text(crate::frame::kind::VIDEO, 0, "<v/>");
+        f.payload = vec![1; 150_000];
+        f.encode()
+    };
+    let (start, mut n, mut in_a_row) = (Instant::now(), 0, 0);
+    while in_a_row < 45 && start.elapsed() < Duration::from_secs(20) {
+        n += 1;
+        in_a_row = if media.send(true, frame.clone()) {
+            in_a_row + 1
+        } else {
+            0
+        };
+        let due = start + Duration::from_millis(33) * n;
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+    }
+    assert_eq!(in_a_row, 45, "pictures in a row taken, of {n}");
+    assert!(got.lock_ok().len() > 10, "they arrive");
+}
+
+/// With a stream for each picture, a path slower than the pictures with a short queue, which
+/// drops what is too much, still shows some. (The connection took each at once and sent the
+/// newest first: every picture was cut off by the next and given up, and none arrived.)
+#[test]
+fn pictures_get_through_a_slow_path_with_a_short_queue() {
+    let (s, rx) = server(None);
+    let (snk, got) = sink();
+    let port = crate::carrier::testing::short_queue_relay_from(
+        s.port(),
+        10_000_000,
+        Duration::from_millis(10),
+        Duration::from_millis(20),
+    );
+    let mut c = dial(port, None, snk).unwrap();
+    c.control.write_all(b"x").unwrap();
+    let a = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let media = a.conn.media(true);
+    media.set_deadline(Duration::from_millis(80));
+    let frame = {
+        let mut f = Frame::text(crate::frame::kind::VIDEO, 0, "<v/>");
+        f.payload = vec![1; 83_000];
+        f.encode()
+    };
+    // 20 Mbit/s of them.
+    let start = Instant::now();
+    for n in 1..=240u32 {
+        media.send(true, frame.clone());
+        let due = start + Duration::from_secs(1) * n / 30;
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+    }
+    let arrived = got.lock_ok().len();
+    let given_up = media.abandoned();
+    assert!(
+        arrived >= 16,
+        "{arrived} arrived in 8 s, {given_up} given up"
+    );
 }
 
 /// A relay both ways between a link client and the server at `port` until `end`: the

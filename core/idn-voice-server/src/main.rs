@@ -79,7 +79,11 @@ fn main() -> ExitCode {
         [] => default_dir(),
         ["--data", dir] if !dir.is_empty() => dir.into(),
         ["version" | "--version"] => {
-            println!("{NAME} {}", idn_open_protocol::build_line());
+            println!(
+                "{NAME} {} - {}",
+                env!("CARGO_PKG_VERSION"),
+                idn_open_protocol::build_line()
+            );
             return ExitCode::SUCCESS;
         }
         ["help" | "--help" | "-h"] => {

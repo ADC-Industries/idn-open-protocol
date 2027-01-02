@@ -129,17 +129,25 @@ impl LibraryServer {
 
     /// The objects noted as needed no more ([`Unneeded`]) deleted, each where it is:
     /// in `bucket`, which is at `now`, or in the location it was put in before the archive's
-    /// was changed. Whether `bucket` answered.
-    fn delete_unneeded(
+    /// was changed. Whether `bucket` answered; `false` too, with nothing deleted, while the
+    /// index isn't written: its files may still name what it notes.
+    pub(super) fn delete_unneeded(
         &self,
         set: &ArchiveSettings,
         now: &ObjectPlace,
         bucket: &dyn Bucket,
     ) -> bool {
         let mut at: BTreeMap<ObjectPlace, Vec<Unneeded>> = BTreeMap::new();
-        for u in self.index.lock_ok().unneeded.values() {
-            if let Some(place) = &u.place {
-                at.entry(place.clone()).or_default().push(u.clone());
+        {
+            let ix = self.index.lock_ok();
+            // (Looked at with the index held: a write may have failed since the caller looked.)
+            if self.index_unsaved() {
+                return false;
+            }
+            for u in ix.unneeded.values() {
+                if let Some(place) = &u.place {
+                    at.entry(place.clone()).or_default().push(u.clone());
+                }
             }
         }
         let here = at.remove(now).unwrap_or_default();
@@ -155,8 +163,8 @@ impl LibraryServer {
     /// `objects`, all in `bucket`, deleted, unless an item has one by now; each no longer
     /// noted once it is gone, or given up on after `tries` refusals. One being sent now, or
     /// whose item's file isn't to be seen now, is left noted; one sent for an item not known
-    /// here is left in the bucket: it may be the only copy. The error: the bucket didn't
-    /// answer (the rest still noted).
+    /// here is left in the bucket: it may be the only copy. The index not written any more: the
+    /// rest left noted. The error: the bucket didn't answer (the rest still noted).
     fn delete_objects(
         &self,
         bucket: &dyn Bucket,
@@ -173,6 +181,11 @@ impl LibraryServer {
             }
             let keep = {
                 let ix = self.index.lock_ok();
+                // (Since `objects` were listed an item may have been archived under this one,
+                // and that be what the files say still.)
+                if self.index_unsaved() {
+                    return Ok(());
+                }
                 match u.item.as_ref().map(|id| ix.has_its_bytes(id)) {
                     _ if ix.holds_object(&u.key, "") => true,
                     Some(None) => continue,

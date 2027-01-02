@@ -343,6 +343,7 @@ const COMMANDS: &[Entry] = &[
     Entry::operator("remove_input", Service::cmd_remove_input).in_cues().undoable().saves_sources(),
     Entry::operator("rename_input", Service::cmd_rename_input).in_cues().undoable().saves_sources(),
     Entry::operator("input_delay", Service::cmd_input_delay).in_cues(),
+    Entry::operator("input_fields", Service::cmd_input_fields).in_cues(),
     // Titles, their templates, and timers (titles.rs).
     Entry::operator("title", Service::cmd_title).in_cues().undoable().saves_sources(),
     Entry::operator("title_fields", Service::cmd_title_fields).in_cues(),
@@ -361,7 +362,10 @@ const COMMANDS: &[Entry] = &[
     Entry::operator("multiview", Service::cmd_multiview).in_cues(),
     Entry::operator("publish_program", Service::cmd_publish_program).in_cues(),
     Entry::operator("compositor_chroma", Service::cmd_compositor_chroma).in_cues(),
+    Entry::operator("compositor_mixing", Service::cmd_compositor_mixing).in_cues(),
     Entry::operator("clock", Service::cmd_clock).in_cues(),
+    Entry::operator("delay_memory", Service::cmd_delay_memory).in_cues(),
+    Entry::operator("mdns_fallback", Service::cmd_mdns_fallback).in_cues(),
     // The program and the independent mixes: takes, transitions, captions (program.rs).
     Entry::operator("preview", Service::cmd_preview).in_cues(),
     Entry::operator("program", Service::cmd_program).in_cues(),

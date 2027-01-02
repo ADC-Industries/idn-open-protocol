@@ -159,13 +159,14 @@ impl DirectStream {
     /// Reads the output `connector` (`None`: the only one, else the first) every
     /// `period`, as [`ScreenStream::start`] does: the newest picture to `sink`, or the
     /// last again (a new one with the moment the desktop captured it, a repeat with
-    /// `None`). `cursor`: the pointer drawn in.
+    /// `None`), and through memory once `sink` says it takes none on the GPU any more.
+    /// `cursor`: the pointer drawn in.
     pub fn start(
         connector: Option<String>,
         period: Duration,
         cursor: bool,
         gpu: Option<ShareDevice>,
-        sink: impl FnMut(usize, usize, Shot, Option<i64>) + Send + 'static,
+        sink: impl FnMut(usize, usize, Shot, Option<i64>) -> bool + Send + 'static,
     ) -> io::Result<DirectStream> {
         let stop = Arc::new(AtomicBool::new(false));
         let ended: Arc<Mutex<Option<String>>> = Arc::default();
@@ -744,7 +745,7 @@ impl Direct {
         period: Duration,
         stop: &AtomicBool,
         count: &AtomicU64,
-        mut sink: impl FnMut(usize, usize, Shot, Option<i64>),
+        mut sink: impl FnMut(usize, usize, Shot, Option<i64>) -> bool,
     ) -> io::Result<()> {
         let mut last: Option<(usize, usize, Shot)> = None;
         // When `last` was captured (monotonic ns), until it is handed on once.
@@ -856,11 +857,20 @@ impl Direct {
                 }
                 if let Some((w, h, shot)) = &last {
                     let taken = fresh.take().map(idn_open_protocol::api::timestamp_at);
-                    sink(*w, *h, shot.clone(), taken);
+                    let takes = sink(*w, *h, shot.clone(), taken);
                     count.fetch_add(1, Ordering::Relaxed);
+                    if !takes {
+                        last = None;
+                        // (The buffer made again, in memory, once the desktop is done with
+                        // this one.)
+                        if !self.gpu_failed {
+                            self.gpu_failed = true;
+                            self.st.changed = true;
+                        }
+                    }
                 }
                 // The next picture asked for once this one is handed on.
-                if self.frame.is_none() {
+                if self.frame.is_none() && !self.st.changed {
                     self.ask();
                 }
             }

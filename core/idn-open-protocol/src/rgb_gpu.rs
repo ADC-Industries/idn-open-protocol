@@ -8,7 +8,9 @@ use crate::color::ColorConfig;
 use crate::gpu::{
     Bind, Buffers, GpuHandIn, GpuPicture, PlaneAt, Staging, compute_pipeline, slot_layout,
 };
+use crate::picture::Depth;
 use std::io;
+use std::sync::Arc;
 
 /// The fixed-point RGB to Y'CbCr arithmetic of [`crate::color::bgra_to_planes`] in WGSL,
 /// for every conversion on the GPU (this one, and pictures a desktop or a decoder left on
@@ -171,29 +173,107 @@ impl RgbToPlanes {
                 "RGB to planes: a picture of the wrong shape",
             ));
         }
-        let d = &self.hand.device;
-        let cw = w.div_ceil(2);
-        let (planes, bytes) = slot_layout(&[
-            (w as u32, h as u32),
-            (cw as u32, h as u32),
-            (cw as u32, h as u32),
-        ]);
         let src_bytes = (w * h * 4) as u64;
         if self.size != (w, h) {
             self.size = (w, h);
-            self.src = Some(d.create_buffer(&wgpu::BufferDescriptor {
+            self.src = Some(self.hand.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("RGB up"),
                 size: src_bytes,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }));
         }
+        let src = self.src.clone().expect("made above");
+        let (out, planes, bind) = self.job(&src, (w, h), w as u32, bgr, cfg);
+        // The RGB into a mapped staging buffer (rows packed), up, and converted.
+        let row = w * 4;
+        self.staging.upload(
+            &self.hand,
+            src_bytes,
+            |dst| {
+                if stride == row {
+                    dst.copy_from_slice(&data[..row * h]);
+                } else {
+                    for y in 0..h {
+                        dst.slice(y * row..(y + 1) * row)
+                            .copy_from_slice(&data[y * stride..y * stride + row]);
+                    }
+                }
+                true
+            },
+            |enc, up| {
+                enc.copy_buffer_to_buffer(up, 0, &src, 0, src_bytes);
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &bind, &[]);
+                pass.dispatch_workgroups((w as u32).div_ceil(8).div_ceil(64), h as u32, 1);
+            },
+        )?;
+        Ok(GpuPicture::eight(out, planes).with_color(*cfg))
+    }
+
+    /// A `width` × `height` RGBA picture already on the GPU (one plane, rows a multiple of
+    /// 4 bytes, from its buffer's start: [`crate::gpu::GpuToneMap`]'s) as 4:2:2 planes
+    /// there, as [`convert`](Self::convert) makes them.
+    pub fn convert_on_gpu(
+        &mut self,
+        rgba: &GpuPicture,
+        width: usize,
+        height: usize,
+        cfg: &ColorConfig,
+    ) -> io::Result<GpuPicture> {
+        rgba.needs_eight("RGB to planes")?;
+        let fits = rgba.planes.first().is_some_and(|p| {
+            p.offset == 0
+                && p.row_bytes as usize >= width * 4
+                && p.row_bytes.is_multiple_of(4)
+                && p.row_bytes as u64 * height as u64 <= rgba.buffer.size()
+        });
+        if width == 0 || height == 0 || !fits {
+            return Err(io::Error::other(
+                "RGB to planes: a picture of the wrong shape",
+            ));
+        }
+        let stride = rgba.planes[0].row_bytes / 4;
+        let (out, planes, bind) = self.job(&rgba.buffer, (width, height), stride, false, cfg);
+        let mut enc = self.hand.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            let across = (width as u32).div_ceil(8).div_ceil(64);
+            pass.dispatch_workgroups(across, height as u32, 1);
+        }
+        self.hand.queue.submit([enc.finish()]);
+        Ok(GpuPicture::eight(out, planes).with_color(*cfg))
+    }
+
+    /// One conversion's parameters written (the next submission sees them), its result's
+    /// buffer and planes, and what the shader binds. `stride`: pixels from row to row.
+    fn job(
+        &mut self,
+        src: &wgpu::Buffer,
+        (w, h): (usize, usize),
+        stride: u32,
+        bgr: bool,
+        cfg: &ColorConfig,
+    ) -> (Arc<wgpu::Buffer>, Vec<PlaneAt>, wgpu::BindGroup) {
+        let d = &self.hand.device;
+        let cw = w.div_ceil(2);
+        let (planes, bytes) = slot_layout(
+            &[
+                (w as u32, h as u32),
+                (cw as u32, h as u32),
+                (cw as u32, h as u32),
+            ],
+            Depth::Eight,
+        );
         let out = self.out.get(d, bytes);
         let mut words: Vec<u8> = Vec::with_capacity(96);
         for v in [
             w as u32,
             h as u32,
-            w as u32,
+            stride,
             planes[0].offset as u32,
             planes[0].row_bytes,
             planes[1].offset as u32,
@@ -206,7 +286,6 @@ impl RgbToPlanes {
             words.extend_from_slice(&v.to_le_bytes());
         }
         self.hand.queue.write_buffer(&self.params, 0, &words);
-        let src = self.src.as_ref().expect("made above");
         let bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("RGB to planes"),
             layout: &self.layout,
@@ -225,35 +304,7 @@ impl RgbToPlanes {
                 },
             ],
         });
-        // The RGB into a mapped staging buffer (rows packed), up, and converted.
-        let row = w * 4;
-        self.staging.upload(
-            &self.hand,
-            src_bytes,
-            |dst| {
-                if stride == row {
-                    dst.copy_from_slice(&data[..row * h]);
-                } else {
-                    for y in 0..h {
-                        dst.slice(y * row..(y + 1) * row)
-                            .copy_from_slice(&data[y * stride..y * stride + row]);
-                    }
-                }
-                true
-            },
-            |enc, up| {
-                enc.copy_buffer_to_buffer(up, 0, src, 0, src_bytes);
-                let mut pass = enc.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &bind, &[]);
-                pass.dispatch_workgroups((w as u32).div_ceil(8).div_ceil(64), h as u32, 1);
-            },
-        )?;
-        let planes: Vec<PlaneAt> = planes;
-        Ok(GpuPicture {
-            buffer: out,
-            planes,
-        })
+        (out, planes, bind)
     }
 }
 

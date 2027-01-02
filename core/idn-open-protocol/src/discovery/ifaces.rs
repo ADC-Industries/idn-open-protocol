@@ -12,6 +12,9 @@ pub struct Interface {
     pub addr: Ipv4Addr,
     pub netmask: Ipv4Addr,
     pub loopback: bool,
+    /// The system's number for it (0: not known). A card that goes away and comes back gets
+    /// another one, and no group joined on it before is joined any more, whatever its address.
+    pub index: u32,
 }
 
 impl Interface {
@@ -20,6 +23,21 @@ impl Interface {
         let m = u32::from(self.netmask);
         u32::from(self.addr) & m == u32::from(ip) & m
     }
+
+    /// Whether `other` is this interface as it was: its address, and not a card that came back.
+    pub fn is_same(&self, other: &Interface) -> bool {
+        self.addr == other.addr && same_index(self.index, other.index)
+    }
+}
+
+/// Whether two of the system's numbers are of one interface, as far as they are known.
+pub(crate) fn same_index(a: u32, b: u32) -> bool {
+    a == b || a == 0 || b == 0
+}
+
+/// The number of the interface with the address `addr` in `list`; 0: not there, not known.
+pub(crate) fn index_of(list: &[Interface], addr: Ipv4Addr) -> u32 {
+    list.iter().find(|i| i.addr == addr).map_or(0, |i| i.index)
 }
 
 /// Up, multicast-capable IPv4 interfaces. Loopback is included only if nothing else is.
@@ -58,6 +76,8 @@ pub fn ipv4_multicast_interfaces() -> Vec<Interface> {
             } else {
                 v4(ifa.ifa_netmask)
             };
+            // (Also by an address's label, `eth0:1`: its card's.)
+            let index = libc::if_nametoindex(ifa.ifa_name);
             let name = std::ffi::CStr::from_ptr(ifa.ifa_name)
                 .to_string_lossy()
                 .into_owned();
@@ -66,6 +86,7 @@ pub fn ipv4_multicast_interfaces() -> Vec<Interface> {
                 addr,
                 netmask,
                 loopback,
+                index,
             });
         }
         libc::freeifaddrs(head);
@@ -89,6 +110,7 @@ pub fn ipv4_multicast_interfaces() -> Vec<Interface> {
             addr: l.addr,
             netmask: netmask(l.prefix),
             loopback: l.addr.is_loopback(),
+            index: 0,
         })
         .collect();
     if !out.is_empty() {
@@ -100,6 +122,7 @@ pub fn ipv4_multicast_interfaces() -> Vec<Interface> {
             addr,
             netmask: Ipv4Addr::new(255, 255, 255, 0),
             loopback: addr.is_loopback(),
+            index: 0,
         }],
         None => Vec::new(),
     }
@@ -181,6 +204,76 @@ impl Watch {
     }
 }
 
+/// Notices that a network card went away and came back with its address (a cable adapter
+/// pulled, a driver restarted): a group joined on it has to be joined again. Where the system
+/// gives no numbers for its interfaces (not Unix), by its being away at a look: one back
+/// before the next look, 5 s later, isn't noticed there.
+#[derive(Debug)]
+pub struct Returns {
+    watch: Watch,
+    cards: Vec<Card>,
+}
+
+/// A network card as [`Returns`] last saw it.
+#[derive(Debug)]
+struct Card {
+    addr: Ipv4Addr,
+    /// The number it has, or had (0: not known).
+    index: u32,
+    /// Not there at the last look.
+    away: bool,
+}
+
+impl Card {
+    /// The one with the address `addr`, with the interfaces as they are `now`.
+    fn of(addr: Ipv4Addr, now: &[Interface]) -> Card {
+        Card {
+            addr,
+            index: index_of(now, addr),
+            away: now.iter().all(|i| i.addr != addr),
+        }
+    }
+}
+
+impl Returns {
+    /// Of the cards with the addresses `of`, as they are now.
+    pub fn watch(of: &[Ipv4Addr]) -> Returns {
+        let watch = Watch::start();
+        let now = watched();
+        Returns {
+            watch,
+            cards: of.iter().map(|a| Card::of(*a, &now)).collect(),
+        }
+    }
+
+    /// Whether one of them came back since this was last asked. Cheap: asked at every turn
+    /// of a loop.
+    pub fn came_back(&mut self) -> bool {
+        self.watch.due() && self.look(&watched())
+    }
+
+    /// [`came_back`](Self::came_back), with the interfaces as they are `now`. (One that is
+    /// away keeps the number it had.)
+    fn look(&mut self, now: &[Interface]) -> bool {
+        let mut back = false;
+        for c in &mut self.cards {
+            let Some(i) = now.iter().find(|i| i.addr == c.addr) else {
+                c.away = true;
+                continue;
+            };
+            let was_away = std::mem::replace(&mut c.away, false);
+            back |= match (c.index, i.index) {
+                (0, _) | (_, 0) => was_away,
+                (had, index) => had != index,
+            };
+            if i.index != 0 {
+                c.index = i.index;
+            }
+        }
+        back
+    }
+}
+
 /// Whether `ip` is on one of this host's IPv4 subnets (or is loopback): a sender on the
 /// local link, as mDNS requires before answering by unicast (RFC 6762 §11).
 #[cfg(unix)]
@@ -240,6 +333,7 @@ mod tests {
                 addr: Ipv4Addr::new(192, 0, 2, a),
                 netmask: Ipv4Addr::new(255, 255, 255, 0),
                 loopback: false,
+                index: 2,
             }]
         };
         let t = Instant::now();
@@ -253,6 +347,44 @@ mod tests {
         l.look(t + LOOK_EVERY, false, || unreachable!("not due yet"));
         l.look(t + LOOK_EVERY * 3 / 2, false, || one(3));
         assert_eq!((l.looks, &l.list), (3, &one(3)));
+    }
+
+    /// A card that is away for a moment and back with its address is another one to the
+    /// system: said once. One that only went, or never left, isn't.
+    #[test]
+    fn a_card_that_comes_back_is_noticed() {
+        let addr = Ipv4Addr::new(192, 0, 2, 1);
+        let card = |index| {
+            vec![Interface {
+                name: "eth0".into(),
+                addr,
+                netmask: Ipv4Addr::new(255, 255, 255, 0),
+                loopback: false,
+                index,
+            }]
+        };
+        let of = |now: &[Interface]| Returns {
+            watch: Watch { seen: 0 },
+            cards: vec![Card::of(addr, now)],
+        };
+        let mut r = of(&card(2));
+        assert!(!r.look(&card(2)));
+        assert!(!r.look(&[]), "away");
+        assert!(!r.look(&card(2)), "its address only");
+        assert!(r.look(&card(7)));
+        assert!(!r.look(&card(7)));
+        assert!(!r.look(&card(0)), "not known");
+        // No numbers on this system: away at one look and there at a later one.
+        let mut r = of(&card(0));
+        assert!(!r.look(&card(0)));
+        assert!(!r.look(&[]) && !r.look(&[]), "away");
+        assert!(r.look(&card(0)));
+        assert!(!r.look(&card(0)), "said once");
+        // Not there at first: joined on once it is.
+        for index in [0, 2] {
+            let mut r = of(&[]);
+            assert!(r.look(&card(index)) && !r.look(&card(index)));
+        }
     }
 
     #[test]

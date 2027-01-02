@@ -83,6 +83,36 @@ fn feed_puts_audio_on_the_desk_inputs() {
     assert!(c.shared.feeds.lock_ok().is_empty());
 }
 
+/// A host gives its feed room: before the first block or while it plays, no more than a
+/// second, counting from the next block on. The state says which rule it is and what is waited
+/// by it, a change is a new state version, and the rule goes with the feed.
+#[test]
+fn a_host_gives_its_feed_room() {
+    let c = small("Feed room test");
+    let fed = || {
+        c.feed("prog", 1, 48_000, &[vec![0.1; 480]]).unwrap();
+        let state = c.state();
+        let lanes = state["lanes"].as_array().unwrap();
+        let lane = lanes.iter().find(|l| l["feed"] == "prog").unwrap();
+        (lane["room"].clone(), lane["net_ms"].as_f64().unwrap())
+    };
+    c.feed_room("prog", FeedRoom::Fixed(15));
+    assert_eq!(fed(), (json!({"fixed_ms": 15}), 15.0));
+    c.feed_room("prog", FeedRoom::AtLeast(40));
+    assert_eq!(fed(), (json!({"at_least_ms": 40}), 40.0));
+    c.feed_room("prog", FeedRoom::AtLeast(5_000));
+    assert_eq!(fed(), (json!({"at_least_ms": 1000}), 1000.0));
+    let v = c.version();
+    c.feed_room("prog", FeedRoom::Desk);
+    assert!(c.version() > v, "a new state version");
+    let (room, net_ms) = fed();
+    assert_eq!(room, json!("desk"));
+    assert!(net_ms < 1000.0, "{net_ms} ms");
+    c.feed_room("prog", FeedRoom::Fixed(15));
+    c.feed_stop("prog");
+    assert_eq!(fed().0, json!("desk"), "gone with the feed");
+}
+
 /// A recalled snapshot leaves parking as the desk has it, and doesn't count it as a
 /// change.
 #[test]
@@ -1270,6 +1300,8 @@ fn the_inputs_delay_is_the_longest_that_is_heard() {
         needs_ms: delay_ms,
         net_ms: 0.0,
         net_learned_ms: 0.0,
+        safety_ms: 0.0,
+        room: FeedRoom::Desk,
         missing_samples: 0,
         rises: 0,
         slow_rises: 0,
@@ -1279,6 +1311,7 @@ fn the_inputs_delay_is_the_longest_that_is_heard() {
         clock: "measured",
         late_least_ms: None,
         clock_left_out: 0,
+        clock_beside: 0,
         learned_from_kept_ms: None,
         dead_moments: 0,
         longest_dead_ms: 0.0,
@@ -1778,7 +1811,7 @@ fn a_locked_desk_still_hears_which_mix_a_phone_plays() {
 }
 
 /// The `desk` keys a null leaves as they are.
-const DESK_KEYS: [&str; 35] = [
+const DESK_KEYS: [&str; 36] = [
     "solo_afl",
     "auto_park",
     "automix",
@@ -1801,6 +1834,7 @@ const DESK_KEYS: [&str; 35] = [
     "level_ramp_ms",
     "net_wait",
     "net_wait_ms",
+    "net_safety_pct",
     "net_kept_days",
     "clock_held_max",
     "clock_restarted_keep_s",
@@ -1879,6 +1913,64 @@ fn the_wait_for_the_network_is_a_mode_and_a_figure() {
     assert_eq!(wait(), NetWait::Ceiling(30_000_000));
     c.desk(&json!({"net_wait": "auto"})).unwrap();
     assert_eq!(wait(), NetWait::Auto);
+}
+
+/// How much of a source's delay is waited for on top is a whole number of percent, 5 until it
+/// is set; what is none that may be is refused, and nothing changes. Null is unchanged.
+#[test]
+fn the_share_on_top_of_a_sources_delay_is_set_in_percent() {
+    let c = small("Net safety test");
+    let share = || c.settings().net_safety_pct;
+    assert_eq!(share(), 5);
+    for pct in [0, 50, 12] {
+        c.desk(&json!({"net_safety_pct": pct})).unwrap();
+        assert_eq!(share(), pct);
+    }
+    for wrong in [json!(51), json!(-1), json!(2.5), json!("5")] {
+        let e = c.desk(&json!({"net_safety_pct": wrong})).unwrap_err();
+        assert!(e.contains("0 to 50 percent"), "{wrong}: {e}");
+    }
+    c.desk(&json!({"net_safety_pct": null})).unwrap();
+    assert_eq!(share(), 12);
+}
+
+/// Whether sources the site's list doesn't have are looked for on the local network: as the
+/// desk was started until it is set, changed while it runs, kept with the desk, and null gives
+/// it back to how the desk was started.
+#[test]
+fn looking_on_the_local_network_is_a_setting_of_the_running_desk() {
+    let dir = idn_common::testing::TempDir::new("desk-mdns-fallback");
+    let start = |on: bool| {
+        Console::start(ConsoleConfig {
+            name: "Local network test".into(),
+            channels: 4,
+            mdns: Some(false),
+            state_dir: Some(dir.path().to_owned()),
+            mdns_fallback: on,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let c = start(true);
+    // (What every input of the desk holds a clone of.)
+    let held = c.shared.mdns_fallback.clone();
+    assert!(held.is_on());
+    assert_eq!(c.state()["mdns_fallback"], true);
+    c.desk(&json!({"mdns_fallback": false})).unwrap();
+    assert!(!held.is_on(), "the inputs that run go by it");
+    assert_eq!(c.state()["mdns_fallback"], false);
+    let e = c.desk(&json!({"mdns_fallback": "no"})).unwrap_err();
+    assert!(e.contains("mdns_fallback"), "{e}");
+    save_desk(&c.shared, &mut SavedDesk::default());
+    drop(c);
+    let c = start(true);
+    assert!(!c.shared.mdns_fallback.is_on(), "kept over a restart");
+    c.desk(&json!({"mdns_fallback": null})).unwrap();
+    assert!(c.shared.mdns_fallback.is_on());
+    save_desk(&c.shared, &mut SavedDesk::default());
+    drop(c);
+    let c = start(false);
+    assert!(!c.shared.mdns_fallback.is_on(), "as it was started");
 }
 
 /// Snapshots and presets are capped in number and name length (§M.4): a new name past
@@ -2095,10 +2187,94 @@ fn a_desk_without_its_node_takes_no_receiver() {
     assert_eq!(hears(None), (false, true));
 }
 
+/// A receiver of an output of this desk at `port`.
+pub(super) fn listen(port: u16) -> idn_open_protocol::input::Input {
+    use idn_open_protocol::input::{Input, InputConfig};
+    Input::open(InputConfig::new(&format!("127.0.0.1:{port}"))).unwrap()
+}
+
+/// A block's account, its stamp (100 ns) and how many samples it has.
+type Numbered = (idn_sound::time::Account, i64, usize);
+
+/// The next block of sound at `input`. A block without an account fails the test.
+pub(super) fn next_numbered(input: &idn_open_protocol::input::Input) -> Numbered {
+    use idn_open_protocol::input::InputEvent;
+    let end = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < end {
+        if let Some(InputEvent::Audio(a)) = input.recv(Duration::from_millis(100)) {
+            let account = a.account.expect("the block has its sample numbers");
+            return (account, a.header.timestamp, a.channels[0].len());
+        }
+    }
+    panic!("no sound within 20 s");
+}
+
+/// `n` blocks at `input` that go on exactly from one to the next. (On a busy machine the
+/// desk may leave blocks out: looked for again then.)
+fn numbered_run(input: &idn_open_protocol::input::Input, n: usize) -> Vec<Numbered> {
+    let end = Instant::now() + Duration::from_secs(30);
+    let mut run: Vec<Numbered> = Vec::new();
+    while run.len() < n {
+        assert!(Instant::now() < end, "{} in a row at most", run.len());
+        let block = next_numbered(input);
+        if let Some((was, _, len)) = run.last()
+            && was.skip(*len) != block.0
+        {
+            run.clear();
+        }
+        run.push(block);
+    }
+    run
+}
+
+/// Every block the desk sends says where its samples lie on the desk's timeline, its own
+/// output's and an endpoint's alike: the numbers go on from block to block, the time they
+/// give goes with the stamps, and an endpoint made anew goes on with the same count.
+#[test]
+fn the_desks_outputs_go_out_with_their_sample_numbers() {
+    let c = small("Numbers test");
+    let id = c
+        .endpoint_add(&json!({"name": "Stream", "outputs": [1]}))
+        .unwrap();
+    let block = c.shared.said.block() as i64;
+    let own = numbered_run(&listen(c.shared.out.port()), 200);
+    // (Both against the system's clock, which may be read a little late now and then.)
+    let sample = 1_000_000_000 / i64::from(c.shared.rate);
+    let apart =
+        |(account, stamp, _): &Numbered| (i128::from(*stamp) * 100 - account.earliest()) as i64;
+    let steady = own
+        .windows(2)
+        .filter(|w| (apart(&w[1]) - apart(&w[0])).abs() <= sample + 100)
+        .count();
+    assert!(steady >= 150, "{steady} of 199 stamps go with the numbers");
+    // On the desk's own blocks, its last stage taken off.
+    let late = c.shared.said.last_delay() as i64;
+    let (own, _, len) = own[199];
+    assert_eq!(len as i64, block);
+    assert_eq!((own.first + late).rem_euclid(block), 0);
+    let endpoint = || {
+        let port = c.shared.endpoints.port(&id).unwrap();
+        let (account, _, len) = numbered_run(&listen(port), 50)[49];
+        assert_eq!(len as i64, block);
+        account
+    };
+    let before = endpoint();
+    c.endpoint(&json!({"id": id, "name": "Lobby"})).unwrap();
+    let after = endpoint();
+    for (was, now) in [(own, before), (before, after)] {
+        assert_eq!(
+            (now.clock, now.rate, now.added_ns),
+            (was.clock, was.rate, was.added_ns)
+        );
+        let on = now.first - was.first;
+        assert!(on > 0 && on % block == 0, "{on} samples on");
+    }
+}
+
 /// The desk tells its output's receivers how late its processing has each channel, and an
-/// endpoint's how late its own are: the last stage's look-ahead (1 ms) on every output, and
-/// a bus's noise suppression once it is on; again when either changes. The state has the
-/// same figures.
+/// endpoint's how late its own are: a bus's noise suppression once it is on. The last stage's
+/// look-ahead (1 ms, on every output) is in the sound's numbers and is told by itself, for
+/// receivers that don't play by them; the state's figures have it.
 #[test]
 fn the_desk_tells_its_receivers_how_late_its_outputs_are() {
     use idn_open_protocol::input::{Input, InputConfig, InputEvent};
@@ -2109,29 +2285,36 @@ fn the_desk_tells_its_receivers_how_late_its_outputs_are() {
     let id = c
         .endpoint_add(&json!({"name": "Stream", "outputs": [2]}))
         .unwrap();
-    let hears = |port: u16, start: &str| {
+    let hears = |port: u16, start: &str, end: &str| {
         let i = Input::open(InputConfig::new(&format!("127.0.0.1:{port}"))).unwrap();
         idn_common::testing::wait_until(Duration::from_secs(20), || {
             matches!(
                 i.recv(Duration::from_millis(100)),
-                Some(InputEvent::Metadata { xml, .. }) if xml.starts_with(start)
+                Some(InputEvent::Metadata { xml, .. })
+                    if xml.starts_with(start) && xml.ends_with(end)
             )
         })
     };
     let own = c.shared.out.port();
     let endpoint = c.shared.endpoints.port(&id).unwrap();
-    assert!(hears(own, "<idn_late ms=\"1,1,"));
-    assert!(hears(endpoint, "<idn_late ms=\"1\"/>"));
+    let (one, none) = ("\" last=\"1\"/>", "\" last=\"0\"/>");
+    assert!(hears(own, "<idn_late ms=\"0,0,", one));
+    assert!(hears(endpoint, "<idn_late ms=\"0", one));
     c.command("bus", &json!({"bus": "stream", "denoise": true}))
         .unwrap();
-    assert!(hears(own, "<idn_late ms=\"1,21,"));
-    assert!(hears(endpoint, "<idn_late ms=\"21\"/>"));
+    assert!(hears(own, "<idn_late ms=\"0,20,", one));
+    assert!(hears(endpoint, "<idn_late ms=\"20", one));
+    let state = || {
+        let l = c.state()["latency"]["outputs_late_ms"].clone();
+        (l[0].as_f64(), l[1].as_f64())
+    };
+    assert_eq!(state(), (Some(1.0), Some(21.0)));
     c.command("desk", &json!({"last_stage": {"on": false}}))
         .unwrap();
-    assert!(hears(own, "<idn_late ms=\"0,20,"));
-    assert!(hears(endpoint, "<idn_late ms=\"20\"/>"));
-    let l = c.state()["latency"]["outputs_late_ms"].clone();
-    assert_eq!((l[0].as_f64(), l[1].as_f64()), (Some(0.0), Some(20.0)));
+    idn_common::testing::wait_for("the state without it", Duration::from_secs(20), || {
+        state() == (Some(0.0), Some(20.0))
+    });
+    assert!(hears(own, "<idn_late ms=\"0,20,", none));
 }
 
 /// A channel with every setting unlike a fresh one's. (Every field written out: a setting
@@ -2369,6 +2552,7 @@ fn a_channel_reset_keeps_its_inputs_link_and_marks() {
 fn what_is_kept_with_the_desk_is_taken_from_no_snapshot() {
     let mut desk = Settings::new(2);
     desk.rate = Some(96_000);
+    desk.mdns_fallback = Some(true);
     desk.includes_iem = true;
     let keys = |s: &Settings| -> Vec<String> {
         let v = serde_json::to_value(s).unwrap();
@@ -2419,6 +2603,8 @@ fn what_is_kept_with_the_desk_is_taken_from_no_snapshot() {
     other.level_ramp_ms = 7.0;
     other.net_wait = "fixed".into();
     other.net_wait_ms = 40;
+    other.net_safety_pct = 12;
+    other.mdns_fallback = Some(false);
     other.net_kept_days = 9;
     other.clock_held_max = 12;
     other.clock_restarted_keep_s = 70;

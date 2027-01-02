@@ -10,10 +10,45 @@ impl Drop for MachineIn {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The next watcher asked for on this thread gets no thread to run on.
+    pub(super) static NO_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Starts [`watch_machine`] on a thread of its own, for as long as the flag given back isn't
+/// set. `sound_slots`: what the source's sound ring has. `sound_only`: real-time, as the
+/// thread of an input for sound alone.
+pub(super) fn start_watching(
+    control: crate::machine::Control,
+    inbox: Inbox,
+    epoch: u64,
+    seen: (u64, u64),
+    sound_slots: usize,
+    sound_only: bool,
+) -> io::Result<Arc<AtomicBool>> {
+    #[cfg(test)]
+    if NO_THREAD.take() {
+        return Err(io::Error::other("no thread"));
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    std::thread::Builder::new()
+        .name("idn-machine-watch".into())
+        .spawn(move || {
+            if sound_only {
+                idn_common::rt::audio_this_thread_quick();
+            }
+            watch_machine(control, inbox, stopped, epoch, seen, sound_slots)
+        })?;
+    Ok(stop)
+}
+
 /// Watches a source's control page: each new picture's and block's number to the worker,
-/// as the doorbell rings. Pictures a long way behind are skipped (only the slots' worth can
-/// still be read); every block of sound is passed on in order.
-pub(super) fn watch_machine(
+/// as the doorbell rings. Those a long way behind are skipped (only the slots' worth can
+/// still be read): the worker finds their numbers missing and counts them
+/// ([`Worker::machine_item`]).
+fn watch_machine(
     control: crate::machine::Control,
     inbox: Inbox,
     stop: Arc<AtomicBool>,
@@ -21,6 +56,7 @@ pub(super) fn watch_machine(
     // The heads the worker took when it opened the rings: items written since (before
     // this thread ran) are passed on too.
     mut seen: (u64, u64),
+    sound_slots: usize,
 ) {
     while !stop.load(Ordering::Relaxed) {
         let now = control.wait(seen, Duration::from_millis(100));
@@ -31,8 +67,7 @@ pub(super) fn watch_machine(
                 return;
             }
         }
-        let first_snd =
-            (seen.1 + 1).max(now.1.saturating_sub(crate::machine::AUDIO_SLOTS as u64 - 1));
+        let first_snd = (seen.1 + 1).max((now.1 + 1).saturating_sub(sound_slots as u64));
         for seq in first_snd..=now.1 {
             if inbox.send(Incoming::Machine(epoch, true, seq)).is_err() {
                 return;
@@ -63,7 +98,7 @@ impl Incoming {
     /// The stream of a still-sealed multicast message (encrypted multicast or its link
     /// repairs): its media must share the waiting caps and the late-picture count like
     /// plain media, or a slow decoder lets the unbounded inbox grow without limit.
-    fn mc_stream(&self) -> Option<u8> {
+    pub(super) fn mc_stream(&self) -> Option<u8> {
         match self {
             Incoming::Media(_, _, Ok(f), _) if f.kind == crate::mcast::MESSAGE_KIND => {
                 f.payload.first().copied()
@@ -85,7 +120,11 @@ impl Inbox {
         if video && self.video_waiting.fetch_add(1, Ordering::Relaxed) >= MAX_VIDEO_WAITING {
             self.video_waiting.fetch_sub(1, Ordering::Relaxed);
             self.video_lost.store(true, Ordering::Relaxed);
-            self.queue.stats.lock_ok().late += 1;
+            // (One of a ring on this machine is counted as gone by the next one, which finds its
+            // number missing: [`Worker::machine_item`].)
+            if !matches!(m, Incoming::Machine(..)) {
+                self.queue.stats.lock_ok().late += 1;
+            }
             return Ok(());
         }
         let r = (self.tx.send((Instant::now(), m)))
@@ -148,6 +187,11 @@ pub(super) struct Found {
     /// Its last known address, as the Discovery Server doesn't answer: the name the source
     /// there must announce.
     pub(super) expect: Option<String>,
+    /// Who named it (`None` for an address given directly).
+    pub(super) by: Option<FoundBy>,
+    /// Found on the local network because the site's list doesn't have its name
+    /// ([`InputConfig::mdns_fallback`]): it is offered nothing of the site's.
+    pub(super) stranger: bool,
 }
 
 /// Why a source wasn't found.
@@ -181,6 +225,8 @@ pub(super) fn resolve_hinted(
         link: None,
         list: None,
         expect: None,
+        by: None,
+        stranger: false,
     };
     if let Ok(ip) = target.parse::<std::net::IpAddr>() {
         return Ok(given(SocketAddr::new(ip, 5961)));
@@ -197,6 +243,7 @@ pub(super) fn resolve_hinted(
             .iter()
             .find(|s| s.name.eq_ignore_ascii_case(target))
             .and_then(|s| {
+                known::note_the_sites(sv, target);
                 let addr = s.socket_addr()?;
                 Some(Found {
                     addr,
@@ -204,6 +251,8 @@ pub(super) fn resolve_hinted(
                     link: Some(s.offers("link")),
                     list: Some(sv.to_owned()),
                     expect: None,
+                    by: Some(FoundBy::Site),
+                    stranger: false,
                 })
             })
             .ok_or_else(|| {
@@ -223,6 +272,8 @@ pub(super) fn resolve_hinted(
                 link: Some(s.offers("link")),
                 list: None,
                 expect: None,
+                by: Some(FoundBy::LocalNetwork),
+                stranger: false,
             })
         })
         .ok_or_else(|| missing(format!("no source named \"{target}\" found via mDNS")))
@@ -236,10 +287,10 @@ pub(super) fn resolve_or_last(
     iface: Option<Ipv4Addr>,
     server: Option<&str>,
     timeout: Duration,
-) -> io::Result<Found> {
+) -> Result<Found, NotFound> {
     let r = resolve_hinted(target, iface, server, timeout);
     let Some(sv) = server else {
-        return r.map_err(io::Error::from);
+        return r;
     };
     match r {
         Err(NotFound::NoAnswer(e)) => match known::last(sv, target) {
@@ -252,12 +303,14 @@ pub(super) fn resolve_or_last(
                 link: at.link,
                 list: Some(sv.to_owned()),
                 expect: Some(at.announced),
+                by: Some(FoundBy::Site),
+                stranger: false,
             }),
-            None => Err(e),
+            None => Err(NotFound::NoAnswer(e)),
         },
         Err(NotFound::Missing(e)) => {
             known::forget(sv, target);
-            Err(e)
+            Err(NotFound::Missing(e))
         }
         Ok(found) => Ok(found),
     }

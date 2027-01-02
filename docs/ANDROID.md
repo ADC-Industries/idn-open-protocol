@@ -32,7 +32,7 @@ messages, values and files in it: `docs/ANDROID-OUTBOX.md`.)
 ```kotlin
 // app/build.gradle.kts
 dependencies {
-    implementation(files("libs/idn-android-0.4.59-Beta94.aar"))
+    implementation(files("libs/idn-android-0.4.60-Beta95.aar"))
 }
 ```
 
@@ -114,7 +114,7 @@ Each event is a `JSONObject` with `t`.
 | `identify` | Show `lines` (the screen's number and name) large for `seconds`. |
 | `place` | Lay the SurfaceView out at `picture` (`[x, y, width, height]` in the screen's pixels, maybe larger than the screen), clipped to `clip` (`[x, y, width, height]` too; all zeros: nothing to show). Overscan, fit, video-wall tiles and the screen's turn all come this way. `rotation` is the turn the decoder gives the picture (degrees clockwise): `picture` is already the turned picture's rectangle, so don't turn the view. |
 | `thumbnail_wanted` | Call `idn.thumbnail(id, width)` with the event's `id` and `width`. It takes a PixelCopy of the attached view; where the device won't allow that, the library decodes the feed's latest keyframe instead. |
-| `status` | Under `status`: `state` (`idle`, `connecting`, `playing`, `hidden` (the feed comes, but there is no Surface to show it on: your app is in the background), `lost`, `fallback`), `showing`, `reason`, `attempts`, `gave_up`, `for_s`, and the figures under `status.stats`: `fps`, `received`, `shown`, `dropped`, `late`, `decode_errors`, `bitrate_kbps`, `transport`, `encrypted`, `site_trust`, `reconnects`, `source_size`, `screen_size`, `sync` (a wall), `decode_limit` (see "Keeping up"). While a new feed is being reached, `reason` says why it hasn't come yet (refused, not found), with the feed before it still on the screen. The same object as the display API's screen status (`docs/MEDIA-API.md` §9). |
+| `status` | Under `status`: `state` (`idle`, `connecting`, `playing`, `hidden` (the feed comes, but there is no Surface to show it on: your app is in the background), `lost`, `fallback`), `showing`, `reason`, `attempts`, `gave_up`, `for_s`, and the figures under `status.stats`: `fps`, `received`, `shown`, `dropped`, `late`, `decode_errors`, `bitrate_kbps`, `transport`, `encrypted`, `site_trust`, `found_by` (`site`, or `local_network` for a source the site's list doesn't have), `reconnects`, `source_size`, `screen_size`, `sync` (a wall), `decode_limit` (see "Keeping up"). While a new feed is being reached, `reason` says why it hasn't come yet (refused, not found), with the feed before it still on the screen. The same object as the display API's screen status (`docs/MEDIA-API.md` §9). |
 | `site` | Joining and the site. Each has one key that says what: `trust`, `joined`, `left`, `file` or `file_error`. `trust.state` is named as the IDN Node names it: `pending` (show `trust.code` for the administrator to compare), `confirm` (`trust.code` to check against the Site Manager's), `waiting`, `enrolled` (`trust.connected`), `code_needed`, `code_accepted`, `wrong_code` (`trust.left`), `code_expired`, `denied`, `revoked`, `no_authority`, `starting` or `error` (`trust.error`). `revoked` comes once: the site removed the device, which let go of it as if it had left, and joins again only when asked to. `joined: "token"` (with the link's status in `link`) and `left: true` say the device joined or left; `file` (`{id, name, path}`) means a file arrived in the media cache, `file_error` (a text) that one couldn't be stored. |
 
 ## A screen on its side
@@ -182,7 +182,13 @@ without reconnecting).
 These calls are on the `IdnDisplay` object:
 - `joinWithCode("482913")` joins with a pairing code from the Site Manager. The device
   and the Site Manager must be on the same network. It returns once the code was sent: the
-  answer is the `site` event's `trust` (`code_accepted`, `wrong_code` …). It throws when the
+  answer is the `site` event's `trust` (`code_accepted`, `wrong_code` …). A site that takes no
+  codes is an `error` with that in `trust.error`, and so is one that lets no device in now.
+  Whatever the site answers to the code, it isn't asked for approval instead, and not again by
+  itself: the person types a code again, or call `askToJoin()` if approval is what they want.
+  (Once `askToJoin()` was called, the device goes on asking for approval after a code that the
+  site turned away, until it leaves. A connection lost before the code was used is made again,
+  with the code.) It throws when the
   code isn't six digits, no site is found on the network, or the device is in a site already.
 - `askToJoin()` asks the Site Manager on the network to let the device in. An
   administrator approves it there; show them the `site` event's `trust.code` to compare.
@@ -210,9 +216,14 @@ Once in a site, the device:
   logo and slideshow are looked up there. The cache is looked over each minute, and a file
   that is missing from it, or older there than the site's, is put back; one your app wrote
   under the same name since stays;
-- **follows its Site Manager to another address**: when the connection on the network is down
-  for a minute while the link works, the site is looked for again (not when you set
-  `discoveryServer`).
+- **finds its site again after a restart**: first at the address where it was last connected,
+  then by looking on the network, and both again every 30 s until it is connected. So a network
+  that drops multicast only matters for the first join, or when the Site Manager's address
+  changes. The site's certificate decides whether it is the right one. Why it isn't found is in
+  the log, once for each reason (not when you set `discoveryServer`: only that is asked);
+- **follows its Site Manager to another address**, also on another network: when the connection on
+  the network is down for a minute, the site is looked for every 30 s until it is found (not when
+  you set `discoveryServer`). The link then tries the new address too.
 
 ## The display API from your app
 
@@ -242,7 +253,11 @@ The device has one screen, `1`, named `HDMI`.
   - `outboxMaxMb`: the outbox's limit in MB, 16 to 1024; null: 64
     (`docs/ANDROID-OUTBOX.md`);
   - `screenMs`: how long the TV itself takes to show a picture, in ms (0 to 500); null: 0.
-    Android can't tell it: raise it if the sound comes before the picture.
+    Android can't tell it: raise it if the sound comes before the picture;
+  - `mdnsFallback`: whether a source whose name the site's Discovery Server doesn't have (a
+    camera that announces itself by mDNS only) is looked for on the local network as well, and
+    then shown without the site's encryption; null: on. `false`: only what the site's list
+    has. Hold the multicast lock for it, as for finding sources without a site.
 - `idn.queueMessage(type, payload)` (`payload` a `ByteArray`, a `String` or a
   `JSONObject`), `idn.queueValues(listOf(IdnValue(name, value)))`,
   `idn.queueFile(name, path)`: your app's own items for the site, kept in the device's

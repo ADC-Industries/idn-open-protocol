@@ -124,6 +124,19 @@ impl ServiceAnnouncer {
     }
 }
 
+/// When [`find`] asks, from its start: more than once, as one lost multicast packet (common on
+/// Wi-Fi) left nothing found.
+const ASK_AT: [Duration; 3] = [
+    Duration::ZERO,
+    Duration::from_millis(250),
+    Duration::from_secs(1),
+];
+
+/// Whether [`find`], which has asked `asked` times, asks again `since` its start.
+fn ask_due(asked: usize, since: Duration) -> bool {
+    ASK_AT.get(asked).is_some_and(|at| since >= *at)
+}
+
 /// The instances of `service` that answer within `timeout`.
 pub fn find(service: &str, timeout: Duration) -> Vec<Found> {
     let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
@@ -132,14 +145,20 @@ pub fn find(service: &str, timeout: Duration) -> Vec<Found> {
     let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
     let svc = labels(service);
     let q = query_datagram(&[(svc.clone(), TYPE_PTR)], &[], false);
-    for i in super::ifaces::ipv4_multicast_interfaces() {
-        let _ = socket2::SockRef::from(&sock).set_multicast_if_v4(&i.addr);
-        let _ = sock.send_to(&q, SocketAddrV4::new(MDNS_GROUP, MDNS_PORT));
-    }
-    let end = Instant::now() + timeout;
+    let interfaces = super::ifaces::ipv4_multicast_interfaces();
+    let start = Instant::now();
+    let end = start + timeout;
+    let mut asked = 0;
     let mut found: Vec<Found> = Vec::new();
     let mut buf = [0u8; 9000];
     while Instant::now() < end {
+        if ask_due(asked, start.elapsed()) {
+            asked += 1;
+            for i in &interfaces {
+                let _ = socket2::SockRef::from(&sock).set_multicast_if_v4(&i.addr);
+                let _ = sock.send_to(&q, SocketAddrV4::new(MDNS_GROUP, MDNS_PORT));
+            }
+        }
         let Ok((n, _)) = sock.recv_from(&mut buf) else {
             continue;
         };
@@ -191,6 +210,18 @@ pub fn find(service: &str, timeout: Duration) -> Vec<Found> {
 mod tests {
     use super::super::engine::Host;
     use super::*;
+
+    /// A search asks at once, again after 250 ms and after 1 s, and then no more.
+    #[test]
+    fn a_search_asks_three_times() {
+        let mut asked = Vec::new();
+        for ms in (0..3000).step_by(50) {
+            if ask_due(asked.len(), Duration::from_millis(ms)) {
+                asked.push(ms);
+            }
+        }
+        assert_eq!(asked, [0, 250, 1000]);
+    }
 
     /// CPU ticks (user + system) of this process's threads named `name`, from /proc.
     #[cfg(target_os = "linux")]

@@ -25,7 +25,7 @@ use idn_sound::ends::Grade;
 use idn_sound::ring::Reader;
 use idn_sound::still::Still;
 use idn_sound::time::{Clock as Counts, Ns, SampleNo, length_ns, sample_at, samples_up};
-use std::sync::atomic::AtomicI64;
+use std::sync::atomic::{AtomicI64, AtomicU32};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 /// Orders that may wait for the sound thread, and stretches of sound for the sender.
@@ -61,6 +61,14 @@ fn send_late_ns(or: i64) -> i64 {
         .and_then(|v| v.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite())
         .map_or(or, |v| (v.clamp(0.0, 1000.0) * 1e6) as i64)
+}
+
+/// How much of a stretch of sound is taken off a wait for the pictures, in hundredths:
+/// `IDN_SWITCHER_SOUND_AHEAD_PCT`, else `or`.
+fn ahead_pct(or: u32) -> u32 {
+    idn_common::switches::value("IDN_SWITCHER_SOUND_AHEAD_PCT")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map_or(or, |v| v.min(100))
 }
 
 /// How late what was made is handed on.
@@ -114,6 +122,9 @@ pub(super) struct Timed {
     ids: AtomicU64,
     /// How long a source's network is waited for: every source's, from its next block on.
     net_wait: Arc<Mutex<NetWait>>,
+    /// The share of a source's delay that is waited on top, in hundredths: every source's,
+    /// from its next block on.
+    safety_pct: Arc<AtomicU32>,
     /// When the sound thread stood still: what came meanwhile was not late on its way.
     still: Arc<Still>,
     /// The sound routed here, by its sender and the pair of the receiver it goes to (0: the
@@ -137,6 +148,7 @@ impl Timed {
         let usual = TimedSettings::default();
         let settings = TimedSettings {
             send_late_ns: send_late_ns(usual.send_late_ns),
+            ahead_pct: ahead_pct(usual.ahead_pct),
             ..usual
         };
         let follow = Follow::new(rate, &settings, read_clock());
@@ -163,6 +175,7 @@ impl Timed {
             side_ids: AtomicU64::new(PROGRAM + 1),
             ids: AtomicU64::new(1),
             net_wait: Arc::default(),
+            safety_pct: Arc::new(AtomicU32::new(settings.safety.share_pct)),
             still: Arc::default(),
             routed: Mutex::default(),
             card: Mutex::new(None),
@@ -177,12 +190,18 @@ impl Timed {
     pub(super) fn source(&self) -> SourceIn {
         SourceIn::new(self.rate, self.settings)
             .waiting(self.net_wait.clone())
+            .sharing(self.safety_pct.clone())
             .excused_by(self.still.clone())
     }
 
     /// How long a source's network is waited for from here on.
     pub(super) fn set_net_wait(&self, wait: NetWait) {
         *self.net_wait.lock_ok() = wait;
+    }
+
+    /// How much of its own way's delay a source is waited for on top from here on, in hundredths.
+    pub(super) fn set_safety_pct(&self, pct: u32) {
+        self.safety_pct.store(pct, Ordering::Relaxed);
     }
 
     /// A block routed here, to each pair it is mapped to. On the router's thread.
@@ -249,6 +268,16 @@ impl Timed {
         };
         taps.map(|(_, source)| of(source))
             .max_by(|a, b| (a.missing_samples).cmp(&b.missing_samples))
+    }
+
+    /// How late the sound routed to `pair` is, ms, by what its senders `said` ([`pair_late`]),
+    /// each taken as its sound is placed here.
+    pub(super) fn late_of(&self, routes: &[Route], said: &DeskLate, pair: usize) -> f32 {
+        pair_late(routes, said, pair, |tx| {
+            let routed = self.routed.lock_ok();
+            let source = routed.get(&(tx.to_owned(), pair));
+            source.is_some_and(|source| source.tap().by_arrival())
+        })
     }
 
     /// Where the sound routed to `pair` is read, a tap for each sender.
@@ -318,7 +347,7 @@ impl Timed {
     #[cfg(feature = "card")]
     pub(super) fn card_in(this: &Arc<Timed>) -> crate::card::Takes {
         // (No network has a part in it: always as long as its blocks have shown to need.)
-        let source = SourceIn::new(this.rate, this.settings);
+        let source = SourceIn::new(this.rate, this.settings).sharing(this.safety_pct.clone());
         let (timed, mut source) = (this.clone(), source.excused_by(this.still.clone()));
         Box::new(move |rate, sides| {
             let sides = [&sides[0][..], &sides[1][..]];
@@ -413,10 +442,14 @@ fn clock_json((mut v, label): (Value, String), trusted: &Trusted) -> Value {
     v["clock_looks_right"] = json!(trusted.looks_right);
     v["way_or_clock_ms"] = json!(trusted.way_or_clock_ns.map(ms));
     v["late_least_ms"] = json!(trusted.late_least_ns.map(ms));
+    // Blocks whose sound was left out, and those played beside their numbers: no loss.
     v["clock_left_out"] = json!(trusted.left_out);
+    v["clock_beside"] = json!(trusted.beside);
     // What its network is waited for, and what it would be by itself.
     v["net_ms"] = json!(ms(trusted.net_ns));
     v["net_learned_ms"] = json!(ms(trusted.net_learned_ns));
+    // What is waited on top of all that its path needs.
+    v["safety_ms"] = json!(ms(trusted.safety_ns));
     // How often it brought nothing for a while and then all at once: no wait is made for that.
     v["dead_moments"] = json!(trusted.dead.count);
     v["longest_dead_ms"] = json!(trusted.dead.longest_ms());
@@ -548,6 +581,16 @@ fn fed(routes: &[Route], pair: usize) -> bool {
     routes.iter().any(|r| usize::from(r.ch) / 2 == pair)
 }
 
+/// How old the picture of `slot` stamped `picture` is as a frame is `due` (on the timeline),
+/// 100 ns, by its sound's own numbers.
+fn age_of(slot: &Slot, picture: i64, due: i64) -> Option<i64> {
+    (picture != 0)
+        .then(|| slot.sound.tap.lock_ok().as_ref()?.on_timeline(picture))
+        .flatten()
+        .map(|at| due - at)
+        .filter(|age| (AGE_LEAST..=AGE_MOST).contains(age))
+}
+
 /// A picture's age (100 ns) in samples: one from the time to come has none.
 fn in_samples(age: i64, rate: u32) -> i64 {
     age.max(0) * i64::from(rate) / 10_000_000
@@ -644,9 +687,15 @@ pub(super) struct TimedPlan {
     shift: i64,
     /// How old each input's pictures were.
     ages: BTreeMap<u32, Lags>,
+    /// How old the lead's are in the scene or shot the program shows, and those of the input
+    /// heard with the preview in what that shows.
+    in_program: AgeInBus,
+    in_preview: AgeInBus,
     /// Where each input's own sound is placed after it was taken, in samples: with its own
-    /// picture (the preview, recordings).
+    /// picture (recordings).
     own: BTreeMap<u32, i64>,
+    /// Where the sound of the preview output is: the input, and with its picture there.
+    previewed: Option<(u32, i64)>,
     /// What the program's mix has been told, and those beside it.
     told: Told,
     sides: BTreeMap<Who, Told>,
@@ -656,8 +705,6 @@ pub(super) struct TimedPlan {
     clean_sent: bool,
     /// The longest wait for a new source, ms.
     wait_ms: f32,
-    /// The last frame came out of the GPU's pipeline: a frame after it was due.
-    pipelined: bool,
 }
 
 impl TimedPlan {
@@ -674,19 +721,16 @@ impl TimedPlan {
             lead: None,
             shift: frame,
             ages: BTreeMap::new(),
+            in_program: AgeInBus::default(),
+            in_preview: AgeInBus::default(),
             own: BTreeMap::new(),
+            previewed: None,
             told: Told::new(PROGRAM),
             sides: BTreeMap::new(),
             begun: false,
             clean_sent: false,
             wait_ms: sound_wait_ms(),
-            pipelined: false,
         }
-    }
-
-    /// Whether the frames come out of the GPU's pipeline, a frame after they are due.
-    pub(super) fn set_pipelined(&mut self, pipelined: bool) {
-        self.pipelined = pipelined;
     }
 
     /// Milliseconds as samples.
@@ -721,17 +765,16 @@ impl TimedPlan {
         tap.has(at - delay.max(needs) - self.samples(ms) - 64)
     }
 
-    /// The frame due at `due` (`period` long), `pictures` the times of the inputs' pictures:
-    /// what is heard from its first sample on, in the program and beside it, to the sound
-    /// thread.
+    /// The frame due at `due`, its pictures as late as `delays` says: what is heard from its
+    /// first sample on, in the program and beside it, to the sound thread.
     pub(super) fn plan(
         &mut self,
         sh: &Shared,
         s: &State,
         inputs: &BTreeMap<u32, Arc<Slot>>,
         scene_defs: &BTreeMap<u32, Vec<crate::scene::Item>>,
-        pictures: &BTreeMap<u32, i64>,
-        (due, period): (Instant, Duration),
+        delays: &Delays,
+        due: Instant,
     ) {
         while let Ok(gone) = self.timed.gone_rx.lock_ok().try_recv() {
             drop(gone);
@@ -743,8 +786,10 @@ impl TimedPlan {
         let due = timed.clock.at(mono_of(due)).now;
         let here = Instant::now();
         let at = sample_at(due, rate);
-        self.note_ages(inputs, pictures, (due / 100) as i64);
-        self.decide(sh, s, inputs, scene_defs, at);
+        let due = (due / 100) as i64;
+        self.note_ages(inputs, delays, due);
+        self.decide(sh, s, inputs, scene_defs, (at, delays, due));
+        self.note_previewed(s, inputs, scene_defs, (delays, due));
         // Its suppressors first: made here, where memory may be taken.
         if !s.audio_denoise {
             self.clean_sent = false;
@@ -756,11 +801,7 @@ impl TimedPlan {
             gain_db: s.gain_db,
             ftb: s.ftb_level,
             clean: s.audio_denoise,
-            pictures_ns: if self.pipelined {
-                period.as_nanos() as i64
-            } else {
-                0
-            },
+            pictures_ns: delays.leaves().as_nanos() as i64,
         };
         let mut heard = Vec::new();
         for h in &self.heard {
@@ -827,10 +868,9 @@ impl TimedPlan {
             .preview_out
             .as_ref()
             .is_some_and(|o| o.receivers() > 0)
-            && let Some(p) = s.preview
-            && let Some(&(id, _)) = sound_of(p, scene_defs, inputs).first()
+            && let Some((id, shift)) = self.previewed
         {
-            let heard = own(id, shift(id, self.frame));
+            let heard = own(id, shift);
             wanted.insert(Who::Preview, Side::plain(heard, true));
         }
         // The mixes: the program's sound, or what is routed to their own pair (§S.26).
@@ -839,7 +879,7 @@ impl TimedPlan {
         for (&id, mix) in &s.mixes {
             let pair = mix.slot + 1;
             let heard = if fed(&routes, pair) {
-                let held = LinedUp::of(s.delay_ms, pair_late(&routes, &said, pair));
+                let held = LinedUp::of(s.delay_ms, t.late_of(&routes, &said, pair));
                 let delay = self.placed(self.frame, held);
                 placed_at(t.routed_taps(pair), delay, 1.0).collect()
             } else {
@@ -917,24 +957,55 @@ impl TimedPlan {
         }
     }
 
+    /// How old input `id`'s pictures are in `bus` as this frame is `due`, 100 ns: its own, or
+    /// those in the scene or shot shown there, where these are others.
+    fn age_in(
+        &mut self,
+        bus: Bus,
+        id: u32,
+        inputs: &BTreeMap<u32, Arc<Slot>>,
+        (delays, due): (&Delays, i64),
+    ) -> Option<i64> {
+        let own = self.ages.get(&id).and_then(Lags::middle);
+        let there = match bus {
+            Bus::Program => &mut self.in_program,
+            Bus::Preview => &mut self.in_preview,
+        };
+        let Some((shown, picture)) = delays.in_bus(bus, id) else {
+            *there = AgeInBus::default();
+            return own;
+        };
+        let age = inputs.get(&id).and_then(|slot| age_of(slot, picture, due));
+        there.add((id, shown), picture, age).or(own)
+    }
+
+    /// Where the sound of the preview output is: with its loudest input's picture there.
+    fn note_previewed(
+        &mut self,
+        s: &State,
+        inputs: &BTreeMap<u32, Arc<Slot>>,
+        scene_defs: &BTreeMap<u32, Vec<crate::scene::Item>>,
+        now: (&Delays, i64),
+    ) {
+        let heard = s.preview.map(|p| sound_of(p, scene_defs, inputs));
+        let id = heard.and_then(|h| h.first().map(|h| h.0));
+        self.previewed = id.map(|id| {
+            let age = self.age_in(Bus::Preview, id, inputs, now);
+            let age = age.map(|age| in_samples(age, self.timed.rate));
+            let was = self.previewed.filter(|p| p.0 == id).map(|p| p.1);
+            (id, steady(was, age, self.near()).unwrap_or(self.frame))
+        });
+    }
+
     /// How old each input's picture is as this frame is `due` (on the timeline, 100 ns), by
     /// its sound's own numbers.
-    fn note_ages(
-        &mut self,
-        inputs: &BTreeMap<u32, Arc<Slot>>,
-        pictures: &BTreeMap<u32, i64>,
-        due: i64,
-    ) {
+    fn note_ages(&mut self, inputs: &BTreeMap<u32, Arc<Slot>>, delays: &Delays, due: i64) {
         let (rate, near) = (self.timed.rate, self.near());
         self.own.retain(|id, _| inputs.contains_key(id));
         self.ages.retain(|id, _| inputs.contains_key(id));
         for (&id, slot) in inputs {
-            let picture = pictures.get(&id).copied().unwrap_or(0);
-            let age = (picture != 0)
-                .then(|| slot.sound.tap.lock_ok().as_ref()?.on_timeline(picture))
-                .flatten()
-                .map(|at| due - at)
-                .filter(|age| (AGE_LEAST..=AGE_MOST).contains(age));
+            let picture = delays.time(id);
+            let age = age_of(slot, picture, due);
             let ages = self.ages.entry(id).or_default();
             ages.add(picture, age);
             let age = ages.middle().map(|age| in_samples(age, rate));
@@ -957,7 +1028,7 @@ impl TimedPlan {
         s: &State,
         inputs: &BTreeMap<u32, Arc<Slot>>,
         scene_defs: &BTreeMap<u32, Vec<crate::scene::Item>>,
-        at: SampleNo,
+        (at, delays, due): (SampleNo, &Delays, i64),
     ) {
         let rate = self.timed.rate;
         let routes = routes_of(sh);
@@ -975,7 +1046,7 @@ impl TimedPlan {
         // heard, a small change of its age moves nothing.
         let lead = lead_of(self.lead, &from, |id| from.iter().any(|h| h.0 == id));
         let age = lead
-            .and_then(|id| self.ages.get(&id)?.middle())
+            .and_then(|id| self.age_in(Bus::Program, id, inputs, (delays, due)))
             .map(|age| in_samples(age, rate));
         let was = (self.shift, lead == self.lead);
         let shift = shift_of(age, was, (sounding, self.near()), self.frame);
@@ -987,7 +1058,8 @@ impl TimedPlan {
         };
         let coming: Vec<Heard> = match source {
             Takes::Routed => {
-                let late = pair_late(&routes, &sh.routing.desk_late.lock_ok(), 0);
+                let said = sh.routing.desk_late.lock_ok().clone();
+                let late = self.timed.late_of(&routes, &said, 0);
                 vec![alone(LinedUp::of(s.delay_ms, late))]
             }
             Takes::Card => vec![Heard {
@@ -1047,6 +1119,9 @@ fn placed_at(taps: Vec<Arc<Tap>>, delay: i64, level: f32) -> impl Iterator<Item 
 }
 
 #[cfg(test)]
+mod paths;
+
+#[cfg(test)]
 mod tests {
     use super::super::timed_clock::Moment;
     use super::*;
@@ -1064,9 +1139,11 @@ mod tests {
                 grade: Grade::Measured,
                 late_least_ns: None,
                 way_or_clock_ns: None,
-                left_out: 0,
+                left_out: 3,
+                beside: 329,
                 net_ns,
                 net_learned_ns,
+                safety_ns: 1_150_000,
                 dead: DeadMoments {
                     count: 2,
                     longest_ns: 701_500_000,
@@ -1078,6 +1155,7 @@ mod tests {
             clock_json((json!({"source": "CAM (1)"}), "Cam".into()), &trusted)
         };
         let short = of(5_000_000, 18_000_000);
+        assert_eq!(short["safety_ms"], json!(1.15));
         assert_eq!(
             (&short["wait_set_ms"], &short["wait_needs_ms"]),
             (&json!(5.0), &json!(18.0))
@@ -1085,6 +1163,11 @@ mod tests {
         assert_eq!(
             (&short["dead_moments"], &short["longest_dead_ms"]),
             (&json!(2), &json!(701.5))
+        );
+        // (What was lost is told apart from what was only placed by something else.)
+        assert_eq!(
+            (&short["clock_left_out"], &short["clock_beside"]),
+            (&json!(3), &json!(329))
         );
         let enough = of(18_000_000, 18_000_000);
         assert!(enough.get("wait_set_ms").is_none() && enough.get("wait_needs_ms").is_none());
@@ -1112,8 +1195,8 @@ mod tests {
 
     impl Camera {
         /// What has arrived by `at` goes to its input's `slot`, as the input's thread does it,
-        /// and to the times of the `pictures`.
-        fn until(&mut self, at: &Moment, slot: &Slot, pictures: &mut BTreeMap<u32, i64>) {
+        /// the time of its picture too.
+        fn until(&mut self, at: &Moment, slot: &Slot) {
             loop {
                 let late = Ns::from(self.late_ms[self.sent % 5]) * 1_000_000;
                 if start_of(self.next + 1_600, RATE) + late > at.now {
@@ -1129,7 +1212,7 @@ mod tests {
                 }
                 let came = idn_open_protocol::ptp::mono_ns();
                 slot.sound.came_mono.store(came, Ordering::Relaxed);
-                pictures.insert(self.id, stamp);
+                slot.pics.store.lock_ok().set_time(stamp);
                 self.next += 1_600;
                 self.sent += 1;
             }
@@ -1191,7 +1274,6 @@ mod tests {
         state.last_stage.on = false;
         // Four seconds to learn the paths, then a cut every half second.
         let (first_cut, apart, last) = (120u32, 15, 210);
-        let mut pictures = BTreeMap::new();
         let mut frame = 0u32;
         let (mut cuts, mut missing) = (Vec::new(), 0u64);
         let (mut began, mut sound) = (None::<SampleNo>, Vec::<f32>::new());
@@ -1199,7 +1281,7 @@ mod tests {
             let now = Duration::from_micros(500) * half_ms;
             let at = t.clock.at(mono + now.as_nanos() as i64);
             for c in &mut cameras {
-                c.until(&at, &inputs[&c.id], &mut pictures);
+                c.until(&at, &inputs[&c.id]);
             }
             let due = period * frame;
             if due <= now {
@@ -1215,8 +1297,10 @@ mod tests {
                     cuts.push((place(due), cameras[from].level, cameras[1 - from].level));
                 }
                 let none = BTreeMap::new();
-                let due = (start + due, period);
-                p.plan(&sw.shared, &state, &inputs, &none, &pictures, due);
+                let pictures = Pictures::now(&inputs);
+                let buses = [state.program, None];
+                let delays = Delays::of(&pictures, Duration::ZERO, buses, |_| MadeOf::ThisFrame);
+                p.plan(&sw.shared, &state, &inputs, &none, &delays, start + due);
                 frame += 1;
             }
             let mut mix = t.mix.lock_ok();
@@ -1253,6 +1337,51 @@ mod tests {
         assert!(steepest < 0.3 / 480.0 * 1.5, "a step of {steepest}");
         let then: u64 = cameras.iter().map(Camera::missing).sum();
         assert_eq!(then, missing, "sound that was not there in time");
+    }
+
+    /// A cut to a scene that isn't drawn yet: the program stays with the camera before, and is
+    /// heard with it. Its sound changes over in the frame that shows the scene, not at the cut.
+    #[test]
+    fn the_sound_of_a_scene_comes_with_its_picture() {
+        use crate::scene::{Item, ItemSource};
+        let (sw, inputs, ids) = taken_out("SoundWithItsScene", (320, 180), |sw| {
+            let add = |n| sw.add_input(n, Source::Feed).unwrap();
+            vec![add("First"), add("Second"), add("Scene")]
+        });
+        let [first, second, scene] = ids[..] else {
+            panic!("three inputs")
+        };
+        let half = |x| Item {
+            source: ItemSource::Input(second),
+            rect: (x, 0.0, 0.5, 1.0),
+            ..Default::default()
+        };
+        let defs = BTreeMap::from([(scene, vec![half(0.0), half(0.5)])]);
+        let period = Duration::from_millis(40);
+        let mut p = TimedPlan::new(Arc::new(Timed::new(RATE)), period);
+        let mut state = sw.shared.state.lock_ok().clone();
+        state.audio = AudioSource::FollowProgram;
+        let mut on_program = OnProgram::default();
+        let start = Instant::now();
+        for k in 0..10u32 {
+            // (Put on at frame 3, drawn from frame 5 on.)
+            state.program = Some(if k < 3 { first } else { scene });
+            let has = |id: u32| id != scene || k >= 5;
+            let due = start + period * k;
+            let at = (due, Duration::from_millis(500));
+            let pics = Pictures::pick(&inputs, due, period);
+            let said = on_program.said(&state, |bus| bus, |_| true, has, at);
+            let buses = [said.program, None];
+            let delays = Delays::of(&pics, Duration::ZERO, buses, |_| MadeOf::ThisFrame);
+            p.plan(&sw.shared, &said, &inputs, &defs, &delays, due);
+            let mut shown = state.clone();
+            on_program.hold(&mut shown, state.program, |_| true, has, at);
+            let is_scene = shown.program == Some(scene);
+            assert_eq!(is_scene, k >= 5, "frame {k}");
+            let heard = |id: u32| p.heard.iter().any(|h| h.part == Part::Input(id));
+            let both = (heard(first), heard(second));
+            assert_eq!(both, (!is_scene, is_scene), "frame {k}");
+        }
     }
 
     /// A frame the clock gets to late is planned for the place it was due at, which is the
@@ -1389,6 +1518,63 @@ mod tests {
             assert_eq!(of(100, 20.0), 3_840);
             assert_eq!(of(0, 20.0), -960);
         }
+    }
+
+    /// The same sound of a desk, its numbers on the switcher's clock and on another: by the
+    /// numbers the desk's last stage is off its place already, by its arrival it is not. With
+    /// what the desk says of it both are heard at one place; without that, the second was heard
+    /// later by the last stage.
+    #[test]
+    fn a_desks_last_stage_is_off_its_sounds_place_on_any_clock() {
+        const HERE: Counts = Counts::Site(7);
+        const DESK: &str = "A (Desk)";
+        let (block, stage) = (256i64, 48i64);
+        let zero = 1_000 * i64::from(RATE);
+        // (Through nothing once in 960 samples, upwards and slowly.)
+        let sound = |n: SampleNo| (n.rem_euclid(960) - 480) as f32 / 480.0;
+        let routes = [Route {
+            ch: 0,
+            tx: DESK.into(),
+            tx_ch: 0,
+        }];
+        let told = parse_late("<idn_late ms=\"0,0\" last=\"1\"/>").unwrap();
+        let said = DeskLate::from([(DESK.to_owned(), told)]);
+        // Where a moment of it is heard: by its numbers' trust, without and with the last stage.
+        let heard = |clock: Counts, ahead: i64| {
+            let t = Arc::new(Timed::new(RATE));
+            let mut source = t.source();
+            for k in 0..1_000 {
+                let from = zero + k * block;
+                let x: Vec<f32> = (from..from + block).map(|n| sound(n - stage)).collect();
+                let added = length_ns(block + stage, RATE) as u32;
+                let account = Account::taken(from - stage + ahead, RATE, clock).after(added);
+                let at = Moment::plain(start_of(from + block, RATE), HERE);
+                source.arrived(Some(&account), RATE, None, [&x, &x], &at);
+            }
+            let tap = source.tap();
+            let grade = tap.trusted().expect("told").grade;
+            t.routed.lock_ok().insert((DESK.into(), 0), source);
+            let from = zero + 250 * 960;
+            let x = tap.left(from, 960).expect("there");
+            let up = |w: &[f32]| w[0] <= 0.0 && w[1] > 0.0 && w[1] - w[0] < 0.01;
+            let place = from + x.windows(2).position(up).expect("through nothing") as i64;
+            let p = TimedPlan::new(t.clone(), Duration::from_millis(40));
+            let of = |late_ms| place + p.placed(p.frame, LinedUp::of(100, late_ms));
+            (grade, of(0.0), of(t.late_of(&routes, &said, 0)))
+        };
+        let (grade, before, now) = heard(HERE, 0);
+        assert_eq!(
+            (grade, now),
+            (Grade::Measured, before),
+            "nothing more is off"
+        );
+        let (grade, other_before, other_now) = heard(Counts::Site(99), 1_000_000);
+        assert_eq!(grade, Grade::Estimated);
+        // (By its arrivals: to some samples.)
+        let apart = other_before - before;
+        assert!((apart - stage).abs() <= 8, "{apart} samples without it");
+        let apart = other_now - now;
+        assert!(apart.abs() <= 8, "{apart} samples apart");
     }
 
     /// A stretch handed on later than allowed is counted; the worst is known either way.

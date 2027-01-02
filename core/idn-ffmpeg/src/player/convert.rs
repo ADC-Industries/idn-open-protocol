@@ -2,6 +2,8 @@
 //! stills, rotation.
 
 use super::*;
+use idn_open_protocol::api::SendError;
+use idn_open_protocol::picture::sizes_only;
 use idn_open_protocol::shq::Plane16;
 
 /// [`to_planar`] from a mapped GPU surface (`uncached`, [`Frame::mapped`]) or memory.
@@ -34,8 +36,10 @@ pub(super) fn to_planar_from(
             planes: Arc::new(planes),
             timestamp: None,
             timecode: None,
+            own_clock: false,
             audio: None,
             coded,
+            color: None,
         });
     }
     let layout = if alpha {
@@ -84,8 +88,10 @@ pub(super) fn to_planar_from(
         planes: Arc::new(planes),
         timestamp: None,
         timecode: None,
+        own_clock: false,
         audio: None,
         coded,
+        color: None,
     })
 }
 
@@ -127,8 +133,10 @@ pub(crate) fn screen_to_planar(
         planes: Arc::new(planes),
         timestamp: None,
         timecode: None,
+        own_clock: false,
         audio: None,
         coded: None,
+        color: None,
     })
 }
 
@@ -210,8 +218,10 @@ pub(super) fn still_planar(f: FrameRef) -> io::Result<PlanarFrame> {
         planes: Arc::new(planes),
         timestamp: None,
         timecode: None,
+        own_clock: false,
         audio: None,
         coded: None,
+        color: None,
     })
 }
 
@@ -254,7 +264,9 @@ pub(super) fn first_picture<T>(
         },
         None => {
             let mut d = Demuxer::open(&path)?;
-            d.set_read_timeout(Some(address_wait()));
+            if let Some(l) = limits {
+                d.set_read_most(l.bytes);
+            }
             d
         }
     };
@@ -293,7 +305,29 @@ pub(super) fn first_picture<T>(
             None => Ok(None),
         }
     };
-    while let Some(p) = demux.read()? {
+    // (An address has so long for all of it, however little it sends at a time.)
+    let wait = path.contains("://").then(address_wait);
+    let begun = std::time::Instant::now();
+    let late = |w: Duration| {
+        let why = format!("{shown}: no picture came within {} s", w.as_secs());
+        io::Error::new(io::ErrorKind::TimedOut, why)
+    };
+    loop {
+        if let Some(w) = wait {
+            let left = w.saturating_sub(begun.elapsed());
+            if left.is_zero() {
+                return Err(late(w));
+            }
+            demux.set_read_timeout(Some(left));
+        }
+        let p = match (demux.read(), wait) {
+            (Err(e), Some(w)) if e.kind() == io::ErrorKind::TimedOut => return Err(late(w)),
+            (Err(e), Some(_)) => return Err(io::Error::new(e.kind(), format!("{shown}: {e}"))),
+            (r, _) => r?,
+        };
+        let Some(p) = p else {
+            break;
+        };
         if p.stream != v_idx {
             continue;
         }
@@ -323,16 +357,17 @@ pub fn still_rgba(path: impl AsRef<Path>) -> io::Result<(usize, usize, Vec<u8>)>
     first_picture(path, None, None, still_rgba_of)
 }
 
-/// A picture to send: 8 bits a sample, and the same planes above that beside it when it
-/// goes out so ([`Output::send_planes_precise`]).
+/// A picture to send: its planes in 8 bits a sample, or, when it goes out above that
+/// ([`Output::send_planes_precise`]), in `precise` alone, the frame's having their sizes and
+/// no samples (the output makes 8 bits for whoever takes no more).
 #[derive(Clone)]
-pub(super) struct Sent {
-    pub(super) frame: PlanarFrame,
-    pub(super) precise: Option<Arc<Vec<Plane16>>>,
+pub(crate) struct Sent {
+    pub(crate) frame: PlanarFrame,
+    pub(crate) precise: Option<Arc<Vec<Plane16>>>,
 }
 
 impl Sent {
-    /// The memory its planes take, bytes, at both depths.
+    /// The memory its planes take, bytes.
     pub(super) fn bytes(&self) -> usize {
         let eight: usize = self.frame.planes.iter().map(|p| p.data.len()).sum();
         let sixteen: usize = self
@@ -342,6 +377,14 @@ impl Sent {
             .map(|p| 2 * p.data.len())
             .sum();
         eight + sixteen
+    }
+
+    /// Handed to `out`, in the bits it has.
+    pub(crate) fn go(self, out: &Output) -> Result<(), SendError> {
+        match self.precise {
+            Some(p) => out.send_planes_precise(self.frame, p),
+            None => out.send_planes(self.frame),
+        }
     }
 }
 
@@ -357,7 +400,7 @@ impl From<PlanarFrame> for Sent {
 /// The bits a sample pictures of `format` go out with: 10 from one of 10 bits or more when
 /// `ten_bit` says so, else 8. RGB is made 8-bit Y'CbCr here, and a picture with alpha goes
 /// out as SHQ7, which receivers take in 8 bits: 8 for both.
-pub(super) fn sent_bits(format: ff::AVPixelFormat, ten_bit: bool) -> u8 {
+pub(crate) fn sent_bits(format: ff::AVPixelFormat, ten_bit: bool) -> u8 {
     let (depth, alpha) = crate::media::depth_of(format);
     if ten_bit && depth >= 10 && !alpha && !crate::ffi::is_rgb(format) {
         10
@@ -367,25 +410,27 @@ pub(super) fn sent_bits(format: ff::AVPixelFormat, ten_bit: bool) -> u8 {
 }
 
 /// Whether the pictures of `out` may go out in 10 bits: wanted, not switched off for the
-/// whole program, and not against the application's own description of them.
-pub(super) fn may_send_ten(out: &Output, wanted: bool, own_colour: bool) -> bool {
+/// whole program, and not against the application's own description of them (`own_colour`:
+/// there is none, the output is described as its pictures are).
+pub(crate) fn may_send_ten(out: &Output, wanted: bool, own_colour: bool) -> bool {
     wanted
         && idn_common::switches::on("IDN_PLAYER_10BIT")
         && (own_colour || out.color_info().bits > 8)
 }
 
-/// How a player's pictures are made ready to send: turned by `rotation` degrees
-/// ([`rotated`]), in 10 bits where they have them and `ten_bit` ([`sent_bits`]).
+/// How decoded pictures (a player's, a stream's, a camera's) are made ready to send: turned by
+/// `rotation` degrees ([`rotated`]), in 10 bits where they have them and `ten_bit`
+/// ([`sent_bits`]).
 #[derive(Clone, Copy)]
-pub(super) struct Make {
-    pub(super) rotation: u16,
-    pub(super) ten_bit: bool,
+pub(crate) struct Make {
+    pub(crate) rotation: u16,
+    pub(crate) ten_bit: bool,
 }
 
 impl Make {
     /// A decoded picture from memory or a mapped GPU surface (`uncached`), ready to send.
     /// The layout is [`to_planar`]'s at either depth.
-    pub(super) fn sent(
+    pub(crate) fn sent(
         self,
         f: FrameRef,
         scaler: &mut Option<Scaler>,
@@ -436,11 +481,13 @@ impl Make {
                 layout,
                 width: w,
                 height: h,
-                planes: Arc::new(planes.iter().map(Plane16::to_8bit).collect()),
+                planes: Arc::new(sizes_only(&layout.plane_sizes(w, h))),
                 timestamp: None,
                 timecode: None,
+                own_clock: false,
                 audio: None,
                 coded,
+                color: None,
             },
             precise: Some(Arc::new(planes.into())),
         })

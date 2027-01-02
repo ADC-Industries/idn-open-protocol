@@ -134,6 +134,58 @@ fn the_cap_holds_and_trouble_slows_the_right_transfers() {
     );
 }
 
+/// A transfer that fills a path of 10 Mbit/s for `secs`, on made-up time; `base`: the path's
+/// round trip at a time, with nothing waiting. For each round trip: when, as it is smoothed,
+/// and the window in packets.
+fn a_transfer(secs: u64, base: impl Fn(Duration) -> Duration) -> Vec<(Duration, Duration, u64)> {
+    const RATE: f64 = 1_250_000.0;
+    const PACKET: u64 = 1200;
+    let t0 = Instant::now();
+    let mut c = Ledbat::new(t0, PACKET);
+    let (mut now, mut smoothed) = (Duration::ZERO, base(Duration::ZERO));
+    let mut out = Vec::new();
+    while now < Duration::from_secs(secs) {
+        let window = c.window();
+        // What is more than the path holds waits before it.
+        let trip = base(now).max(Duration::from_secs_f64(window as f64 / RATE));
+        // Every second packet is acknowledged.
+        let acks = (window / (2 * PACKET)).max(1);
+        for _ in 0..acks {
+            now += trip / acks as u32;
+            smoothed = (smoothed * 7 + trip) / 8;
+            let at = t0 + now;
+            c.acked(at, at, window / acks, false, smoothed);
+        }
+        out.push((now, smoothed, c.window() / PACKET));
+    }
+    out
+}
+
+/// A path whose delay rose for good isn't taken for one long queue for the rest of the
+/// connection, which left the transfer two packets a round trip.
+#[test]
+fn a_transfer_gets_its_speed_back_on_a_path_that_became_longer() {
+    let secs = Duration::from_secs;
+    let trips = a_transfer(300, |t| {
+        Duration::from_millis(if t < secs(30) { 10 } else { 200 })
+    });
+    let window = |at: u64| trips.iter().find(|t| t.0 >= secs(at)).unwrap().2;
+    assert_eq!(window(90), 2, "counted as queueing first");
+    // 200 ms of the path hold 208 packets.
+    assert!(window(290) > 150, "{} packets", window(290));
+}
+
+/// The queue a long transfer keeps itself is not taken for the path's delay as time goes by:
+/// it stays within its target (and would grow by that every few minutes).
+#[test]
+fn the_queue_of_a_long_transfer_does_not_grow() {
+    let trips = a_transfer(1200, |_| Duration::from_millis(10));
+    let most = trips.iter().map(|t| t.1).max().unwrap();
+    assert!(most < Duration::from_millis(50), "{most:?}");
+    let (.., window) = trips.last().unwrap();
+    assert!(*window > 20, "{window} packets: it goes on");
+}
+
 #[test]
 fn the_tcp_retry_setting_is_kept_within_a_second_and_a_day() {
     assert_eq!(tcp_retry_from(None), TCP_RETRY);

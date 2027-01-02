@@ -83,7 +83,9 @@ pub enum Event {
     /// [`Client`](crate::Client) is needed (after enrolling again, for a refused one).
     /// ([`Client::close`](crate::Client::close) sends none: no event follows it.)
     Closed { why: String },
-    /// App data the site's program pushed.
+    /// App data the site's program pushed: each once. A push made while the link was lost
+    /// comes with the next one, within the site's `data_keep_s` (60 s). The library
+    /// acknowledges it once the event callback has returned.
     Data { topic: String, payload: Payload },
     /// Any other server message, whole (`members`, `presence`, `ring`, `call`, …). A
     /// `members` has `who`, `{name, key, dispatch}` for each of its names; `presence`'s

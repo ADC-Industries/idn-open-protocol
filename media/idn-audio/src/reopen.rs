@@ -52,6 +52,9 @@ impl Reopen {
         if !lost {
             self.lost_since = None;
             self.wait.reset();
+            // (Not the wait set by the try that worked: lost again, it is tried after
+            // `lost_for` and not up to a minute later.)
+            self.next = now;
             return false;
         }
         if !moved && now.duration_since(self.opened) < START_GRACE {
@@ -129,5 +132,24 @@ mod tests {
         assert!(r.say("gone"));
         assert!(!r.say("gone"));
         assert!(r.say("back"));
+    }
+
+    #[test]
+    fn a_card_lost_again_after_it_came_back_is_tried_as_soon_as_the_first_time() {
+        let mut r = Reopen::default();
+        // Lost, and tried several times: the wait grows.
+        for _ in 0..4 {
+            r.lost_since = Some(Instant::now() - LOST_FOR);
+            r.next = Instant::now();
+            assert!(r.due(true, true));
+        }
+        assert!(r.next > Instant::now() + LOST_FOR * 2);
+        // The last try worked: it runs.
+        r.opened();
+        assert!(!r.due(false, true));
+        // Lost again, for LOST_FOR: due, not after the wait the last try left.
+        assert!(!r.due(true, true));
+        r.lost_since = Some(Instant::now() - LOST_FOR);
+        assert!(r.due(true, true));
     }
 }

@@ -55,6 +55,10 @@ pub struct NetworkSource {
     /// Its channel count where the site knows it.
     #[serde(default)]
     pub channels: Option<u64>,
+    /// Where it was found: `site` (the Discovery Server's list) or `local_network` (mDNS; in a
+    /// site, as the list doesn't have the name: it gets none of the site's encryption).
+    #[serde(default)]
+    pub found_by: String,
 }
 
 /// A transmitter of this machine.

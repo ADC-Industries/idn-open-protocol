@@ -13,15 +13,30 @@ use idn_sound::moment::{Moment, Moments};
 use idn_sound::needs::Needs;
 use idn_sound::play::{Edge, PlaySettings};
 use idn_sound::ring::ring;
+use idn_sound::safety::Safety;
 use idn_sound::still::Still;
 use idn_sound::take::TakeSettings;
 use idn_sound::time::{Account, Clock, Ns, Trip, length_ns};
 use idn_sound::together::SoundEnd;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
-/// What is allowed on top of what a path is known and found to need, in nanoseconds.
-const SAFETY_NS: i64 = 300_000;
+/// What a path is given on top of what it is known and found to need, in a program that has no
+/// setting of its own for it: `IDN_SOUND_SAFETY_PCT`, the share of what it needs itself in hundredths,
+/// else the usual one. Read once.
+pub fn usual_safety() -> Safety {
+    static USUAL: OnceLock<Safety> = OnceLock::new();
+    *USUAL
+        .get_or_init(|| safety_from(idn_common::switches::value("IDN_SOUND_SAFETY_PCT").as_deref()))
+}
+
+/// [`usual_safety`] for what the variable says. What is no possible share counts as not set.
+fn safety_from(says: Option<&str>) -> Safety {
+    let pct = says.and_then(|v| v.trim().parse().ok());
+    pct.filter(|pct| *pct <= Safety::MOST_PCT)
+        .map_or_else(Safety::default, Safety::of_pct)
+}
+
 /// How often a card taken for the leading one may have its frames set anew before it is
 /// taken for a card of its own.
 const MOST_MOVES: u64 = 8;
@@ -370,6 +385,8 @@ pub struct TimedIn {
     /// end counts it.
     wait: NetWait,
     net_waits: u64,
+    /// What it is given on top of what its path needs.
+    safety: Safety,
     /// [`Shared::overstated`] as last seen here.
     overstated: u64,
     /// What is allowed for the network, and what its arrivals ask for, in nanoseconds.
@@ -450,6 +467,7 @@ impl TimedIn {
             own_ns: 0,
             wait: NetWait::Auto,
             net_waits: 0,
+            safety: usual_safety(),
             overstated: 0,
             network_ns: None,
             still: None,
@@ -547,6 +565,12 @@ impl TimedIn {
     /// ([`idn_sound::together::Together::set_wait`]).
     pub fn set_wait(&mut self, wait: NetWait) {
         self.wait = wait;
+    }
+
+    /// What its path is given on top of what it is known and found to need, from the next
+    /// block on ([`usual_safety`] until this is said).
+    pub fn set_safety(&mut self, safety: Safety) {
+        self.safety = safety;
     }
 
     /// What is allowed for the network, and what would be if nothing were set
@@ -836,7 +860,7 @@ impl TimedIn {
         net.lay_here(lay_ns);
         net.arrived(account, &channels[..used], now, clock);
         self.shared.dead.tell(net.dead_moments());
-        let needs = net.needs(now).with(Part::Safety, SAFETY_NS);
+        let needs = self.safety.on(net.needs(now), net.wait());
         self.network_ns = Some((needs.part(Part::Network), net.own_need(now)));
         let (wrote, net_anew) = (net.wrote(), net.taken_anew());
         let waits = net.waits_anew();

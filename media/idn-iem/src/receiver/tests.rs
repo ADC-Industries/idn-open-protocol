@@ -39,6 +39,15 @@ fn configs_from_json() {
     assert!(wait(json!("never"), Value::Null).is_err());
     assert!(wait(json!("fixed"), json!(1001)).is_err());
     assert!(wait(json!("fixed"), json!(-1)).is_err());
+    // What is waited on top, a share of the delay.
+    let share = |pct: Value| {
+        let v = json!({"desk": "x", "net_safety_pct": pct});
+        Config::from_json(&v).map(|c| c.net_safety_pct)
+    };
+    assert_eq!(share(Value::Null).unwrap(), 5);
+    assert_eq!(share(json!(0)).unwrap(), 0);
+    assert_eq!(share(json!(50)).unwrap(), 50);
+    assert!(share(json!(51)).is_err() && share(json!("5")).is_err());
     assert!(Config::from_json(&json!({})).is_err());
 }
 
@@ -636,6 +645,40 @@ fn auto_stays_on_multicast_after_a_gap() {
     core.net.lock_ok().subscribed_at = Some(Instant::now() - Duration::from_secs(10));
     core.tick();
     assert_eq!(core.net.lock_ok().transport, Transport::Unicast);
+}
+
+/// Asked for multicast only, a group that falls silent while the desk answers is joined
+/// again, each time anew after a while; one that is heard isn't.
+#[test]
+fn a_silent_group_is_joined_again() {
+    let desk = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let rx = bare(&desk);
+    let core = &rx.core;
+    let long_ago = Instant::now() - Duration::from_secs(10);
+    let joined = Arc::new(AtomicBool::new(false));
+    {
+        let now = Instant::now();
+        let mut n = core.net.lock_ok();
+        n.asked = Transport::Multicast;
+        n.transport = Transport::Multicast;
+        n.group = Some((Ipv4Addr::new(239, 1, 2, 3), 29_400));
+        n.keepalive = Duration::from_secs(60);
+        n.timeout = Duration::from_secs(60);
+        n.session = Session::Ok;
+        n.last_reply = Some(now);
+        n.subscribed_at = Some(long_ago);
+        n.mcast_audio_at = Some(now);
+        // A thread standing for the group's.
+        n.mcast = Some((joined.clone(), std::thread::spawn(|| {})));
+    }
+    core.tick();
+    assert!(!joined.load(Ordering::Relaxed), "it is heard");
+    core.net.lock_ok().mcast_audio_at = Some(long_ago);
+    core.tick();
+    assert!(joined.swap(false, Ordering::Relaxed), "left, to join again");
+    assert_eq!(core.net.lock_ok().transport, Transport::Multicast);
+    core.tick();
+    assert!(!joined.load(Ordering::Relaxed), "it has its time first");
 }
 
 /// Auto, fallen back to unicast as the desk went away: the desk back with another flow and

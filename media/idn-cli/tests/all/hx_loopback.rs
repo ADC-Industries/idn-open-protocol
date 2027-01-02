@@ -707,6 +707,7 @@ fn hx_colour_comes_from_the_bitstream_tags() {
                 full_range: self.0,
                 matrix: self.1,
                 pts: None,
+                ..Default::default()
             }))
         }
     }

@@ -12,7 +12,7 @@ use idn_ffmpeg::player::{FilePlayer, PlayerConfig, PlayerState};
 use idn_open_protocol::api::{
     AudioBlock, Output, OutputConfig, Publisher, PublisherConfig, VideoFrame,
 };
-use idn_open_protocol::codec::{Codec, CodecInput, CodecUse, EncoderFactory};
+use idn_open_protocol::codec::{Codec, CodecInput, CodecUse, DecoderFactory, EncoderFactory};
 use idn_open_protocol::color::AlphaMode;
 use idn_open_protocol::input::{Input, InputConfig, InputEvent};
 use idn_open_protocol::link::LinkConfig;
@@ -280,7 +280,8 @@ fn an_h264_file_passes_through_and_mpeg2_is_decoded() {
     drop(inputs);
     drop(player);
 
-    // MPEG-2 (FFmpeg's own encoder): decoded; SpeedHQ, and H.264 from the GPU.
+    // MPEG-2 (FFmpeg's own encoder): decoded; SpeedHQ, and from the GPU the best codec that
+    // both ends can do.
     let mpeg2 = d.join("old.mkv");
     let ok = std::process::Command::new("ffmpeg")
         .args([
@@ -321,7 +322,16 @@ fn an_h264_file_passes_through_and_mpeg2_is_decoded() {
     let inputs = [input(port, Some(ff.clone())), input(port, None)];
     let got = watch(&inputs, 2.5);
     println!("{got:?}");
-    assert!(got[0].0.get("H264").copied().unwrap_or(0) > 40, "{got:?}");
+    let encodes = EncoderFactory::codecs(&*ff);
+    let best = DecoderFactory::codecs(&*ff)
+        .into_iter()
+        .find(|c| encodes.contains(c))
+        .expect("a codec both ends can do");
+    let name = String::from_utf8_lossy(&best.fourcc()).into_owned();
+    assert!(
+        got[0].0.get(&name).copied().unwrap_or(0) > 40,
+        "{name}: {got:?}"
+    );
     let os = player.output().stats();
     assert!(os.codec_passed == 0 && os.codec_encoded > 40, "{os:?}");
     assert!(got[1].0.get("SHQ2").copied().unwrap_or(0) > 45, "{got:?}");
@@ -1002,6 +1012,146 @@ fn a_10_bit_file_plays_in_10_bits() {
             .filter(|s| y.data[80 * y.width + s * 16 + 8].abs_diff((400 + *s as u16) << 6) < 32)
             .count();
         assert_eq!(exact, 20, "every 10-bit level");
+    }
+}
+
+/// A file's pictures kept on the GPU have the samples those going through memory have: 10
+/// bits as 16 bits a sample, or rounded there with the setting off, and 8 bits as 8; and
+/// they are described alike.
+#[cfg(all(feature = "gpu", target_os = "linux"))]
+#[test]
+fn a_files_pictures_on_the_gpu_are_those_through_memory() {
+    use idn_ffmpeg::DecoderChoice;
+    use idn_open_protocol::api::TappedFrame;
+    use idn_open_protocol::color::Transfer;
+    use idn_open_protocol::gpu::{ReadBuffers, open_device};
+    use idn_open_protocol::picture::Depth;
+    // Above 1080p: 4:2:0 both ways. Each picture is two 8-bit levels from the one before.
+    const PICTURES: usize = 6;
+    let Some(hand) = open_device("player test", false) else {
+        idn_common::testing::skip("gpu", "no GPU here");
+        return;
+    };
+    let d = dir("a_files_pictures_on_the_gpu");
+    let ff = Arc::new(Ffmpeg::probe());
+    for (format, ten_bit) in [
+        ("yuv420p10le", true),
+        ("yuv420p10le", false),
+        ("yuv420p", true),
+    ] {
+        let what = format!("{format}, ten_bit {ten_bit}");
+        let deep = format == "yuv420p10le";
+        let path = d.join(format!("{format}.mkv"));
+        // (Levels for 10 bits; an 8-bit file's are a quarter of them.)
+        let by = if deep { 1 } else { 4 };
+        let graph = format!(
+            "color=black:s=2560x1440:r=10,format={format},\
+             geq=lum='(64+X/4+8*N)/{by}':cb='(400+X/8)/{by}':cr='(600-Y/8)/{by}',\
+             setparams=range=tv:color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc"
+        );
+        let made = path.exists()
+            || std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", &graph])
+                .args(["-frames:v", &PICTURES.to_string()])
+                .args(["-c:v", "libx265", "-preset", "ultrafast"])
+                .args(["-x265-params", "lossless=1:log-level=none"])
+                .arg(&path)
+                .status()
+                .is_ok_and(|s| s.success());
+        if !made {
+            idn_common::testing::skip("ffmpeg", "no ffmpeg with libx265 here");
+            return;
+        }
+        let p = publisher();
+        // The first `n` pictures `take` keeps, played with `decoder`, or fewer in `secs`.
+        let play = |decoder: DecoderChoice, n: usize, secs: u64, take: fn(&TappedFrame) -> bool| {
+            let player = FilePlayer::open(
+                &p,
+                OutputConfig {
+                    port: free_port(),
+                    ..OutputConfig::new("Kept")
+                },
+                &path,
+                ff.clone(),
+                PlayerConfig {
+                    looped: true,
+                    pass_through: false,
+                    remember_decoder: false,
+                    decoder: Some(decoder),
+                    ten_bit,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            if decoder == DecoderChoice::Gpu {
+                player.use_gpu(Some(hand.clone()));
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _tap = player.output().tap_gpu_precise_while(
+                || true,
+                move |f: &TappedFrame| {
+                    if f.width > 0 && take(f) {
+                        let _ = tx.send(f.clone());
+                    }
+                },
+            );
+            let end = Instant::now() + Duration::from_secs(secs);
+            let mut got = Vec::new();
+            while got.len() < n
+                && let Ok(f) = rx.recv_timeout(end.saturating_duration_since(Instant::now()))
+            {
+                got.push(f);
+            }
+            got
+        };
+        // Planes of 16 bits a sample, an 8-bit `v` as `v << 8`.
+        let kept = ReadBuffers::default();
+        let samples = |f: &TappedFrame| -> Vec<Vec<u16>> {
+            match (&f.gpu, &f.precise) {
+                (Some(g), _) => g.read_planes16_kept(&hand, &kept).unwrap(),
+                (None, Some(p)) => p.iter().map(|p| p.data.clone()).collect(),
+                (None, None) => {
+                    let up =
+                        |d: &[u8]| -> Vec<u16> { d.iter().map(|v| u16::from(*v) << 8).collect() };
+                    f.planes.iter().map(|p| up(&p.data)).collect()
+                }
+            }
+        };
+        // Every picture of the file, whichever comes first.
+        let memory = play(DecoderChoice::Software, PICTURES + 1, 30, |f| {
+            f.gpu.is_none()
+        });
+        assert_eq!(
+            memory.len(),
+            PICTURES + 1,
+            "{what}: pictures through memory"
+        );
+        let memory: Vec<_> = memory.iter().map(|f| (samples(f), f.color)).collect();
+        let there = play(DecoderChoice::Gpu, 3, 8, |f| f.gpu.is_some());
+        if there.is_empty() {
+            let why = format!("no {format} picture stayed on the GPU");
+            idn_common::testing::skip("gpu-feature", why);
+            continue;
+        }
+        // (FFmpeg's scaler and the GPU may round a half apart.)
+        let apart = if deep && !ten_bit { 1 << 8 } else { 0 };
+        for f in &there {
+            let g = f.gpu.as_ref().unwrap();
+            let sixteen = deep && ten_bit;
+            assert_eq!(g.desc.depth == Depth::Sixteen, sixteen, "{what}");
+            assert_eq!(g.desc.bits, if sixteen { 10 } else { 8 }, "{what}");
+            assert_eq!(g.desc.color.transfer, Transfer::Pq, "{what}");
+            assert!(!f.planes.has_samples(), "{what}: downloaded too");
+            let got = samples(f);
+            let same = memory.iter().any(|(m, color)| {
+                assert_eq!(*color, f.color, "{what}");
+                m.len() == got.len()
+                    && m.iter().zip(&got).all(|(a, b)| {
+                        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= apart)
+                    })
+            });
+            assert!(same, "{what}: a picture memory never had");
+        }
     }
 }
 

@@ -111,7 +111,9 @@ mod tests {
             delay_ms: 0,
             audio_denoise: false,
             last_stage: LastStage::default(),
+            mdns_fallback: None,
             net_wait: NET_WAIT,
+            net_safety_pct: NET_SAFETY_PCT,
             take_feed,
             triggers: Vec::new(),
             stingers: vec![None; STINGERS],
@@ -119,6 +121,7 @@ mod tests {
             mixes: BTreeMap::new(),
             monitor: Monitor::default(),
             chroma: crate::chroma::ChromaPrefs::default(),
+            mixing: crate::mixing::MixingPrefs::default(),
         }
     }
 

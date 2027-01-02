@@ -155,6 +155,10 @@ pub struct RouterConfig {
     /// [`Router::identify`] fails as for a transmitter that doesn't take it. Off by
     /// default.
     pub identify: bool,
+    /// Whether a transmitter the site's list doesn't have is looked for on the local network
+    /// ([`InputConfig::mdns_fallback`](crate::input::InputConfig::mdns_fallback)); a clone
+    /// kept changes it while the router runs. On by default.
+    pub mdns_fallback: crate::input::MdnsFallback,
 }
 
 impl Default for RouterConfig {
@@ -162,6 +166,7 @@ impl Default for RouterConfig {
         RouterConfig {
             lossless: true,
             identify: false,
+            mdns_fallback: Default::default(),
         }
     }
 }
@@ -272,6 +277,17 @@ impl Router {
         input
             .identify(seconds, tone)
             .map_err(|e| format!("{tx}: {e}"))
+    }
+
+    /// Where each transmitter received here was found
+    /// ([`InputStats::found_by`](crate::input::InputStats::found_by)), by its name as the
+    /// routes give it; one not found yet is left out.
+    pub fn found_by(&self) -> BTreeMap<String, crate::input::FoundBy> {
+        let inputs = self.inputs.lock_ok();
+        let found = |(tx, i): (&String, &Option<Arc<crate::input::Input>>)| {
+            Some((tx.clone(), i.as_ref()?.found_by()?))
+        };
+        inputs.iter().filter_map(found).collect()
     }
 }
 
@@ -453,6 +469,7 @@ fn open_lane(
         // The transmitter's "who listens" shows what the receiver is (§A.16).
         kind: Some(rx.kind()),
         identify: cfg.identify,
+        mdns_fallback: cfg.mdns_fallback.clone(),
         ..InputConfig::new(tx)
     })?);
     let map = Arc::new(Mutex::new(map));

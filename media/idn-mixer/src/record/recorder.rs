@@ -213,6 +213,35 @@ const DISK_WAIT: Duration = Duration::from_secs(20);
 /// Each file's header is brought up to date, and the file synced, this often: a file at a
 /// time, spread over it.
 const SYNC_EVERY: Duration = Duration::from_secs(2);
+/// How often the writer says the growing mark again (well within what makes one old:
+/// [`idn_library::recording::STALE`]).
+const MARK_EVERY: Duration = Duration::from_secs(15);
+
+/// The growing mark of a recording under way, said again by its writer for as long as it
+/// writes: one taken for left behind (the clock set forward, a disk that stood still) and
+/// removed is there again, and not the rest of the recording counted as finished.
+pub(super) struct Mark {
+    dir: PathBuf,
+    said: Instant,
+    every: Duration,
+}
+
+impl Mark {
+    /// The one in `dir`, just made; said again `every` so often.
+    pub(super) fn new(dir: PathBuf, every: Duration) -> Mark {
+        let said = Instant::now();
+        Mark { dir, said, every }
+    }
+
+    /// Says it again when it is time to.
+    fn keep(&mut self) {
+        if self.said.elapsed() >= self.every {
+            // (A disk full for now: said again the next time.)
+            let _ = idn_library::recording::mark_growing(&self.dir);
+            self.said = Instant::now();
+        }
+    }
+}
 
 /// Says that the writer ended, however it does: a panic is an error as any other (the
 /// recording was shown as going on, with nothing written).
@@ -412,6 +441,7 @@ impl Recorder {
         let (ta, be) = (tail.clone(), beat.clone());
         let unmade = Arc::new(AtomicBool::new(false));
         let un = unmade.clone();
+        let marked = dir.clone();
         let thread = std::thread::Builder::new()
             .name("idn-mixer-record".into())
             .spawn(move || {
@@ -444,6 +474,7 @@ impl Recorder {
                     &er,
                     (&en, &over, &at),
                     Some(note_start),
+                    Mark::new(marked, MARK_EVERY),
                 );
                 from_clock.tell_cut(&mut er.lock_ok(), &at);
                 peaks
@@ -1049,8 +1080,8 @@ fn next_queued(
 
 /// The writer: blocks to their files (and each track's peaks), each file's header brought
 /// up to date and the file synced every 2 s, a new part near 4 GB; `first` once the first
-/// block is written. It ends when the recording is stopped (then `tail`, the samples lost
-/// after the last block, as silence), at an error, and once `over` is set and the queue is
+/// block is written, the growing `mark` said again now and then. It ends when the recording
+/// is stopped (then `tail`, the samples lost after the last block, as silence), at an error, and once `over` is set and the queue is
 /// empty; then `ended` is set. `beat` moves with each thing done. After an error the files'
 /// headers and `frames` are put right to what the files hold before that (a program that
 /// ended with the recording not stopped left headers saying less, and the numbers counted
@@ -1066,6 +1097,7 @@ pub(super) fn write_loop(
     error: &Mutex<Option<Failure>>,
     (ended, over, ended_at): (&AtomicBool, &AtomicBool, &OnceLock<Instant>),
     mut first: Option<Box<dyn FnOnce() + Send>>,
+    mut mark: Mark,
 ) {
     let format = files.format;
     let mut files = files;
@@ -1115,6 +1147,7 @@ pub(super) fn write_loop(
                 f();
             }
         }
+        mark.keep();
         if synced.elapsed() >= wait {
             let began = Instant::now();
             if let Some((_, w, _)) = files.outs.get_mut(turn) {

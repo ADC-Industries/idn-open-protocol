@@ -126,13 +126,13 @@ impl MediaQueue {
 
     /// Queues one frame's bytes; false if it was skipped ([`Backlog::takes`]) or its stream
     /// has ended.
-    pub(crate) fn send(&self, kind: Kind, frame: Vec<u8>) -> bool {
+    pub(crate) fn send(&self, kind: Kind, frame: impl Into<Bytes>) -> bool {
+        let frame = frame.into();
         let len = message_len(&frame);
         if !self.backlog.takes(kind, len) {
             return false;
         }
         self.backlog.add(kind, len);
-        let frame = Bytes::from(frame);
         let queued = match kind {
             Kind::Pictures => self.pictures.try_send(frame).is_ok(),
             Kind::Sound => self.sound.send(frame).is_ok(),

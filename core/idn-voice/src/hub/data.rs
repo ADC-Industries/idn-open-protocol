@@ -1,24 +1,36 @@
 //! App data at the hub (`data.rs`): who may use it, a session's requests to the site's
-//! program and their answers, the program's pushes, and what it is told of sessions. The
-//! program is never called with the hub's state locked.
+//! program and their answers, the program's pushes (those kept until acknowledged in
+//! `pushes.rs`), and what it is told of sessions and pushes. The program is never called
+//! with the hub's state locked.
 
 use super::*;
 use crate::data::{
-    DataAnswer, DataFrom, DataHost, DataQueue, DataReply, DataRequest, Item, Limits, SessionEvent,
-    status_ok, topic_ok,
+    DataAnswer, DataDelivery, DataFrom, DataHost, DataPushed, DataQueue, DataReply, DataRequest,
+    Item, Limits, PushState, SessionEvent, status_ok, topic_ok,
 };
+use crate::pushes::{DataAcks, Keep};
 use std::collections::{HashSet, VecDeque};
+
+/// One thing the program is told.
+enum Told {
+    Session(SessionEvent, DataFrom),
+    Push(DataDelivery),
+}
+
+/// The numbers taken of one `data_ack` at most.
+const ACKS_EACH: usize = 1024;
 
 /// The program that takes app data, and what it hasn't been told yet.
 #[derive(Default)]
 pub(super) struct DataSide {
     host: Mutex<Option<Arc<dyn DataHost>>>,
     /// Noted with the state locked, told once it is let go.
-    events: Mutex<VecDeque<(SessionEvent, DataFrom)>>,
+    events: Mutex<VecDeque<Told>>,
     /// Held while the events are told, so they are in order. Taken before `events` and
     /// `host`, never with the hub's state locked.
     telling: Mutex<()>,
-    /// Messages dropped because too many waited, since the start.
+    /// Messages dropped since the start: too many waited, or a push kept wasn't
+    /// acknowledged in time.
     pub(super) dropped: AtomicU64,
 }
 
@@ -41,22 +53,123 @@ impl Hub {
     /// Notes what became of session `id` for the program ([`Hub::tell_data_host`]).
     pub(super) fn data_event(&self, what: SessionEvent, id: Sid, who: &Who) {
         if let Some(from) = data_from(id, who) {
-            self.data.events.lock_ok().push_back((what, from));
+            let mut events = self.data.events.lock_ok();
+            events.push_back(Told::Session(what, from));
         }
     }
 
-    /// Tells the program what became of sessions since last told, in order: after a
-    /// session is made, resumed or let go, before each request, and at each tick. Not to
+    /// Notes for the program what became of pushes since last noted, and counts those
+    /// lost.
+    fn pushes_noted(&self, st: &mut State) {
+        let told = st.pushes.take_told();
+        if !told.is_empty() {
+            let mut events = self.data.events.lock_ok();
+            events.extend(told.into_iter().map(Told::Push));
+        }
+        let lost = st.pushes.take_lost();
+        self.data.dropped.fetch_add(lost, Ordering::Relaxed);
+    }
+
+    /// Session `id` of `who` is on a new connection whose client acknowledges pushes as
+    /// `acks` says; `had`: the stream of them it has. The one it has from now on; none for
+    /// a client that doesn't, and for who can't have app data.
+    pub(super) fn pushes_opened(
+        st: &mut State,
+        had: Option<u64>,
+        id: Sid,
+        who: &Who,
+        acks: &DataAcks,
+    ) -> Option<u64> {
+        let sid = id.into();
+        if let Some(p) = had {
+            if acks.acks && st.pushes.is_on(p, sid) {
+                return had;
+            }
+            st.pushes.end(p, sid);
+        }
+        let key = who.key();
+        (acks.acks && who.answers_to(key)).then(|| st.pushes.open(key, sid, acks.from.as_deref()))
+    }
+
+    /// For session `s`'s new connection: its stream's name into its `hello`, and the pushes
+    /// kept there into what waits for it.
+    pub(super) fn pushes_again(st: &State, s: &Session, hello: &mut Value) {
+        let Some(p) = s.pushes else { return };
+        if let Some(t) = st.pushes.token(p) {
+            hello["data_from"] = json!(t);
+            s.data.resend(st.pushes.left(p));
+        }
+    }
+
+    /// Session `id` is ended on purpose, by its client or from here: what is kept for its
+    /// app goes with it.
+    pub(super) fn pushes_over(st: &mut State, id: Sid) {
+        if let Some(p) = st.sessions.get(&id).and_then(|s| s.pushes) {
+            st.pushes.end(p, id.into());
+        }
+    }
+
+    /// The pushes past their time go, those still waiting for a connection too.
+    pub(super) fn pushes_tick(&self, st: &mut State, now: Instant) {
+        let keep = Keep::of(&st.settings);
+        for (sid, seqs) in st.pushes.tick(now, &keep) {
+            let s = Sid::try_from(sid).ok().and_then(|i| st.sessions.get(&i));
+            if let Some(s) = s {
+                s.data.forget(&seqs);
+            }
+        }
+        self.pushes_noted(st);
+    }
+
+    /// A client's `data_ack`: the pushes numbered in `seq` are with its app. One that
+    /// can't be read is passed over (its pushes come once more).
+    pub(crate) fn data_acked(&self, sid: Sid, v: &Value) {
+        let Some(seqs) = v["seq"].as_array().filter(|a| a.len() <= ACKS_EACH) else {
+            return;
+        };
+        let seqs: Vec<u64> = seqs.iter().filter_map(Value::as_u64).collect();
+        let mut st = self.st.lock_ok();
+        let Some(p) = st.sessions.get(&sid).and_then(|s| s.pushes) else {
+            return;
+        };
+        st.pushes.acked(p, sid.into(), &seqs);
+        self.pushes_noted(&mut st);
+        drop(st);
+        self.tell_data_host();
+    }
+
+    /// The data stream of session `sid`'s connection `conn` closed: the pushes kept wait
+    /// once more (its client drops those it had).
+    pub(crate) fn data_again(&self, sid: Sid, conn: u64) {
+        let st = self.st.lock_ok();
+        if let Some(s) = st
+            .sessions
+            .get(&sid)
+            .filter(|s| s.conn == conn && connected(s))
+            && let Some(p) = s.pushes.filter(|p| st.pushes.is_on(*p, sid.into()))
+        {
+            s.data.resend(st.pushes.left(p));
+        }
+    }
+
+    /// Tells the program what became of sessions and pushes since last told, in order:
+    /// after a session is made, resumed or let go, before each request, after each
+    /// acknowledgement, and at each tick. Not to
     /// be called with any of the hub's locks held. A panic of the program's ends there.
     pub(crate) fn tell_data_host(&self) {
         let _telling = self.data.telling.lock_ok();
         loop {
-            let Some((what, who)) = self.data.events.lock_ok().pop_front() else {
+            let Some(told) = self.data.events.lock_ok().pop_front() else {
                 return;
             };
-            let host = self.data.host.lock_ok().clone();
-            if let Some(h) = host {
-                self.program_call("app data: session", || h.session(what, who));
+            let Some(h) = self.data.host.lock_ok().clone() else {
+                continue;
+            };
+            match told {
+                Told::Session(what, who) => {
+                    self.program_call("app data: session", || h.session(what, who));
+                }
+                Told::Push(d) => self.program_call("app data: delivered", || h.delivered(d)),
             }
         }
     }
@@ -222,7 +335,12 @@ impl Hub {
         (connected(s) && key.is_none_or(|k| s.who.key() == k)).then(|| f(s))
     }
 
-    fn data_push(&self, keys: &[String], topic: &str, payload: &str) -> Result<usize, Refusal> {
+    fn data_push(
+        &self,
+        keys: &[String],
+        topic: &str,
+        payload: &str,
+    ) -> Result<DataPushed, Refusal> {
         let limits = Limits::of(&self.st.lock_ok().settings);
         limits.need_on()?;
         topic_ok(topic)?;
@@ -233,18 +351,59 @@ impl Hub {
             piece: limits.piece,
         };
         let keys: HashSet<&str> = keys.iter().map(String::as_str).collect();
-        let (mut sent, mut lost) = (0, 0);
-        let st = self.st.lock_ok();
-        for s in st.sessions.values() {
-            let key = s.who.key();
-            if keys.contains(key) && s.who.answers_to(key) && connected(s) {
-                lost += s.data.push(item.clone());
-                sent += 1;
+        let (mut sent, mut kept, mut lost) = (0, 0, 0);
+        let (now, wall) = (Instant::now(), now_ms().unsigned_abs());
+        let mut st = self.st.lock_ok();
+        let State {
+            sessions,
+            pushes,
+            settings,
+            ..
+        } = &mut *st;
+        let keep = Keep::of(settings);
+        let push = pushes.next_push(wall);
+        pushes.begin(push, now);
+        for (id, s) in sessions.iter() {
+            let (sid, key, on) = (u64::from(*id), s.who.key(), connected(s));
+            if !keys.contains(key) || !s.who.answers_to(key) {
+                continue;
             }
+            match s.pushes.filter(|_| !keep.time.is_zero()) {
+                // (Its app is on a newer session already: it has it there.)
+                Some(p) if !pushes.is_on(p, sid) => continue,
+                Some(p) => {
+                    let Some((seq, gone)) = pushes.keep(p, push, item.clone(), now, &keep) else {
+                        continue;
+                    };
+                    if !on {
+                        kept += 1;
+                        continue;
+                    }
+                    s.data.forget(&gone);
+                    s.data.push_numbered(seq, item.clone());
+                }
+                None if on => {
+                    lost += s.data.push(item.clone());
+                    pushes.note(push, key, sid, PushState::NoAck, now);
+                }
+                None => continue,
+            }
+            sent += 1;
         }
+        // Those whose session ended with their link: kept until their app is back.
+        for p in pushes.away_of(|k| keys.contains(k), now, &keep) {
+            pushes.keep(p, push, item.clone(), now, &keep);
+            kept += 1;
+        }
+        // (Told at the next tick, not from here: this may be within a call to the program.)
+        self.pushes_noted(&mut st);
         drop(st);
         self.data.dropped.fetch_add(lost, Ordering::Relaxed);
-        Ok(sent)
+        Ok(DataPushed {
+            sessions: sent,
+            push,
+            kept,
+        })
     }
 }
 
@@ -270,11 +429,25 @@ impl crate::Voice {
     }
 
     /// Pushes `payload` under `topic` to every connected session of each of `keys`: how
-    /// many sessions it was handed to. One waiting to resume gets nothing and isn't
-    /// counted. Refused: `turned_off`, `too_large`, `bad_request` (the topic). From any
-    /// thread; it waits for no store.
-    pub fn send_data(&self, keys: &[String], topic: &str, payload: &str) -> Result<usize, Refusal> {
+    /// many sessions it was handed to, and the push's id. A client that acknowledges
+    /// pushes has it kept until it does, `data_keep_s` at most, sent again when its app is
+    /// back after a lost link; one away now has it kept too ([`DataPushed::kept`]). What
+    /// became of it: [`DataHost::delivered`], or [`Voice::data_state`](Self::data_state).
+    /// Refused: `turned_off`, `too_large`, `bad_request` (the topic). From any thread; it
+    /// waits for no store.
+    pub fn send_data(
+        &self,
+        keys: &[String],
+        topic: &str,
+        payload: &str,
+    ) -> Result<DataPushed, Refusal> {
         self.hub.data_push(keys, topic, payload)
+    }
+
+    /// What became of push `push` for each session it was for, those still waiting too;
+    /// `None`: no such push, or one longer ago than `data_state_s` (or than the last 4096).
+    pub fn data_state(&self, push: u64) -> Option<Vec<DataDelivery>> {
+        self.hub.st.lock_ok().pushes.state(push)
     }
 
     /// The sessions there are now, and whether each is connected (else it waits to

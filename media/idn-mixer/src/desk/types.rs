@@ -1110,6 +1110,18 @@ pub struct Settings {
     /// [`NetWait::MOST_MS`], 20 by default; `"auto"` does not use it). Kept with the desk,
     /// not taken from snapshots.
     pub net_wait_ms: u32,
+    /// How much a network source is given on top of what its path is known and found to need,
+    /// percent of that, without what the source says it added before (0 to [`Safety::MOST_PCT`](idn_sound::safety::Safety), 5 by
+    /// default), and never less than 0.3 ms: a single block later than all before it is heard
+    /// so, on a long way too. 0: the 0.3 ms alone. With a fixed wait it is those alone, and a
+    /// ceiling holds for both together. Kept with the desk, not taken from snapshots.
+    pub net_safety_pct: u32,
+    /// Whether a source the site's Discovery Server doesn't have is looked for on the local
+    /// network (mDNS), from its next look-up; `None` (the default): as the desk was started
+    /// ([`ConsoleConfig::mdns_fallback`](crate::ConsoleConfig::mdns_fallback)). Kept with the
+    /// desk, not taken from snapshots.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mdns_fallback: Option<bool>,
     /// For how many days a network source that is not heard is remembered with the delay
     /// its path needed: it begins with that when it is heard again (0 to
     /// [`NET_KEPT_DAYS_MAX`], 30 by default; 0: none is remembered). Kept with the desk, not

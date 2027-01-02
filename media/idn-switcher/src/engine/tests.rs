@@ -365,8 +365,8 @@ fn a_slow_track_writer_gets_the_sound_later() {
     assert_eq!(late.audio[1].len(), 96_000);
 }
 
-/// An input's own recording takes the picture found beside the compositor's read: one that
-/// comes while the frame is made waits for the next stamp, as it does in the program.
+/// An input's own recording takes the frame's picture: one that comes while the frame is made
+/// waits for the next stamp, as it does in the program.
 #[test]
 fn an_own_recording_takes_the_picture_the_program_took() {
     let sw = Switcher::start(SwitcherConfig {
@@ -384,20 +384,18 @@ fn an_own_recording_takes_the_picture_the_program_took() {
     let slot = sw.shared.inputs.lock_ok().remove(&id).unwrap();
     std::thread::sleep(Duration::from_millis(200));
     let first = Arc::new(Frame::solid(64, 36, Ycc::BLACK));
-    *slot.pics.latest.lock_ok() = Some(first.clone());
+    store(&slot, first.clone(), None);
     let inputs = BTreeMap::from([(id, slot.clone())]);
     let (tx, rx) = std::sync::mpsc::sync_channel::<IsoItem>(2);
     slot.rec
         .iso
         .lock_ok()
         .push((1, tx, Owed::new("a test"), Arc::new(TapState::default())));
-    let mut pics = Vec::new();
-    tapped_pictures(&inputs, &mut pics);
+    let pics = Pictures::now(&inputs);
     let next = Arc::new(Frame::solid(64, 36, Ycc::BLACK));
-    *slot.pics.latest.lock_ok() = Some(next.clone());
-    iso_frame(&inputs, &pics, (0, 7));
-    tapped_pictures(&inputs, &mut pics);
-    iso_frame(&inputs, &pics, (400_000, 400_007));
+    store(&slot, next.clone(), None);
+    iso_frame(&pics, (0, 7));
+    iso_frame(&Pictures::now(&inputs), (400_000, 400_007));
     let took: Vec<IsoItem> = rx.try_iter().collect();
     assert_eq!(took.len(), 2);
     for (item, (picture, stamps)) in took
@@ -432,7 +430,7 @@ fn an_own_recordings_sound_goes_by_its_numbers() {
     // (Not in the switcher's own list any more: only this test takes from it.)
     let slot = sw.shared.inputs.lock_ok().remove(&id).unwrap();
     std::thread::sleep(Duration::from_millis(200));
-    *slot.pics.latest.lock_ok() = Some(Arc::new(Frame::solid(64, 36, Ycc::BLACK)));
+    store(&slot, Arc::new(Frame::solid(64, 36, Ycc::BLACK)), None);
     let inputs = BTreeMap::from([(id, slot.clone())]);
     let room = ISO_PICTURES + 2;
     let (tx, rx) = std::sync::mpsc::sync_channel::<IsoItem>(room);
@@ -441,10 +439,9 @@ fn an_own_recordings_sound_goes_by_its_numbers() {
         .iso
         .lock_ok()
         .push((1, tx, Owed::new("a test"), state.clone()));
-    let mut pics = Vec::new();
-    tapped_pictures(&inputs, &mut pics);
+    let pics = Pictures::now(&inputs);
     for k in 0..ISO_PICTURES as i64 + 3 {
-        iso_frame(&inputs, &pics, (k, k + 7));
+        iso_frame(&pics, (k, k + 7));
     }
     assert_eq!((state.waiting(), state.skipped()), (ISO_PICTURES, 3));
     let account = |n: i64| Account::taken(1_000 + n * 480, 48_000, Clock::Site(7));
@@ -518,6 +515,7 @@ fn an_inputs_chroma_is_its_codecs_then_its_planes() {
             rgb: Default::default(),
             via: "local",
             received: Instant::now(),
+            ready: Instant::now(),
             decode_cpu: Duration::ZERO,
             decoder: "",
             gpu: None,
@@ -982,18 +980,25 @@ fn an_inputs_delays_hold_its_pictures_and_its_sound() {
     assert_eq!(desk(20_000), (330.0, 0.0));
     assert_eq!(desk(400_000), (0.0, 50.0));
     assert_eq!(desk(0), (350.0, 0.0));
+    // Its last stage comes off too, but only where its sound is placed by when it arrives.
+    slot.sound.desk_last_us.store(1_000, Ordering::Relaxed);
+    assert_eq!(desk(20_000), (330.0, 0.0), "no sound yet");
+    let timed = &sw.shared.sound.timed;
+    let (mut source, at) = (timed.source(), timed.clock.now());
+    let clock = idn_sound::time::Clock::Site(99);
+    let account = idn_sound::time::Account::taken(0, timed.rate, clock);
+    let x = [0.1f32; 480];
+    source.arrived(Some(&account), timed.rate, None, [&x, &x], &at);
+    *slot.sound.tap.lock_ok() = Some(source.tap());
+    assert_eq!(desk(20_000), (329.0, 0.0), "on another clock");
+    *slot.sound.tap.lock_ok() = None;
+    slot.sound.desk_last_us.store(0, Ordering::Relaxed);
     // A sound delay below zero: the picture waits instead.
     sw.input_delays(id, 100, -20).unwrap();
     assert_eq!(state_delay(), (Some(100), Some(-20)));
     assert_eq!((picture_hold_ms(&slot), sound()), (120, 100));
     // A picture is not shown as it comes, but 120 ms later, without another coming.
-    let is_latest = |f: &Arc<Frame>| {
-        slot.pics
-            .latest
-            .lock_ok()
-            .as_ref()
-            .is_some_and(|l| Arc::ptr_eq(l, f))
-    };
+    let is_latest = |f: &Arc<Frame>| newest_now(&slot).is_some_and(|n| Arc::ptr_eq(&n.pic, f));
     let white = Arc::new(Frame::solid(320, 180, Ycc::WHITE));
     let t0 = Instant::now();
     store(&slot, white.clone(), Some(1_000_000));
@@ -1011,9 +1016,7 @@ fn an_inputs_delays_hold_its_pictures_and_its_sound() {
         t0.elapsed()
     );
     assert_eq!(
-        slot.sound
-            .picture_ts
-            .load(std::sync::atomic::Ordering::Relaxed),
+        slot.pics.store.lock_ok().shown().2.0,
         1_000_000 + 1_200_000,
         "its time moved with it"
     );
@@ -1209,6 +1212,61 @@ fn pictures_are_placed_by_their_time_not_by_when_they_came() {
     }
 }
 
+/// Pictures that come 6.4 ms before the frame they are shown in, at 60 a second: more than the
+/// quarter of a frame to spare they need, less than half of one. Moved a frame back by some that
+/// come later, they are shown a frame earlier again once all has been well for the time set (they
+/// stayed a frame later for good); where they are moved back again soon after, that takes twice as
+/// long, and as long as at first again after a long good time.
+#[test]
+fn pictures_moved_a_frame_back_come_forward_again() {
+    const S: i128 = 60;
+    let due = |n: i128| n * 1_000_000_000 / 60;
+    // The changes of the lag in `seconds`, each with its picture, with the pictures `later` says
+    // coming 5 ms later.
+    let changes = |back: (u64, u64), seconds: i128, later: &dyn Fn(i128) -> bool| {
+        let mut s = inputs::FrameSync::default();
+        s.set_fps_for_test((60, 1));
+        s.set_back_for_test((Duration::from_secs(back.0), Duration::from_secs(back.1)));
+        let mut changes = Vec::new();
+        for n in 0..seconds * S {
+            let late = if later(n) { 5_000_000 } else { 0 };
+            if let (_, Some(lag)) = s.place(due(n), due(n) + 10_266_667 + late) {
+                changes.push((n, lag));
+            }
+        }
+        changes
+    };
+    // Later for 30 s, from the 20th second on.
+    let load = |n: i128| (20 * S..50 * S).contains(&n);
+    let last = 50 * S - 1;
+    assert_eq!(
+        changes((10, 600), 120, &load),
+        [(0, 1), (20 * S, 2), (last + 10 * S, 1)]
+    );
+    assert_eq!(
+        changes((0, 0), 600, &load),
+        [(0, 1), (20 * S, 2)],
+        "set off"
+    );
+    // One later every 15 s, for ten minutes: forward once, then not before all is well for 20 s.
+    let often = |n: i128| n < 600 * S && n % (15 * S) == 5 * S;
+    let last = 590 * S;
+    assert_eq!(
+        changes((10, 600), 700, &often),
+        [
+            (0, 1),
+            (5 * S, 2),
+            (15 * S, 1),
+            (20 * S, 2),
+            (last + 20 * S, 1)
+        ]
+    );
+    // That, and another one more than ten minutes after it: 10 s again.
+    let again = |n: i128| often(n) || n == 1300 * S;
+    let all = changes((10, 600), 1400, &again);
+    assert_eq!(all[5..], [(1300 * S, 2), (1310 * S, 1)], "{all:?}");
+}
+
 /// An input whose pictures come right at the frames' moments (§S.2, frame synchroniser;
 /// a lab check): one just before a frame, the next just after the next. Taken as they
 /// come, every second frame showed the picture before again and the one after passed
@@ -1247,8 +1305,7 @@ fn placed_by_their_times_every_frame_has_the_next_picture() {
             store(&slot, p.clone(), Some(stamp));
         }
         until(frame);
-        release_held(&inputs);
-        let latest = slot.pics.latest.lock_ok().clone();
+        let latest = Pictures::pick(&inputs, frame, period).picture(id);
         seen.push(
             pictures
                 .iter()
@@ -1268,9 +1325,7 @@ fn placed_by_their_times_every_frame_has_the_next_picture() {
     // asked for, and the sound held back with it keeps its time too.
     let last = seen.last().copied().flatten().unwrap();
     assert_eq!(
-        slot.sound
-            .picture_ts
-            .load(std::sync::atomic::Ordering::Relaxed),
+        slot.pics.store.lock_ok().shown().2.0,
         (period * last as u32).as_nanos() as i64 / 100,
     );
 }
@@ -1376,16 +1431,19 @@ fn a_mixs_luma_wipe_without_its_pattern_is_a_mix() {
             follow,
             dropped: Default::default(),
         };
+        let pics = Pictures::now(&inputs);
         let mut drawer = SceneDrawer::default();
         let at = (Instant::now(), (320, 180));
         let (scenes, views) = (BTreeMap::new(), BTreeMap::new());
-        let made = if follow {
-            match compose_following(&m, &inputs, &scenes, &mut drawer, &views, at) {
-                Following::Made(c) => c,
-                Following::ToMake(f) => Composed::Owned(f.make(&MixReads::default())),
-            }
+        let frame = if follow {
+            compose_following(&m, &pics, &scenes, &mut drawer, &views, at)
         } else {
-            compose_mix(&m, &inputs, &scenes, &mut drawer, &views, at)
+            let shows = MixScenes::default().of((1, &m), &pics, &scenes, &mut drawer, at.1);
+            compose_mix(&m, shows, &scenes, &mut drawer, &views, at)
+        };
+        let made = match frame {
+            MixFrame::Made(c) => c,
+            MixFrame::ToMake(f) => Composed::Owned(f.make(&MixReads::default())),
         };
         match made {
             Composed::Shared(f) => (*f).clone(),
@@ -1432,7 +1490,7 @@ fn a_place_waits_on_when_its_worker_cannot_start() {
     let cam = sw.add_input("Cam", Source::Colour(Ycc::BLACK)).unwrap();
     let id = sw.add_input_as("Late", Source::Waiting, "late").unwrap();
     sw.input_delays(id, 40, 0).unwrap();
-    let delay = || Source::Delay {
+    let delay = Source::Delay {
         input: cam,
         by_ms: 100,
     };
@@ -1440,7 +1498,7 @@ fn a_place_waits_on_when_its_worker_cannot_start() {
         input: cam,
         view: View::WHOLE,
     };
-    for source in [Source::Network("127.0.0.1:9".into()), delay(), shot] {
+    for source in [Source::Network("127.0.0.1:9".into()), shot] {
         let e = sw.add_input_by("Late", source, "late", |_| {
             Err(io::Error::other("no thread"))
         });
@@ -1449,9 +1507,10 @@ fn a_place_waits_on_when_its_worker_cannot_start() {
         assert!(slot.waits() && slot.link.input_cfg.get().is_none());
         assert!(!sw.shared.cams.views.lock_ok().contains_key(&id));
     }
-    assert_eq!(sw.add_input_as("Late", delay(), "late").unwrap(), id);
+    assert_eq!(sw.add_input_as("Late", delay, "late").unwrap(), id);
     let slot = sw.slot(id).unwrap();
-    assert!(!slot.waits() && slot.link.thread.lock_ok().is_some());
+    // (A delay input needs no thread.)
+    assert!(!slot.waits() && slot.link.thread.lock_ok().is_none());
     assert_eq!(sw.input_delays_now(id), Ok((40, 0)));
 }
 

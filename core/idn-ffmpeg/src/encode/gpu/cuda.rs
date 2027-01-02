@@ -1,6 +1,7 @@
 //! A picture on the application's GPU handed to NVENC on Linux without coming to this
 //! memory (route 1): NVENC takes system memory or CUDA,
-//! not Vulkan, so the picture is drawn as NV12 (scaled to the encoder's size, bilinear)
+//! not Vulkan, so the picture is drawn as NV12, or P010 for an encoder of 10 bits (scaled
+//! to the encoder's size, bilinear)
 //! into a buffer of the application's Vulkan device whose memory CUDA imports (an opaque
 //! descriptor), then copied on the GPU into the encoder's CUDA frame. libcuda is loaded
 //! at run time (the NVIDIA driver's own library).
@@ -10,6 +11,7 @@ use crate::ffi;
 use crate::gpu_convert::err;
 use ffmpeg_sys_next as ff;
 use idn_open_protocol::gpu::{GpuHandIn, GpuPicture};
+use idn_open_protocol::picture::Depth;
 use std::ffi::{c_int, c_void};
 use std::io;
 use std::os::fd::IntoRawFd;
@@ -149,6 +151,8 @@ impl Drop for Shared {
 
 pub(crate) struct CudaWriter {
     hand: GpuHandIn,
+    /// The encoder's frames: NV12 (8 bits), or P010.
+    surface: Depth,
     draw: Nv12Draw,
     /// The shared buffer, for this size and pitch (made again when they change).
     shared: Option<((u32, u32, u32), Shared)>,
@@ -159,11 +163,13 @@ pub(crate) struct CudaWriter {
 unsafe impl Send for CudaWriter {}
 
 impl CudaWriter {
-    pub(crate) fn new(hand: &GpuHandIn) -> io::Result<CudaWriter> {
+    /// For frames of NV12, or of P010 ([`Depth::Sixteen`]).
+    pub(crate) fn new(hand: &GpuHandIn, surface: Depth) -> io::Result<CudaWriter> {
         cuda()?;
         Ok(CudaWriter {
             hand: hand.clone(),
-            draw: Nv12Draw::new(hand),
+            surface,
+            draw: Nv12Draw::new(hand, surface),
             shared: None,
         })
     }
@@ -197,7 +203,7 @@ impl CudaWriter {
             self.shared = None;
             let (_, dh, pitch) = key;
             let size = nv12_size(dh, pitch);
-            let (buffer, fd, alloc) = idn_open_protocol::gpu::exportable_buffer(&self.hand, size)?;
+            let (shared, memory) = idn_open_protocol::gpu::exportable_buffer(&self.hand, size)?;
             let c = cuda()?;
             // SAFETY: libcuda calls with the encoder's context pushed (popped on every path); the
             // descriptor is CUDA's once imported (closed here when not); sizes are the export's.
@@ -217,12 +223,12 @@ impl CudaWriter {
                     (c.pop)(&mut old);
                     return Err(err("CUDA's device isn't the application's GPU"));
                 }
-                let fd = fd.into_raw_fd();
+                let fd = memory.fd.into_raw_fd();
                 let desc = ExtMemHandleDesc {
                     kind: EXT_MEM_OPAQUE_FD,
                     _pad: 0,
                     handle: [fd as u32 as u64, 0],
-                    size: alloc,
+                    size: memory.size,
                     flags: 0,
                     reserved: [0; 16],
                 };
@@ -253,7 +259,7 @@ impl CudaWriter {
                 self.shared = Some((
                     key,
                     Shared {
-                        buffer,
+                        buffer: shared.buffer,
                         mem,
                         ptr,
                         ctx,
@@ -264,8 +270,8 @@ impl CudaWriter {
         Ok(&self.shared.as_ref().expect("made").1)
     }
 
-    /// `pic` drawn into the encoder's CUDA frame `hw` (NV12) of `size`, both GPUs done
-    /// with it on return.
+    /// `pic` drawn into the encoder's CUDA frame `hw` (NV12 or P010 as the writer is for)
+    /// of `size`, both GPUs done with it on return.
     pub(crate) fn write(
         &mut self,
         hw: &ffi::Frame,
@@ -274,14 +280,16 @@ impl CudaWriter {
     ) -> io::Result<()> {
         let (dw, dh) = (dw as u32, dh as u32);
         let ctx = Self::context(hw)?;
-        let pitch = nv12_pitch(dw);
+        let pitch = nv12_pitch(dw, self.surface);
         let ptr = self.shared((dw, dh, pitch), ctx)?.ptr;
         let out = &self.shared.as_ref().expect("made").1.buffer;
         self.draw.draw(pic, out, (dw, dh), nv12_at(dh, pitch))?;
         // Into the encoder's frame, on the GPU: Y, then CbCr.
         let c = cuda()?;
-        // SAFETY: `hw` is the encoder's live CUDA NV12 frame of dw × dh; the copies stay inside the
-        // shared buffer (`nv12_size`) and the frame's planes, with the context pushed and popped.
+        let sample = self.surface.bytes();
+        // SAFETY: `hw` is the encoder's live CUDA frame of dw × dh, `sample` bytes a sample
+        // (its pool's format, which `surface` was read from); the copies stay inside the shared
+        // buffer (`nv12_size`) and the frame's planes, with the context pushed and popped.
         unsafe {
             let f = &*hw.0;
             cu((c.push)(ctx), "context")?;
@@ -300,7 +308,7 @@ impl CudaWriter {
                 dst_device: dst,
                 dst_array: std::ptr::null_mut(),
                 dst_pitch,
-                width_bytes: (dw.div_ceil(2) * 2) as usize,
+                width_bytes: (dw.div_ceil(2) * 2 * sample) as usize,
                 height: rows as usize,
             };
             let ycopy = plane(0, f.data[0] as CuDevicePtr, f.linesize[0] as usize, dh);

@@ -132,6 +132,7 @@ impl LinkClient {
             .site
             .unread_since_start
             .swap(false, std::sync::atomic::Ordering::Relaxed);
+        let mut moved = false;
         let changed = {
             let mut cur = self.0.site.now.lock_ok();
             let changed = match (cur.as_ref(), now.as_ref()) {
@@ -145,10 +146,15 @@ impl LinkClient {
                 && cur.as_ref().map(|s| (&s.crl, &s.urls))
                     != now.as_ref().map(|s| (&s.crl, &s.urls))
             {
+                moved = cur.as_ref().map(|s| &s.urls) != now.as_ref().map(|s| &s.urls);
                 *cur = now.clone();
             }
             changed
         };
+        // (New addresses for a link that is down: tried now, not after the wait between tries.)
+        if moved && !self.0.status.lock_ok().connected {
+            self.0.kick.notify_one();
+        }
         if !changed {
             // (Not followed at a start that couldn't read the site.)
             if read_again {

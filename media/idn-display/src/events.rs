@@ -144,7 +144,7 @@ impl ApplicationHandler<Wake> for App {
             }
             Wake::Node(n) => self.node_there(*n),
             // (Only a screen driven directly reads its refreshes.)
-            Wake::Refresh => {}
+            Wake::Refresh(_) => {}
         }
     }
 

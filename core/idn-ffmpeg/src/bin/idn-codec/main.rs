@@ -93,6 +93,7 @@ const USAGE: &str = "usage: idn-codec probe\n\
      \x20                     [--game (a screen for games: new frames only, real-time; --fps 120 unless given)]\n\
      \x20                     [--encoding auto|offer|cpu|force (cpu: SpeedHQ only; default: the machine's setting)]\n\
      \x20                     [--format speedhq|h264|hevc|av1 (one format for every IDN receiver that decodes it)]\n\
+     \x20                     [--8-bit (a 10-bit camera's pictures in 8 bits; default: 10)]\n\
      \x20                     [--port P] [--seconds S] [--no-mdns] [--no-node]\n\
      \x20      idn-codec capture devices\n\
      \x20      idn-codec capture encoders [--tsv]   (the encoders that work here: gpu|cpu, codec, by)\n\
@@ -107,10 +108,11 @@ const USAGE: &str = "usage: idn-codec probe\n\
      \x20                     (WHEP at http://THIS-MACHINE:P/whep/NAME; the phones' page is the host program's)\n\
      \x20      idn-codec ingest [--name NAME] [--port P] [--no-pass-through] [--timeout S] [--seconds S] [--no-mdns] [--no-node]\n\
      \x20                     [--channels N (its sound: 2, stereo with surround mixed down; 3 to 8, the stream's own channels, the first N)]\n\
+     \x20                     [--8-bit (a 10-bit stream's pictures in 8 bits; default: 10)]\n\
      \x20                     [--status (a `status {json}` line on stderr each second)] [--parent-pipe (stop when standard input closes)]\n\
      \x20                     (the address in env IDN_CODEC_INGEST_URL: srt://:9000?mode=listener&passphrase=…, srt://HOST:PORT, rist://…, rtsp://camera/…, rtmp://… (rtmp://0.0.0.0:1935/live/KEY to be pushed to), udp://@:5000)\n\
      \x20      idn-codec link (serve [--local 127.0.0.1:PORT] | connect [--via 127.0.0.1:PORT]) [--limit MBIT/S (40)] [--groups G,G]\n\
-     \x20                     [--mbps M (for 1080p)] [--codec h264|hevc] [--sound auto|pcm|opus] [--direct MBPS|off] [--discovery-server HOST] [--seconds S]\n\
+     \x20                     [--mbps M (for 1080p)] [--codec auto|h264|hevc|av1] [--bits auto|8|10] [--sound auto|pcm|opus] [--direct MBPS|off] [--discovery-server HOST] [--seconds S]\n\
      \x20                     [--trust-dir DIR --name NAME [--site-server HOST (the authority's; default --discovery-server)]] [--no-node]\n\
      \x20                     (started by the Site Manager (serve) or the IDN Node (connect): IDN_SITE_LINK_TOKEN, IDN_SITE_LINK_RELAY)\n\
      \x20                     connect: [--campus-server PORT|off (the campus's Discovery Server; default 5959)]\n\

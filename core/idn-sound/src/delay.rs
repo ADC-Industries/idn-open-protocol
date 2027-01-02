@@ -14,7 +14,8 @@
 //!   What a network that was dead for a moment held up is not learned at all
 //!   ([`LearnSettings::dead_ns`]). What was learned is allowed as it is, up to a ceiling, or not at all where a fixed
 //!   figure is set ([`NetWait`]).
-//! - **Safety**: a small fixed room.
+//! - **Safety** ([`Safety`](crate::safety::Safety)): a small room on top, a share of
+//!   what the path itself takes and never less than a fixed least.
 //!
 //! The sum that is used is also the sum that is reported, part by part, so what a
 //! program says of its delay and what it does cannot differ.
@@ -47,7 +48,7 @@ pub enum Part {
     Block = 4,
     /// The card's or the wire's own output delay.
     Output = 5,
-    /// The fixed room on top.
+    /// The room on top ([`Safety`](crate::safety::Safety)).
     Safety = 6,
     /// The wait for what is heard and seen together with it (`crate::group`): not a need
     /// of the path itself.

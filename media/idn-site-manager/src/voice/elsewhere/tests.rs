@@ -1410,6 +1410,7 @@ fn what_is_asked_of_a_voice_server_gone_is_not_reached() {
         super::super::set_features(asked(), Some(false), None, None, "ann").map(drop),
         super::super::set_origins(asked(), &origins, "ann"),
         super::super::send_data(asked(), &origins, "t", "p").map(drop),
+        super::super::data_state(asked(), 1).map(drop),
         super::super::sessions(asked()).map(drop),
         site.sm().data_limits().map(drop),
     ];

@@ -3,6 +3,8 @@
 //! an input's filters, camera and virtual shot.
 
 use super::*;
+#[cfg(feature = "ffmpeg")]
+use crate::service::read_later::{Change, ListRead, read_list};
 
 /// How long an address must have been listened at without an error for `add_input` to answer
 /// (a port that is taken, or a key that is refused, says so at once).
@@ -103,9 +105,7 @@ impl Service {
             .media
             .files
             .within(self.media.open_wait, move |files, _| {
-                let made = list_made(&list, files)?;
-                let items = list_items(&made, files)?;
-                Ok((made, items))
+                read_list(&list, files)
             });
         let Some(opened) = opened else {
             return self.add_waiting_input(c, label, "list");
@@ -160,18 +160,37 @@ impl Service {
     #[cfg(feature = "ffmpeg")]
     fn set_list_items(&self, i: u32, v: &Value) -> Result<Value, String> {
         // Resolved (library files fetched) before the lists are locked: the lock held
-        // through a download froze the state and its long poll.
-        let mut new = list_made(v, &self.media.files)?;
-        let items = list_items(&new, &self.media.files)?;
-        {
-            let mut lists = self.media.lists.lock_ok();
-            let (made, p) = lists.get_mut(&i).ok_or("not a list")?;
-            p.set_items(items)?;
-            number_items(&mut new, &p.items());
-            made["items"] = new["items"].take();
-        }
+        // through a download froze the state and its long poll. A disk that doesn't answer is
+        // waited for elsewhere.
+        let given = v.clone();
+        let read = self
+            .media
+            .files
+            .within(self.media.open_wait, move |files, _| {
+                read_list(&given, files)
+            });
+        let Some(read) = read else {
+            return Ok(self.change_later(i, Change::List(v.clone())));
+        };
+        let read = read?;
+        self.changes.now(i, || self.put_list_items(i, read))?;
         self.save_sources();
         Ok(json!({}))
+    }
+
+    /// The list `i` gets the items read. No disk is asked.
+    #[cfg(feature = "ffmpeg")]
+    pub(in crate::service) fn put_list_items(
+        &self,
+        i: u32,
+        (mut new, items): ListRead,
+    ) -> Result<(), String> {
+        let mut lists = self.media.lists.lock_ok();
+        let (made, p) = lists.get_mut(&i).ok_or("not a list")?;
+        p.set_items(items)?;
+        number_items(&mut new, &p.items());
+        made["items"] = new["items"].take();
+        Ok(())
     }
 
     /// A file as an input: a video or sound played, or a picture held.
@@ -407,8 +426,17 @@ impl Service {
         if let Some(d) = title.as_ref().and_then(|t| t.data.as_ref()) {
             sw.title_data_allowed(d)?;
         }
+        let mut pictures = Default::default();
         if let Some(t) = &title {
-            self.media.files.ask_again(t.pictures());
+            pictures = match self.read_for_title(t) {
+                Some(read) => read?,
+                None => {
+                    let label = v["label"].as_str().unwrap_or("Title");
+                    let waits = self.add_waiting_input(c, label, "title")?;
+                    self.countdown_for(c);
+                    return Ok(waits);
+                }
+            };
         } else if let Source::Slideshow(show) = &source {
             let pictures = show.pictures.iter().map(String::as_str);
             self.media.files.ask_again(pictures);
@@ -438,7 +466,7 @@ impl Service {
             .add_input_as(&label, source, &c.uid())
             .map_err(|e| e.to_string())?;
         if let Some(t) = title
-            && let Err(e) = sw.set_title(i, t)
+            && let Err(e) = sw.set_title_with(i, t, pictures)
         {
             let _ = sw.remove_input(i);
             return Err(e);
@@ -446,7 +474,16 @@ impl Service {
         if scene {
             self.save_scenes();
         }
-        // A countdown title needs its timer: five minutes, unless there is one.
+        self.countdown_for(c);
+        if kept {
+            self.save_sources();
+        }
+        Ok(json!({"id": i}))
+    }
+
+    /// A countdown title needs its timer: five minutes, unless there is one.
+    fn countdown_for(&self, c: &Call<'_>) {
+        let (sw, v) = (c.sw, c.v);
         if v["title"].to_string().contains("{timer:countdown}")
             && !sw.timer_names().iter().any(|n| n == "countdown")
             && sw
@@ -458,10 +495,6 @@ impl Service {
         {
             self.save_timers();
         }
-        if kept {
-            self.save_sources();
-        }
-        Ok(json!({"id": i}))
     }
 
     /// An input's filters, as a whole, in order (§S.17).
@@ -563,6 +596,7 @@ impl Service {
         let i = c.id("id")?;
         // (One still to be made: first, so a try under way knows it is gone.)
         self.unrestored.lock_ok().retain(|u| u.id != i);
+        self.changes.forget(i);
         let r = sw.remove_input(i);
         // Taken out, then dropped with no lock held: a stream input's drop joins
         // its supervisor, and every client's state waited on the lock meanwhile.
@@ -609,6 +643,30 @@ impl Service {
         let picture = ms("picture_ms", i64::from(picture), 0, 2000)? as u32;
         let sound = ms("sound_ms", i64::from(sound), -500, 2000)? as i32;
         self.set_kept("delay", id, || c.sw.input_delays(id, picture, sound))
+    }
+
+    /// Whether an input's pictures are deinterlaced: {"id", "deinterlace": "auto" | "off" |
+    /// "on", "order": "auto" | "top" | "bottom"}; one not given stays as it is.
+    pub(super) fn cmd_input_fields(&self, c: &Call<'_>) -> Result<Value, String> {
+        let id = c.id("id")?;
+        let mut f = c.sw.input_fields_now(id)?;
+        let (how, order) = (&c.v["deinterlace"], &c.v["order"]);
+        if how.is_null() && order.is_null() {
+            return Err("deinterlace (auto, off or on) or order (auto, top or bottom)".into());
+        }
+        if !how.is_null() {
+            f.deinterlace = how
+                .as_str()
+                .and_then(crate::Deinterlace::from_name)
+                .ok_or("deinterlace: auto, off or on")?;
+        }
+        if !order.is_null() {
+            f.order = order
+                .as_str()
+                .and_then(crate::FieldOrder::from_name)
+                .ok_or("order: auto, top or bottom")?;
+        }
+        self.set_kept("fields", id, || c.sw.input_fields(id, f))
     }
 }
 

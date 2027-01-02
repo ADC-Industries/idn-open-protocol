@@ -34,6 +34,7 @@ impl Router {
                 ListServer::Node(_) => publisher.0.secure.clone(),
                 _ => None,
             },
+            mdns_fallback: None,
         })?;
         let me = output.name().to_owned();
         // The wanted source's address, looked up by name (again every half second: a

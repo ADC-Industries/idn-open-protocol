@@ -798,9 +798,19 @@ class Endpoint {
   answerData(request, status, payload) {
     return later(() => this.#native.answerData(request, status, payload));
   }
-  /** `payload` to every session of the people `keys` connected now → { sessions }. */
+  /**
+   * `payload` to every session of the people `keys` connected now → { sessions, push, kept };
+   * kept for apps that acknowledge until they have it (`data_keep_s` at most).
+   */
   sendData(keys, topic, payload) {
     return later(() => this.#native.sendData(keys, topic, payload));
+  }
+  /**
+   * What became of a push (sendData()'s `push`): [{ push, key, session, state }]; `not_found`
+   * when it isn't known any more.
+   */
+  dataState(push) {
+    return later(() => this.#native.dataState(push));
   }
   /** Voice's sessions now: [{ key, session, name, connected }]. */
   voiceSessions() {

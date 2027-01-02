@@ -7,11 +7,14 @@ impl Updates {
     /// Sends `product`'s `version` to the machines of `to`, `when` `now` or `restart`, each
     /// the way it is reached; `staged`: one machine first, the rest once its install is
     /// done. What it reached at once (every machine, or the first of a staged one), and the
-    /// rollout as [`state`](Self::state) shows its job (`null` when no machine took it).
+    /// rollout as [`state`](Self::state) shows its job (`null` when no machine took it, but
+    /// for a rollout whose machines have it already: that one is over, with nothing to do).
     ///
-    /// A pinned machine gets it only when named. Of a list, every machine refused is a
-    /// refusal; so is the one machine named ([`To::Machine`]) that doesn't take it, with
-    /// its name. One neither way reaches, and a tag nobody has: nothing sent.
+    /// One machine named alone is asked whatever it reports; with others, one that reports
+    /// this version installed is left out. A pinned machine gets it only when named. Of a
+    /// list, every machine refused is a refusal; so is the one machine named
+    /// ([`To::Machine`]) that doesn't take it, with its name. One neither way reaches, and a
+    /// tag nobody has: nothing sent.
     ///
     /// A machine refuses a release older than the one it has unless `downgrade` is set.
     #[allow(clippy::too_many_arguments)]
@@ -52,9 +55,23 @@ impl Updates {
         // the rest in order.
         let mut refused: Vec<SendResult> = Vec::new();
         let mut take: Vec<&Reach> = Vec::new();
+        let alone = match to {
+            To::Machine(_) => true,
+            To::These(list) => list.len() == 1,
+            To::All | To::Tag(..) => false,
+        };
+        // Refused one that this application carries, for another reason than having it.
+        let mut others_refused = false;
         for x in self.chosen(to, &census, &mut refused)? {
-            match self.refusal(&x.0, &x.2, &r) {
-                Some(why) => refused.push((x.0.clone(), Err(why))),
+            let why = match alone {
+                true => self.unfit(&x.0, &x.2, &r),
+                false => self.refusal(&x.0, &x.2, &r),
+            };
+            match why {
+                Some(why) => {
+                    others_refused |= x.2.carrier == r.manifest.product && !has_it(&why);
+                    refused.push((x.0.clone(), Err(why)));
+                }
                 None => take.push(x),
             }
         }
@@ -64,7 +81,16 @@ impl Updates {
                 .find(|(f, ..)| f == fp)
                 .map_or_else(|| fp.to_owned(), |(_, _, x)| x.name.clone())
         };
-        if take.is_empty() {
+        // None left that needs it: all that could take it have it. (Of a list, or the one
+        // named, any other reason is a refusal.)
+        let has = |(_, r): &SendResult| r.as_ref().is_err_and(|why| has_it(why));
+        let nothing_to_do = take.is_empty()
+            && match to {
+                To::All | To::Tag(..) => !others_refused && refused.iter().any(has),
+                To::These(_) => !refused.is_empty() && refused.iter().all(has),
+                To::Machine(_) => false,
+            };
+        if take.is_empty() && !nothing_to_do {
             match (to, refused.first()) {
                 (To::Machine(_), Some((fp, Err(why)))) => {
                     return Err(one_refused(Code::Conflict, &name(fp), why));
@@ -83,6 +109,12 @@ impl Updates {
                 _ => return Ok((self.offered(&refused, &name), Value::Null)),
             }
         }
+        // One that said it had this version when last offered it: never the first, where there is
+        // another (on the link its refusal comes late, or not at all when it is the same).
+        let had = |x: &Reach| had_version(&x.2, version);
+        if staged {
+            take.sort_by_key(|x| had_version(&x.2, version));
+        }
         // The first of a staged one: of a whole site or a tag, a machine there now if any
         // is (one away would hold the rest back until its time was over).
         if staged
@@ -90,6 +122,7 @@ impl Updates {
             && let Some(i) = take
                 .iter()
                 .position(|(fp, ways, _)| ways.iter().any(|w| w.connected(fp)))
+            && had(take[i]) == had(take[0])
         {
             let first = take.remove(i);
             take.insert(0, first);
@@ -114,7 +147,7 @@ impl Updates {
         );
         let staged = staged && take.len() > 1;
         let mut waiting: Vec<String> = take.iter().map(|x| x.0.clone()).collect();
-        let first = if staged {
+        let mut first = if staged {
             waiting.remove(0);
             vec![take[0]]
         } else {
@@ -132,12 +165,28 @@ impl Updates {
             started_ms: now_ms(),
             state: if staged { "first" } else { SENDING }.into(),
             sent: refused,
+            at_offer: AtOffer::default(),
         };
-        // Kept before any is sent it: the program ending while they are goes on with it at
-        // the next start. (Nothing was left of it then, and the machines sent it could no
-        // longer fetch its pieces.) In the store only: here it is this call that sends it.
-        self.keep_job(Some(&job));
-        let sent = self.send_all(&first, &r, &job.token, when, downgrade, by);
+        let sent = loop {
+            if let (true, Some((fp, ways, _))) = (staged, first.first()) {
+                job.at_offer = AtOffer::now(ways, fp);
+            }
+            // Kept before any is sent it: the program ending while they are goes on with it at
+            // the next start. (Nothing was left of it then, and the machines sent it could no
+            // longer fetch its pieces.) In the store only: here it is this call that sends it.
+            self.keep_job(Some(&job));
+            let sent = self.send_all(&first, &r, &job.token, when, downgrade, by);
+            // The first says that it has it (put there by its own installer, which its report
+            // doesn't tell): the next one is the first.
+            if staged && sent.iter().all(has) && !job.rest.is_empty() {
+                let next = job.rest.remove(0);
+                first = census.iter().filter(|(f, ..)| *f == next).collect();
+                job.first = Some(next);
+                job.sent.extend(sent);
+                continue;
+            }
+            break sent;
+        };
         if let (To::Machine(_), Some((fp, Err(why)))) = (to, sent.first()) {
             let there = first
                 .iter()
@@ -153,8 +202,15 @@ impl Updates {
             return Err(refusal);
         }
         let first_ok = sent.first().is_some_and(|s| s.1.is_ok());
+        let first_has = sent.first().is_some_and(has);
+        if matches!(sent.first(), Some((_, Ok(Via::Lan | Via::Unanswered)))) {
+            job.at_offer.on_lan_now();
+        }
         job.sent.extend(sent);
-        if !staged {
+        if nothing_to_do || (staged && first_has) {
+            job.first = None;
+            job.state = NOTHING_TO_DO.into();
+        } else if !staged {
             job.rest.clear();
             job.state = "sent".into();
         } else if !first_ok {
@@ -233,7 +289,8 @@ impl Updates {
     }
 
     /// The staged rollout's next step (every few seconds): the first machine done → the
-    /// rest; failed or too long → stopped. How its install goes is what its way says. (The
+    /// rest; failed or too long → stopped. How its install goes is what its way says since it
+    /// was offered it ([`AtOffer`]: an earlier try's failure stopped the next at once). (The
     /// census is taken without the job locked: the status waits on it.) First, the
     /// machines sent a release with no answer are settled by what they report
     /// ([`settle_unanswered`](Self::settle_unanswered)).
@@ -254,16 +311,20 @@ impl Updates {
             self.send_rest(&token, &census);
             return;
         };
-        let (state, version) = census
+        let said = census
             .iter()
             .find(|(f, ..)| *f == first)
-            .and_then(|(_, _, x)| x.update.clone())
-            .unwrap_or_default();
+            .and_then(|(_, ways, x)| Some((ways.first()?.name(), x)));
         let mut g = self.job.lock_ok();
         // (Stopped, or another started, meanwhile.)
         let Some(job) = g.as_mut().filter(|j| j.token == token && j.first.is_some()) else {
             return;
         };
+        let before = job.at_offer.clone();
+        let (state, version) = said
+            .filter(|(way, x)| job.at_offer.since(way, x))
+            .and_then(|(_, x)| x.update.clone())
+            .unwrap_or_default();
         let limit = if job.when == "now" {
             FIRST_NOW
         } else {
@@ -292,12 +353,15 @@ impl Updates {
             job.first = None;
             job.state = "stopped: the first machine didn't finish in time".into();
             self.keep_job(Some(&*job));
+        } else if job.at_offer != before {
+            // (A restart knows too that its reports count now.)
+            self.keep_job(Some(&*job));
         }
     }
 
     /// Machines sent a release on the LAN with no answer in time ([`Via::Unanswered`])
-    /// settled by what they report since, either way (their `node/update`): that version
-    /// downloading, installing or done counts as taken, its failure as refused; said once
+    /// settled by what they report since ([`AtOffer`]), either way (their `node/update`): that
+    /// version downloading, installing or done counts as taken, its failure as refused; said once
     /// in the audit (`update.delivery`, `settled`), and a rollout's entry for it set so
     /// (a lab check: the offer was reported refused and the machine installed it). One not
     /// heard of within the day its pieces' token is good for stays "unanswered".
@@ -308,24 +372,28 @@ impl Updates {
         // (Taken without the list locked: a send may add to it meanwhile.)
         let census = self.census();
         let mut settled: Vec<(String, String, Result<Via, String>)> = Vec::new();
-        self.unanswered.lock_ok().retain(|fp, (version, since)| {
-            let said = census
-                .iter()
-                .find(|(f, ..)| f == fp)
-                .and_then(|(_, _, x)| x.update.clone());
-            match said {
-                Some((state, v)) if v == *version && !state.is_empty() => {
-                    let r = if matches!(state.as_str(), "failed" | "rolled_back") {
-                        Err(format!("the machine reported {state}"))
-                    } else {
-                        Ok(Via::Lan)
-                    };
-                    settled.push((fp.clone(), version.clone(), r));
-                    false
+        self.unanswered
+            .lock_ok()
+            .retain(|fp, (version, since, before)| {
+                let said = census
+                    .iter()
+                    .find(|(f, ..)| f == fp)
+                    .and_then(|(_, ways, x)| Some((ways.first()?.name(), x)))
+                    .filter(|(way, x)| before.since(way, x))
+                    .and_then(|(_, x)| x.update.clone());
+                match said {
+                    Some((state, v)) if v == *version && !state.is_empty() => {
+                        let r = if matches!(state.as_str(), "failed" | "rolled_back") {
+                            Err(format!("the machine reported {state}"))
+                        } else {
+                            Ok(Via::Lan)
+                        };
+                        settled.push((fp.clone(), version.clone(), r));
+                        false
+                    }
+                    _ => since.elapsed() < TOKEN_FOR,
                 }
-                _ => since.elapsed() < TOKEN_FOR,
-            }
-        });
+            });
         if settled.is_empty() {
             return;
         }
@@ -418,7 +486,19 @@ impl Updates {
             if self.authority.closing() || !self.sending(token) {
                 return;
             }
-            let sent = self.send_some(some, &r, token, &when, downgrade, &by);
+            let mut left_out: Vec<SendResult> = Vec::new();
+            let mut take: Vec<&Reach> = Vec::new();
+            for x in some {
+                match self.refusal(&x.0, &x.2, &r) {
+                    Some(why) => left_out.push((x.0.clone(), Err(why))),
+                    None => take.push(x),
+                }
+            }
+            for (fp, res) in &left_out {
+                self.audit_delivery(fp, &r, &when, &by, None, res);
+            }
+            let mut sent = self.send_some(&take, &r, token, &when, downgrade, &by);
+            sent.extend(left_out);
             self.rest_sent(token, sent, None);
         }
         // (Gone from both ways since: said, not dropped.)

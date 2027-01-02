@@ -1086,6 +1086,7 @@ impl Service {
                     (y.source_clock_off_ms.is_some(), y.source_clock_looks_right)
                 }),
                 (s.stats.sound.as_ref()).map_or((false, false), |y| (y.apart, y.not_heard)),
+                s.stats.genlock.as_ref().map(|l| l.state),
             )
         };
         let moved = key(&before) != key(&st);

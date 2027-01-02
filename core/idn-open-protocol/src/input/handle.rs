@@ -35,6 +35,7 @@ impl Input {
             q: Mutex::default(),
             ready: Condvar::new(),
             cap: cfg.queue.max(1),
+            wait: cfg.queue_wait,
             sound_cap: cfg.sound_queue,
             keep: cfg.keep_media,
             stats: Default::default(),
@@ -45,6 +46,7 @@ impl Input {
             spare_rgba: Mutex::default(),
             identify: Mutex::default(),
             list: Mutex::default(),
+            roads: Mutex::default(),
         });
         let (cmd, cmd_rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -93,13 +95,32 @@ impl Input {
     /// The next event, waiting up to `timeout`; `None` if nothing arrived, or when it was
     /// [woken](Input::wake).
     pub fn recv(&self, timeout: Duration) -> Option<InputEvent> {
+        self.recv_of(timeout, Wanted::All)
+    }
+
+    /// The next block of sound ([`InputEvent::Audio`], [`InputEvent::CompressedAudio`]),
+    /// waiting up to `timeout`, whatever else came before it. For a program that takes the
+    /// sound on a thread of its own, so that work on a picture doesn't hold it up; the other
+    /// thread takes the rest with [`recv_but_sound`](Self::recv_but_sound).
+    pub fn recv_sound(&self, timeout: Duration) -> Option<InputEvent> {
+        self.recv_of(timeout, Wanted::Sound)
+    }
+
+    /// The next event that is no sound, waiting up to `timeout`: what
+    /// [`recv_sound`](Self::recv_sound) leaves.
+    pub fn recv_but_sound(&self, timeout: Duration) -> Option<InputEvent> {
+        self.recv_of(timeout, Wanted::Rest)
+    }
+
+    /// The next event of those `wanted`, waiting up to `timeout`.
+    fn recv_of(&self, timeout: Duration, wanted: Wanted) -> Option<InputEvent> {
         let mut q = self.queue.q.lock_ok();
         let deadline = Instant::now() + timeout;
         loop {
-            if let Some(e) = q.pop_front() {
+            if let Some(e) = q.take_of(Instant::now(), wanted) {
                 return Some(e);
             }
-            if std::mem::take(&mut q.woken) {
+            if q.take_woken(wanted) {
                 return None;
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -117,20 +138,28 @@ impl Input {
 
     /// Whoever waits in [`recv`](Input::recv) returns at once, without an event if there is
     /// none; if nobody does, the next one to wait. From another thread that has something for
-    /// it.
+    /// it. The same for [`recv_sound`](Input::recv_sound) and
+    /// [`recv_but_sound`](Input::recv_but_sound), each for itself: a thread in one and a
+    /// thread in the other both return.
     pub fn wake(&self) {
-        self.queue.q.lock_ok().woken = true;
+        self.queue.q.lock_ok().woken = [true; 3];
         self.queue.ready.notify_all();
     }
 
     /// The next event if one is waiting, without waiting.
     pub fn try_recv(&self) -> Option<InputEvent> {
-        self.queue.q.lock_ok().pop_front()
+        self.queue.q.lock_ok().take(Instant::now())
     }
 
     /// Current counters and connection details.
     pub fn stats(&self) -> InputStats {
         self.queue.stats_now()
+    }
+
+    /// Where the source's name was last found ([`InputStats::found_by`]), without the rest of
+    /// the statistics.
+    pub fn found_by(&self) -> Option<FoundBy> {
+        self.queue.stats.lock_ok().found_by
     }
 
     /// Whether the site's list of sources (the Discovery Server this input looks its source
@@ -301,6 +330,7 @@ fn local_want(cfg: &InputConfig) -> crate::local::Want {
             .filter(|n| crate::input::PICTURE_EVERY.contains(n)),
         channels: cfg.audio_channels.clone(),
         takes_420: cfg.accept_420,
+        sound_queue: (!cfg.keep_media).then_some(cfg.sound_queue),
         #[cfg(feature = "gpu")]
         gpu: cfg.gpu.is_some(),
     }
@@ -360,6 +390,8 @@ fn run_local(
                         crate::local::Counted::Video => s.video += 1,
                         crate::local::Counted::Audio => s.audio += 1,
                         crate::local::Counted::Thinned => s.thinned += 1,
+                        crate::local::Counted::Late(n) => s.late += n,
+                        crate::local::Counted::SoundLate(n) => s.dropped += n,
                     }
                 },
             );

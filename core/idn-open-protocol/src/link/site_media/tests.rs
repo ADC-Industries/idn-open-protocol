@@ -99,7 +99,8 @@ fn a_viewer_takes_a_source_from_the_catalogue() {
             limit_mbps: 12.0,
             opus: false,
             aac: false,
-            want: false
+            want: false,
+            times: false
         }
     );
     // Wanted before it is offered: asked for once it is.
@@ -405,26 +406,48 @@ fn the_control_messages_read_as_the_session_writes_them() {
         opus: false,
         aac: false,
         want: true,
+        times: true,
     })
     .unwrap();
     assert_eq!(
         hello,
-        serde_json::json!({"t": "hello", "version": 1, "limit_mbps": 40.0, "opus": false, "aac": false, "want": true})
+        serde_json::json!({"t": "hello", "version": 1, "limit_mbps": 40.0, "opus": false, "aac": false, "want": true, "times": true})
     );
-    // (A hello from before `want`: it doesn't answer one.)
+    // (One that says neither: it answers no `want` and takes no times.)
     assert!(matches!(
         serde_json::from_str::<Control>(r#"{"t":"hello","version":1}"#).unwrap(),
-        Control::Hello { want: false, .. }
+        Control::Hello {
+            want: false,
+            times: false,
+            ..
+        }
     ));
     assert_eq!(
         serde_json::to_value(Control::Want {
             source: "A (b)".into(),
             size: Some((1920, 1080)),
             every: None,
+            bits: None,
+            codecs: Vec::new(),
         })
         .unwrap(),
         serde_json::json!({"t": "want", "source": "A (b)", "size": [1920, 1080], "every": null})
     );
+    // With more than 8 bits, and the codecs decoded; both left out: none said.
+    let deep = Control::Want {
+        source: "A (b)".into(),
+        size: None,
+        every: None,
+        bits: Some(10),
+        codecs: vec!["hevc".into(), "h264".into()],
+    };
+    let said = serde_json::json!({"t": "want", "source": "A (b)", "size": null, "every": null, "bits": 10, "codecs": ["hevc", "h264"]});
+    assert_eq!(serde_json::to_value(&deep).unwrap(), said);
+    assert_eq!(serde_json::from_value::<Control>(said).unwrap(), deep);
+    assert!(matches!(
+        serde_json::from_str::<Control>(r#"{"t":"want","source":"A (b)"}"#).unwrap(),
+        Control::Want { bits: None, codecs, .. } if codecs.is_empty()
+    ));
     assert_eq!(
         serde_json::from_str::<Control>(r#"{"t":"serving","source":"A (b)","fixed":true}"#)
             .unwrap(),
@@ -532,6 +555,7 @@ fn a_viewer_asks_a_far_side_that_answers_for_less() {
         opus: false,
         aac: false,
         want: true,
+        times: true,
     });
     v.ask(Some((1920, 1080)), None);
     v.want(Some(CAM));
@@ -542,7 +566,9 @@ fn a_viewer_asks_a_far_side_that_answers_for_less() {
         Control::Want {
             source: CAM.into(),
             size: Some((1920, 1080)),
-            every: None
+            every: None,
+            bits: None,
+            codecs: Vec::new(),
         }
     );
     assert_eq!(f.heard(), Control::Keyframe { source: CAM.into() });
@@ -555,7 +581,9 @@ fn a_viewer_asks_a_far_side_that_answers_for_less() {
         Control::Want {
             source: CAM.into(),
             size: Some((1920, 1080)),
-            every: Some(2)
+            every: Some(2),
+            bits: None,
+            codecs: Vec::new(),
         }
     );
     f.say(&Control::Serving {
@@ -576,7 +604,9 @@ fn a_viewer_asks_a_far_side_that_answers_for_less() {
         Control::Want {
             source: CAM.into(),
             size: None,
-            every: None
+            every: None,
+            bits: None,
+            codecs: Vec::new(),
         }
     );
 }
@@ -705,4 +735,52 @@ fn the_media_messages_have_the_spec_s_bytes() {
             assert!((g - want).abs() < 1e-5, "{g} for {want}");
         }
     }
+}
+
+/// A message with its source's time: the bytes on the wire, and the message as it was; one
+/// without a time, or cut short in it, is left as it is.
+#[test]
+fn a_message_brings_its_sources_time() {
+    let time = SourceTime {
+        stamp: 0x0102_0304_0506_0708,
+        clock: 0x1112_1314_1516_1718,
+    };
+    let sound = audio_message(48_000, &[vec![0.5; 4]]);
+    let m = timed_message(time, &sound);
+    #[rustfmt::skip]
+    let head = [
+        b'T',
+        8, 7, 6, 5, 4, 3, 2, 1, // the source's timestamp
+        0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, // its clock
+    ];
+    assert_eq!(m[..17], head);
+    assert_eq!(parse_timed(&m), (Some(time), &sound[..]));
+    assert_eq!(parse_timed(&sound), (None, &sound[..]));
+    assert_eq!(parse_timed(&m[..9]), (None, &m[..9]));
+    let before = SourceTime {
+        stamp: -5,
+        clock: 0,
+    };
+    assert_eq!(
+        parse_timed(&timed_message(before, b"")),
+        (Some(before), &b""[..])
+    );
+}
+
+/// A source that gives no time has none, by both ways to say so; no clock is named where the
+/// metadata names none.
+#[test]
+fn a_source_without_a_time_has_none() {
+    assert_eq!(SourceTime::of(0, None), None);
+    assert_eq!(SourceTime::of(i64::MAX, None), None);
+    assert_eq!(
+        SourceTime::of(5, None),
+        Some(SourceTime { stamp: 5, clock: 0 })
+    );
+    let marked = |gm: &str| {
+        let mark = crate::ext::clock_metadata(gm);
+        SourceTime::of(5, Some(&mark)).unwrap().clock
+    };
+    assert_ne!(marked("00-1d"), 0);
+    assert_ne!(marked("00-1d"), marked("00-1e"));
 }

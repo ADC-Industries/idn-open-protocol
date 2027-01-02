@@ -7,6 +7,7 @@ use crate::data::{DataQueue, join, pieces};
 use crate::hub::out::{self, OutRx};
 use crate::hub::{Out, Target, Who};
 use crate::model::UserSettings;
+use crate::pushes::DataAcks;
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
@@ -352,7 +353,8 @@ impl Reader {
 /// A connection's life: hello, commands and sound until it closes or is silent for the
 /// site's `idle_timeout_s` (30 s). A handset's (§V.13) may come back to its session with
 /// `resume`, a token from a `hello`, and `have`, its last `seq` from each talker; its
-/// session waits for that when the connection goes.
+/// session waits for that when the connection goes. `acks`: what its client said of app
+/// data.
 pub(crate) async fn run(
     voice: Voice,
     (mut rd, mut wr): (Reader, Writer),
@@ -360,6 +362,7 @@ pub(crate) async fn run(
     peer: IpAddr,
     resume: Option<String>,
     have: Option<String>,
+    acks: DataAcks,
 ) {
     // JSON isn't dropped for a client that reads (it was, past 256 queued, and a reader
     // then waited for good); one too far behind is closed. Sound has its own queue
@@ -390,11 +393,13 @@ pub(crate) async fn run(
     let have = have.map(|h| idn_voice_audio::have::parse::<std::collections::HashMap<_, _>>(&h));
     let resumed = match (tag.clone(), resume) {
         (Some(h), Some(t)) => {
-            let (hub, tx) = (hub.clone(), tx.clone());
-            tokio::task::spawn_blocking(move || hub.handset_resume_on(&h, &t, tx, have.as_ref()))
-                .await
-                .ok()
-                .flatten()
+            let (hub, tx, acks) = (hub.clone(), tx.clone(), acks.clone());
+            tokio::task::spawn_blocking(move || {
+                hub.handset_resume_on(&h, &t, tx, have.as_ref(), &acks)
+            })
+            .await
+            .ok()
+            .flatten()
         }
         _ => None,
     };
@@ -408,7 +413,7 @@ pub(crate) async fn run(
             // joined again, its driver's channels joined, §V.13.)
             let connected = {
                 let (hub, tx) = (hub.clone(), tx.clone());
-                tokio::task::spawn_blocking(move || hub.begin(who, tx))
+                tokio::task::spawn_blocking(move || hub.begin(who, tx, &acks))
                     .await
                     .unwrap_or_else(|_| Err(Code::Internal.why("the session couldn't be made")))
             };
@@ -601,6 +606,10 @@ pub(crate) async fn run(
                 }
                 if v["t"] == "data" {
                     hub.data_request(sid, &v);
+                    continue;
+                }
+                if v["t"] == "data_ack" {
+                    hub.data_acked(sid, &v);
                     continue;
                 }
                 if let Some(mut reply) = command(&voice, sid, &v, client).await {

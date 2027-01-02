@@ -75,6 +75,22 @@ fn the_kotlin_config_sends_every_config_field_by_its_name() {
     );
 }
 
+/// Names the site doesn't have are looked for on the local network unless the app says no.
+#[test]
+fn the_app_says_whether_strangers_are_looked_for() {
+    use idn_open_protocol::input::MdnsFallback;
+    let c = config(std::path::Path::new("/tmp/x"));
+    assert_eq!(c.mdns_fallback().is_on(), MdnsFallback::usual());
+    for on in [false, true] {
+        let c: Config = serde_json::from_value(serde_json::json!({
+            "name": "Lobby left", "state_dir": "/tmp/x", "width": 1920, "height": 1080,
+            "mdns_fallback": on
+        }))
+        .unwrap();
+        assert_eq!(c.mdns_fallback().is_on(), on);
+    }
+}
+
 #[test]
 fn the_outbox_limit_is_the_apps_within_its_bounds() {
     let mut c = config(std::path::Path::new("/tmp/x"));

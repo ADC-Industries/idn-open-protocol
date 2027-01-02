@@ -245,9 +245,12 @@ fn a_want_is_taken_and_answered() {
         source: "A (b)".into(),
         size: Some((1920, 1080)),
         every: Some(2),
+        bits: None,
+        codecs: Vec::new(),
     })
     .unwrap();
     assert_eq!(want_of(&said), (Some((1920, 1080)), Some(2)));
+    assert_eq!(choice::Takes::of(&said), choice::Takes::default());
     // Nothing in it: the source as it is. Half a size, or one in one: not taken.
     assert_eq!(
         want_of(&json!({"t": "want", "source": "A (b)"})),
@@ -283,6 +286,206 @@ fn a_want_is_taken_and_answered() {
     );
     assert_eq!(media::thinned((60000, 1001), Some(2)), (60000, 2002));
     assert_eq!(media::thinned((30, 1), None), (30, 1));
+}
+
+/// Which video an end takes is read as it is written; codecs not known here are left out, and
+/// fewer than 10 bits are 8.
+#[test]
+fn a_want_says_which_video_is_taken() {
+    use choice::Takes;
+    use idn_open_protocol::link::site_media::Control;
+    let takes = Takes {
+        ten: true,
+        codecs: vec![Codec::Hevc, Codec::H264],
+    };
+    let said = takes.want("A (b)");
+    assert_eq!(Takes::of(&said), takes);
+    assert_eq!(
+        want_of(&said),
+        (None, None),
+        "as large and as often as it is"
+    );
+    assert_eq!(
+        serde_json::from_value::<Control>(said).unwrap(),
+        Control::Want {
+            source: "A (b)".into(),
+            size: None,
+            every: None,
+            bits: Some(10),
+            codecs: vec!["hevc".into(), "h264".into()],
+        }
+    );
+    let eight = Takes {
+        ten: false,
+        codecs: vec![Codec::H264],
+    };
+    assert_eq!(
+        eight.want("A (b)"),
+        json!({"t": "want", "source": "A (b)", "codecs": ["h264"]})
+    );
+    let got = Takes::of(&json!({"t": "want", "bits": 8, "codecs": ["vvc", "h264", 7]}));
+    assert_eq!(got, eight);
+    // A far side from before says nothing of it.
+    assert_eq!(Takes::of(&json!({"t": "want"})), Takes::default());
+}
+
+/// What this end takes: every codec it decodes, or, where some are decoded in 10 bits, those
+/// and H.264.
+#[test]
+fn an_end_names_the_codecs_its_bits_hold_for() {
+    struct Ends(Vec<(Codec, bool)>);
+    impl DecoderFactory for Ends {
+        fn codecs(&self) -> Vec<Codec> {
+            self.0.iter().map(|c| c.0).collect()
+        }
+        fn open(&self, _: Codec) -> io::Result<Box<dyn VideoDecoder>> {
+            Err(io::Error::other("not here"))
+        }
+        fn decodes_ten_bits(&self, codec: Codec) -> bool {
+            self.0.contains(&(codec, true))
+        }
+    }
+    let here = |c: &[(Codec, bool)]| {
+        let t = choice::Takes::here(&Ends(c.to_vec()));
+        (t.ten, t.codecs)
+    };
+    let (av1, hevc, h264) = (Codec::Av1, Codec::Hevc, Codec::H264);
+    assert_eq!(
+        here(&[(av1, true), (hevc, true), (h264, true)]),
+        (true, vec![av1, hevc, h264])
+    );
+    assert_eq!(
+        here(&[(av1, false), (hevc, true), (h264, false)]),
+        (true, vec![hevc, h264])
+    );
+    assert_eq!(
+        here(&[(av1, false), (h264, true)]),
+        (false, vec![av1, h264]),
+        "H.264 crosses in 8 bits"
+    );
+}
+
+/// The codecs a source is sent in, in the order they are tried: the one set, else the best of
+/// both ends; in 10 bits then HEVC, and H.264 in 8 last. A far end that says nothing gets what
+/// it always got.
+#[test]
+fn a_source_crosses_in_the_best_both_ends_can_do() {
+    use choice::Takes;
+    use idn_open_protocol::picture::Depth;
+    let (av1, hevc, h264) = (Codec::Av1, Codec::Hevc, Codec::H264);
+    // An end that encodes `eight` in 8 bits and `ten` in 10.
+    let codecs = |far: &Takes, set, bits, eight: &[Codec], ten: &[Codec]| {
+        far.codecs(set, bits, |theirs, depth| {
+            let ours = match depth {
+                Depth::Eight => eight,
+                Depth::Sixteen => ten,
+            };
+            Codec::BEST_FIRST
+                .into_iter()
+                .find(|c| theirs.contains(c) && ours.contains(c))
+        })
+    };
+    let all = [av1, hevc, h264];
+    let silent = Takes::default();
+    for bits in [Bits::Auto, Bits::Eight, Bits::Ten] {
+        let got = codecs(&silent, None, bits, &all, &all);
+        assert_eq!(got, (vec![h264], vec![]), "{bits:?}");
+    }
+    let got = codecs(&silent, Some(hevc), Bits::Auto, &all, &all);
+    assert_eq!(got, (vec![hevc], vec![]));
+
+    let far = Takes {
+        ten: true,
+        codecs: all.to_vec(),
+    };
+    let got = codecs(&far, None, Bits::Auto, &all, &all);
+    assert_eq!(got, (vec![av1, h264], vec![av1, hevc]));
+    let got = codecs(&far, None, Bits::Auto, &[hevc, h264], &[hevc]);
+    assert_eq!(got, (vec![hevc, h264], vec![hevc]));
+    let got = codecs(&far, None, Bits::Auto, &[h264], &[]);
+    assert_eq!(got, (vec![h264], vec![]), "8 bits: nothing for 10");
+    let got = codecs(&far, None, Bits::Eight, &all, &all);
+    assert_eq!(got, (vec![av1, h264], vec![]));
+    // One set: that one, HEVC where it has no encoder of 10 bits; H.264 stands for HEVC there.
+    let got = codecs(&far, Some(hevc), Bits::Auto, &all, &all);
+    assert_eq!(got, (vec![hevc, h264], vec![hevc]));
+    let got = codecs(&far, Some(av1), Bits::Auto, &all, &[hevc]);
+    assert_eq!(got, (vec![av1, h264], vec![hevc]));
+    let got = codecs(&far, Some(h264), Bits::Auto, &all, &all);
+    assert_eq!(got, (vec![h264], vec![hevc]));
+    // The far end doesn't take the one set, or takes 8 bits only.
+    let small = Takes {
+        ten: false,
+        codecs: vec![hevc, h264],
+    };
+    let got = codecs(&small, Some(av1), Bits::Auto, &all, &all);
+    assert_eq!(got, (vec![hevc, h264], vec![]));
+}
+
+/// A far source's 8-bit picture is offered as ever, whatever its video says of its colours; one
+/// above 8 bits with its 16-bit planes, its own colours and its video's rows of colour.
+#[test]
+fn a_far_picture_above_8_bits_keeps_its_depth_and_colours() {
+    use idn_open_protocol::codec::Decoded;
+    use idn_open_protocol::color::{Matrix, Primaries, Transfer};
+    use idn_open_protocol::picture::sizes_only;
+    use idn_open_protocol::shq::{Fourcc, Plane, Plane16};
+    let plane = |width, height, v| Plane {
+        width,
+        height,
+        data: vec![v; width * height],
+    };
+    let planes = vec![plane(4, 2, 90), plane(2, 1, 100), plane(2, 1, 110)];
+    let (f, deep) = media::shown(
+        Decoded {
+            width: 4,
+            height: 2,
+            planes: planes.clone(),
+            matrix: Some("bt_601"),
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(deep.is_none() && f.color.is_none());
+    assert_eq!((f.layout, f.width, f.height), (Fourcc::Shq0, 4, 2));
+    assert_eq!(*f.planes, planes);
+
+    let shown = |rows: usize, transfer, matrix| {
+        let sizes = [(4, 2), (2, rows), (2, rows)];
+        let sixteen = |(width, height)| Plane16 {
+            width,
+            height,
+            data: vec![0x8040; width * height],
+        };
+        media::shown(
+            Decoded {
+                width: 4,
+                height: 2,
+                planes: sizes_only(&sizes),
+                precise: Some(sizes.into_iter().map(sixteen).collect()),
+                full_range: Some(false),
+                matrix: Some(matrix),
+                transfer: Some(transfer),
+                primaries: Some(Primaries::from_name(matrix)),
+                ..Default::default()
+            },
+            None,
+        )
+    };
+    let (f, deep) = shown(1, Transfer::Pq, "bt_2020");
+    let c = f.color.expect("its own colours");
+    assert_eq!(
+        (c.matrix, c.transfer, c.primaries),
+        (Matrix::Bt2020, Transfer::Pq, Primaries::Bt2020)
+    );
+    assert_eq!(f.layout, Fourcc::Shq0);
+    assert_eq!(deep.expect("16 bits")[0].data[0], 0x8040);
+    let (f, deep) = shown(2, Transfer::Sdr, "bt_709");
+    assert!(
+        f.color.is_none() && deep.is_some(),
+        "BT.709: as an output says"
+    );
+    assert_eq!(f.layout, Fourcc::Shq2);
 }
 
 /// A decoder that can't be opened is tried again after a while, not for each packet, and
@@ -444,6 +647,7 @@ impl VideoDecoder for StandIn {
             full_range: None,
             matrix: None,
             pts: Some(pts),
+            ..Default::default()
         }))
     }
 
@@ -917,4 +1121,87 @@ fn one_address_cannot_take_every_trust_place() {
     assert!(relay.place(ip("192.0.2.2")).is_some());
     drop(held);
     assert!(relay.place(ip("192.0.2.1")).is_some());
+}
+
+/// A side is sent the source's times once its hello says that it takes them, and not when it
+/// doesn't say so.
+#[test]
+fn a_hello_says_whether_times_are_taken() {
+    let (s, _far) = session(quiet());
+    let takes = || s.far_times.load(Ordering::Relaxed);
+    s.control(&json!({"t": "hello", "version": 1, "aac": true}));
+    assert!(!takes());
+    s.control(&json!({"t": "hello", "version": 1, "times": true}));
+    assert!(takes());
+}
+
+/// Sound and a picture made 7 ms after it cross as messages, the picture 25, 90 or 400 ms
+/// behind: at a far end that takes times they are 7 ms apart again. One that doesn't gets the
+/// messages it always got, and both are sent on there as they come.
+#[test]
+fn sound_and_pictures_keep_what_is_between_them() {
+    use idn_open_protocol::api::AudioOptions;
+    const MS: i64 = 10_000;
+    let settings = TimeSettings::default();
+    let stamped = |stamp: i64| Some(SourceTime { stamp, clock: 5 });
+    let picture = |pts| video_message(Codec::H264, true, (64, 36), (50, 1), pts, b"x", b"data");
+    let block = audio_message(48_000, &[vec![0.25; 960], vec![0.5; 960]]);
+    for late in [25, 90, 400] {
+        for takes in [true, false] {
+            let mut times = times::Times::default();
+            // When it comes by this end's clock, 9 s ahead of the source's.
+            let mut comes = |m: &[u8], ms: i64| {
+                let (time, m) = parse_timed(m);
+                let at = times::At {
+                    wall: (9_000 + ms) * MS,
+                    mono: ms * 1_000_000,
+                };
+                let placed = time.map(|t| times.place(&settings, t, false, at));
+                (placed, m.to_vec())
+            };
+            for ms in (0..3_000).step_by(20) {
+                let sound = media::with_time(takes, stamped(ms * MS), block.clone());
+                let shown = media::with_time(takes, stamped((ms + 7) * MS), picture(ms));
+                let (sound, m) = comes(&sound, ms + 5);
+                assert_eq!(m, block);
+                let (shown, m) = comes(&shown, ms + 7 + late);
+                assert_eq!(m, picture(ms));
+                let opts = times::SoundCount::default().options(sound, 960, 48_000);
+                if takes {
+                    let (sound, shown) = (sound.expect("a time"), shown.expect("a time"));
+                    assert_eq!(shown.stamp - sound.stamp, 7 * MS, "{late}: {ms}");
+                    assert_eq!(opts.timestamp, Some(sound.stamp));
+                    assert!(opts.own_clock && !sound.site && !shown.site);
+                } else {
+                    assert_eq!((sound, shown), (None, None));
+                    assert_eq!(opts, AudioOptions::default());
+                }
+            }
+        }
+    }
+}
+
+/// An input connected to anew is let go of by the thread that did so, also when the sound's
+/// was the last to use it: ending it may wait, and the sound would with it.
+#[test]
+fn a_replaced_input_is_let_go_of_by_who_replaced_it() {
+    struct Old(std::sync::mpsc::Sender<std::thread::ThreadId>);
+    impl Drop for Old {
+        fn drop(&mut self) {
+            let _ = self.0.send(std::thread::current().id());
+        }
+    }
+    let (tx, ended) = std::sync::mpsc::channel();
+    let old = Arc::new(Old(tx));
+    let used = old.clone();
+    let mut replaced = media::Replaced::default();
+    replaced.keep(old);
+    assert!(!replaced.let_go(), "still used");
+    std::thread::spawn(move || drop(used)).join().unwrap();
+    assert!(
+        ended.try_recv().is_err(),
+        "not by the one that used it last"
+    );
+    assert!(replaced.let_go());
+    assert_eq!(ended.try_recv(), Ok(std::thread::current().id()));
 }

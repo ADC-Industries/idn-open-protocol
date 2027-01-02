@@ -1,14 +1,18 @@
 //! The devices' change notifications (§0.4): a sender re-read at once.
 
 use super::*;
+use idn_open_protocol::discovery::ifaces::Returns;
 
 /// The notifications group and port (§0.4).
 pub(crate) const CHANGES: (Ipv4Addr, u16) = (Ipv4Addr::new(224, 0, 0, 231), 8702);
 
+/// The socket waits this long for a notification at most, then the network card is looked at.
+const CARD_EVERY: Duration = Duration::from_secs(1);
+
 /// Hears the devices' change notifications (§0.4): one that names a change of channels,
 /// subscriptions, names or settings has its sender read again at once (else within 30 s).
 pub(crate) fn changes(ip: Ipv4Addr, devices: &Mutex<BTreeMap<String, Entry>>) {
-    let socket = match changes_socket(ip) {
+    let mut socket = match changes_socket(ip) {
         Ok(s) => s,
         Err(e) => {
             idn_common::log::log_or_stderr(&format!(
@@ -17,8 +21,15 @@ pub(crate) fn changes(ip: Ipv4Addr, devices: &Mutex<BTreeMap<String, Entry>>) {
             return;
         }
     };
+    let (mut card, mut again) = (Returns::watch(&[ip]), false);
     let mut buf = vec![0u8; 2048];
     loop {
+        // (The card came back: the group is joined anew on a socket of its own, tried until
+        // it is.)
+        again |= card.came_back();
+        if again && let Ok(s) = changes_socket(ip) {
+            (socket, again) = (s, false);
+        }
         let Ok((n, from)) = socket.recv_from(&mut buf) else {
             std::thread::sleep(Duration::from_millis(100));
             continue;
@@ -45,6 +56,7 @@ pub(crate) fn changes_socket(ip: Ipv4Addr) -> std::io::Result<UdpSocket> {
     s.set_reuse_port(true)?;
     s.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, CHANGES.1)).into())?;
     s.join_multicast_v4(&CHANGES.0, &ip)?;
+    s.set_read_timeout(Some(CARD_EVERY))?;
     Ok(s.into())
 }
 

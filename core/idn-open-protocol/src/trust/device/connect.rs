@@ -4,6 +4,79 @@
 
 use super::*;
 
+/// Nothing heard from the authority for this long: it is asked whether it is still there.
+const ASK_AFTER: Duration = Duration::from_secs(5);
+
+/// Whether the authority at the other end of a trust connection is still there, by what it
+/// says ([`proto::PING`]). TCP alone says it late, or hardly: with a report on its way to a
+/// host that vanished, each system sends it again for as long as it sees fit. An authority is
+/// asked as the session starts; one that never answered may not know the question, and is left
+/// to TCP.
+pub(super) struct Presence {
+    /// Quiet this long: asked.
+    ask_after: Duration,
+    /// Nothing heard for this long since it was asked: gone.
+    answer_within: Duration,
+    /// It has answered on this connection: its silence means something.
+    answers: bool,
+    heard: Instant,
+    asked: Option<Instant>,
+    /// How much of a message not whole yet had come.
+    part: usize,
+}
+
+/// What is to be done about an authority that is quiet.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Quiet {
+    Wait,
+    Ask,
+    Gone,
+}
+
+impl Presence {
+    pub(super) fn new(ask_after: Duration, answer_within: Duration) -> Presence {
+        Presence {
+            ask_after,
+            answer_within,
+            answers: false,
+            heard: Instant::now(),
+            asked: None,
+            part: 0,
+        }
+    }
+
+    /// Something came from it, whatever it was.
+    pub(super) fn heard(&mut self, now: Instant) {
+        (self.heard, self.asked, self.part) = (now, None, 0);
+    }
+
+    /// It answered the question.
+    pub(super) fn answered(&mut self, now: Instant) {
+        self.answers = true;
+        self.heard(now);
+    }
+
+    /// Nothing to read `now`, with `part` bytes there of a message not whole yet (one that is
+    /// still coming, over a slow line, is a sign of life too).
+    pub(super) fn quiet(&mut self, part: usize, now: Instant) -> Quiet {
+        if part != self.part {
+            self.heard(now);
+            self.part = part;
+        }
+        if !self.answers {
+            return Quiet::Wait;
+        }
+        match self.asked {
+            Some(t) if now.saturating_duration_since(t) >= self.answer_within => Quiet::Gone,
+            None if now.saturating_duration_since(self.heard) >= self.ask_after => {
+                self.asked = Some(now);
+                Quiet::Ask
+            }
+            _ => Quiet::Wait,
+        }
+    }
+}
+
 impl Enrollment {
     /// Hello and `idn_trust_ok` (§E.10.2): the CA certificate, or `None` if the server is
     /// not an authority (no answer within 2 s, §E.10.3).
@@ -16,13 +89,15 @@ impl Enrollment {
     }
 
     /// The next trust message from `r` (which has a short read timeout), waiting until
-    /// `deadline` if any, and giving up when the enrollment is abandoned.
+    /// `deadline` if any, and giving up when the enrollment is abandoned or, with `presence`
+    /// (an enrolled device's session), when the authority doesn't answer any more.
     pub(super) fn recv_while_wanted(
         &self,
         r: &mut impl std::io::Read,
         partial: &mut Vec<u8>,
         max: usize,
         deadline: Option<Instant>,
+        mut presence: Option<&mut Presence>,
     ) -> io::Result<Option<crate::xml::Element>> {
         loop {
             match proto::recv_into(r, partial, max) {
@@ -39,6 +114,20 @@ impl Enrollment {
                     }
                     if deadline.is_some_and(|d| Instant::now() >= d) {
                         return Err(e);
+                    }
+                    if let Some(p) = presence.as_deref_mut() {
+                        match p.quiet(partial.len(), Instant::now()) {
+                            Quiet::Wait => {}
+                            Quiet::Ask => {
+                                self.trust_send(&Element::new(proto::PING).to_xml());
+                            }
+                            Quiet::Gone => {
+                                return Err(err(format!(
+                                    "the Site Manager doesn't answer any more (asked {} s ago)",
+                                    p.answer_within.as_secs()
+                                )));
+                            }
+                        }
                     }
                     // The HTTPS certificate renewed, or asked for anew when the
                     // machine's names or addresses changed (§E.10.11).
@@ -61,7 +150,7 @@ impl Enrollment {
             .with_attr("kind", self.cfg.role.as_str())
             .with_attr("key", &b64(&spki));
         // A typed code (§E.10.10), where the site takes codes; used up by the answer (the
-        // caller, `run`). A site that doesn't gets the usual join.
+        // caller, `join_once`). A site that takes none is sent no join.
         let typed = self.typed_code.lock_ok().clone();
         *self.code_in_use.lock_ok() = typed.clone();
         let mut pake = match (typed, self.site_join_mode()) {
@@ -72,14 +161,13 @@ impl Enrollment {
                     .with_attr("pake", &b64(&side.x));
                 Some(side)
             }
-            (Some(_), _) => {
-                crate::log::log(
-                    "trust: this site doesn't take join codes: asking for approval instead",
-                );
-                None
-            }
+            // The code is to prove the site: a join without it is the person's to ask for.
+            // (It went on to approval: whoever said it takes no codes could approve the
+            // device itself.)
+            (Some(_), _) => return Ok(JoinOutcome::CodeNotTaken),
             _ => None,
         };
+        let with_code = pake.is_some();
         // Proven by the typed code: the authority's confirmation matched.
         let mut by_code = false;
         let site_key = self.site_key();
@@ -101,7 +189,7 @@ impl Enrollment {
         let mut code = None::<String>;
         loop {
             let m = self
-                .recv_while_wanted(&mut s, &mut partial, proto::MAX_PLAIN, deadline)?
+                .recv_while_wanted(&mut s, &mut partial, proto::MAX_PLAIN, deadline, None)?
                 .ok_or_else(|| err("authority closed the connection"))?;
             // 10 s for each answer, not for the whole exchange (the site saves and signs
             // between them: a busy disk took longer).
@@ -109,6 +197,8 @@ impl Enrollment {
                 deadline = Some(Instant::now() + Duration::from_secs(10));
             }
             match m.name.as_str() {
+                // (It opens a join by approval: no answer to one with a typed code.)
+                "idn_commit" if with_code => return Ok(JoinOutcome::CodeNotTaken),
                 // (One per join: each commitment answered gives a new comparison code, and
                 // an authority sending commitment after commitment would try codes until
                 // one matched the code a real authority shows for a join of its own;
@@ -134,7 +224,7 @@ impl Enrollment {
                         &format!(r#"<idn_nonce n="{}" sig="{}"/>"#, b64(&nd), b64(&sig)),
                     )?;
                     let r = self
-                        .recv_while_wanted(&mut s, &mut partial, proto::MAX_PLAIN, deadline)?
+                        .recv_while_wanted(&mut s, &mut partial, proto::MAX_PLAIN, deadline, None)?
                         .filter(|e| e.name == "idn_reveal")
                         .ok_or_else(|| err("expected idn_reveal"))?;
                     let na = r
@@ -317,6 +407,17 @@ impl Enrollment {
 
     /// The TLS trust connection of an enrolled device: CRLs and revocation (§E.10.6).
     pub(super) fn session(&self, server: SocketAddr, creds: Arc<DeviceCreds>) -> io::Result<()> {
+        let presence = Presence::new(ASK_AFTER, crate::transport::UNACKNOWLEDGED);
+        self.session_while(server, creds, presence)
+    }
+
+    /// [`session`](Self::session), ended too once the authority is gone by `presence`.
+    pub(super) fn session_while(
+        &self,
+        server: SocketAddr,
+        creds: Arc<DeviceCreds>,
+        mut presence: Presence,
+    ) -> io::Result<()> {
         let tls = self.open_session(server, &creds, false)?;
         // (Nothing offered on this connection yet.)
         self.crl_offered.lock_ok().clear();
@@ -332,6 +433,8 @@ impl Enrollment {
         let _clear = ClearWriter(&self.trust_writer);
         // Connected once messages can go (a request made at once isn't lost).
         self.set(TrustState::Enrolled { connected: true });
+        // Whether it knows the question at all: see `Presence`.
+        self.trust_send(&Element::new(proto::PING).to_xml());
         if let Some(e) = self.endpoint_announcement("idn_endpoint") {
             self.trust_send(&e.to_xml());
         }
@@ -345,13 +448,25 @@ impl Enrollment {
         tls.set_read_timeout(Some(Duration::from_secs(1)))?;
         let mut rd = std::io::BufReader::new(tls.try_clone()?);
         let mut partial = Vec::new();
+        presence.heard(Instant::now());
         loop {
-            let m = match self.recv_while_wanted(&mut rd, &mut partial, proto::MAX_MESSAGE, None) {
+            let next = self.recv_while_wanted(
+                &mut rd,
+                &mut partial,
+                proto::MAX_MESSAGE,
+                None,
+                Some(&mut presence),
+            );
+            let m = match next {
                 Ok(Some(m)) => m,
                 Ok(None) => break,
                 Err(_) if self.abandoned() => break,
                 Err(e) => return Err(e),
             };
+            match m.name.as_str() {
+                proto::PING_ANSWERED => presence.answered(Instant::now()),
+                _ => presence.heard(Instant::now()),
+            }
             // A membership let go (closed, or no longer held: a site switched to) acts on
             // nothing more from this connection (a revocation arriving just after a switch
             // deleted the certificate of the site switched away from, §N.43).

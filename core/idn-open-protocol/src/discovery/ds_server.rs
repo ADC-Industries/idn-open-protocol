@@ -364,6 +364,8 @@ fn serve_limited(
         // Notice peers that vanish without closing (sleep, power loss), so their sources
         // and devices are removed instead of listed forever.
         crate::transport::keepalive(&conn, Duration::from_secs(10));
+        // (Also with something on its way to them: no keepalive probe goes out then.)
+        crate::transport::user_timeout(&conn, Duration::from_secs(13));
         // Over the caps: dropped (closed), and said: a site's machines behind one address
         // lost their sources with no reason given.
         let slot = match clients.take_with(ip, usize::MAX, usize::MAX) {

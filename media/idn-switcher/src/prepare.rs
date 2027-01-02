@@ -3,10 +3,10 @@
 //! on disk when a switcher starts. (With that cache empty, the first start took seconds
 //! and several hundred MB more for a moment, in the process that then runs for weeks.)
 
-use crate::gpu::Gpu;
+use crate::gpu::{Gpu, Mixing};
 use crate::idct::{Precision, Recon};
 use idn_open_protocol::color::Transfer;
-use idn_open_protocol::gpu::PlaneShrink;
+use idn_open_protocol::gpu::{PlaneNarrow, PlaneShrink};
 use idn_open_protocol::shq::gpu_encode::GpuShqEncoder;
 use std::time::{Duration, Instant};
 
@@ -99,15 +99,20 @@ fn make_all(mut gpu: Gpu) -> Result<Vec<String>, String> {
     // When first needed: tiles and proxies shrunk, the outputs' SpeedHQ, decoded pictures
     // and the encoders' input.
     drop(PlaneShrink::new(&hand.device));
+    drop(PlaneNarrow::new(&hand.device));
     if let Err(e) = GpuShqEncoder::new(&hand) {
         left_out.push(format!("SpeedHQ encoded on the GPU: {e}"));
     }
     #[cfg(feature = "ffmpeg")]
     left_out.extend(idn_ffmpeg::prepare_gpu(&hand));
-    // Used once (an empty scene, an SDR and an HDR program), and the GPU's errors since
-    // the beginning looked at.
+    // Used once (an empty scene, an SDR program mixed both ways and an HDR one), and the GPU's
+    // errors since the beginning looked at.
     scenes.render(w, h, &[], &|_| None, false, false)?;
     gpu.warm_up(w, h)?;
+    // (The linear mix's are the same for SDR and HDR programs.)
+    gpu.mixing = Mixing::Linear;
+    gpu.warm_up(w, h)?;
+    gpu.mixing = Mixing::Coded;
     // (PQ and HLG are the same shaders.)
     gpu.set_hdr(Transfer::Pq);
     gpu.warm_up(w, h)?;

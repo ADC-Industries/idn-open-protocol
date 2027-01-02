@@ -22,7 +22,7 @@ struct Greeted {
 }
 
 /// A control connection's options: no delay, and a source that is gone noticed.
-fn prepare_control(sock: &TcpStream) -> io::Result<()> {
+pub(super) fn prepare_control(sock: &TcpStream) -> io::Result<()> {
     sock.set_nodelay(true)?;
     // Notice a source that vanishes without closing (power loss, cable pull, PoE
     // switch reboot) within about 6 s: nothing else is sent on this connection for
@@ -44,6 +44,48 @@ impl Worker {
                 self.queue.push(e);
             }
         }
+    }
+
+    /// What `rx` gives by `end`, as its `recv_timeout`; the held frames that come due until then
+    /// are handed over.
+    fn recv_meanwhile<T>(
+        &mut self,
+        rx: &mpsc::Receiver<T>,
+        end: Instant,
+    ) -> Result<T, mpsc::RecvTimeoutError> {
+        loop {
+            self.release_due();
+            let due = self.sync.as_ref().and_then(|s| s.next_due());
+            let until = due.map_or(end, |at| at.min(end));
+            match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < end => {}
+                r => return r,
+            }
+        }
+    }
+
+    /// Does `work`, which may wait for the network: on a thread of its own while frames are held
+    /// for their moments, which go out meanwhile. (Nothing else would hand them over: a source
+    /// lost and tried again froze the picture that was still to be shown.)
+    pub(super) fn meanwhile<T: Send + 'static>(
+        &mut self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        if self.sync.as_ref().is_none_or(|s| s.next_due().is_none()) {
+            return work();
+        }
+        let (working, done) = mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            // (Dropped as it ends, however it does: `done` hears that.)
+            let _working = working;
+            work()
+        });
+        while let Err(mpsc::RecvTimeoutError::Timeout) =
+            self.recv_meanwhile(&done, Instant::now() + MEANWHILE)
+        {}
+        worker
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 
     /// Opens a control connection and performs the receiver's side of §1.4.
@@ -107,21 +149,49 @@ impl Worker {
     /// flag is set before the number moves on ([`Self::replace_session`]), so what a reader
     /// hands over late either has the old number (dropped where it is taken) or finds the
     /// flag set (dropped here).
-    pub(super) fn link_sink(&self) -> (Sink, Arc<AtomicBool>) {
+    ///
+    /// The third is where the reader looks whether its link is one of two roads to the source
+    /// ([`roads`]): then only the first copy of each message goes on.
+    pub(super) fn link_sink(&self) -> (Sink, Arc<AtomicBool>, RoadTap) {
         let ended = Arc::new(AtomicBool::new(false));
-        let (tx, epoch, flag) = (
-            Mutex::new(self.tx.clone()),
+        let tap = RoadTap::default();
+        let (tx, epoch, flag, road) = (
+            self.tx.clone(),
             self.intake.media_epoch.clone(),
             ended.clone(),
+            tap.clone(),
         );
         let sink: Sink = Arc::new(move |k, via, f| {
             let e = epoch.load(Ordering::Acquire);
             if flag.load(Ordering::Acquire) {
                 return;
             }
-            let _ = tx.lock_ok().send(Incoming::Media(k, via, f, e));
+            let mut on = |f: Result<Frame, FrameError>, broken: bool| {
+                if broken {
+                    tx.video_lost.store(true, Ordering::Relaxed);
+                }
+                let _ = tx.send(Incoming::Media(k, via, f, e));
+            };
+            match road.get() {
+                None => on(f, false),
+                Some((merge, road)) => merge.pass(road, k, f, Instant::now(), &mut on),
+            }
         });
-        (sink, ended)
+        (sink, ended, tap)
+    }
+
+    /// The encryption offered to the source: none to one the site doesn't know
+    /// ([`Finding::stranger`]), which is still refused what the settings refuse.
+    fn offered(&self) -> Option<&crate::secure::SecureConfig> {
+        (self.cfg.secure.as_ref()).filter(|_| !self.finding.stranger)
+    }
+
+    /// The link's settings, where it may be tried. Not with a source the site doesn't know,
+    /// with encryption set up: every way the link authenticates is the site's (or the
+    /// passphrase's), and what refuses a stranger is asked in the plain start.
+    fn link_cfg(&self) -> Option<&crate::link::LinkConfig> {
+        let stranger = self.finding.stranger && self.cfg.secure.is_some();
+        self.linking.cfg.as_ref().filter(|_| !stranger)
     }
 
     /// In a TCP session with a sender that offers the link, tries the link in the
@@ -144,12 +214,12 @@ impl Worker {
         {
             return;
         }
-        let Some(lc) = self.linking.cfg.clone() else {
+        let Some(lc) = self.link_cfg().cloned() else {
             return;
         };
         self.linking.last_upgrade = Some(Instant::now());
         let (tx, secure) = (self.tx.clone(), self.cfg.secure.clone());
-        let (sink, ended) = self.link_sink();
+        let (sink, ended, tap) = self.link_sink();
         std::thread::spawn(move || {
             let r = crate::link::connect(
                 addr,
@@ -160,7 +230,7 @@ impl Worker {
                 Duration::from_secs(2),
             )
             .map(|mut l| {
-                l.ended = ended;
+                (l.ended, l.tap) = (ended, tap);
                 l
             });
             let _ = tx.send(Incoming::Upgrade(addr, Box::new(r)));
@@ -238,18 +308,18 @@ impl Worker {
             .get(&addr)
             .is_some_and(|t| t.elapsed() < LINK_FAILURE_MEMORY);
         let Some(lc) = self
-            .linking
-            .cfg
-            .clone()
+            .link_cfg()
             .filter(|_| self.linking.hint != Some(false) && !recently_failed)
+            .cloned()
         else {
-            return Ok((TcpStream::connect_timeout(&addr, timeout)?, None));
+            let sock = self.meanwhile(move || TcpStream::connect_timeout(&addr, timeout))?;
+            return Ok((sock, None));
         };
         let (tx, rx) = mpsc::channel();
         let decided = Arc::new(AtomicBool::new(false));
         {
             let (tx, secure) = (tx.clone(), self.cfg.secure.clone());
-            let (sink, ended) = self.link_sink();
+            let (sink, ended, tap) = self.link_sink();
             std::thread::spawn(move || {
                 let r = crate::link::connect(
                     addr,
@@ -260,7 +330,7 @@ impl Worker {
                     timeout,
                 )
                 .map(|mut l| {
-                    l.ended = ended;
+                    (l.ended, l.tap) = (ended, tap);
                     l
                 });
                 let _ = tx.send(Attempt::Link(r));
@@ -279,8 +349,7 @@ impl Worker {
             Instant::now() + timeout + crate::link::QUIC_HEAD_START + Duration::from_millis(500);
         let (mut link_err, mut tcp_err) = (None::<io::Error>, None);
         while link_err.is_none() || tcp_err.is_none() {
-            let left = end.saturating_duration_since(Instant::now());
-            match rx.recv_timeout(left) {
+            match self.recv_meanwhile(&rx, end) {
                 Ok(Attempt::Link(Ok(l))) => {
                     decided.store(true, Ordering::Relaxed);
                     self.linking.failed.remove(&addr);
@@ -385,6 +454,7 @@ impl Worker {
             let refused = watch.and_then(|w| {
                 let end = Instant::now() + Duration::from_millis(500);
                 while w.get().is_none() && Instant::now() < end {
+                    self.release_due();
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 crate::link::refused_by_sender(&w)
@@ -499,7 +569,7 @@ impl Worker {
     /// The receiver's side of the start on a control connection (§1.4), with encryption
     /// where it is set up: `version` said, and what is known of the source by then.
     fn greet(
-        &self,
+        &mut self,
         sock: TcpStream,
         link: Option<&crate::link::LinkClient>,
         version: &str,
@@ -521,7 +591,14 @@ impl Worker {
                 }
             }
             (None, Some(sc)) => {
-                let n = crate::secure::negotiate_receiver(sock, sc, version, &self.cfg.source)?;
+                let negotiate = if self.finding.stranger {
+                    crate::secure::negotiate_stranger
+                } else {
+                    crate::secure::negotiate_receiver
+                };
+                let (sc, version) = (sc.clone(), version.to_owned());
+                let source = self.cfg.source.clone();
+                let n = self.meanwhile(move || negotiate(sock, &sc, &version, &source))?;
                 Greeted {
                     sock: n.stream,
                     secure: n.secure,
@@ -602,12 +679,13 @@ impl Worker {
             st.audio as u64,
             st.audio_lost as u64,
             st.hx_discarded as u64,
+            st.ring.gone as u64,
         ];
     }
 
     /// The streams asked for (`ndi_enabled_streams`), and the way they are to come: with
     /// secure QUIC, a fresh media token is made for them. `linked`: the session is on a link.
-    fn streams_asked(&mut self, addr: SocketAddr, secure: bool, linked: bool) -> String {
+    pub(super) fn streams_asked(&mut self, addr: SocketAddr, secure: bool, linked: bool) -> String {
         // Encrypted sessions advertise no baseline transports; secure QUIC is offered with
         // a fresh media token (§E.8.4). The offer travels only inside TLS.
         let offer = if secure && !linked {
@@ -641,7 +719,12 @@ impl Worker {
             ),
         };
         let streams = streams::wanted(&self.cfg, lossless, way).to_xml();
-        let extra = self.streams_extra(addr);
+        let mut extra = self.streams_extra(addr);
+        // Which sessions are this receiver's, where it comes over two networks (`roads/1`).
+        if linked && self.cfg.two_networks {
+            let (road, id) = (crate::roads::ROAD, self.session.roads.id);
+            extra.push_str(&format!(r#" {road}="{id:016x}""#));
+        }
         match streams.strip_suffix("/>") {
             Some(head) if !extra.is_empty() => format!("{head}{extra}/>"),
             _ => streams,
@@ -650,7 +733,7 @@ impl Worker {
 
     /// Reads the control connection on a thread of its own, into the inbox, as the
     /// connection of the number given back; `pre` was read from it already.
-    fn read_control(&mut self, sock: &TcpStream, pre: Vec<Frame>) -> io::Result<u32> {
+    pub(super) fn read_control(&mut self, sock: &TcpStream, pre: Vec<Frame>) -> io::Result<u32> {
         let mut reader = io::BufReader::with_capacity(1 << 20, sock.try_clone()?);
         self.next_conn += 1;
         let id = self.next_conn;
@@ -683,15 +766,17 @@ impl Worker {
     }
 
     /// The `ndi_version` this input says first, with what it takes part in (§E.2).
-    fn version_said(&self) -> String {
+    pub(super) fn version_said(&self) -> String {
         // secure/1 and secure/2 (§E.8.3, §E.10.7): the plain-text start decides whether
         // the session is encrypted, and how.
-        let version = match &self.cfg.secure {
+        let version = match self.offered() {
             Some(sc) => sc.version(false),
-            None if crate::ext::test_plain_ndi() => crate::control::ndi_version(),
+            None if self.cfg.secure.is_none() && crate::ext::test_plain_ndi() => {
+                crate::control::ndi_version()
+            }
             None => crate::ext::ndi_version_with(false, None),
         };
-        let version = if self.linking.cfg.is_some() {
+        let version = if self.link_cfg().is_some() {
             crate::link::announce(&version)
         } else {
             version
@@ -702,8 +787,14 @@ impl Worker {
         } else {
             version
         };
-        let version = if self.linking.cfg.is_some() && self.cfg.frame_streams {
+        let version = if self.link_cfg().is_some() && self.cfg.frame_streams {
             crate::link::announce_token(&version, crate::link::FRAMES_TOKEN)
+        } else {
+            version
+        };
+        // The source may offer a second network (`roads/1`).
+        let version = if self.link_cfg().is_some() && self.cfg.two_networks {
+            crate::link::announce_token(&version, crate::roads::TOKEN)
         } else {
             version
         };
@@ -751,8 +842,8 @@ impl Worker {
                     crate::ext::channels_wanted(Some(l))
                 )
             }),
-            // Compressed video, if this input takes it (§E.18.2), and AAC sound with it
-            // (§E.19.2).
+            // Compressed video, if this input takes it (§E.18.2), in 10 bits too if it
+            // decodes them (not said: 8), and AAC sound with it (§E.19.2).
             self.cfg
                 .codec
                 .as_ref()
@@ -764,9 +855,13 @@ impl Worker {
                     } else {
                         ""
                     };
+                    let bits = match self.cfg.codec_depth() {
+                        crate::picture::Depth::Sixteen => r#" x_idn_codec_bits="10""#,
+                        crate::picture::Depth::Eight => "",
+                    };
                     (!wanted.is_empty()).then(|| {
                         format!(
-                            r#" x_idn_codec="{}" x_idn_codec_use="{use_}"{aac}"#,
+                            r#" x_idn_codec="{}" x_idn_codec_use="{use_}"{bits}{aac}"#,
                             crate::codec::names(&wanted)
                         )
                     })
@@ -789,23 +884,26 @@ impl Worker {
         }
         // A look takes at most ROUTER_LOOK and a second: the next one starts after it.
         self.router.gone = Some(Instant::now() + ROUTER_LOOK * 2);
-        let (src, iface, server, tx) = (
-            self.cfg.source.clone(),
-            self.cfg.interface,
-            self.cfg.list_now(),
-            self.tx.clone(),
-        );
+        let (look, tx) = (self.look(), self.tx.clone());
         std::thread::spawn(move || {
             // (Not its last address while the list doesn't answer: only a session shows who
             // is there, and the target plays.)
-            let at = resolve_hinted(&src, iface, server.as_deref(), ROUTER_LOOK)
-                .ok()
-                .map(|f| f.addr)
-                .filter(|a| {
-                    std::net::TcpStream::connect_timeout(a, Duration::from_secs(1)).is_ok()
-                });
+            let at = look.now(ROUTER_LOOK).ok().map(|f| f.addr).filter(|a| {
+                std::net::TcpStream::connect_timeout(a, Duration::from_secs(1)).is_ok()
+            });
             let _ = tx.send(Incoming::RouterLook(at));
         });
+    }
+
+    /// A look-up of the source, as the settings are now.
+    pub(super) fn look(&self) -> Look {
+        Look {
+            source: self.cfg.source.clone(),
+            iface: self.cfg.interface,
+            list: self.cfg.list_now(),
+            fallback: self.cfg.mdns_fallback.is_on(),
+            stranger: self.finding.stranger,
+        }
     }
 
     /// Starts resolving the source name in the background; the result arrives as
@@ -815,15 +913,9 @@ impl Worker {
             return;
         }
         self.finding.resolving = true;
-        let (src, iface, server, tx) = (
-            self.cfg.source.clone(),
-            self.cfg.interface,
-            self.cfg.list_now(),
-            self.tx.clone(),
-        );
+        let (look, tx) = (self.look(), self.tx.clone());
         std::thread::spawn(move || {
-            let r =
-                resolve_or_last(&src, iface, server.as_deref(), timeout).map_err(|e| e.to_string());
+            let r = look.or_last(timeout).map_err(|e| e.to_string());
             let _ = tx.send(Incoming::Resolved(r));
         });
     }
@@ -850,10 +942,18 @@ impl Worker {
                 self.log(f.how.as_str());
             }
             self.linking.hint = f.link;
+            let before = self.note_found(&f);
             self.open_session_timeout(f.addr, Duration::from_secs(1))
-                .map_err(|e| match &f.expect {
-                    Some(_) => format!("{}: {e}", f.how),
-                    None => e.to_string(),
+                .map_err(|e| {
+                    // What is tried next without a look-up is the last address, as it was
+                    // found.
+                    if self.finding.last_addr != Some(f.addr) {
+                        self.finding.stranger = before;
+                    }
+                    match &f.expect {
+                        Some(_) => format!("{}: {e}", f.how),
+                        None => e.to_string(),
+                    }
                 })?;
             self.finding.listed = f.list.map(|list| (list, f.addr));
             // At its last address, unconfirmed: it must say it is the same source, also after
@@ -904,6 +1004,20 @@ impl Worker {
         }
     }
 
+    /// Notes where the source was found, for the session to come, the statistics and (once)
+    /// the log. Returns whether it was a stranger to the site before.
+    pub(super) fn note_found(&mut self, f: &Found) -> bool {
+        self.stat(|s| s.found_by = f.by);
+        if f.stranger && !self.finding.stranger_said {
+            self.log(format!(
+                "the site's list has no \"{}\": taken from the local network (mDNS), without the site's encryption",
+                self.cfg.source
+            ));
+        }
+        self.finding.stranger_said = f.stranger;
+        std::mem::replace(&mut self.finding.stranger, f.stranger)
+    }
+
     /// Listens for the source being announced, until it is heard or connected again.
     pub(super) fn watch_announcements(&mut self) {
         if self.finding.watch.is_none() && self.cfg.reconnect && !by_address(&self.cfg.source) {
@@ -937,7 +1051,9 @@ impl Worker {
     }
 
     /// With the source lost and announced again: connects at once, with none of the waits
-    /// left from the source that is gone.
+    /// left from the source that is gone. With a list, only what the list announces: one heard
+    /// by mDNS may be a stranger to the site, or have taken the name of one of its sources, which
+    /// the usual looks tell ([`Look::after_the_list`]).
     fn follow_announcement(&mut self, retry_at: &mut Option<Instant>) {
         if !self.conns.is_empty() {
             return;
@@ -945,6 +1061,10 @@ impl Worker {
         let Some(a) = self.finding.news.take() else {
             return;
         };
+        let list = self.cfg.list_now();
+        if list.is_some() && !a.listed {
+            return;
+        }
         let moved = Some(a.addr) != self.finding.last_addr;
         // (The last session's source said its instance, kept for the resume.)
         let other = match (a.run.as_deref(), self.finding.resume_from.as_deref()) {
@@ -966,12 +1086,18 @@ impl Worker {
         }
         // (Not reached there, the tries at the last address go on.)
         self.finding.followed = Some(at);
+        let by = match a.listed {
+            true => FoundBy::Site,
+            false => FoundBy::LocalNetwork,
+        };
         let found = Found {
             addr: a.addr,
             how: format!("\"{}\" is announced at {}", self.cfg.source, a.addr),
             link: Some(a.link),
-            list: self.cfg.list_now(),
+            list,
             expect: None,
+            by: Some(by),
+            stranger: false,
         };
         self.connect_found(Ok(found), retry_at);
     }
@@ -1011,6 +1137,9 @@ impl Worker {
                 }
                 return;
             }
+            // Over the other network it is heard: the session goes on there.
+            Turn::Ask if self.take_over("silent", true) => return,
+            Turn::Restarted | Turn::Gone if self.take_over("no answer over it", false) => return,
             Turn::Ask => {
                 self.watch_announcements();
                 return self.ask_at_its_port();
@@ -1132,7 +1261,10 @@ impl Worker {
         {
             let d = (n - self.session.link_late_seen) as usize;
             self.session.link_late_seen = n;
-            self.stat(|s| s.late += d);
+            // (With two roads, one's late frame has come over the other.)
+            if !self.session.roads.two() {
+                self.stat(|s| s.late += d);
+            }
         }
         if self
             .linking
@@ -1143,6 +1275,7 @@ impl Worker {
         }
         let now = Instant::now();
         self.mind_a_silent_source(now);
+        self.mind_the_roads(now);
         if self.report.monitor.is_some()
             && now.duration_since(self.report.monitor_at) >= Duration::from_secs(1)
         {
@@ -1186,6 +1319,7 @@ impl Worker {
             if enrolled
                 && !self.site_seen_enrolled
                 && !self.conns.is_empty()
+                && !self.finding.stranger
                 && !self.queue.stats.lock_ok().site_trust
             {
                 self.log("site trust is now available: reconnecting to use it");
@@ -1233,6 +1367,7 @@ impl Worker {
                 v_lost: ((st.hx_discarded + st.video_lost) as u64).saturating_sub(b[1]),
                 v_held: (st.hx_discarded as u64).saturating_sub(b[6]),
                 v_late: ((st.video_dropped + st.late) as u64).saturating_sub(b[2]),
+                v_gone: (st.ring.gone as u64).saturating_sub(b[7]),
                 v_dec_err: (st.video_errors as u64).saturating_sub(b[3]),
                 a_rx: (st.audio as u64).saturating_sub(b[4]),
                 a_lost: (st.audio_lost as u64).saturating_sub(b[5]),
@@ -1250,7 +1385,7 @@ impl Worker {
                 kind: self.cfg.kind.map(|k| k.name().into()).unwrap_or_default(),
             };
             (self.session.source.dec_time, self.session.source.dec_n) = (0.0, 0);
-            self.send_active(kind::CONTROL, &r.to_xml());
+            self.send_both(kind::CONTROL, &r.to_xml());
         }
         // Every second while synced: the clock offset needs samples (§E.14.3). Sooner once the
         // source's stamps have jumped, until it is known what its clock is now.
@@ -1268,12 +1403,13 @@ impl Worker {
         }
         // Sync: the report to the sender (§E.14.4), and the statistics.
         if let Some(s) = &mut self.sync {
-            let report = s.report();
-            let st = s.stats();
+            let (report, figures) = (s.report(now), s.stats_due(now));
             if let Some(r) = report {
                 self.send_active(kind::CONTROL, &r);
             }
-            self.stat(|s| s.sync = Some(st));
+            if let Some(st) = figures {
+                self.stat(|s| s.sync = Some(st));
+            }
         }
     }
 

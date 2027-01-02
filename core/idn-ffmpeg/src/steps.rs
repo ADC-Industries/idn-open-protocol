@@ -10,7 +10,7 @@
 //! [entered](enter) says nothing, and nothing is made of it.
 
 use idn_common::sync::LockOk as _;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,6 +27,9 @@ const RESTS: u8 = 2;
 const NEAR: i64 = 256 << 10;
 /// Room for so many places is kept from one read to the next.
 const PLACES_KEPT: usize = 1 << 10;
+
+/// Pieces of a playlist's files that count in one read: at 32 KiB each, 64 GiB.
+const PIECES_MOST: u64 = 2 << 20;
 
 struct Entry {
     number: u64,
@@ -48,6 +51,8 @@ thread_local! {
     static MINE: RefCell<Option<Arc<Entry>>> = const { RefCell::new(None) };
     /// The places the read under way has reached.
     static PLACES: RefCell<HashSet<i64>> = RefCell::default();
+    /// The pieces it has read of files whose places aren't known.
+    static PIECES: Cell<u64> = const { Cell::new(0) };
 }
 
 /// This thread plays, until what comes back is dropped; `stop` is the flag that ends it. (To
@@ -104,6 +109,7 @@ fn meanwhile(what: u8) -> Meanwhile {
 
 /// This thread waits for its file from here on.
 pub(crate) fn reads() -> Meanwhile {
+    let _ = PIECES.try_with(|p| p.set(0));
     let _ = PLACES.try_with(|p| {
         let mut p = p.borrow_mut();
         match p.capacity() > PLACES_KEPT {
@@ -119,6 +125,22 @@ pub(crate) fn reaches(at: i64) {
     mine(|e| {
         let new = PLACES.try_with(|p| p.borrow_mut().insert(at / NEAR));
         if new.unwrap_or(false) {
+            e.reached.fetch_add(1, Ordering::Release);
+        }
+    });
+}
+
+/// The read under way has got one piece more of a file whose place isn't known (one a playlist
+/// names). At most [`PIECES_MOST`] count in one read: one that goes round over the same pieces
+/// is found to all the same, only later.
+pub(crate) fn reaches_more() {
+    mine(|e| {
+        let more = PIECES.try_with(|p| {
+            let n = p.get();
+            p.set(n.saturating_add(1));
+            n < PIECES_MOST
+        });
+        if more.unwrap_or(false) {
             e.reached.fetch_add(1, Ordering::Release);
         }
     });
@@ -425,6 +447,54 @@ mod tests {
         // (The first ones may have been read as it was opened.)
         let last = i64::from(DATA) / NEAR;
         assert!((last / 2..last).all(|p| places.contains(&p)), "{places:?}");
+    }
+
+    /// A playlist's own place stands still while the files it names are read: their pieces show
+    /// that the read gets on, but not without end.
+    #[test]
+    fn a_playlists_files_are_seen_read() {
+        let on = enter(Arc::default());
+        let reached = || on.0.reached.load(Ordering::Acquire);
+        {
+            let _reads = reads();
+            for _ in 0..10 {
+                reaches_more();
+            }
+            assert_eq!(reached(), 10);
+            PIECES.with(|p| p.set(PIECES_MOST));
+            reaches_more();
+            assert_eq!(reached(), 10, "it goes round");
+        }
+        let _reads = reads();
+        reaches_more();
+        assert_eq!(reached(), 11, "another read");
+    }
+
+    /// Reading a playlist through says that it gets on, past its own few bytes.
+    #[test]
+    fn reading_a_playlist_says_that_it_gets_on() {
+        const DATA: u32 = 4 << 20;
+        let dir = idn_common::testing::TempDir::new("steps-playlist");
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + DATA).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend([1u16, 2].map(u16::to_le_bytes).concat());
+        wav.extend([48_000u32, 192_000].map(u32::to_le_bytes).concat());
+        wav.extend([4u16, 16].map(u16::to_le_bytes).concat());
+        wav.extend(b"data");
+        wav.extend(DATA.to_le_bytes());
+        wav.resize(44 + DATA as usize, 0);
+        std::fs::write(dir.join("silence.wav"), wav).unwrap();
+        let list = dir.join("list.ffconcat");
+        std::fs::write(&list, "ffconcat version 1.0\nfile silence.wav\n").unwrap();
+        let on = enter(Arc::default());
+        let mut file = crate::ffi::Demuxer::open(&list.to_string_lossy()).unwrap();
+        let opened = on.0.reached.load(Ordering::Acquire);
+        while file.read().unwrap().is_some() {}
+        let read = on.0.reached.load(Ordering::Acquire) - opened;
+        // (Pieces of 32 KiB; larger ones on some versions.)
+        assert!(read >= u64::from(DATA >> 20), "{read}");
     }
 
     /// What a thread says lands in its own entry; one that never entered says nothing.

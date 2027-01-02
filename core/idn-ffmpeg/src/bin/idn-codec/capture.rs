@@ -173,6 +173,7 @@ fn capture_args(args: &mut idn_open_protocol::cli::Args) -> Option<CaptureArgs> 
                 }
             }
             "--no-pointer" => cfg.pointer = false,
+            "--8-bit" => cfg.ten_bit = false,
             // The site's receivers may use the screen's keyboard and mouse (R.25).
             "--control" => {
                 control = true;

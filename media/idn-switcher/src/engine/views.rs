@@ -41,37 +41,35 @@ pub(super) fn layout_of(
     crate::multiview::default_layout(&ids)
 }
 
-/// An input's newest picture shrunk to `size` (stretched: a scene's layer places it), for
+/// An input's picture shrunk to `size` (stretched: a scene's layer places it), for
 /// the multiview's scene tiles; made once per new picture and size.
-fn small_of(slot: &Slot, size: (usize, usize)) -> Option<Arc<Frame>> {
-    let seq = slot.pics.seq.load(Ordering::Relaxed);
-    let mut t = slot.pics.tile_small.lock_ok();
+fn small_of(p: &Picked, size: (usize, usize)) -> Option<Arc<Frame>> {
+    let raw = p.pic.clone()?;
+    let mut t = p.slot.pics.tile_small.lock_ok();
     if let Some((s, z, f)) = t.as_ref()
-        && *s == seq
+        && *s == p.seq
         && *z == size
     {
         return Some(f.clone());
     }
-    let raw = slot.pics.latest.lock_ok().clone()?;
     let f = if (raw.width, raw.height) == size && !raw.deferred() {
         raw
     } else {
         Arc::new(raw.scaled((0.0, 0.0, 1.0, 1.0), size.0, size.1))
     };
-    *t = Some((seq, size, f.clone()));
+    *t = Some((p.seq, size, f.clone()));
     Some(f)
 }
 
-/// An input's newest picture fitted to a multiview tile of `size` (over black where it is
+/// An input's picture fitted to a multiview tile of `size` (over black where it is
 /// transparent), once per new picture and size.
-fn input_tile(slot: &Slot, size: (usize, usize)) -> Option<Arc<Frame>> {
-    let seq = slot.pics.seq.load(Ordering::Relaxed);
-    let mut c = slot.pics.tile.lock_ok();
+fn input_tile(p: &Picked, size: (usize, usize)) -> Option<Arc<Frame>> {
+    let mut c = p.slot.pics.tile.lock_ok();
     match c.as_ref() {
-        Some((q, z, f)) if *q == seq && *z == size => Some(f.clone()),
-        _ => slot.pics.latest.lock_ok().clone().map(|raw| {
+        Some((q, z, f)) if *q == p.seq && *z == size => Some(f.clone()),
+        _ => p.pic.as_ref().map(|raw| {
             let f = Arc::new(over_black(raw.fitted(size.0, size.1)));
-            *c = Some((seq, size, f.clone()));
+            *c = Some((p.seq, size, f.clone()));
             f
         }),
     }
@@ -86,26 +84,27 @@ fn scene_tile(
     id: u32,
     size: (usize, usize),
     scenes: &BTreeMap<u32, Vec<crate::scene::Item>>,
-    inputs: &BTreeMap<u32, Arc<Slot>>,
+    pics: &Pictures,
 ) -> Option<Arc<Frame>> {
     let items = scenes.get(&id)?;
     if let Some(src) = crate::scene::pass_through(items)
         && !scenes.contains_key(&src)
-        && inputs
-            .get(&id)
+        && pics
+            .slot(id)
             .is_some_and(|sl| sl.pics.filters.lock_ok().is_none())
     {
-        return inputs.get(&src).and_then(|sl| input_tile(sl, size));
+        return pics.get(src).and_then(|p| input_tile(p, size));
     }
-    scene_small(id, size, scenes, inputs, 0).map(|f| Arc::new(over_black(Arc::unwrap_or_clone(f))))
+    scene_small(id, size, scenes, pics, 0).map(|f| Arc::new(over_black(Arc::unwrap_or_clone(f))))
 }
 
-/// Scene `id` drawn at `size` on the CPU (see [`scene_tile`]), with its alpha.
-fn scene_small(
+/// Scene `id` drawn at `size` on the CPU (see [`scene_tile`]), with its alpha and through its own
+/// filters, as its input shows it.
+pub(super) fn scene_small(
     id: u32,
     size: (usize, usize),
     scenes: &BTreeMap<u32, Vec<crate::scene::Item>>,
-    inputs: &BTreeMap<u32, Arc<Slot>>,
+    pics: &Pictures,
     depth: usize,
 ) -> Option<Arc<Frame>> {
     let items = scenes.get(&id)?;
@@ -114,29 +113,65 @@ fn scene_small(
     }
     let f = crate::scene::render(size.0, size.1, items, &|src| {
         if scenes.contains_key(&src) {
-            scene_small(src, size, scenes, inputs, depth + 1)
+            scene_small(src, size, scenes, pics, depth + 1)
         } else {
-            inputs.get(&src).and_then(|sl| small_of(sl, size))
+            pics.get(src).and_then(|p| small_of(p, size))
         }
     });
+    let slot = pics.slot(id);
+    let chain = slot.and_then(|slot| Some((slot, slot.pics.filters.lock_ok().clone()?)));
+    let f = match chain.filter(|(_, c)| !c.is_empty()) {
+        Some((slot, c)) => {
+            let f = filtered(slot, &c, &f, pics.at());
+            if f.deferred() { f.pixels() } else { f }
+        }
+        None => f,
+    };
     Some(Arc::new(f))
 }
 
-/// The multiview drawn from this frame's program `out`, the inputs' newest pictures and
+/// The inputs whose pictures a tile is made from: an input tile's own, the preview's, and what
+/// a scene's or a mix's tile shows through its layers (those inside it are drawn there).
+pub(super) fn tile_shows(
+    kind: crate::multiview::TileKind,
+    s: &State,
+    scenes: &BTreeMap<u32, Vec<crate::scene::Item>>,
+) -> std::collections::BTreeSet<u32> {
+    use crate::multiview::TileKind;
+    let bus = match kind {
+        TileKind::Program => return Default::default(),
+        TileKind::Preview => return s.preview.into_iter().collect(),
+        TileKind::Input(id) => return [id].into(),
+        TileKind::Scene(id) => Some(id),
+        TileKind::Mix(id) => s.mixes.get(&id).and_then(|m| m.tile_bus(s.program)),
+    };
+    // (No facts of the inputs: what a preset input or a shot follows isn't looked at.)
+    let mut ids = shown_by(bus, scenes, &BTreeMap::new());
+    ids.retain(|id| !scenes.contains_key(id));
+    ids
+}
+
+/// The multiview drawn from its frame's program `out`, that frame's pictures of the inputs and
 /// the scenes drawn at their tiles' size, by the job's layout; sent and kept for the API's
-/// JPEG. `mv_preview` the preview tile made from its scene's latest picture, kept until
-/// the next.
+/// JPEG. Each input's picture is let go once no tile needs it any more. `black`: shown for an
+/// empty preview. `mv_preview` the preview tile made from its scene's picture, kept until the
+/// next.
 pub(super) fn multiview_frame(
     sh: &Shared,
-    job: &MultiviewJob,
+    job: &mut MultiviewJob,
     out: Arc<Frame>,
-    pic: &dyn Fn(Option<u32>) -> Arc<Frame>,
+    black: &Arc<Frame>,
     mv_preview: &mut Option<PreviewTile>,
 ) {
     use crate::multiview::{Drawn, Tally, TileKind, picture_size};
-    let (s, inputs, scenes) = (&job.state, &job.inputs, &*job.scenes);
-    let label = |id: Option<u32>| {
-        id.and_then(|i| inputs.get(&i))
+    let (s, pics, scenes) = (&job.state, &mut job.pictures, &*job.scenes);
+    let mut needed: Vec<_> = (job.layout.iter())
+        .map(|t| tile_shows(t.kind, s, scenes))
+        .collect();
+    // (The first tile's last: taken from the end as each is drawn.)
+    needed.reverse();
+    let label = |pics: &Pictures, id: Option<u32>| {
+        id.and_then(|i| pics.slot(i))
             .map(|x| x.label.lock_ok().clone())
             .unwrap_or_default()
     };
@@ -155,56 +190,52 @@ pub(super) fn multiview_frame(
     let mut n = 0;
     let mut drawn = Vec::with_capacity(job.layout.len());
     for t in &job.layout {
+        let now: &Pictures = pics;
         let rect = t.pixels();
         let size = picture_size(rect);
         let (picture, text, tally) = match t.kind {
             TileKind::Program => (
                 Some(program.clone()),
-                format!("PROGRAM  {}", label(s.program)),
+                format!("PROGRAM  {}", label(now, s.program)),
                 Tally::Program,
             ),
             TileKind::Preview => {
                 // From its scene's picture (the preview bus's), once per new picture (not
                 // fitted to the program's size first: a 4K picture rebuilt on the CPU 15
                 // times a second, then scaled again).
-                let p = match s.preview.and_then(|i| inputs.get(&i).map(|sl| (i, sl))) {
-                    Some((id, slot)) => {
-                        let seq = slot.pics.seq.load(Ordering::Relaxed);
-                        match &*mv_preview {
-                            Some((i, q, z, f)) if (*i, *q, *z) == (id, seq, size) => {
-                                Some(f.clone())
-                            }
-                            _ => slot.pics.latest.lock_ok().clone().map(|raw| {
-                                let f = Arc::new(over_black(raw.fitted(size.0, size.1)));
-                                *mv_preview = Some((id, seq, size, f.clone()));
-                                f
-                            }),
-                        }
-                    }
+                let p = match s.preview.and_then(|i| now.get(i).map(|p| (i, p))) {
+                    Some((id, p)) => match &*mv_preview {
+                        Some((i, q, z, f)) if (*i, *q, *z) == (id, p.seq, size) => Some(f.clone()),
+                        _ => p.pic.as_ref().map(|raw| {
+                            let f = Arc::new(over_black(raw.fitted(size.0, size.1)));
+                            *mv_preview = Some((id, p.seq, size, f.clone()));
+                            f
+                        }),
+                    },
                     None => None,
                 };
                 (
-                    Some(p.unwrap_or_else(|| pic(s.preview))),
-                    format!("PREVIEW  {}", label(s.preview)),
+                    Some(p.unwrap_or_else(|| black.clone())),
+                    format!("PREVIEW  {}", label(now, s.preview)),
                     Tally::Preview,
                 )
             }
             TileKind::Input(id) => {
                 n += 1;
                 // Scaled to its tile once per new picture, not once per multiview.
-                let p = inputs.get(&id).and_then(|slot| input_tile(slot, size));
-                (p, format!("{n} {}", label(Some(id))), tally_of(id))
+                let p = now.get(id).and_then(|p| input_tile(p, size));
+                (p, format!("{n} {}", label(now, Some(id))), tally_of(id))
             }
             TileKind::Scene(id) => {
                 n += 1;
-                let p = scene_tile(id, size, scenes, inputs);
-                (p, format!("{n} {}", label(Some(id))), tally_of(id))
+                let p = scene_tile(id, size, scenes, now);
+                (p, format!("{n} {}", label(now, Some(id))), tally_of(id))
             }
             TileKind::Mix(id) => {
                 let m = s.mixes.get(&id);
                 let p = m
                     .and_then(|m| m.tile_bus(s.program))
-                    .and_then(|bus| scene_tile(bus, size, scenes, inputs));
+                    .and_then(|bus| scene_tile(bus, size, scenes, now));
                 (
                     p,
                     format!("MIX  {}", m.map_or(String::new(), |m| m.name.clone())),
@@ -218,6 +249,11 @@ pub(super) fn multiview_frame(
             label: t.label.then_some(text),
             tally: if t.tally { tally } else { Tally::Off },
         });
+        for id in needed.pop().unwrap_or_default() {
+            if !needed.iter().any(|ids| ids.contains(&id)) {
+                pics.let_go(id);
+            }
+        }
     }
     let mv = crate::multiview::render(&drawn);
     let output = sh.mv.multiview_out.lock_ok().clone();

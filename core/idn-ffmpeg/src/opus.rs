@@ -13,6 +13,12 @@ const LINK_KBPS: u32 = 128;
 /// The link's packets, ms.
 const LINK_FRAME_MS: u32 = 20;
 
+/// Samples a channel in each of the link's packets.
+pub(crate) const PACKET: i64 = 960;
+/// The encoder's look-ahead (2.5 ms, its low-delay layer's): what is decoded from a packet
+/// begins this many samples before what the packet was made of.
+pub(crate) const LOOK_AHEAD: i64 = 120;
+
 /// Opus for the link: stereo 48 kHz, 20 ms packets, 128 kbit/s.
 pub(crate) struct OpusEncoder(
     #[cfg(any(feature = "voice", feature = "whep"))] idn_voice_audio::StreamEncoder,

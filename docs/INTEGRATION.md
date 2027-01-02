@@ -15,7 +15,7 @@ software, verified against NDI 6.3 in a lab. NDI® is a registered trademark of 
 AB; this project is not affiliated with or endorsed by Vizrt.
 
 **Versioning — what to depend on.** Pin a tagged release, not `main`: the current one is
-**`v0.4.59-Beta94`** (a pre-release). 0.4 is the baseline of the one product (one IDN
+**`v0.4.60-Beta95`** (a pre-release). 0.4 is the baseline of the one product (one IDN
 Node, one IDN Site Manager; the Media and Industrial editions are retired). It breaks the
 0.3 API and the link, so start an integration here: [../CHANGELOG.md](../CHANGELOG.md)
 lists what changed from 0.3, and a 0.3 machine shows `too_old` at a 0.4 Site Manager.
@@ -53,7 +53,7 @@ events), which the desk hears as the channel's routed program input. A site can 
 with voice, text messages or both, and change it while it runs
 ([HOSTING.md](HOSTING.md), "Voice and messaging"). The site's program and a person's app can
 exchange small texts of their own on Voice's connection (there, "App data"): at most once,
-nothing stored. Both have a C ABI for Kotlin (JNI) and Swift
+nothing stored, a push kept a minute for an app out of reach. Both have a C ABI for Kotlin (JNI) and Swift
 (`include/idn_iem.h`, built as a `cdylib` for Android or a `staticlib` for iOS with
 `cargo rustc --crate-type`). Its build targets, threads and latency budget:
 [media/idn-iem/README.md](../media/idn-iem/README.md); the protocol: spec idn-iem.md.
@@ -123,13 +123,34 @@ out.send(f)?;                  // returns at once
   picture; nothing is converted and the range stays. `out.set_bits(10)` does the same for
   the source's bits a sample. `out.color_info()` returns what is described now.
 - **Audio.** Attach planar float samples for that frame's duration with
-  `f.audio = Some(AudioBlock::new(sample_rate, channels))`. Audio and video of one `send`
-  stay together, and audio of a frame replaced before it was sent goes out with the next
-  one. Or send audio on its own from your audio callback, in blocks of any length:
+  `f.audio = Some(AudioBlock::new(sample_rate, channels))`. It goes out at once and on its
+  own, with that frame's times: it doesn't wait for the picture to be converted or encoded,
+  and is sent also when the picture is replaced or dropped. Or send audio on its own from
+  your audio callback, in blocks of any length:
   `out.send_audio(block, AudioOptions::default())`. By default the timecode continues
   sample-accurately from the previous block and the timestamp is the time of the call;
   set `AudioOptions { timecode: Some(t), timestamp: Some(ts), .. }` to give your own. The
-  block is taken, not copied.
+  block is taken, not copied. A tap (`out.tap`) gets sound and pictures in calls of their
+  own too, never both in one `TappedFrame`.
+- **Sound made by a timer, and handed to the desk (`Console::feed`).** The desk counts a
+  feed's samples on from block to block and plays them as late as its blocks were found to
+  come. A block handed over later than that is not there when its time comes: the part of it
+  whose time has passed is covered and counted as missing (`missing_samples`; so a count
+  that is no whole number of blocks), and the feed's delay then rises by what was learned.
+  Late and missing are the same thing there. So keep every thread on the way steady: make
+  each a sound thread (`idn_common::rt::sound_thread(Ask::MayWait)`, once, on the thread,
+  before its work), and time a thread that makes a block every 10 ms from its start
+  (`start + n × 10 ms`), not by sleeping 10 ms after each block, which falls behind by all
+  it ever overslept. What was learned falls again while your blocks come evenly, so after a quiet
+  hour a feed has only a few ms of room. If you know how long your threads may be held up, say it
+  with `Console::feed_room(name, room)`: `FeedRoom::AtLeast(20)` never leaves less than 20 ms (more
+  is still learned, as far as the desk's `net_wait` lets it), `FeedRoom::Fixed(20)` is exactly that
+  with nothing learned, and `FeedRoom::Desk` (the default) waits as `net_wait` says. 0 to 1000 ms;
+  it is that much delay. Say it before the first block or while the feed plays (it counts from the
+  next block on, with one short cross-fade), and again after a `feed_stop`, which forgets it.
+  On top the desk waits 5 % of the delay the feed's way to it needs (not of what your program says it
+  added), at least 0.3 ms (`net_safety_pct`; with `FeedRoom::Fixed` the 0.3 ms alone), for a single
+  block that is later than all before it.
 - **Shared sound buffers.** A block's channels are `Samples`: one channel of samples that
   several owners share and nobody changes (it reads as `&[f32]`; cloning it copies a
   pointer, not the sound). `AudioBlock::new(rate, Vec<Vec<f32>>)` wraps your buffers;
@@ -155,6 +176,9 @@ out.send(f)?;                  // returns at once
   (one started without the site clock is as far off as the system's clock was then). To
   use your own media timeline, set `frame.timecode = Some(t)` on video and
   `AudioOptions::timecode` to `Some(t)` for `send_audio`, both on the same timeline.
+  Timestamps that aren't this site's time (a stream from elsewhere) need `own_clock: true`,
+  on the picture (`VideoFrame`, `PlanarFrame`) and on its sound (`AudioOptions`): they then
+  go out without the site clock's mark, and receivers don't take them for their own time.
 - **Format changes.** The frame size can change from one frame to the next.
   `out.set_alpha(true)` and `out.set_frame_rate((60, 1))` take effect from the next
   frame. Connected receivers stay connected and just get the new format.
@@ -171,6 +195,9 @@ out.send(f)?;                  // returns at once
 - **Adaptive quality (`adapt/1`, off by default).** With `cfg.adapt = true`, quality
   follows each IDN receiver: down 4 steps when it has trouble (skipped, lost or late
   frames), up 1 step after 3 clean seconds, never below `cfg.quality_floor` (default 50).
+  Pictures are encoded at a few qualities only, 4 apart from `cfg.quality` down
+  (`IDN_QUALITY_STEP`), each receiver at the next one below what it may have: receivers at
+  about the same quality share one encode.
   Pictures lost on the way count above `cfg.loss_pct` of a second's (default 0.5 %, the
   site option `adapt.loss_pct`), and never one alone; file transfers with that device slow
   down by the same rule, for sound too. Below the floor frames are skipped instead. NDI
@@ -209,6 +236,30 @@ out.send(f)?;                  // returns at once
   browsers look there too. Nothing that plays is interrupted, and the program needn't start
   again. A server you set yourself is never replaced, so don't copy the Node's into your
   settings. `node.enrollment().list_address()` says it, `wait_list_address` waits for a change.
+- **A source the site doesn't know.** An input with a Discovery Server (its own or the
+  Node's) asks that first. Only when it answers that it has no such name does the input look
+  for it on the local network (mDNS), for up to 2 s: a camera that announces itself there
+  only is found. On by default, in every program:
+  - The site's answer counts. A name its list has, or had since the program started, is never
+    taken from the network, whoever answers there and however fast. While the server doesn't
+    answer, nobody knows whether the name is the site's, so the network isn't asked either,
+    but for a source this input had found there before.
+  - Such a source is a stranger to the site. It is offered no site certificate, passphrase or
+    linked computer's key, and no IDN link: with `secure` set it comes unencrypted. What `secure`
+    refuses, it still refuses: everything unencrypted with "require encryption", a name that
+    was encrypted before, and, on a machine in a site, an IDN source that isn't the site's. So
+    in a site it is for cameras and other NDI devices.
+  - `InputStats::found_by` (or `input.found_by()`) says `FoundBy::Site` or
+    `FoundBy::LocalNetwork`, and an `InputEvent::Log` line says it once.
+  - When the site gets the name later, the next look-up takes the site's source. A connection
+    that runs is left alone until then.
+  - Off: `InputConfig { mdns_fallback: false.into(), .. }` (also `SwitcherConfig`,
+    `ConsoleConfig`, `RouterConfig`), or `IDN_MDNS_FALLBACK=off` for every program that doesn't
+    say. `mdns_fallback` is an `input::MdnsFallback`: keep a clone and `set(false)` counts for
+    the running inputs made with it, from their next look-up.
+  - A source list shows them too with `BrowserConfig { mdns_fallback: Some(fallback), .. }`:
+    `Browser::sources_found()` gives each source with its `FoundBy`, a name the site has only as
+    the site's. `sources()`, `recv()` and the look-up by name stay the server's only.
 - **Multicast (off by default).** `cfg.multicast = Some(McConfig::default())` sends one
   multicast stream for all receivers that ask (needs IGMP snooping on the switches; poor
   on Wi-Fi). `McConfig.mode`: `Plain` (default, as NDI), `Encrypted` (IDN displays on a
@@ -220,13 +271,35 @@ out.send(f)?;                  // returns at once
   `out.stats().mc_receivers` and `mc_key_changes` show it working. On the input side,
   `Transport::Multicast` with the link takes it; `stats().mc_rejected` above zero means
   someone is injecting packets. `idn send --multicast --mc-encrypted`.
+  The stream goes out on one network, also from a machine on several:
+  `McConfig.interface` (this machine's address there), else the machine's
+  `IDN_MULTICAST_INTERFACE`, else the publisher's own interface if it was given one, else as
+  the system chooses (`idn send --mc-interface ADDRESS`). An input that gets nothing within
+  5 s of joining, as one on another network, reconnects without multicast, and asks for
+  unicast for the next minute; when nothing comes by unicast for 5 s either, from an IDN source
+  that says what it sends (`stats/1`), the input goes back to multicast.
   The quality of a receiver on the multicast stream is reported twice: `q` is its own
   (rate control and `adapt/1`, as for any receiver; the stream doesn't follow it) and
   `group_q` the quality the stream's pictures are encoded at, which is what it gets.
   On the input side both are in `stats().sender_report` (`q`, `group_q`, which is `None`
-  off the stream; the `x_idn_sender_stats` attributes of the same names); on the output
+  off the stream; the `x_idn_sender_stats` attributes of the same names), with `group_a_tx`,
+  the messages of sound the stream sent while this input was on it; on the output
   side the low-level `sender::Sender::status()` has `per_receiver` (its own) and
   `per_receiver_group_q` (the stream's, `None` for a receiver not on it).
+- **Two networks at once (`roads/1`, off by default).** With `cfg.networks =
+  Some(Networks::both())` (`idn_open_protocol::roads`) an IDN input that shares two networks
+  with this machine (two switches, or two VLANs on two cards) gets every picture and block of
+  sound over both, each an encrypted IDN link of its own, and uses whichever copy is there
+  first: a cable pulled or a switch that dies is neither heard nor seen. It costs twice the
+  bytes. `Networks::parse("both:eth0,eth1")` names the interfaces (by name or IPv4 address);
+  without names it is every network card. `NetworksMode::Auto` does it only where both
+  machines have two wired cards in the same two subnets, and says nothing where they haven't.
+  `None` goes by the machine's `IDN_NETWORKS` (`one`, `both`, `auto`, with `:interface,interface`
+  after it), else one network. The input connects from its card in the other subnet, or by the
+  system's routes; the port is the output's own, UDP, on both addresses. Nothing is sent twice
+  to an input on this machine, on multicast, over TCP, or that takes one picture in N. Such a
+  receiver counts once in `out.receivers()`; the totals sent count both copies.
+  `idn send --networks both`.
 - **Receivers.** `out.receivers()` tells you how many are connected (useful for a "live"
   indicator).
 
@@ -259,6 +332,12 @@ loop {
     access unit, Annex B) to your decoder (FFmpeg with VA-API). Delivery starts at a
     keyframe. After a loss, non-keyframes are dropped until the next keyframe, and the
     camera is asked for one (§7.1.4).
+- **Sound on a thread of its own.** `recv` gives everything in one queue, so a program that works
+  long on a picture holds up the sound behind it. Take the sound with `input.recv_sound(timeout)` on
+  one thread and the rest with `input.recv_but_sound(timeout)` on another (the `Input` in an `Arc`).
+  The input itself takes sound that has come before pictures that wait, so a block of sound can be
+  given before a picture that arrived earlier: go by the timestamps. `input.wake()` makes both
+  threads return.
 - **Timing.** Frames are delivered on arrival, as NDI 6.3 receivers do. Each carries
   `header.timestamp` (the sender's wall clock; it can jump, so don't schedule by it) and
   `received` (a local `Instant`). A renderer that composites the *latest* frame of each
@@ -293,11 +372,39 @@ loop {
 - **Back-pressure.** If you stop reading, pictures and compressed frames beyond
   `cfg.queue` (default 8) and sound beyond `cfg.sound_queue` (by the time it plays,
   default 500 ms) are dropped (oldest first) and counted in `stats().dropped`
-  (`video_dropped` of them pictures). State events are never dropped. If the machine is too busy to decode every picture, a picture is skipped
+  (`video_dropped` of them pictures). Decoded pictures are limited by time too: when another
+  comes, those that have waited `cfg.queue_wait` (default 250 ms; zero: no such limit) are
+  dropped, oldest first, so a program that was held up goes on with current ones; the newest
+  always stays (compressed frames, which later ones need, and everything with `keep_media` go by
+  `cfg.queue` alone). State events are never dropped. If the machine is too busy to decode every picture, a picture is skipped
   whenever a newer one has already arrived (`stats().late`), so inputs stay current
   instead of falling behind. Set `skip_late: false` to decode every frame, for example
-  when recording. Unread metadata, error and log events are kept up to 256 (4 MB),
+  when recording. A source on this machine keeps its last few pictures in shared memory: one
+  written over before the input had copied it is counted in `stats().ring.gone` (and in
+  `dropped`), and the input then goes on with the newest, whatever `skip_late` says; how long a
+  copy takes is in `stats().ring` too. Unread metadata, error and log events are kept up to 256 (4 MB),
   counted in `stats().events_dropped` beyond that.
+- **How old a picture is.** `VideoIn::age()` is the time since its source stamped it, every
+  delay on the way included; known while the source and this machine go by the same site clock.
+  `VideoIn::received` is when it arrived (the wait for the decoder counts from there),
+  `VideoIn::ready` when it was handed over to you. `stats().pictures` has the same as figures over
+  about the last second, the mean and the worst: `arrived` (the source's part and the network's),
+  `ready` (from there until handed over), `taken` (as you took them), and `waiting` and `oldest`,
+  the pictures waiting for you now. An output's `stats().waited` says how many pictures wait for
+  its receivers, how old the oldest is and how many were skipped. In an output's queue for
+  each receiver, and between an output and an input of the same process, an uncompressed picture
+  that has waited `IDN_PICTURE_WAIT_MS` (default 100) goes when a newer one comes. Sound waits
+  in no queue of pictures: a receiver that takes nothing loses pictures first, and sound only
+  once it has waited `IDN_SOUND_WAIT_MS` (default 500). Blocks a receiver didn't get are counted
+  for each (the last figure of `per_receiver` in the low-level `sender::Sender::status()`).
+  One thread sends an output's sound, and further ones take some of the receivers while that has
+  too much to do (`IDN_SOUND_THREADS` at most). Whether they keep up is in the output's `stats()`
+  (and in that status): `sound_threads`, how many send it now; `sound_dropped`, the blocks that
+  receivers didn't get, counted for each receiver, those that have left included;
+  `sound_late_turns`, how often handing one block to every receiver took longer than the block
+  plays, and `sound_worst_turn`, the longest it took. All but the first count since the output was
+  made. The log says when blocks begin to be left out because the machine can't send them in time,
+  and when that is over.
 - **4K.** Inputs decode two SpeedHQ pictures at once by default (`parallel_decode`:
   `None` follows the machine's setting, else on; also `input.set_parallel_decode`),
   handed over in order, so 4K at 50/60 fps keeps up.
@@ -328,12 +435,25 @@ loop {
   asks an IDN sender for a picture fitting inside that size (aspect kept, never scaled
   up); `input.set_max_size(Some((w, h)))` changes it live, `None` returns to full size.
   A confidence monitor or a phone saves the bandwidth and the decode. Receivers asking
-  for the same size share one encode. `idn recv --max-size 960x540`.
+  for the same size share one encode; on the output's own machine they share one scaled
+  picture in shared memory and nothing is encoded ("On one machine" below).
+  `idn recv --max-size 960x540`.
 - **Changed regions (`regions/1`).** `InputConfig { regions: true, .. }` takes only the
   changed parts from an IDN output that has the option on; the input pastes them into the
   previous picture and hands over whole pictures as usual. `stats().region_refreshes`
   counts the times it had to ask for a whole picture (after a lost one).
   `idn recv --regions`.
+- **Two networks at once (`roads/1`).** An output that sends over two networks (section 2) is
+  taken over both without a setting here (`InputConfig { two_networks: false, .. }` stays on
+  one). `InputEvent::Networks { up, text }` says when it runs on two, and when only on one
+  ("running on one network: …"): show that, since the next fault would be heard. The session
+  goes on meanwhile: no `State` event comes, and the network that went is tried again every
+  2 s and joins without a step. `stats().roads` has each network's figures, for pictures and
+  sound: `first` (came first there), `duplicates` (second copies, dropped), `lost` (never came
+  there), `too_late`, and `behind_ms`, how far it is behind the other. Second copies count
+  nowhere else: not as late, not in the order, not in the delay learned. If the network that
+  is left is slower than the other by more than the sound's margin, the sound has one short
+  late moment as it takes over.
 
 ## 3a. Compressed video (`codec/1`, H.264/HEVC/AV1)
 
@@ -358,9 +478,20 @@ input.codec = Some(CodecInput::new(ff, CodecUse::Prefer));
   always when the output sets `CodecPolicy::Force`, or never with `CodecPolicy::Offer`.
   The choice follows the size each input gets: one that asks for 1080p of a 4K output
   gets SpeedHQ. Inputs without a `codec` (or `CodecUse::Never`) always get SpeedHQ.
-  `CodecInput::prefer` orders the codecs (default H.264, HEVC, AV1). For a "CPU only"
-  setting, leave `codec` at `None`. The site option `codec.policy` takes `offer`,
-  `auto` or `force`.
+  `CodecInput::prefer` orders the codecs. Empty (the default), the input asks in its
+  decoder's order (`DecoderFactory::codecs`), so the best codec both ends can do is
+  sent: AV1, then HEVC, then H.264 (AV1 last where only a GPU could decode it). For a
+  "CPU only" setting, leave `codec` at `None`. The site option `codec.policy` takes
+  `offer`, `auto` or `force`.
+- **Which encoder.** Where several GPU encoders do a codec, the next one is opened when
+  the first doesn't open, and they are measured against each other: 30 s after an encoder
+  was opened, in the background, each gets 60 test pictures at the output's size, once for
+  a machine, its driver and that size, remembered in `gpu-encoders.txt` in the state
+  folder. From the next encoder opened on, the first in the usual order that makes one and
+  a half times the frame rate is taken. The pictures' quality isn't compared.
+  `Ffmpeg::set_encoder_trial(EncoderTrial { .. })` changes the numbers, `None` or
+  `IDN_ENCODER_TRIAL=0` turns it off; `IDN_GPU_ENCODER` names the encoder, and then
+  nothing is measured. A program built without the `gpu` feature doesn't measure.
 - **Bit rate.** `CodecOutput::mbps_1080p` (default 8), scaled by picture area.
 - **Pictures** arrive as usual (`InputEvent::Video`), as 4:2:0 planes; `header.fourcc`
   says `H264`, `HEVC` or `AV01`. With a decoder, NDI|HX sources are decoded too.
@@ -373,12 +504,33 @@ input.codec = Some(CodecInput::new(ff, CodecUse::Prefer));
   GPU can't decode (H.264 in 10 bits, 4:4:4) is decoded in software from its first
   picture, or, where the GPU's decoder gives errors, after three keyframes in a row
   failed, until the source connects again; the log says `the GPU can't decode this video`
-  once. Pictures in 4:2:2, 4:4:4 or more than 8 bits come out as 8-bit 4:2:0. Video
+  once. Pictures in 4:2:2, 4:4:4 or more than 8 bits come out as 8-bit 4:2:0 (from the GPU, 4:2:2
+  stays). A decoder you use yourself keeps the depth after `VideoDecoder::keep_depth(true)`, which
+  returns whether it can: a picture above 8 bits is then in `Decoded::precise`, 4:2:0 or 4:2:2
+  in 16 bits a sample, with `planes` giving sizes only, or, opened with `open_gpu`, a `GpuPicture`
+  whose `desc.depth` is `Sixteen`; 8-bit video is the same either way. An input asks for it with
+  `InputConfig.precise` or `precise_hdr` (section 5). Video
   software can't decode either is one `InputEvent::Error` (`this video can't be decoded
   here`), then only counted in `video_errors`. Your own `DecoderFactory` gives the
   software decoder in `open_software` (by default `open`); a decoder that leaves the GPU
-  by itself says so in `VideoDecoder::gpu_refused`. A site link and the file player follow the
-  same rule: what the link can't decode is in `LinkStatus::refused`, its errors in
+  by itself says so in `VideoDecoder::gpu_refused`. Build a `codec::Decoded`, and a
+  `codec::EncoderConfig`, with `..Default::default()`: `EncoderConfig::{color, depth}` say what the
+  encoder will be given, and one that can't take 16 bits fails to open for them.
+  `DecoderFactory::decodes_ten_bits(codec)` says that yours decodes 10-bit video: when it does for
+  each of HEVC and AV1 the input asks for, IDN sources are told (`x_idn_codec_bits="10"`).
+  `EncoderFactory::encodes_ten_bits(codec)` is the same for your encoder, and
+  `cpu_encodes_ten_bits` for its `open_cpu`. All are `false` unless you write them. A source above
+  8 bits then goes to such receivers as 10-bit HEVC or AV1 in its own colours, from an encoder of
+  its own beside the 8-bit one for the others; NDI receivers, and H.264, stay at 8 bits. The
+  colours are written into the video as you say them (nothing is converted), the depth
+  apart from them: 10 bits may be BT.709. `Ffmpeg::ten_bit_encoders` lists the encoders
+  that take 10 bits here (HEVC and AV1; on the CPU SVT-AV1). A decoder whose
+  pictures become ready without new data calls the `wake` it is given in
+  `VideoDecoder::wake_by` for each and returns `true`: the
+  picture is taken at once; else the input looks every 5 ms. A site link and the file player follow the
+  same rule (each end of a link tells the other which codecs it decodes and whether in 10 bits, and
+  gets the best of those the other encodes: `LinkSettings::{codec, bits}`,
+  `idn link --codec auto|h264|hevc|av1 --bits auto|8|10`): what the link can't decode is in `LinkStatus::refused`, its errors in
   `LinkStatus::video_errors` (`messages_dropped` beside it: tally and metadata for a source that
   were let go, more than 256 or 1 MB waiting for it); a file's are in `PlayerStatus::video_errors`. On an AMD APU reading 4K pictures
   back from the GPU can cost more than decoding them on the CPU (184 pictures/s and 5 ms
@@ -407,9 +559,31 @@ let tap = gw.attach(&program_output);    // everything the output sends; drop to
 for s in gw.status() { /* target (key hidden), Live / Retrying(why) / …, bytes */ }
 ```
 
+- **More than 8 bits.** `StreamSettings::bits` (`Bits::Auto`; site option `gateway.bits`): pictures
+  above 8 bits, HDR or not, are recorded and streamed as 10-bit video in their own colours: in the
+  codec set where that is HEVC or AV1 and an encoder here makes it, else in HEVC, else in 8 bits
+  (HDR brought to SDR), said once in the log. H.264 over RTMP stays at 8 bits: most platforms take
+  nothing else there. `Bits::Eight` keeps everything at 8; `Bits::Ten` makes 10-bit video of 8-bit
+  pictures too. The encoder is opened again when the pictures' colours change. Pictures of 16 bits on
+  your GPU (`Output::send_planes_gpu_precise`) are drawn into a 10-bit encoder there on Linux, where
+  the encoder and the driver can; the log says once why an encoder's pictures come from memory
+  instead.
 - **Sharing.** Destinations with the same `StreamSettings` share one encode (one GPU
-  cost however many platforms); `add_with(dest, settings, true)` gives one its own.
+  cost however many platforms), a recording the stream's unless it has its own ("A
+  recording's own encoder" below); `add_with(dest, settings, true)` gives one its own. What only says how a file is written (`file_buffer_mb`,
+  `file_finish`) doesn't matter, nor does `audio_tracks` to a stream, which sends the first
+  track. Apart all the same: a stream and a recording while the sound isn't at 48 kHz, and
+  H.264 over RTMP beside anything else of an HDR output (or before `attach`). One that joins
+  an encode starts on a keyframe asked for at once; one that leaves changes nothing for the
+  others. `gw.encoders()` lists the encodes with who shares each, `status()`'s `encode` is
+  its id. (In the switcher's state: `encoders` and `streams[].encode`.)
   Defaults: H.264 at 6 Mbit/s, the output's size, keyframes every 2 s, AAC 160 kbit/s.
+- **A recording's own encoder:** with `StreamSettings::own_recording` (off by default; site option
+  `gateway.recording_own_encoder`) a file destination has an encoder of its own, with settings made
+  for a file, not for live viewers: a rate that follows the picture (up to twice `video_mbps`), better
+  modes, a look ahead on NVENC and x264, key frames `recording_keyframe` apart (4 s; site option
+  `gateway.recording_keyframe_s`). An encoder that doesn't take such settings gets the live ones (the log
+  says so). `remove` still finishes the file with every picture: the encoder gives out those it holds.
 - **A stream that follows its upload:** `add_opts(dest, settings, AddOptions {
   adaptive_floor_mbps: Some(1.5), via: Some(local_ip), .. })` gives it its own encoder
   whose rate goes down while the connection can't keep up and back up after a good
@@ -472,11 +646,27 @@ player.pause(); player.seek(Duration::from_secs(30)); player.resume();
   rounding. `PlayerConfig::ten_bit = false` (a list: `ListConfig::ten_bit`), or
   `IDN_PLAYER_10BIT=0` for the whole program, sends 8 bits as an 8-bit file does: less CPU,
   memory and network. Files with alpha and RGB files go out in 8 bits.
+- With your wgpu device given (`gpu` feature, Linux), `FilePlayer::use_gpu` keeps the pictures the
+  GPU decodes there while only this process's inputs and taps on that GPU take them: those that go
+  out in 10 bits in 16 bits a sample, so look at `GpuPicture::desc.depth`; an input without
+  `precise` gets them rounded there. The player then gives its output that device too
+  (`Output::use_gpu`). Such pictures aren't counted in `PlayerConfig::read_ahead_mb`: about 300 ms
+  of them wait on the GPU, 25 MB each at 2160p in 10 bits. A picture to be turned (a phone's), or in
+  full range, goes through memory, as all do on Windows above 8 bits.
+- A stream taken in (`ingest`) and a camera or capture card (`capture`) that gives 10 bits or more go
+  out in 10 bits as a file does. `IngestConfig::ten_bit = false`, `CaptureConfig::ten_bit = false`,
+  or `--8-bit` for `idn-codec ingest` and `idn-codec capture` keeps 8; `IDN_PLAYER_10BIT=0` covers
+  them too. Screens go out in 8 bits.
 - `output().stats().codec_passed` / `codec_encoded` show what the GPU did.
 - Sound: AAC files (MP4, MKV) pass their AAC through too, to the inputs that get
   compressed video and have the `idn-ffmpeg` decoder; they still hand your app float
   audio. Everyone else gets the file's sound decoded. A player of your own can do the same
   with `Output::send_audio` and the AAC frame in `AudioOptions::coded`.
+- The player's sound has sample numbers (`AudioOptions::account`) wherever its machine hears a named
+  clock, so receivers on that clock play it without a converter. They never go back: at a quick seek, and
+  from one item of a `ListPlayer` to the next, the block that still plays ends first and that much of the
+  new sound is left out. In a player of your own, see to the same: numbers that go back are taken for a
+  clock that was set.
 
 Lab tool (a `FILE.mp4` that is there already is left, the recording goes to `FILE (2).mp4`):
 `idn-codec send --stream URL --record FILE.mp4`, `idn-codec play FILE [--loop]`.
@@ -602,8 +792,9 @@ let sc = SecureConfig::with_site(me.clone());          // use it like any Secure
 
 **10-bit and HDR sources.** Send `VideoFrame::p216(w, h, data)` (16-bit 4:2:2 Y'CbCr,
 NDI's P216 layout; `Pixels::P216`) instead of RGBA, or `VideoFrame::p016` for 4:2:0.
-A program that has the planes ready sends them with `Output::send_planes_precise` (the
-16-bit planes, and their 8-bit rounding for the receivers that take no more). Then
+A program that has the planes ready sends them with `Output::send_planes_precise`: the
+16-bit planes, and `picture::sizes_only(..)` as the 8-bit ones. Their 8-bit rounding is then
+made only if a receiver or a tap takes no more (or give it yourself, if you have it). Then
 describe the source:
 
 ```rust
@@ -621,6 +812,68 @@ input that doesn't ask takes the 8-bit planes from there. Neither costs an encod
 `v.color` (primaries, transfer, matrix, range, bits) for the display conversion.
 Smooth areas keep about 11 bits, enough to avoid banding in gradients and lighting
 washes. Fine detail is still limited by the quality setting.
+
+Compressed video (HEVC or AV1 in 10 bits) comes in `picture.precise` the same way, with all its
+bits, 4:2:0 or 4:2:2, where your decoder keeps the depth (`idn-ffmpeg`'s do), and `v.color.bits` is
+then 10 at least. If your program also gives the input its GPU (`InputConfig.gpu`), the picture may
+be there instead, in 16 bits a sample. `picture.planes` has its rounding to 8 bits beside it; a
+program that never reads that sets `InputConfig.precise_only = true` and saves the work: the planes
+then have their sizes and no samples. `InputConfig.precise_hdr = Some(Transfer::Pq)` asks only for
+sources in that transfer. Where a source has no words of its own about colour (an NDI|HX camera),
+transfer and primaries are the ones its video declares, in `v.color` and in the RGBA conversion:
+the first picture of such a source tells, and comes in 8 bits; the next ones have their depth.
+Without `precise` or `precise_hdr` the planes are the 8-bit ones they always were.
+
+**What a picture is: `picture::PictureDesc`.** Layout, size, samples of 8 or 16 bits
+(`Depth`; `bits` says how many of them mean something) and colours (`color::ColorConfig`), the
+same wherever a picture lies:
+
+- **On the GPU** every `GpuPicture` carries one, `desc`. `GpuPicture::eight(buffer, planes)`
+  makes an 8-bit picture in BT.709, its layout read off the planes; `with_color` says others;
+  `GpuPicture::new(buffer, planes, desc)` takes a description. `slot_layout(&sizes, depth)` lays
+  planes out for a depth: `PlaneAt`'s width is in samples, `row_bytes` in bytes. **Look at
+  `desc.depth` before you read a buffer or call `copy_plane`:** 16-bit samples go into an `R16`
+  texture, not an `R8` one. An input with `gpu` and `precise` (or `precise_hdr`) hands over
+  compressed video above 8 bits so, where its decoder keeps it on the GPU (VA-API); SpeedHQ that
+  your program has made on its GPU by `idn-shq-gpu` can have 16: set
+  `InputConfig.precise_coefficients` beside `coefficients` and `precise` (or `precise_hdr`), and
+  sources above 8 bits come as coefficients too, their `depth` 16 bits, which `Decode::make`
+  follows (core/idn-shq-gpu/README.md, "More than 8 bits"). Without it they come as samples in
+  `picture.precise`, as before. An input hands over 16-bit ones only when you asked for more than 8
+  bits (`InputConfig.precise`, or `precise_hdr` for a source in that transfer), and 8-bit ones too:
+  while another program that takes 8 reads the source's pictures on the GPU, all get 8 there.
+  `gpu::PlaneNarrow` rounds a 16-bit picture to 8 bits on the GPU.
+  `read_planes` gives 8 bits whatever the picture has, `read_planes16_kept` 16.
+  **To show one on a screen** you need no `R16` texture (wgpu has filtered ones only as an optional
+  feature): `gpu::GpuToneMap::rgb10` makes 10-bit RGB of it on the GPU, HDR tone-mapped, SDR as it
+  is, for you to copy into an `Rgb10a2Unorm` texture; `rgb10_planes` takes `picture.precise`. Dither
+  as you draw to 8 bits, with `threshold` of `color::linear::wgsl()`. `GpuToneMap::tone_map` gives
+  dithered 8-bit RGBA instead, `GpuRecolor::to_bt709` 8-bit planes in BT.709; both take 8 or 16 bits.
+  `GpuToneMap::set_shoulder` bends light above the SDR white under it, where the default cuts it off.
+  `shq::gpu_encode::GpuShqEncoder` encodes either (4:2:2 and 4:2:0): 16-bit samples at high
+  precision, as `EncodeInput::precise` is on the CPU, never with short DC. It gives `None` for a
+  picture whose buffers are larger than your device's limits allow (4320p in 4:2:2 with wgpu's
+  default ones): encode that on the CPU.
+- **From an input:** `VideoIn::desc()`.
+- **To an output:** `PlanarFrame::color` gives one picture colours of its own (matrix, transfer,
+  primaries); receivers are told them with it. `None`, the default, is the output's
+  (`OutputConfig::color`, `Output::set_color`). The range and alpha are always the output's.
+  Nothing is converted. One of 16 bits a sample on your GPU goes with
+  `Output::send_planes_gpu_precise`: with its 16-bit planes in memory too while
+  `Output::samples_wanted()` is true, else alone. Who takes 8 bits gets it rounded, on the GPU; SpeedHQ
+  for receivers over the network is encoded there from the 16, at every size.
+- **To an output, read back late:** reading a picture out of GPU memory can take longer than a
+  frame. `Output::send_planes_later` (`send_planes_gpu_later` with the picture on your GPU too) takes
+  its sizes and a `picture::SamplesLater`, which a receiver's thread calls to read it, straight into
+  shared memory where nothing else wants it. Take a picture back when you need its buffer: its
+  receivers pass it over (`OutputStats::skipped_by` counts by kind). Taps that read samples get none
+  of these: while `Output::taps_want_samples()` is true send the picture with its samples.
+- **From a tap:** `TappedFrame::color` and `TappedFrame::desc()`. `TappedFrame::planes` is a
+  `picture::Planes8`: used like the planes (`f.planes[0]`, `f.planes.iter()`), it makes a deeper
+  picture's 8 bits the first time, on your thread; `f.planes.made()` is the `Arc` itself. A tap
+  that takes `precise` and asks only `is_empty()`, `len()`, `sizes()` or `has_samples()` costs no
+  rounding. An 8-bit picture's planes are the ones that were sent, not a copy. On the GPU,
+  `Output::tap_gpu_while` gives 8 bits a sample, `Output::tap_gpu_precise_while` what was sent.
 
 **Site monitoring.** With a Discovery Server configured, every output and input
 reports its live status there automatically: receivers, frames per second, drops,
@@ -640,7 +893,8 @@ NDI devices appear too if their application advertises them, with NDI's standard
 (no frame counters for NDI receivers). Pictures that didn't get through are in three
 counts: `x-idn-frames-lost` (a receiver's: lost on the way for good, UDP and multicast
 only), `x-idn-frames-skipped` (a source's: not sent, or given up, for receivers that were
-behind, which is what a bad network does to the IDN link) and `x-idn-frames-dropped` (a
+behind, which is what a bad network does to the IDN link; of those, for receivers on the source's
+machine, `x-idn-frames-skipped-memory` and `x-idn-frames-skipped-gpu`) and `x-idn-frames-dropped` (a
 receiver's: its program was too slow). While the server is unreachable the last known
 list stays and `monitor.server_reachable()` is false. On the command line:
 `idn dsctl --server HOST status`. Outputs and inputs re-register by themselves when the
@@ -862,6 +1116,7 @@ site). An unset key leaves each program its own setting.
 | `adapt.enabled` | output | `true`, `false` | Quality lowered while a receiver has trouble |
 | `adapt.floor` | output | 1 to 100 | The lowest quality that goes to |
 | `adapt.loss_pct` | output | number, % (over 100: 100) | Loss above which it is lowered |
+| `networks.mode` | output | `one`, `both`, `auto` | Sent over two networks at once (a machine's own `IDN_NETWORKS` wins) |
 | `mcast.mode` | output | `off`, `plain`, `encrypted`, `per-receiver` | Multicast, and how it is protected |
 | `mcast.signed` | output | `true`, `false` | Multicast packets signed (with multicast on) |
 | `mcast.key_interval_s` | output | 60 to 86400, seconds | How often the multicast key changes |
@@ -873,11 +1128,14 @@ site). An unset key leaves each program its own setting.
 | `sync.delay` | input | `auto`, `frames:N`, `ms:N` | That group's delay (with a group) |
 | `channel.max_rate_mbps` | device | number, or `off` | The cap of file transfers, Mbit/s |
 | `channel.trouble` | device | `per-device`, `all`, `off` | Which transfers slow down while live video has trouble |
-| `gateway.codec` | device | `h264`, `hevc` | Streams and recordings: the codec |
+| `gateway.codec` | device | `auto`, `h264`, `hevc`, `av1` | Streams and recordings: the codec (`auto`: H.264, which everything takes, and HEVC for 10 bits) |
+| `gateway.bits` | device | `auto`, `8`, `10` | The same: bits a sample (`auto`: 10 where the pictures have more than 8) |
 | `gateway.video_mbps` | device | number | The same: the picture's rate, Mbit/s |
 | `gateway.audio_kbps` | device | number | The same: the sound's rate, kbit/s |
 | `gateway.keyframe_s` | device | number, seconds | The same: the time between key frames |
 | `gateway.cut_stops` | device | `true`, `false` | The same: a stop of the output taken out of the time line |
+| `gateway.recording_own_encoder` | device | `true`, `false` | Recordings: an encoder of their own with settings made for a file, not the streams' encode (`false`) |
+| `gateway.recording_keyframe_s` | device | number, seconds | The time between key frames of such recordings (4) |
 | `gateway.file_buffer_mb` | device | number, from 1 | The most a recording holds in memory while its disk is slow |
 | `gateway.file_finish_s` | device | number, seconds | How long writing a recording's end may take |
 | `gateway.sound_step_ms` | device | number, ms | Streams and recordings: how long sound numbered far from the sound before it must stay there before it is followed (250) |
@@ -1027,9 +1285,15 @@ graphics at Q80 needed about two-thirds of their Q92 bit rate.
 
 **On one machine, nothing of this is spent.** A receiver on the same machine as its
 source takes the pictures and sound straight from the output's shared-memory rings
-(`machine/1`, extensions §E.26; `InputConfig::machine`, on by default): no encoding,
+(`machine/2`, extensions §E.26; `InputConfig::machine`, on by default): no encoding,
 encryption or network stack, the log says "through shared memory on this machine" and
-`InputStats::via` "video via machine". Within one program `InputConfig::local` takes an
+`InputStats::via` "video via machine". Smaller pictures too (`max_size`, `picture_every`,
+the low-bandwidth proxy): the output scales the picture once for each size its receivers
+on this machine take, on the GPU where source and receiver are on one, and puts it in
+shared memory; `OutputStats::small_readers` counts them.
+Going from one size to another, a receiver keeps getting pictures the old way until the new
+ones are there. (Over the connection as before: interlaced pictures, and a smaller size
+asked for with more than 8 bits.) Within one program `InputConfig::local` takes an
 output without any connection. Between programs of different accounts (a product running
 as a service, OBS or IDN's tools on the desktop) both ways work when both accounts are in
 the `idn` group, reading and writing as the owning account does:
@@ -1054,6 +1318,10 @@ the `idn` group, reading and writing as the owning account does:
 - **Firewall:** allow inbound TCP for the control ports and inbound UDP for QUIC media on
   the receiving machines, and inbound UDP on the same port numbers as the control ports
   on sending machines (the IDN link; without it IDN devices fall back to TCP).
+- **Two networks for what must not stop** (section 2, "Two networks at once"): two cards in
+  each machine, each pair on a switch of its own and in a subnet of its own, with nothing in
+  common, power included. Two addresses on one card, or two cards on one switch, protect
+  against less. Allow the IDN link's UDP on both.
 - **HX PTZ cameras:** set the keyframe interval to about 1 second. A receiver that joins
   can only start at a keyframe, and these cameras don't produce one on request.
 - **Run `idn doctor`** on the presentation server. It checks interfaces, a shared network,
@@ -1203,6 +1471,14 @@ Apache-2.0 (FFmpeg: LGPL). [LINUX-COMPONENTS.md](LINUX-COMPONENTS.md) says where
 sets too (as root, or a member of the group `idn`), and `idn-node status` reads back; a
 Site Manager can set the same on every machine of a site. A bad value is refused with its
 reason and nothing is changed.
+
+**The site clock on a busy machine.** One clock message timed badly, because a machine was busy for
+a moment, can look like a clock that is off by a millisecond or more. A clock that follows turns an
+error of less than 5 ms away slowly (about 0.2 ms a second) and steps only for a larger one.
+`IDN_CLOCK_STEP_MS` (1 to 1000) in the Node's environment, or `ClockConfig::step_ns` for a clock your
+program runs, sets where that is. Lower, a small real step of the leader's time is followed at once,
+and a bad measurement is too; higher, it takes longer until a clock that starts a little off is
+locked.
 
 **The network-audio device.** `idn-aoip` makes the machine one more device on a network of
 Dante-compatible equipment: that network's channels come into IDN as a source, IDN's sound

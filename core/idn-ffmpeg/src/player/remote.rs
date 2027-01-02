@@ -81,16 +81,24 @@ pub struct ListReport {
     pub error: Option<String>,
     /// The item skipped last, and why.
     pub skipped: Option<(u64, String)>,
+    /// Which skip that was ([`Skipped::number`]; 0: none is said).
+    pub skips: u64,
 }
 
 /// What a player says.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Report {
     /// It waits for this machine's IDN Node, whose encryption it sends with, and plays nothing
-    /// until that answers.
+    /// until that answers or it goes on without ([`Report::Unencrypted`]).
     NodeAway,
     /// It asks this machine's IDN Node, which may take its time to answer.
     AsksNode,
+    /// The Node didn't answer in time: until it does ([`Report::Encrypted`]) it sends
+    /// unencrypted, on this machine's own address only.
+    Unencrypted,
+    /// The Node answered one that sends unencrypted: whoever connects from now on is sent to
+    /// with the site's encryption. A connection made before goes on as it is.
+    Encrypted,
     /// It opens the graphics device: nothing else it does until [`Report::Hello`].
     OpensDevice,
     /// It runs, and takes commands.
@@ -342,6 +350,7 @@ impl ListReport {
             paused: s.paused,
             ended: s.ended,
             error: s.error,
+            skips: s.skipped.as_ref().map_or(0, |s| s.number),
             skipped: s.skipped.map(|s| (s.id, s.error)),
         }
     }
@@ -352,6 +361,7 @@ impl ListReport {
             let of = items.iter().find(|i| i.id == Some(id));
             of.map(|i| i.path.clone())
         };
+        let number = self.skips;
         ListStatus {
             index: self.index,
             count: self.count,
@@ -366,6 +376,7 @@ impl ListReport {
                     id,
                     path: path(id)?,
                     error,
+                    number,
                 })
             }),
         }
@@ -381,6 +392,8 @@ impl Report {
         let v = match self {
             Report::NodeAway => json!({"is": "node_away"}),
             Report::AsksNode => json!({"is": "asks_node"}),
+            Report::Unencrypted => json!({"is": "unencrypted"}),
+            Report::Encrypted => json!({"is": "encrypted"}),
             Report::OpensDevice => json!({"is": "opens_device"}),
             Report::Hello => json!({"is": "here"}),
             Report::Alive => json!({"is": "alive"}),
@@ -396,6 +409,7 @@ impl Report {
                 "player": l.player.as_ref().map(status_json), "paused": l.paused,
                 "ended": l.ended, "error": l.error.as_deref().map(cut),
                 "skipped": l.skipped.as_ref().map(|(id, e)| json!({"id": id, "error": cut(e)})),
+                "skips": l.skips,
             }),
             Report::CantSend { error } => json!({"is": "cant_send", "error": cut(error)}),
         };
@@ -409,6 +423,8 @@ impl Report {
         Some(match v["is"].as_str()? {
             "node_away" => Report::NodeAway,
             "asks_node" => Report::AsksNode,
+            "unencrypted" => Report::Unencrypted,
+            "encrypted" => Report::Encrypted,
             "opens_device" => Report::OpensDevice,
             "here" => Report::Hello,
             "alive" => Report::Alive,
@@ -435,6 +451,7 @@ impl Report {
                 skipped: v["skipped"]["id"]
                     .as_u64()
                     .map(|id| (id, text(&v["skipped"]["error"]).unwrap_or_default())),
+                skips: v["skips"].as_u64().unwrap_or(0),
             }),
             "cant_send" => Report::CantSend { error: error() },
             _ => return None,
@@ -465,6 +482,8 @@ impl Report {
             Report::NodeAway
             | Report::Waits
             | Report::AsksNode
+            | Report::Unencrypted
+            | Report::Encrypted
             | Report::OpensDevice
             | Report::Hello
             | Report::Alive
@@ -623,11 +642,14 @@ mod tests {
             ended: false,
             error: Some("<file 9>: no video or audio".into()),
             skipped: Some((4, "not there".into())),
+            skips: 7,
         };
         for r in [
             Report::NodeAway,
             Report::Waits,
             Report::AsksNode,
+            Report::Unencrypted,
+            Report::Encrypted,
             Report::OpensDevice,
             Report::Hello,
             Report::Alive,
@@ -695,12 +717,13 @@ mod tests {
                 id: 5,
                 path: "/b".into(),
                 error: "no".into(),
+                number: 2,
             }),
         };
         let r = ListReport::of(s.clone(), &items);
         assert_eq!(
-            (r.item, r.skipped.clone()),
-            (Some(8), Some((5, "no".into())))
+            (r.item, r.skipped.clone(), r.skips),
+            (Some(8), Some((5, "no".into())), 2)
         );
         assert_eq!(r.clone().status(&items), s);
         // Taken out since: not said.

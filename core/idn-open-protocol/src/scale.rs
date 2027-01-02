@@ -7,7 +7,7 @@
 //! threads for every plane of every picture (up to 24 a picture, 78 ms of CPU for a 1080p
 //! to 4K upscale that took 9.5 ms) and ignored the machine's thread setting.
 
-use crate::shq::Plane;
+use crate::shq::{Plane, Plane16};
 
 /// Where a picture goes inside another size, fitted with its shape kept and centred, bars
 /// around (a letterbox): in the switcher's program and mixes, on both of its compositors,
@@ -96,6 +96,35 @@ pub fn area(p: &Plane, nw: usize, nh: usize) -> Plane {
     {
         return area_blocks(p, nw, nh);
     }
+    Plane {
+        width: nw,
+        height: nh,
+        data: weighted(&p.data, (p.width, p.height), (nw, nh), |v| v.min(255) as u8),
+    }
+}
+
+/// [`area`] for a plane of 16-bit samples.
+pub(crate) fn area16(p: &Plane16, nw: usize, nh: usize) -> Plane16 {
+    Plane16 {
+        width: nw,
+        height: nh,
+        data: weighted(&p.data, (p.width, p.height), (nw, nh), |v| {
+            v.min(0xffff) as u16
+        }),
+    }
+}
+
+/// The samples of a `pw` × `ph` plane brought to `nw` × `nh`, each the weighted mean of what
+/// it covers; `narrow` makes a sample of the rounded mean.
+fn weighted<T>(
+    data: &[T],
+    (pw, ph): (usize, usize),
+    (nw, nh): (usize, usize),
+    narrow: impl Fn(u64) -> T + Sync,
+) -> Vec<T>
+where
+    T: Copy + Default + Into<u32> + Send + Sync,
+{
     /// Weights are in units of 1/2^16; each output's weights sum to exactly 2^16.
     const ONE: u32 = 1 << 16;
     // Per output column (or row): its first source index and how many it covers, with
@@ -133,12 +162,12 @@ pub fn area(p: &Plane, nw: usize, nh: usize) -> Plane {
         sp.start.push(sp.w.len());
         sp
     }
-    let (cols, rows) = (spans(nw, p.width), spans(nh, p.height));
+    let (cols, rows) = (spans(nw, pw), spans(nh, ph));
     // Bands of output rows on the worker pool (a 4K picture scaled for one
     // receiver held the output to 34 fps on one thread). Each band runs the horizontal
     // pass over just the source rows it needs, so the results are those of one pass.
     const BAND: usize = 16;
-    let mut d = vec![0u8; nw * nh];
+    let mut d = vec![T::default(); nw * nh];
     crate::pool::for_each(d.chunks_mut(nw * BAND).collect(), |bi, out| {
         let (y0, y1) = (bi * BAND, (bi * BAND + BAND).min(nh));
         let src0 = rows.first[y0];
@@ -146,15 +175,19 @@ pub fn area(p: &Plane, nw: usize, nh: usize) -> Plane {
             .map(|y| rows.first[y] + rows.start[y + 1] - rows.start[y])
             .max()
             .unwrap_or(src0)
-            .min(p.height);
-        // Horizontal pass into 16.16 fixed point (at most 255 · 2^16).
+            .min(ph);
+        // Horizontal pass into 16.16 fixed point (at most 65535 · 2^16: it fits).
         let mut tmp = vec![0u32; nw * (src1 - src0)];
         for y in src0..src1 {
-            let row = &p.data[y * p.width..(y + 1) * p.width];
+            let row = &data[y * pw..(y + 1) * pw];
             let t = &mut tmp[(y - src0) * nw..(y - src0 + 1) * nw];
             for (x, o) in t.iter_mut().enumerate() {
                 let (f, ws) = (cols.first[x], &cols.w[cols.start[x]..cols.start[x + 1]]);
-                *o = ws.iter().zip(&row[f..]).map(|(w, &v)| w * v as u32).sum();
+                *o = ws
+                    .iter()
+                    .zip(&row[f..])
+                    .map(|(&w, &v)| w * Into::<u32>::into(v))
+                    .sum();
             }
         }
         // Vertical pass: 32 fractional bits, rounded.
@@ -170,15 +203,11 @@ pub fn area(p: &Plane, nw: usize, nh: usize) -> Plane {
                 }
             }
             for (o, a) in out[(y - y0) * nw..(y - y0 + 1) * nw].iter_mut().zip(&acc) {
-                *o = (a >> 32).min(255) as u8;
+                *o = narrow(a >> 32);
             }
         }
     });
-    Plane {
-        width: nw,
-        height: nh,
-        data: d,
-    }
+    d
 }
 
 /// [`area`] where each output sample is the mean of an `fx` × `fy` block of the source.
@@ -789,6 +818,43 @@ mod tests {
             data: vec![200; 1920 * 1080],
         };
         assert!(area(&flat, 640, 360).data.iter().all(|&v| v == 200));
+    }
+
+    /// 16-bit samples are averaged as 8-bit ones are, with their low bits kept: an 8-bit
+    /// picture scaled in 16 bits and rounded is the one scaled in 8, to a level, white and
+    /// black included.
+    #[test]
+    fn sixteen_bits_are_averaged_as_eight_are() {
+        let row = Plane16 {
+            width: 4,
+            height: 1,
+            data: vec![0, 10, 20, 30],
+        };
+        assert_eq!(area16(&row, 3, 1).data, [3, 15, 28]);
+        let flat = |v: u16| Plane16 {
+            width: 64,
+            height: 36,
+            data: vec![v; 64 * 36],
+        };
+        for v in [0, 1, 0x8001, 0xffff] {
+            assert!(area16(&flat(v), 48, 20).data.iter().all(|&o| o == v));
+        }
+        let (w, h) = (96, 54);
+        let p = Plane {
+            width: w,
+            height: h,
+            data: (0..w * h).map(|i| (i * 37 % 251) as u8).collect(),
+        };
+        let wide = Plane16 {
+            width: w,
+            height: h,
+            data: p.data.iter().map(|&v| u16::from(v) << 8).collect(),
+        };
+        for (nw, nh) in [(64, 36), (48, 27), (50, 30)] {
+            let (a, b) = (area(&p, nw, nh), area16(&wide, nw, nh).to_8bit());
+            assert_eq!((b.width, b.height), (nw, nh));
+            assert!(a.data.iter().zip(&b.data).all(|(a, b)| a.abs_diff(*b) <= 1));
+        }
     }
 
     /// Whole-number ratios take the blocks' means: the same as the weighted passes, to
